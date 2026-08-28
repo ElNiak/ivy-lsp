@@ -1102,11 +1102,17 @@ class TestTier3DoubleDecrement:
             compiler_adapter=SyncOnlyCompiler(),
         )
 
-        # Patch update_file to raise inside _on_result
-        def raising_update(*args, **kwargs):
-            raise RuntimeError("Simulated update_file failure")
+        # Patch _record_tier3_result to raise inside _on_result's try block.
+        # This call is unconditional on the success path (runs regardless of
+        # compiler_manager/enrichment state), so it's a stable fault-injection
+        # point for exercising the double-decrement guard -- unlike
+        # model.update_file(), which enrich_semantic_model's tier3 fallback
+        # no longer calls (see graph_enrichment.py / run_tier3_background's
+        # "Do NOT call model.update_file" comment).
+        def raising_record(*args, **kwargs):
+            raise RuntimeError("Simulated record_tier3_result failure")
 
-        model.update_file = raising_update
+        pipeline._record_tier3_result = raising_record
 
         # Pre-set pending to 1 to detect double-decrement
         # (if double-decrement happens, it goes from 2 -> 0 instead of 2 -> 1)
@@ -1142,10 +1148,14 @@ class TestTier3DoubleDecrement:
             compiler_adapter=SyncOnlyCompiler(),
         )
 
-        def raising_update(*args, **kwargs):
-            raise RuntimeError("Simulated update_file failure")
+        # See test_sync_fallback_no_double_decrement for why
+        # _record_tier3_result (not model.update_file) is the injection
+        # point: it's the one call in _on_result's try block that always
+        # runs on the success path, independent of compiler_manager state.
+        def raising_record(*args, **kwargs):
+            raise RuntimeError("Simulated record_tier3_result failure")
 
-        model.update_file = raising_update
+        pipeline._record_tier3_result = raising_record
 
         with pytest.raises(RuntimeError, match="Simulated"):
             pipeline.run_tier3_background("source", "/test.ivy", track_state=True)

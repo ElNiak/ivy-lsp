@@ -73,7 +73,7 @@ def test_tier3_enrichment_preserves_tier1_rfc_annotations():
     ir = CompiledModuleIR(
         sorts={
             "pkt_type": SortIR(
-                name="pkt_type", is_enumerated=True, constructors=["initial"]
+                name="pkt_type", is_enumerated=True, constructors=("initial",)
             ),
         },
         success=True,
