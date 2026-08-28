@@ -52,7 +52,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return err
 
         from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
-        from ivy_lsp.core.semantic.rfc_annotations import normalize_tag_with_diagnostics
+        from ivy_lsp.core.semantic.rfc_annotations import (
+            coarse_or_unresolvable_warning,
+            exact_manifest_id,
+            normalize_tag_with_diagnostics,
+        )
 
         requirements = model.get_nodes_by_type(RfcRequirement)
         annotations = model.get_nodes_by_type(RfcAnnotation)
@@ -83,21 +87,38 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         annotations = filtered
 
         req_ids = {r.id for r in requirements}
+        # rfc_id -> assertion records. A record's "exact" flag distinguishes
+        # a precise tag match from a coarse/prefix match: coarse matches are
+        # kept VISIBLE here (as a flagged weak link) rather than dropped, so
+        # a reader can still see the annotation work exists even though it
+        # doesn't count toward "covered" below -- vanishing them entirely
+        # would hide real (if imprecise) annotation effort from the matrix.
         covered_tags: dict[str, list[dict]] = {}
+        exact_covered_ids: set[str] = set()
         warnings: list[str] = []
         for ann in annotations:
             for tag in ann.tags:
+                # Ambiguity warning (bare numeric tag spanning multiple RFC
+                # prefixes) is a genuine, independent diagnostic -- kept
+                # unchanged. A tag can trigger this AND the coarse/
+                # unresolvable warning below; they are not collapsed.
                 resolution = normalize_tag_with_diagnostics(tag, req_ids)
                 warnings.extend(resolution.warnings)
-                for rfc_id in resolution.matched_ids:
-                    if rfc_id not in covered_tags:
-                        covered_tags[rfc_id] = []
-                    covered_tags[rfc_id].append(
-                        {
-                            "file": ann.file,
-                            "line": ann.line,
-                        }
+
+                exact_id = exact_manifest_id(tag, req_ids)
+                if exact_id is not None:
+                    exact_covered_ids.add(exact_id)
+                    covered_tags.setdefault(exact_id, []).append(
+                        {"file": ann.file, "line": ann.line, "exact": True}
                     )
+                else:
+                    warnings.append(
+                        coarse_or_unresolvable_warning(tag, resolution.matched_ids)
+                    )
+                    for rfc_id in resolution.matched_ids:
+                        covered_tags.setdefault(rfc_id, []).append(
+                            {"file": ann.file, "line": ann.line, "exact": False}
+                        )
 
         # Warn when the semantic model has no annotations despite having
         # requirements — typically means the analysis pipeline hasn't run yet.
@@ -124,7 +145,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                     "section": req.section,
                     "level": req.level,
                     "text": req.text[:120],
-                    "covered": req.id in covered_tags,
+                    "covered": req.id in exact_covered_ids,
                     "assertions": covered_tags.get(req.id, []),
                 }
             )
@@ -150,7 +171,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return err
 
         from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
-        from ivy_lsp.core.semantic.rfc_annotations import normalize_tag_with_diagnostics
+        from ivy_lsp.core.semantic.rfc_annotations import (
+            coarse_or_unresolvable_warning,
+            exact_manifest_id,
+            normalize_tag_with_diagnostics,
+        )
 
         annotations = model.get_nodes_by_type(RfcAnnotation)
 
@@ -205,9 +230,24 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         coverage_warnings: list[str] = []
         for ann in annotations:
             for tag in ann.tags:
+                # Keep resolving with diagnostics for the ambiguity warning
+                # (a bare numeric tag spanning multiple RFC prefixes) --
+                # that is a genuine, independent diagnostic. Coverage
+                # itself counts only exact tag matches (see
+                # exact_manifest_id), mirroring compute_coverage() and
+                # RequirementGraph.get_coverage_stats() so all coverage
+                # surfaces report the same number. A tag can trigger both
+                # kinds of warning at once; they are not collapsed.
                 resolution = normalize_tag_with_diagnostics(tag, req_ids)
-                covered_tags.update(resolution.matched_ids)
                 coverage_warnings.extend(resolution.warnings)
+
+                exact_id = exact_manifest_id(tag, req_ids)
+                if exact_id is not None:
+                    covered_tags.add(exact_id)
+                else:
+                    coverage_warnings.append(
+                        coarse_or_unresolvable_warning(tag, resolution.matched_ids)
+                    )
 
         # Warn when the semantic model has no annotations despite having
         # requirements — typically means the analysis pipeline hasn't run yet.

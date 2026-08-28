@@ -195,6 +195,116 @@ class TestCoverageBaselineProtocolScoping:
 
 
 # ---------------------------------------------------------------------------
+# Fix round 2: ivy_coverage(mode="stats"|"matrix") must count exact tag
+# matches only, agreeing with compute_coverage()/RequirementGraph.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def coarse_tag_workspace(tmp_path):
+    """Workspace with one coarse tag and one exact tag.
+
+    Manifest holds two sub-requirements under a common "6" prefix
+    (rfc9000:6.1, rfc9000:6.2) plus one unrelated exact requirement
+    (rfc9000:8.1). The .ivy source tags the first pair with the coarse,
+    unqualified-section tag [rfc9000:6] and the second with the exact tag
+    [rfc9000:8.1].
+    """
+    manifest = tmp_path / "test_requirements.yaml"
+    manifest.write_text(
+        "rfc: RFC9000\n"
+        "requirements:\n"
+        "  rfc9000:6.1:\n"
+        "    text: Sender MUST do part one of six.\n"
+        "    section: '6.1'\n"
+        "    level: MUST\n"
+        "    layer: transport\n"
+        "    testable: true\n"
+        "  rfc9000:6.2:\n"
+        "    text: Sender MUST do part two of six.\n"
+        "    section: '6.2'\n"
+        "    level: MUST\n"
+        "    layer: transport\n"
+        "    testable: true\n"
+        "  rfc9000:8.1:\n"
+        "    text: Receiver SHOULD validate address.\n"
+        "    section: '8.1'\n"
+        "    level: SHOULD\n"
+        "    layer: transport\n"
+        "    testable: true\n"
+    )
+    types_file = tmp_path / "types.ivy"
+    types_file.write_text("#lang ivy1.7\n\ntype cid\n")
+    monitor_file = tmp_path / "monitor.ivy"
+    monitor_file.write_text(
+        "#lang ivy1.7\n"
+        "\n"
+        "include types\n"
+        "\n"
+        "action send(src:cid, dst:cid)\n"
+        "\n"
+        "before send {\n"
+        "    require src ~= dst; # [rfc9000:6]\n"
+        "    require src ~= dst; # [rfc9000:8.1]\n"
+        "}\n"
+        "\n"
+        "after send {\n"
+        "    ensure true;\n"
+        "}\n"
+    )
+    return tmp_path
+
+
+class TestCoverageExactMatchAcrossSurfaces:
+    @pytest.mark.asyncio
+    async def test_stats_mode_excludes_coarse_tag_but_warns(self, coarse_tag_workspace):
+        """ivy_coverage(mode='stats') must not credit a coarse tag."""
+        mcp = get_mcp_app(workspace_root=str(coarse_tag_workspace))
+        result = await mcp.call_tool("ivy_coverage", {"mode": "stats"})
+        data = json.loads(extract_text(result))
+        if data.get("total", 0) == 0:
+            pytest.skip("No requirements found in coarse_tag_workspace")
+
+        assert data["total"] == 3
+        assert data["covered"] == 1  # only rfc9000:8.1, exact
+        assert data["uncovered"] == 2
+        warnings = data.get("warnings", [])
+        assert any(w.startswith("Coarse tag [rfc9000:6]") for w in warnings)
+
+    @pytest.mark.asyncio
+    async def test_matrix_mode_flags_coarse_match_without_counting_it(
+        self, coarse_tag_workspace
+    ):
+        """ivy_coverage(mode='matrix') keeps a coarse match visible.
+
+        It is flagged (exact=False) as a weak link, but does not count
+        toward "covered" -- see _ivy_traceability_matrix's design note.
+        """
+        mcp = get_mcp_app(workspace_root=str(coarse_tag_workspace))
+        result = await mcp.call_tool("ivy_coverage", {"mode": "matrix"})
+        data = json.loads(extract_text(result))
+        if data.get("total_requirements", 0) == 0:
+            pytest.skip("No requirements found in coarse_tag_workspace")
+
+        assert data["total_requirements"] == 3
+        assert data["covered"] == 1
+
+        by_id = {row["id"]: row for row in data["matrix"]}
+        assert by_id["rfc9000:6.1"]["covered"] is False
+        assert by_id["rfc9000:6.2"]["covered"] is False
+        assert len(by_id["rfc9000:6.1"]["assertions"]) == 1
+        assert by_id["rfc9000:6.1"]["assertions"][0]["exact"] is False
+        assert len(by_id["rfc9000:6.2"]["assertions"]) == 1
+        assert by_id["rfc9000:6.2"]["assertions"][0]["exact"] is False
+
+        assert by_id["rfc9000:8.1"]["covered"] is True
+        assert by_id["rfc9000:8.1"]["assertions"][0]["exact"] is True
+
+        warnings = data.get("warnings", [])
+        assert any(w.startswith("Coarse tag [rfc9000:6]") for w in warnings)
+
+
+# ---------------------------------------------------------------------------
 # ivy_coverage mode validation
 # ---------------------------------------------------------------------------
 

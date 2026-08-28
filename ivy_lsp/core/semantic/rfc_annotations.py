@@ -508,6 +508,38 @@ def exact_manifest_id(tag: str, manifest_keys: set[str]) -> Optional[str]:
     return None
 
 
+def coarse_or_unresolvable_warning(tag: str, expanded: set[str]) -> str:
+    """Build the coarse-tag / unresolvable-tag warning for a non-exact ``tag``.
+
+    Two distinct, deliberately differently-worded messages -- callers
+    already know ``tag`` is not an exact match (see ``exact_manifest_id``);
+    ``expanded`` is the full prefix/section-expansion result from
+    ``normalize_tag_to_manifest_ids`` for the same tag:
+
+    - ``expanded`` non-empty: a "coarse tag" warning naming every entry it
+      resolves to (what it would have been credited with under the old,
+      inflated prefix-expansion counting).
+    - ``expanded`` empty: a distinctly-worded "unresolvable tag" warning --
+      this tag matches nothing at all, exact or by prefix, which is a
+      different defect than being merely imprecise.
+
+    Shared by ``compute_coverage()`` here and by the exact-match counting
+    in ``mcp/tools/traceability.py`` (stats and matrix modes) so the
+    wording -- and the matching logic behind it -- is defined once.
+    """
+    if expanded:
+        return (
+            f"Coarse tag [{tag}] is not an exact requirement ID; it only "
+            f"resolves via prefix expansion to {len(expanded)} "
+            "requirement(s), previously all credited as covered: "
+            f"{sorted(expanded)}. Use an exact tag per requirement."
+        )
+    return (
+        f"Unresolvable tag [{tag}] does not match any "
+        "requirement in the manifest, exactly or by prefix."
+    )
+
+
 def compute_coverage(
     annotations: List[RfcAnnotation],
     requirements: Dict[str, RfcRequirement],
@@ -539,19 +571,8 @@ def compute_coverage(
                 continue
 
             expanded = normalize_tag_to_manifest_ids(tag, manifest_keys)
-            if expanded:
-                prefix_only_ids.update(expanded)
-                warnings.append(
-                    f"Coarse tag [{tag}] is not an exact requirement ID; it "
-                    f"only resolves via prefix expansion to {len(expanded)} "
-                    "requirement(s), previously all credited as covered: "
-                    f"{sorted(expanded)}. Use an exact tag per requirement."
-                )
-            else:
-                warnings.append(
-                    f"Unresolvable tag [{tag}] does not match any "
-                    "requirement in the manifest, exactly or by prefix."
-                )
+            prefix_only_ids.update(expanded)
+            warnings.append(coarse_or_unresolvable_warning(tag, expanded))
 
     covered_ids &= manifest_keys
     prefix_only_ids -= covered_ids
