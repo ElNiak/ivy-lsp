@@ -254,6 +254,115 @@ class TestFeatureStatus:
             assert f["status"] in ("ready", "degraded", "unavailable", "loading")
             assert "reason" in f
 
+    def _make_server_with_real_model(self, annotations, requirements):
+        """Like _make_server(), but with a real, populated SemanticModel.
+
+        Needed so the compute_coverage() call path in handle_feature_status
+        actually executes -- the MagicMock-based _make_server never reaches
+        it: its get_nodes_by_type() calls return an unrelated MagicMock,
+        and iterating that raises inside the try/except, silently skipping
+        the "coverage" payload entirely -- exactly the gap Fix round 3
+        closes.
+        """
+        from ivy_lsp.core.semantic.model import SemanticModel
+
+        server = MagicMock()
+        server.state_tracker = ServerStateTracker()
+        server.full_mode = True
+        server.parser = MagicMock()
+        server.indexer = MagicMock()
+        server.indexer.requirement_graph = MagicMock()
+
+        model = SemanticModel()
+        for req in requirements:
+            model.add_node(req)
+        for ann in annotations:
+            model.add_node(ann)
+        server.semantic_model = model
+
+        pipeline = MagicMock()
+        pipeline.get_pipeline_state.return_value = {
+            "tier1FileCount": 1,
+            "tier2FileCount": 0,
+            "tier3FileCount": 0,
+            "tier3Running": False,
+            "semanticNodeCount": model.node_count(),
+            "semanticEdgeCount": 0,
+            "semanticModelReady": True,
+        }
+        server.analysis_pipeline = pipeline
+        return server
+
+    def test_rfc_coverage_surfaces_drop_explanation_when_tag_is_coarse(self):
+        """Fix round 3: a coarse tag's coverage drop must not vanish.
+
+        This is the one live surface that renders compute_coverage()'s
+        output.
+        """
+        from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
+
+        requirements = [
+            RfcRequirement(
+                id="rfc9000:6.1", rfc="RFC9000", section="6.1", text="t", level="MUST"
+            ),
+            RfcRequirement(
+                id="rfc9000:6.2", rfc="RFC9000", section="6.2", text="t", level="MUST"
+            ),
+            RfcRequirement(
+                id="rfc9000:8.1",
+                rfc="RFC9000",
+                section="8.1",
+                text="t",
+                level="SHOULD",
+            ),
+        ]
+        annotations = [
+            RfcAnnotation(id="a:0:0", file="a.ivy", line=0, tags=["rfc9000:6"]),
+            RfcAnnotation(id="a:1:0", file="a.ivy", line=1, tags=["rfc9000:8.1"]),
+        ]
+        server = self._make_server_with_real_model(annotations, requirements)
+
+        result = handle_feature_status(server)
+        rfc_feature = next(f for f in result["features"] if f["id"] == "rfcCoverage")
+        coverage = rfc_feature["coverage"]
+
+        assert coverage["total"] == 3
+        assert coverage["covered"] == 1  # only rfc9000:8.1, exact
+        assert coverage["uncovered"] == 2
+
+        # The drop from a coarse tag must be explained here, not silently
+        # dropped -- this is the exact gap Fix round 3 closes.
+        assert "summaryLine" in coverage
+        assert "2" in coverage["summaryLine"]
+        assert "warnings" in coverage
+        assert any(w.startswith("Coarse tag [rfc9000:6]") for w in coverage["warnings"])
+
+    def test_rfc_coverage_omits_summary_line_when_fully_exact(self):
+        """summaryLine/warnings are additive.
+
+        They are absent when there is nothing to explain, so a client
+        reading only total/covered/uncovered/byLevel is unaffected.
+        """
+        from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
+
+        requirements = [
+            RfcRequirement(
+                id="rfc9000:4.1", rfc="RFC9000", section="4.1", text="t", level="MUST"
+            ),
+        ]
+        annotations = [
+            RfcAnnotation(id="a:0:0", file="a.ivy", line=0, tags=["rfc9000:4.1"]),
+        ]
+        server = self._make_server_with_real_model(annotations, requirements)
+
+        result = handle_feature_status(server)
+        rfc_feature = next(f for f in result["features"] if f["id"] == "rfcCoverage")
+        coverage = rfc_feature["coverage"]
+
+        assert coverage["covered"] == 1
+        assert "summaryLine" not in coverage
+        assert "warnings" not in coverage
+
 
 class TestAnalysisPipelineDetail:
     """Tests for the ivy/analysisPipelineDetail endpoint handler."""

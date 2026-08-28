@@ -305,12 +305,26 @@ def handle_feature_status(server: IvyServerProtocol) -> Dict[str, Any]:
                 reqs = {r.id: r for r in reqs_list}
                 if reqs:
                     stats = compute_coverage(annotations, reqs)
-                    rfc_feature["coverage"] = {
+                    coverage_payload: Dict[str, Any] = {
                         "total": stats.total,
                         "covered": stats.covered,
                         "uncovered": stats.uncovered,
                         "byLevel": stats.by_level,
                     }
+                    # Exact-match coverage counting (see compute_coverage's
+                    # docstring) can report a lower "covered" number than a
+                    # reader may expect from a prior run. summaryLine and
+                    # warnings are additive fields -- omitted when there is
+                    # nothing to explain -- so a client reading only the
+                    # known total/covered/uncovered/byLevel keys is
+                    # unaffected, while one that surfaces them can show WHY
+                    # the number dropped instead of it reading as a
+                    # regression.
+                    if stats.summary_line:
+                        coverage_payload["summaryLine"] = stats.summary_line
+                    if stats.warnings:
+                        coverage_payload["warnings"] = stats.warnings
+                    rfc_feature["coverage"] = coverage_payload
             except Exception:
                 logger.debug("RFC coverage stats unavailable", exc_info=True)
         features.append(rfc_feature)
