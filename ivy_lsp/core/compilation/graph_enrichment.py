@@ -11,7 +11,7 @@ from typing import Any, List, Tuple
 
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
-from ivy_lsp.core.semantic.nodes import SymbolNode, TypeNode
+from ivy_lsp.core.semantic.nodes import RfcAnnotation, SymbolNode, TypeNode
 from ivy_lsp.infra.utils.name_utils import get_last_component
 
 logger = logging.getLogger(__name__)
@@ -120,6 +120,22 @@ def enrich_semantic_model(
         for child_name in children:
             child_id = f"compiled:{filepath}:{child_name}"
             edges.append((parent_id, SemanticEdgeType.CONTAINS, child_id))
+
+    # --- Preserve RFC annotations ---
+    # update_file() ranks tier3 highest and removes every existing node for
+    # *filepath* at or below that rank, on the assumption that the incoming
+    # batch is a complete replacement. That holds for TypeNode/SymbolNode --
+    # the compiled IR is the authoritative source for those -- but never for
+    # RfcAnnotation: bracket-tag RFC comments are stripped before the source
+    # reaches the compiler, so this pass can never reproduce them. Re-supply
+    # the file's existing annotations here so update_file's full-replace
+    # keeps them instead of silently deleting a file's entire RFC coverage
+    # on every compile.
+    nodes.extend(
+        node
+        for node in model.get_nodes_in_file(filepath)
+        if isinstance(node, RfcAnnotation)
+    )
 
     model.update_file(filepath, nodes, edges, "tier3")
     logger.debug(

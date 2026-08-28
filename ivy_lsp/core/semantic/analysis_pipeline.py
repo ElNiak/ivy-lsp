@@ -373,10 +373,21 @@ class AnalysisPipeline:
                             "Tier 3 enrichment failed for %s", filepath, exc_info=True
                         )
 
-                # Only mark file as tier3-processed if enrichment didn't already
-                # call model.update_file (graph_enrichment.py does it internally)
+                # When enrichment didn't run (no compiler_manager, no cached
+                # IR, or an enrichment exception), there is no tier3 data to
+                # add. Do NOT call model.update_file(filepath, [], [], "tier3")
+                # here: update_file() ranks tier3 highest, so an empty-node
+                # call would delete every tier1/tier2 node for the file --
+                # including RFC annotations -- with nothing to replace them.
+                # Tier 3 completion is recorded independently below via
+                # _record_tier3_result(), regardless of this flag, so no
+                # model mutation is needed when there is nothing to enrich.
                 if not enrichment_performed:
-                    self._model.update_file(filepath, [], [], "tier3")
+                    logger.debug(
+                        "Tier 3 for %s completed without model enrichment; "
+                        "skipping update_file to avoid wiping tier1/tier2 data",
+                        filepath,
+                    )
                 self._record_tier3_result(
                     filepath,
                     success=True,
