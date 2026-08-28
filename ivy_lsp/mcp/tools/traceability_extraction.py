@@ -12,61 +12,116 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from typing import Any, Literal
 
+from ivy_lsp.core.rfc.analyzer import RfcAnalyzer
+from ivy_lsp.core.rfc.parser import RfcSection, parse_rfc_text
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, safe_tool
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Shared regex for RFC normative language extraction
-# ---------------------------------------------------------------------------
-
-_RFC_REQ_PATTERN = re.compile(
-    r"([^.]*?\b(MUST NOT|MUST|SHALL NOT|SHALL|SHOULD NOT|SHOULD|"
-    r"MAY|REQUIRED|RECOMMENDED|OPTIONAL)\b[^.]*\.)",
-    re.MULTILINE,
-)
-
-
-# ---------------------------------------------------------------------------
 # Extraction / manifest logic (no ctx dependency)
 # ---------------------------------------------------------------------------
 
+_LEVEL_NORMALIZATION = {
+    "SHALL": "MUST",
+    "REQUIRED": "MUST",
+    "SHALL NOT": "MUST NOT",
+    "RECOMMENDED": "SHOULD",
+    "OPTIONAL": "MAY",
+}
 
-async def _ivy_extract_requirements_logic(rfc_text: str) -> dict:
+
+def _normalize_level(keyword: str) -> str:
+    """Normalize an RFC 2119 keyword to its canonical requirement level."""
+    return _LEVEL_NORMALIZATION.get(keyword, keyword)
+
+
+def _sections_for_text(rfc_text: str, base_section: str) -> list[RfcSection]:
+    """Resolve real RFC sections from *rfc_text*.
+
+    Falls back to a single synthetic section (keyed on *base_section*) when
+    no section headers can be detected -- e.g. a bare snippet with no
+    "N.  Title" structure.
+    """
+    parsed = parse_rfc_text(rfc_text)
+    if parsed.sections:
+        return parsed.sections
+    return [RfcSection(number=base_section, title="", start_line=0, text=rfc_text)]
+
+
+def _extract_normative_requirements(
+    rfc_text: str, rfc_lower: str, base_section: str = ""
+) -> list[dict]:
+    """Extract normative requirements with stable, per-section identity.
+
+    Routes through :class:`RfcAnalyzer` (real section detection, line-join,
+    and abbreviation-aware sentence splitting) instead of a flat regex over
+    the whole text, so a requirement's ID reflects its true RFC section
+    rather than the ordinal position of a regex match.
+
+    Each result: ``{"id": "<section>[.<ordinal>]", "section": <real section>,
+    "keyword": <raw RFC 2119 keyword>, "level": <normalized level>,
+    "text": <sentence>}``. The first requirement in a section keeps the bare
+    section id; subsequent requirements in that same section append an
+    ordinal (``.2``, ``.3``, ...) -- this matches the convention already
+    used by the hand-curated manifests (e.g. ``rfc4271:6.2`` and
+    ``rfc4271:6.2.2`` both carry ``section: '6.2'``).
+    """
+    analyzer = RfcAnalyzer()
+    results: list[dict] = []
+    for section in _sections_for_text(rfc_text, base_section):
+        statements = analyzer.extract_normative_statements(section, rfc=rfc_lower)
+        for ordinal, stmt in enumerate(statements, start=1):
+            sec = stmt.section
+            if sec:
+                req_id = sec if ordinal == 1 else f"{sec}.{ordinal}"
+            else:
+                req_id = str(ordinal)
+            results.append(
+                {
+                    "id": req_id,
+                    "section": sec,
+                    "keyword": stmt.keyword,
+                    "level": _normalize_level(stmt.keyword),
+                    "text": stmt.text,
+                }
+            )
+    return results
+
+
+def _by_level_counts(results: list[dict]) -> dict[str, int]:
+    return {
+        level: sum(1 for r in results if r["level"] == level)
+        for level in sorted({r["level"] for r in results})
+    }
+
+
+async def _ivy_extract_requirements_logic(
+    rfc_text: str, rfc_name: str = "", base_section: str = ""
+) -> dict:
     """Parse RFC text to extract MUST/SHOULD/MAY structured requirements."""
-    results = []
-    for m in _RFC_REQ_PATTERN.finditer(rfc_text):
-        text = m.group(1).strip()
-        level = m.group(2)
-        # Normalize level
-        if level in ("SHALL", "REQUIRED"):
-            level = "MUST"
-        elif level in ("SHALL NOT",):
-            level = "MUST NOT"
-        elif level in ("RECOMMENDED",):
-            level = "SHOULD"
-        elif level in ("OPTIONAL",):
-            level = "MAY"
+    rfc_lower = rfc_name.lower().replace(" ", "") if rfc_name else ""
+    results = _extract_normative_requirements(rfc_text, rfc_lower, base_section)
 
-        results.append(
-            {
-                "text": text,
-                "level": level,
-                "offset": m.start(),
-            }
-        )
+    requirements = [
+        {
+            "id": f"{rfc_lower}:{r['id']}" if rfc_lower else r["id"],
+            "keyword": r["keyword"],
+            "text": r["text"],
+            "section": r["section"],
+            "level": r["level"],
+        }
+        for r in results
+    ]
 
     return {
-        "requirements": results,
-        "total": len(results),
-        "by_level": {
-            level: sum(1 for r in results if r["level"] == level)
-            for level in sorted({r["level"] for r in results})
-        },
+        "requirements": requirements,
+        "count": len(requirements),
+        "total": len(requirements),
+        "by_level": _by_level_counts(results),
     }
 
 
@@ -77,52 +132,39 @@ async def _ivy_generate_manifest(
     base_section: str = "",
 ) -> dict:
     """Generate a YAML requirements manifest from RFC text."""
-    results = []
-    for m in _RFC_REQ_PATTERN.finditer(rfc_text):
-        text = m.group(1).strip()
-        level = m.group(2)
-        if level in ("SHALL", "REQUIRED"):
-            level = "MUST"
-        elif level in ("SHALL NOT",):
-            level = "MUST NOT"
-        elif level in ("RECOMMENDED",):
-            level = "SHOULD"
-        elif level in ("OPTIONAL",):
-            level = "MAY"
-        results.append({"text": text, "level": level, "offset": m.start()})
-
     rfc_lower = rfc_name.lower().replace(" ", "")
+    results = _extract_normative_requirements(rfc_text, rfc_lower, base_section)
+
     manifest_lines = [
         f"rfc: {rfc_name}",
         f"title: '{protocol.upper()} protocol requirements'",
         "requirements:",
     ]
-    for i, req in enumerate(results, start=1):
-        section = f"{base_section}.{i}" if base_section else str(i)
-        tag = f"{rfc_lower}:{section}"
+    for req in results:
+        tag = f"{rfc_lower}:{req['id']}"
         escaped_text = req["text"].replace("'", "''")
         manifest_lines.append(f"  {tag}:")
         manifest_lines.append(f"    text: '{escaped_text}'")
-        manifest_lines.append(f"    section: '{section}'")
+        manifest_lines.append(f"    section: '{req['section']}'")
         manifest_lines.append(f"    level: {req['level']}")
         manifest_lines.append(f"    layer: ''")
         manifest_lines.append(f"    testable: true")
 
     yaml_content = "\n".join(manifest_lines) + "\n"
+    # Write target is deliberately distinct from the hand-curated
+    # `{rfc}_requirements.yaml` manifest path -- this generator output is
+    # for human review, never an automatic overwrite of curated ground truth.
     suggested_path = ""
     if protocol:
         suggested_path = (
-            f"protocol-testing/{protocol}/" f"{rfc_lower}_requirements.yaml"
+            f"protocol-testing/{protocol}/" f"{rfc_lower}_requirements.generated.yaml"
         )
 
     return {
         "yaml": yaml_content,
         "total_requirements": len(results),
         "suggested_path": suggested_path,
-        "by_level": {
-            level: sum(1 for r in results if r["level"] == level)
-            for level in sorted({r["level"] for r in results})
-        },
+        "by_level": _by_level_counts(results),
     }
 
 
@@ -148,7 +190,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
         """Parses RFC text to extract MUST/SHOULD/MAY requirements.
 
         Modes:
-        - structured: parsed requirement objects -> {requirements: [{id, keyword, text, section}], count}
+        - structured: parsed requirement objects -> {requirements: [{id, keyword, text, section, level}], count, total, by_level}
         - manifest: YAML manifest ready for traceability tools -> {yaml: str, rfc_name, requirement_count}
 
         Use before ivy_coverage to populate requirement manifests. Provide rfc_text directly or use rfc_source to fetch automatically.
@@ -157,8 +199,9 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
             rfc_text: Raw RFC text to parse for normative requirements.
                 Can be empty when rfc_source is provided.
             output: Output format.
-                - "structured": Extracted requirements as JSON with text,
-                  level, offset, and by_level counts (default).
+                - "structured": Extracted requirements as JSON with id,
+                  keyword, text, section, level, and by_level counts
+                  (default).
                 - "manifest": YAML requirements manifest ready for
                   traceability tools. Requires rfc_name.
             rfc_name: RFC identifier (e.g., "RFC9000"). Required for
@@ -203,7 +246,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
         if rfc_source:
             try:
                 from ivy_lsp.core.rfc.fetcher import fetch_rfc
-                from ivy_lsp.core.rfc.parser import get_section_text, parse_rfc_text
+                from ivy_lsp.core.rfc.parser import get_section_text
 
                 fetch_result = await fetch_rfc(rfc_source)
                 parsed = parse_rfc_text(fetch_result.text)
@@ -249,7 +292,9 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                 }
             return _tc.finish(result_data)
         else:  # default: structured
-            return _tc.finish(await _ivy_extract_requirements_logic(rfc_text))
+            return _tc.finish(
+                await _ivy_extract_requirements_logic(rfc_text, rfc_name, base_section)
+            )
 
     # --- ivy_manifest tool ---
 

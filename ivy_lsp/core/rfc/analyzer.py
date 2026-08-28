@@ -47,9 +47,19 @@ def _join_lines(text: str) -> str:
     return re.sub(r"\n\s+", " ", text).strip()
 
 
+# Abbreviations whose trailing period must never be treated as a sentence
+# boundary, even when followed by a capitalized word (e.g. "i.e. Early Data").
+_ABBREVIATIONS = ("e.g", "i.e", "etc", "vs", "cf")
+
+_SENTENCE_SPLIT_RE = re.compile(
+    "".join(rf"(?<!\b{re.escape(a)})" for a in _ABBREVIATIONS)
+    + r"\.(?:\s+(?=[A-Z])|\s*$)"
+)
+
+
 def _split_sentences(text: str) -> List[str]:
     joined = _join_lines(text)
-    parts = re.split(r"\.(?:\s+(?=[A-Z])|\s*$)", joined)
+    parts = _SENTENCE_SPLIT_RE.split(joined)
     return [p.strip() + "." for p in parts if p.strip()]
 
 
