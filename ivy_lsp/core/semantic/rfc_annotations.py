@@ -444,7 +444,10 @@ def find_manifests(workspace_root: str, protocol: str | None = None) -> List[str
         for fname in filenames:
             if fname.endswith("_requirements.yaml"):
                 results.append(os.path.join(dirpath, fname))
-    return results
+    # os.walk() does not guarantee traversal order, so sort for a
+    # deterministic result -- manifest order drives first-seen prefix
+    # matching downstream.
+    return sorted(results)
 
 
 # ---------------------------------------------------------------------------

@@ -158,3 +158,39 @@ class TestMultipleProtocols:
             without = all_protocols - protocols_with
             assert "tls" in without
             assert "quic" not in without
+
+
+class TestFindManifestsDeterminism:
+    """find_manifests() must return a stable, sorted order (Task 5 step 1).
+
+    os.walk() does not guarantee any particular traversal order, so an
+    unsorted return value made manifest order -- and therefore first-seen
+    prefix matching downstream -- vary by filesystem.
+    """
+
+    def test_results_are_sorted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Create protocol dirs in reverse-alphabetical creation order,
+            # each with a manifest, so an unsorted os.walk() would be very
+            # likely to return them out of alphabetical order.
+            for prot in ("zulu", "mike", "alpha"):
+                pt = os.path.join(tmpdir, "protocol-testing", prot)
+                os.makedirs(pt)
+                with open(os.path.join(pt, f"{prot}_requirements.yaml"), "w") as f:
+                    f.write(f"rfc: RFC_{prot}\nrequirements: {{}}\n")
+
+            results = find_manifests(tmpdir)
+            assert len(results) == 3
+            assert results == sorted(results)
+
+    def test_results_stable_across_repeated_calls(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for prot in ("bravo", "delta", "charlie"):
+                pt = os.path.join(tmpdir, "protocol-testing", prot)
+                os.makedirs(pt)
+                with open(os.path.join(pt, f"{prot}_requirements.yaml"), "w") as f:
+                    f.write(f"rfc: RFC_{prot}\nrequirements: {{}}\n")
+
+            first = find_manifests(tmpdir)
+            second = find_manifests(tmpdir)
+            assert first == second == sorted(first)

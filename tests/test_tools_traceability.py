@@ -139,6 +139,62 @@ class TestCoverageDiff:
 
 
 # ---------------------------------------------------------------------------
+# Coverage baseline: two protocols must not share a _coverage_baselines entry
+# ---------------------------------------------------------------------------
+
+
+class TestCoverageBaselineProtocolScoping:
+    @pytest.mark.asyncio
+    async def test_diff_baseline_not_shared_across_protocols(self, tmp_path):
+        """ivy_coverage(mode='diff') must not read another protocol's baseline.
+
+        Before the fix, ``scope_key = relative_path or "__global__"`` ignored
+        protocol entirely, so a stats baseline set for protocol A also
+        (incorrectly) satisfied a diff request for an unrelated protocol B
+        that never had its own baseline set, since both defaulted to the
+        same "__global__" key.
+        """
+        proto_a_dir = tmp_path / "protocol-testing" / "protoa"
+        proto_a_dir.mkdir(parents=True)
+        (proto_a_dir / "protoa_requirements.yaml").write_text(
+            "rfc: RFCA\n"
+            "requirements:\n"
+            "  protoa:1.1:\n"
+            "    text: Sender MUST do A.\n"
+            "    section: '1.1'\n"
+            "    level: MUST\n"
+            "    layer: transport\n"
+            "    testable: true\n"
+        )
+
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+
+        # Set a stats baseline for protocol A only.
+        result_a = await mcp.call_tool(
+            "ivy_coverage", {"mode": "stats", "protocol": "protoa"}
+        )
+        data_a = json.loads(extract_text(result_a))
+        assert data_a.get("total") == 1
+
+        # Protocol B never had its own baseline set. If the two protocols
+        # shared a scope_key, this would incorrectly succeed by reusing
+        # protocol A's baseline instead of reporting "no baseline".
+        result_b = await mcp.call_tool(
+            "ivy_coverage", {"mode": "diff", "protocol": "protob"}
+        )
+        data_b = json.loads(extract_text(result_b))
+        assert data_b.get("success") is False
+        assert "baseline" in data_b.get("message", "").lower()
+
+        # Protocol A's own diff still works against its own baseline.
+        result_a_diff = await mcp.call_tool(
+            "ivy_coverage", {"mode": "diff", "protocol": "protoa"}
+        )
+        data_a_diff = json.loads(extract_text(result_a_diff))
+        assert "delta_percent" in data_a_diff
+
+
+# ---------------------------------------------------------------------------
 # ivy_coverage mode validation
 # ---------------------------------------------------------------------------
 

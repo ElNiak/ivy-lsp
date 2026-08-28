@@ -32,7 +32,9 @@ logger = logging.getLogger(__name__)
 def register_traceability_tools(mcp: Any, ctx: Any) -> None:
     """Register traceability-related MCP tools."""
     # Coverage baseline cache: stores last coverage stats result per scope.
-    # Key is the relative_path (or "__global__" when None).
+    # Key is "{effective_protocol or '__any__'}::{relative_path or '__global__'}"
+    # -- must include the protocol, else diffing one protocol's coverage
+    # against a stale baseline from a different protocol silently succeeds.
     _coverage_baselines: dict[str, dict] = {}
 
     # ------------------------------------------------------------------
@@ -286,7 +288,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             ]
 
         # Save as baseline for diff mode
-        scope_key = relative_path or "__global__"
+        scope_key = (
+            f"{effective_protocol or '__any__'}::{relative_path or '__global__'}"
+        )
         _coverage_baselines[scope_key] = result
 
         return result
@@ -400,9 +404,17 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         return result
 
-    async def _ivy_coverage_diff(relative_path: str | None = None) -> dict:
+    async def _ivy_coverage_diff(
+        relative_path: str | None = None,
+        protocol: str | None = None,
+    ) -> dict:
         """Compare current coverage against the cached baseline."""
-        scope_key = relative_path or "__global__"
+        effective_protocol = resolve_effective_protocol(
+            protocol, None, ctx.workspace_context
+        )
+        scope_key = (
+            f"{effective_protocol or '__any__'}::{relative_path or '__global__'}"
+        )
         baseline = _coverage_baselines.get(scope_key)
         if baseline is None:
             return error_response(
@@ -411,8 +423,10 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 + ". Run ivy_coverage(mode='stats') first."
             )
 
-        # Get current stats (this also updates the baseline)
-        current = await _ivy_requirement_coverage(relative_path)
+        # Get current stats (this also updates the baseline). Pass the same
+        # protocol through so "current" is computed under the same
+        # effective_protocol used to look up the baseline above.
+        current = await _ivy_requirement_coverage(relative_path, protocol=protocol)
 
         if not current.get("total"):
             return error_response("No requirements found")
@@ -504,7 +518,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 closure defines the scope. Provides endpoint-mirror scoping
                 for NCT-aligned results (used by "matrix", "stats", and
                 "gaps" modes). Takes precedence over relative_path.
-            protocol: Protocol name to scope results (used by "gaps" mode).
+            protocol: Protocol name to scope results (used by "gaps", "stats",
+                and "diff" modes; "diff" must match the protocol passed to
+                the "stats" call that set the baseline it compares against).
             compact: When True (default), strip internal fields
                 (_uncovered_ids_full, _covered_ids) from stats results
                 to reduce context window usage.
@@ -614,7 +630,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             inject_scope_metadata(result_dict, scope, _resolved_scope)
             return _tc.finish(result_dict)
         elif mode == "diff":
-            result_dict = await _ivy_coverage_diff(relative_path)
+            result_dict = await _ivy_coverage_diff(relative_path, protocol)
             if max_items > 0:
                 for key in ("new_gaps", "recovered"):
                     items = result_dict.get(key, [])
