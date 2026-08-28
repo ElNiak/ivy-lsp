@@ -460,24 +460,98 @@ class CoverageStats:
     covered: int = 0
     by_level: Dict[str, Dict[str, int]] = field(default_factory=dict)
     by_layer: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    warnings: List[str] = field(default_factory=list)
+    previously_credited_via_prefix: int = 0
 
     @property
     def uncovered(self) -> int:
         """Return count of requirements not yet covered."""
         return self.total - self.covered
 
+    @property
+    def summary_line(self) -> str:
+        """One-line explanation of the coverage drop from exact-match-only counting.
+
+        Empty when no requirement lost prefix-expansion credit, so the
+        field is safe to render unconditionally at any call site.
+        """
+        if not self.previously_credited_via_prefix:
+            return ""
+        return (
+            f"{self.previously_credited_via_prefix} requirement(s) previously "
+            "credited via coarse-tag prefix expansion are no longer counted "
+            "as covered; coverage now requires an exact tag per requirement."
+        )
+
+
+def _exact_manifest_id(tag: str, manifest_keys: set[str]) -> Optional[str]:
+    """Return the single manifest ID that ``tag`` exactly identifies, or ``None``.
+
+    A tag exactly identifies a requirement when it IS a manifest key, or --
+    for a bare (unqualified) tag such as ``"4.1"`` -- when qualifying it
+    with the single RFC prefix in scope reconstructs a manifest key. This
+    is distinct from prefix/section *expansion*, where a tag matches
+    several deeper keys (e.g. ``"rfc4271:6"`` matching ``"rfc4271:6.1"``,
+    ``"rfc4271:6.2"``, ...): that is a coarse match, not an exact one, and
+    must not be counted as coverage.
+    """
+    if tag in manifest_keys:
+        return tag
+    if ":" not in tag:
+        rfc_prefixes = {key.split(":", 1)[0] for key in manifest_keys if ":" in key}
+        candidates = {f"{prefix}:{tag}" for prefix in rfc_prefixes} & manifest_keys
+        if len(candidates) == 1:
+            return next(iter(candidates))
+    return None
+
 
 def compute_coverage(
     annotations: List[RfcAnnotation],
     requirements: Dict[str, RfcRequirement],
 ) -> CoverageStats:
-    """Compute coverage of requirements by source annotations."""
+    """Compute exact-match coverage of requirements by source annotations.
+
+    Only tags that exactly identify a manifest requirement ID count toward
+    coverage (see ``_exact_manifest_id``). A tag that resolves to one or
+    more requirements only via prefix/section expansion -- e.g. a bracket
+    tag ``[rfc4271:6]`` matching every ``rfc4271:6.*`` entry -- no longer
+    counts as covering any of them; it produces a "coarse tag" warning
+    naming the entries it used to (incorrectly) claim instead. A tag that
+    resolves to nothing at all, exact or prefix, produces a distinctly
+    worded "unresolvable tag" warning. This mirrors -- but is deliberately
+    stricter than -- ``normalize_tag_to_manifest_ids``, which orphan
+    detection (``is_tag_covered``) still uses unchanged to ask "does this
+    tag resolve to anything at all".
+    """
     manifest_keys = set(requirements.keys())
     covered_ids: set[str] = set()
+    warnings: List[str] = []
+    prefix_only_ids: set[str] = set()
+
     for ann in annotations:
         for tag in ann.tags:
-            covered_ids.update(normalize_tag_to_manifest_ids(tag, manifest_keys))
+            exact_id = _exact_manifest_id(tag, manifest_keys)
+            if exact_id is not None:
+                covered_ids.add(exact_id)
+                continue
+
+            expanded = normalize_tag_to_manifest_ids(tag, manifest_keys)
+            if expanded:
+                prefix_only_ids.update(expanded)
+                warnings.append(
+                    f"Coarse tag [{tag}] is not an exact requirement ID; it "
+                    f"only resolves via prefix expansion to {len(expanded)} "
+                    "requirement(s), previously all credited as covered: "
+                    f"{sorted(expanded)}. Use an exact tag per requirement."
+                )
+            else:
+                warnings.append(
+                    f"Unresolvable tag [{tag}] does not match any "
+                    "requirement in the manifest, exactly or by prefix."
+                )
+
     covered_ids &= manifest_keys
+    prefix_only_ids -= covered_ids
     total = len(requirements)
     covered = len(covered_ids)
 
@@ -500,9 +574,19 @@ def compute_coverage(
             if is_covered:
                 by_layer[req.layer]["covered"] += 1
 
+    if prefix_only_ids:
+        logger.info(
+            "compute_coverage: %d requirement(s) previously credited only "
+            "via prefix expansion are no longer counted as covered: %s",
+            len(prefix_only_ids),
+            sorted(prefix_only_ids),
+        )
+
     return CoverageStats(
         total=total,
         covered=covered,
         by_level=by_level,
         by_layer=by_layer,
+        warnings=warnings,
+        previously_credited_via_prefix=len(prefix_only_ids),
     )
