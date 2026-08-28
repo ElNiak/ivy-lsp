@@ -43,6 +43,84 @@ _VALID_EVENT_TYPES = frozenset(
 )
 
 
+# Payload shape per event type, transcribed from journaling-contract.md §3.
+# Kept as a literal beside _VALID_EVENT_TYPES rather than derived from it:
+# the plugin's tests/test_event_types_parity.py AST-parses a literal
+# frozenset and a literal dict, and deriving one from the other would
+# break that parser.
+_EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
+    "session_start": {
+        "required": ("resumed_from",),
+        "optional": ("stale_cleared",),
+    },
+    "session_end": {
+        "required": ("reason",),
+        "optional": ("clean", "phase_at_exit"),
+    },
+    "phase_transition": {
+        "required": ("from", "to"),
+        "optional": (),
+    },
+    "decision": {
+        "required": ("summary", "context"),
+        "optional": (),
+    },
+    "progress": {
+        "required": (),
+        "optional": ("detail", "kind"),
+    },
+    "error": {
+        "required": ("pattern",),
+        "optional": (
+            "file",
+            "line",
+            "tool",
+            "tool_name",
+            "recoverable",
+            "tool_result_excerpt",
+        ),
+    },
+    "context_switch": {
+        "required": ("detection", "mode"),
+        "optional": (),
+    },
+    "gate_dispatched": {
+        "required": ("gate", "trigger", "artifact"),
+        "optional": (
+            "layer",
+            "methodology",
+            "artifacts",
+            "tool_name",
+            "plan_approved_ts",
+        ),
+    },
+    "gate_verdict": {
+        "required": ("gate", "verdict", "vote"),
+        "optional": ("patterns", "cycle", "tier", "duration_s", "abstain_reason"),
+    },
+    "plan_approved": {
+        "required": ("workflow", "phase_before_plan", "plan_file"),
+        "optional": ("supersedes",),
+    },
+    "workflow_resumed": {
+        "required": (
+            "workflow",
+            "phase_after_resume",
+            "source_pending_dispatch_index",
+        ),
+        "optional": ("g0_cycle",),
+    },
+    "knowledge_captured": {
+        "required": ("rule_file", "summary"),
+        "optional": ("g6_cycle", "kept_count", "dropped_count"),
+    },
+    "pending_dispatch": {
+        "required": ("target_workflow", "reason"),
+        "optional": ("phase_hint", "source_workflow", "source_phase"),
+    },
+}
+
+
 def _resolve_protocol_dir(ctx: Any, protocol: str | None) -> str | None:
     """Resolve the protocol directory from explicit name or active workspace."""
     root = getattr(ctx, "root", None)
@@ -145,7 +223,9 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         - clear: {success, protocol_dir}
         - get_build: {success, has_build, state, protocol_dir}
         - set_build: {success, protocol_dir}
-        - append_journal: {success, protocol_dir, ts, journal_size, rotated}
+        - append_journal: {success, protocol_dir, ts, journal_size, rotated,
+          warnings?} (warnings present only when the payload is missing a
+          required field for a known event_type)
         - get_journal: {success, entries, count, total, protocol_dir}
 
         Use set at workflow start, append_journal for progress events,
@@ -401,6 +481,25 @@ def _handle_append_journal(
                     "'state' parameter (event payload) must be a JSON object."
                 )
 
+    # Shape validation: presence, not truthiness. Contract §3 declares
+    # session_start.resumed_from as "(str or null)", and
+    # workflow_resumed.source_pending_dispatch_index is 0 for the first
+    # hand-off — a truthiness test (`not payload.get(f)`) would false-warn
+    # on both. Known blind spot: a required field that is present but
+    # empty (e.g. artifact="") is not caught.
+    #
+    # Known type missing a required field warns and still writes; it is
+    # never converted into an error_response — dropping a real event
+    # costs more diagnostically than a flagged incomplete one.
+    schema = _EVENT_PAYLOAD_SCHEMA.get(event_type, {})
+    missing = [f for f in schema.get("required", ()) if f not in payload]
+    warnings: list[str] = []
+    if missing:
+        warnings.append(
+            f"{event_type} payload missing required {', '.join(missing)} "
+            "(journaling-contract.md §3)"
+        )
+
     protocol_dir = _resolve_protocol_dir(ctx, protocol)
     if protocol_dir is None:
         return error_response(
@@ -435,13 +534,16 @@ def _handle_append_journal(
         journal_size -= journal_size // 2
 
     logger.info("Journal event appended: %s in %s", event_type, protocol_dir)
-    return {
+    result: dict[str, Any] = {
         "success": True,
         "protocol_dir": protocol_dir,
         "ts": ts,
         "journal_size": journal_size,
         "rotated": rotated,
     }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def _rotate_journal(state_path: str, entries: list[dict]) -> None:
