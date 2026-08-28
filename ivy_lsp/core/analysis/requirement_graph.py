@@ -82,28 +82,39 @@ class GraphSnapshot:
         return [self.state_vars[v] for v in written if v in self.state_vars]
 
     def get_uncovered_requirements(self) -> List["RfcRequirement"]:
-        """Return RFC requirements not covered by any bracket tag."""
-        from ivy_lsp.core.semantic.rfc_annotations import normalize_tag_to_manifest_ids
+        """Return RFC requirements not exactly identified by any bracket tag."""
+        from ivy_lsp.core.semantic.rfc_annotations import exact_manifest_id
 
         rfc_keys = set(self.rfc_requirements.keys())
         covered_ids: Set[str] = set()
         for req in self.requirements.values():
             for tag in req.bracket_tags:
-                covered_ids.update(normalize_tag_to_manifest_ids(tag, rfc_keys))
+                exact_id = exact_manifest_id(tag, rfc_keys)
+                if exact_id is not None:
+                    covered_ids.add(exact_id)
         covered_ids &= rfc_keys
         return [
             r for r_id, r in self.rfc_requirements.items() if r_id not in covered_ids
         ]
 
     def get_coverage_stats(self) -> Dict[str, int]:
-        """Compute covered/uncovered/total RFC requirement counts."""
-        from ivy_lsp.core.semantic.rfc_annotations import normalize_tag_to_manifest_ids
+        """Compute covered/uncovered/total RFC requirement counts.
+
+        Counts exact tag matches only (see ``exact_manifest_id``) -- a tag
+        that only resolves via prefix/section expansion (e.g. a bracket
+        tag ``[rfc4271:6]`` matching every ``rfc4271:6.*`` entry) does not
+        count as covering any of them. This mirrors ``compute_coverage()``
+        in ``rfc_annotations.py`` so the two surfaces agree on numbers.
+        """
+        from ivy_lsp.core.semantic.rfc_annotations import exact_manifest_id
 
         rfc_keys = set(self.rfc_requirements.keys())
         covered_ids: Set[str] = set()
         for req in self.requirements.values():
             for tag in req.bracket_tags:
-                covered_ids.update(normalize_tag_to_manifest_ids(tag, rfc_keys))
+                exact_id = exact_manifest_id(tag, rfc_keys)
+                if exact_id is not None:
+                    covered_ids.add(exact_id)
         covered_ids &= rfc_keys
         return {
             "total": len(self.rfc_requirements),
@@ -459,6 +470,18 @@ class RequirementGraph:
         """Match bracket_tags on RequirementNodes to rfc_requirements keys, add COVERS edges.
 
         Uses tag normalization so bare tags like '4' match 'rfc9000:4.1' etc.
+
+        Deliberately left on prefix/section-expansion semantics, unlike the
+        exact-match-only counting in ``get_coverage_stats()`` /
+        ``get_uncovered_requirements()`` above and ``compute_coverage()`` in
+        ``rfc_annotations.py``. A COVERS edge is a navigational "this
+        requirement construct plausibly relates to this RFC entry" hint,
+        not a coverage claim -- no code path here counts these edges to
+        produce a covered/uncovered number (get_coverage_stats and
+        get_uncovered_requirements both recompute independently from
+        bracket_tags, not by querying COVERS edges). Making this exact
+        would silently narrow which RFC entries a coarse annotation can be
+        browsed toward, for no coverage-count benefit.
         """
         from ivy_lsp.core.semantic.rfc_annotations import normalize_tag_to_manifest_ids
 
@@ -565,15 +588,25 @@ class RequirementGraph:
                     self.add_edge(req.id, EdgeType.PROPAGATED_FROM, target_file)
 
     def get_coverage_stats(self) -> Dict[str, int]:
-        """Compute covered/uncovered/total by level."""
-        from ivy_lsp.core.semantic.rfc_annotations import normalize_tag_to_manifest_ids
+        """Compute covered/uncovered/total by level.
+
+        Counts exact tag matches only (see ``exact_manifest_id``) -- a tag
+        that only resolves via prefix/section expansion does not count as
+        covering any of the requirements it expands to. This mirrors
+        ``compute_coverage()`` in ``rfc_annotations.py`` and
+        ``GraphSnapshot.get_coverage_stats()`` above so all three surfaces
+        agree on numbers.
+        """
+        from ivy_lsp.core.semantic.rfc_annotations import exact_manifest_id
 
         with self._lock:
             rfc_keys = set(self.rfc_requirements.keys())
             covered_ids: Set[str] = set()
             for req in self.requirements.values():
                 for tag in req.bracket_tags:
-                    covered_ids.update(normalize_tag_to_manifest_ids(tag, rfc_keys))
+                    exact_id = exact_manifest_id(tag, rfc_keys)
+                    if exact_id is not None:
+                        covered_ids.add(exact_id)
             covered_ids &= rfc_keys
             return {
                 "total": len(self.rfc_requirements),
@@ -582,15 +615,23 @@ class RequirementGraph:
             }
 
     def get_uncovered_requirements(self) -> List[RfcRequirement]:
-        """Return RfcRequirement nodes with no COVERS edge."""
-        from ivy_lsp.core.semantic.rfc_annotations import normalize_tag_to_manifest_ids
+        """Return RfcRequirement entries not exactly identified by any bracket tag.
+
+        Note: despite the historical docstring this replaces, this method
+        does not query COVERS edges -- it recomputes exact-match coverage
+        directly from ``bracket_tags``, independent of
+        ``wire_coverage_edges()``.
+        """
+        from ivy_lsp.core.semantic.rfc_annotations import exact_manifest_id
 
         with self._lock:
             rfc_keys = set(self.rfc_requirements.keys())
             covered_ids: Set[str] = set()
             for req in self.requirements.values():
                 for tag in req.bracket_tags:
-                    covered_ids.update(normalize_tag_to_manifest_ids(tag, rfc_keys))
+                    exact_id = exact_manifest_id(tag, rfc_keys)
+                    if exact_id is not None:
+                        covered_ids.add(exact_id)
             covered_ids &= rfc_keys
             return [
                 r

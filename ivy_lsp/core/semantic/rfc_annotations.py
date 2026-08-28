@@ -487,7 +487,7 @@ class CoverageStats:
         )
 
 
-def _exact_manifest_id(tag: str, manifest_keys: set[str]) -> Optional[str]:
+def exact_manifest_id(tag: str, manifest_keys: set[str]) -> Optional[str]:
     """Return the single manifest ID that ``tag`` exactly identifies, or ``None``.
 
     A tag exactly identifies a requirement when it IS a manifest key, or --
@@ -515,7 +515,7 @@ def compute_coverage(
     """Compute exact-match coverage of requirements by source annotations.
 
     Only tags that exactly identify a manifest requirement ID count toward
-    coverage (see ``_exact_manifest_id``). A tag that resolves to one or
+    coverage (see ``exact_manifest_id``). A tag that resolves to one or
     more requirements only via prefix/section expansion -- e.g. a bracket
     tag ``[rfc4271:6]`` matching every ``rfc4271:6.*`` entry -- no longer
     counts as covering any of them; it produces a "coarse tag" warning
@@ -533,7 +533,7 @@ def compute_coverage(
 
     for ann in annotations:
         for tag in ann.tags:
-            exact_id = _exact_manifest_id(tag, manifest_keys)
+            exact_id = exact_manifest_id(tag, manifest_keys)
             if exact_id is not None:
                 covered_ids.add(exact_id)
                 continue

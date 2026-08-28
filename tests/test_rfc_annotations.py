@@ -276,8 +276,18 @@ class TestComputeCoverage:
         assert stats.total == 0
         assert stats.covered == 0
 
-    def test_bare_tag_matches_manifest_via_normalization(self):
-        """C4: bare [4] in source should match rfc9000:4.1 in manifest."""
+    def test_bare_tag_does_not_count_as_coverage_but_warns(self):
+        """A bare [4] tag does not exactly identify rfc9000:4.1 -- coverage.
+
+        Coverage counts exact tag matches only (Task 4). Superseded
+        ``test_bare_tag_matches_manifest_via_normalization``, which
+        asserted bare-tag prefix expansion counted as coverage: that
+        assertion depended on the fixture happening to hold exactly one
+        candidate under ``rfc9000:4.*``, not on the tag itself being
+        precise -- the same fragility that inflated real coverage numbers.
+        Bare-tag *resolution* (not coverage) is unchanged and still covered
+        by TestNormalizeTagToManifestIds.test_bare_numeric_matches_prefix.
+        """
         reqs = {
             "rfc9000:4.1": RfcRequirement(
                 id="rfc9000:4.1",
@@ -290,8 +300,11 @@ class TestComputeCoverage:
         }
         anns = [RfcAnnotation(id="t:10:0", file="t.ivy", line=10, tags=["4"])]
         stats = compute_coverage(anns, reqs)
-        assert stats.covered == 1
+        assert stats.covered == 0
         assert stats.total == 1
+        assert len(stats.warnings) == 1
+        assert stats.warnings[0].startswith("Coarse tag [4]")
+        assert "rfc9000:4.1" in stats.warnings[0]
 
     def test_bare_section_tag_matches(self):
         """C4: bare [4.1] should match rfc9000:4.1."""
