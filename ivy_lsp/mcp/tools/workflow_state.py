@@ -40,6 +40,8 @@ _VALID_EVENT_TYPES = frozenset(
         "workflow_resumed",
         "knowledge_captured",
         "pending_dispatch",
+        "verify_result",
+        "iut_result",
     }
 )
 
@@ -118,6 +120,14 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
     "pending_dispatch": {
         "required": ("target_workflow", "reason"),
         "optional": ("phase_hint", "source_workflow", "source_phase"),
+    },
+    "verify_result": {
+        "required": ("status", "isolate"),
+        "optional": ("cycle", "duration_s"),
+    },
+    "iut_result": {
+        "required": ("iut", "verdict"),
+        "optional": ("test", "duration_s"),
     },
 }
 
