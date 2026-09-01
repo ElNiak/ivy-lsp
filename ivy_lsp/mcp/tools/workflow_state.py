@@ -11,6 +11,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from typing import Any, Literal
+from uuid import uuid4
 
 import yaml
 
@@ -311,6 +312,8 @@ def _handle_set(
                 "workflow": workflow,
                 "phase": phase,
                 "payload": phase_transition,
+                # event_id: see _handle_append_journal's comment below.
+                "event_id": uuid4().hex[:12],
             }
         )
         _write_journal(state_path, entries)
@@ -515,6 +518,10 @@ def _handle_append_journal(
 
     ts = datetime.now(timezone.utc).isoformat()
     entries = _read_journal(state_path)
+    # event_id mirrors hooks/scripts/lib/workflow_state/schema.py::new_event_id.
+    # Deliberately duplicated rather than shared: separate packages, separate
+    # processes. Cross-repo agreement is enforced by the plugin's
+    # tests/test_event_types_parity.py envelope check.
     entries.append(
         {
             "ts": ts,
@@ -522,6 +529,7 @@ def _handle_append_journal(
             "workflow": workflow,
             "phase": phase,
             "payload": payload,
+            "event_id": uuid4().hex[:12],
         }
     )
     _write_journal(state_path, entries)
