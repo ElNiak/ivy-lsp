@@ -45,6 +45,24 @@ _VALID_EVENT_TYPES = frozenset(
     }
 )
 
+# Event types whose payload keys are open-ended evidence rather than a
+# closed field list: `progress` was already exempt (contract §3 declares
+# it as `detail` OR `kind` + kind-specific fields); `gate_verdict`,
+# `decision`, and `error` carry the same shape -- ad-hoc diagnostic keys
+# attached per-event (`tally`, `rationale`, `tools_denied`, ...) are the
+# point, not drift. The extra-key guard in `_handle_append_journal` only
+# fires for event types NOT in this set. Mirrored in the plugin's
+# `hooks/scripts/lib/workflow_state/context.py`; parity is enforced by
+# the plugin's `tests/test_event_types_parity.py`.
+_OPEN_PAYLOAD_TYPES = frozenset(
+    {
+        "progress",
+        "gate_verdict",
+        "decision",
+        "error",
+    }
+)
+
 
 # Payload shape per event type, transcribed from journaling-contract.md §3.
 # Kept as a literal beside _VALID_EVENT_TYPES rather than derived from it:
@@ -512,6 +530,21 @@ def _handle_append_journal(
             f"{event_type} payload missing required {', '.join(missing)} "
             "(journaling-contract.md §3)"
         )
+
+    # Undocumented-key check, layered onto the same warning collection point.
+    # `_OPEN_PAYLOAD_TYPES` exempts events whose payload is deliberately
+    # open-ended ad-hoc evidence rather than a closed field list; every
+    # other known type is closed and an extra key is a drift signal exactly
+    # like a missing required one -- same warn-and-write treatment, never a
+    # dropped entry.
+    allowed = set(schema.get("required", ())) | set(schema.get("optional", ()))
+    if allowed and event_type not in _OPEN_PAYLOAD_TYPES:
+        extra = sorted(set(payload) - allowed)
+        if extra:
+            warnings.append(
+                f"{event_type} payload has undocumented {', '.join(extra)} "
+                "(journaling-contract.md §3)"
+            )
 
     protocol_dir = _resolve_protocol_dir(ctx, protocol)
     if protocol_dir is None:

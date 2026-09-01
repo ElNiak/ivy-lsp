@@ -176,3 +176,131 @@ async def test_presence_not_truthiness_zero_value_does_not_warn(workflow_tool):
 
     assert result["success"] is True
     assert "warnings" not in result
+
+
+@pytest.mark.asyncio
+async def test_pending_dispatch_plan_file_extra_key_warns_and_still_writes(
+    workflow_tool,
+):
+    """pending_dispatch.plan_file is plan_approved's field, not its own.
+
+    This is the real drift the guard exists to catch: a producer copied
+    plan_file onto the wrong event type. The entry must still be written
+    (warn-and-write, not reject-and-drop) with the extra key named.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="pending_dispatch",
+        state=json.dumps(
+            {
+                "target_workflow": "refine",
+                "reason": "scoped done",
+                "plan_file": "/protocol-testing/bgp/PLAN.md",
+            }
+        ),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert "warnings" in result
+    assert any("plan_file" in w for w in result["warnings"])
+    assert result["journal_size"] == 1
+
+
+# Every _VALID_EVENT_TYPES member except the four open-payload evidence
+# carriers (progress, gate_verdict, decision, error). Hard-coded rather than
+# imported from the registry under test: importing it here would make the
+# assertion tautological -- it would pass no matter what the registry says.
+_CLOSED_TYPE_PAYLOADS = [
+    ("session_start", {"resumed_from": None}, "bogus_extra"),
+    ("session_end", {"reason": "clean_stop"}, "bogus_extra"),
+    ("phase_transition", {"from": "a", "to": "b"}, "bogus_extra"),
+    ("context_switch", {"detection": "d", "mode": "m"}, "bogus_extra"),
+    ("gate_dispatched", {"gate": "g2", "trigger": "t", "artifact": "a"}, "bogus_extra"),
+    (
+        "plan_approved",
+        {"workflow": "w", "phase_before_plan": "p", "plan_file": "f"},
+        "dispatch_shape",
+    ),
+    (
+        "workflow_resumed",
+        {
+            "workflow": "refine",
+            "phase_after_resume": "init",
+            "source_pending_dispatch_index": 0,
+        },
+        "bogus_extra",
+    ),
+    ("knowledge_captured", {"rule_file": "r", "summary": "s"}, "bogus_extra"),
+    (
+        "pending_dispatch",
+        {"target_workflow": "refine", "reason": "x"},
+        "dispatch_shape",
+    ),
+    ("verify_result", {"status": "PASS", "isolate": "i"}, "bogus_extra"),
+    ("iut_result", {"iut": "i", "verdict": "NO_VIOLATION_FOUND"}, "bogus_extra"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type,payload,extra_key", _CLOSED_TYPE_PAYLOADS)
+async def test_closed_type_extra_key_warns_and_still_writes(
+    workflow_tool, event_type, payload, extra_key
+):
+    """Every one of the 11 closed-payload event types enforces its key set.
+
+    An extra key on any of these is a drift signal -- same warn-and-write
+    treatment as a missing required field, never a dropped entry.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type=event_type,
+        state=json.dumps({**payload, extra_key: "unexpected"}),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert "warnings" in result, f"{event_type} did not warn on extra key {extra_key!r}"
+    assert any(extra_key in w for w in result["warnings"])
+
+
+# The four open-payload evidence carriers: ad-hoc keys are the point, not
+# drift. Hard-coded for the same anti-tautology reason as the closed list.
+_OPEN_TYPE_PAYLOADS = [
+    ("progress", {"detail": "did a thing"}, "kind_specific_evidence"),
+    ("gate_verdict", {"gate": "g2", "verdict": "sound", "vote": "2-of-3"}, "tally"),
+    ("decision", {"summary": "s", "context": "c"}, "rationale"),
+    ("error", {"pattern": "p"}, "tools_denied"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type,payload,extra_key", _OPEN_TYPE_PAYLOADS)
+async def test_open_payload_type_extra_key_is_not_flagged(
+    workflow_tool, event_type, payload, extra_key
+):
+    """progress/gate_verdict/decision/error are open-payload evidence carriers.
+
+    The live corpus holds ~230 undocumented-key occurrences across ~96
+    distinct keys concentrated on these four event types, almost all
+    legitimate one-off evidence. Warning on them would fire on most future
+    writes to exactly the events people care about, training everyone to
+    ignore the warning.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type=event_type,
+        state=json.dumps({**payload, extra_key: "unexpected"}),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert (
+        "warnings" not in result
+    ), f"{event_type} must not warn on ad-hoc evidence key {extra_key!r}"
