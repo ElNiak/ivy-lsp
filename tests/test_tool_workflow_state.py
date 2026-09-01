@@ -140,6 +140,29 @@ async def test_set_surfaces_phase_transition_when_phase_changes(workflow_tool):
     assert result["phase_transition"] == {"from": "scoped", "to": "compiled"}
 
 
+@pytest.mark.asyncio
+async def test_set_phase_transition_entry_persists_event_id(workflow_tool):
+    """_handle_set's own journal write (not append_journal) must mint event_id too.
+
+    _handle_set is the exclusive writer of phase_transition entries -- no
+    plugin hook emits that event type -- so this site needs its own direct
+    regression guard rather than relying on the append_journal coverage.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+    await tool_fn(action="set", workflow="build", phase="scoped", protocol="bgp")
+    await tool_fn(action="set", workflow="build", phase="compiled", protocol="bgp")
+
+    journal_file = (
+        tmp_path / "protocol-testing" / "bgp" / ".panther-ivy" / "workflow-journal.yaml"
+    )
+    entries = yaml.safe_load(journal_file.read_text())
+    assert len(entries) == 1
+    assert entries[0]["type"] == "phase_transition"
+    event_id = entries[0]["event_id"]
+    assert len(event_id) == 12
+    assert all(c in "0123456789abcdef" for c in event_id)
+
+
 # ---------------------------------------------------------------------------
 # get / get_build / get_journal: read tools, no "action" echo
 # ---------------------------------------------------------------------------
@@ -274,6 +297,12 @@ async def test_append_journal_persists_entry(workflow_tool):
     assert len(entries) == 1
     assert entries[0]["type"] == "progress"
     assert entries[0]["payload"] == {"note": "x"}
+    # Regression guard for the event_id field _handle_append_journal mints:
+    # a 12-hex-char id, not merely "some string" (round vs "wrong shape" bugs
+    # both matter -- schema.py's own build_entry is tested to the same bar).
+    event_id = entries[0]["event_id"]
+    assert len(event_id) == 12
+    assert all(c in "0123456789abcdef" for c in event_id)
 
 
 @pytest.mark.asyncio
