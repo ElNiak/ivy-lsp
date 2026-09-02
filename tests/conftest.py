@@ -288,6 +288,17 @@ _REAL_PROTOCOL_TESTING = (
 )
 _REAL_MINIP_DIR = _REAL_PROTOCOL_TESTING / "minip"
 
+# Deliberately NOT derived from _REAL_PROTOCOL_TESTING: that helper prefers
+# an *installed* `ivy` package's location over the sibling checkout, and in
+# a dev environment where some other panther_ivy checkout is importable as
+# `ivy`, it silently resolves to that OTHER checkout -- a different repo
+# with different line numbers for the same content. The RFC-annotation
+# parity guard (test_rfc_annotations.py::TestRfcAnnotationParserParity)
+# asserts an exact, line-numbered exclusion list, so it must always read
+# the BGP corpus co-located with *this* ivy-lsp checkout, never a
+# same-named directory living elsewhere on the machine.
+_REAL_BGP_DIR = Path(__file__).resolve().parents[3] / "protocol-testing" / "bgp"
+
 
 @pytest.fixture(scope="session")
 def minip_protocol_dir():
@@ -298,6 +309,22 @@ def minip_protocol_dir():
     if _REAL_MINIP_DIR.exists():
         return str(_REAL_MINIP_DIR)
     pytest.skip(f"Real MiniP protocol dir not found at {_REAL_MINIP_DIR}")
+
+
+@pytest.fixture(scope="session")
+def bgp_protocol_dir():
+    """Path to the REAL BGP protocol files, for the RFC-annotation parity guard.
+
+    The parity guard needs actual annotated .ivy source (comments,
+    embedded C++ blocks) that no synthetic fixture reproduces faithfully
+    -- see TestRfcAnnotationParserParity in test_rfc_annotations.py.
+    """
+    env_dir = os.environ.get("PANTHER_IVY_PROTOCOL_DIR")
+    if env_dir and os.path.isdir(env_dir):
+        return env_dir
+    if _REAL_BGP_DIR.exists():
+        return str(_REAL_BGP_DIR)
+    pytest.skip(f"Real BGP protocol dir not found at {_REAL_BGP_DIR}")
 
 
 @pytest.fixture

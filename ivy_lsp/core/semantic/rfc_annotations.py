@@ -26,6 +26,18 @@ _BRACKET_RE = re.compile(
 _COMMENT_TAG_RE = re.compile(r"\[([\w:.,\s]+)\]\s*$")
 _BARE_NUMERIC_RE = re.compile(r"^\d+$")  # e.g. "4", "12" — no dots, no prefix
 
+# Matches a genuinely RFC-shaped tag group ANYWHERE on the line — not
+# anchored to end-of-line like _BRACKET_RE/_COMMENT_TAG_RE — plus any
+# further comma-separated rfc-shaped tags within the same bracket.
+# Requiring the "rfc\d+:" prefix on every element is what makes an
+# unanchored, multi-match search safe to apply unconditionally: a bare
+# word or number ("[chris]", "[8]") never matches, so this can never
+# turn a stray bracketed note into a phantom annotation. See
+# _rfc_shaped_tags() for why this exists and how it is applied.
+_RFC_SHAPED_BRACKET_RE = re.compile(
+    r"\[((?:rfc\d+:[\w.:]+)(?:\s*,\s*rfc\d+:[\w.:]+)*)\]"
+)
+
 
 # ---------------------------------------------------------------------------
 # Tag parsing
@@ -123,43 +135,132 @@ def _is_rfc_annotation(line_text: str, tags: List[str]) -> bool:
     return False
 
 
+def _split_tag_group(raw: str) -> List[str]:
+    """Split a bracket's raw comma-separated content into trimmed tags."""
+    return [t.strip() for t in raw.split(",") if t.strip()]
+
+
+def _rfc_shaped_tags(text: str, guard_marker: Optional[str]) -> List[str]:
+    """Collect every genuinely RFC-shaped tag group found anywhere in ``text``.
+
+    Unlike ``_BRACKET_RE``/``_COMMENT_TAG_RE``, matches are not anchored
+    to the end of the line and are not limited to the first bracket
+    group: this recovers tags followed by prose (e.g.
+    ``[rfc4271:1.1] "A given BGP speaker..."``) and multiple separate
+    bracket groups on one line (e.g.
+    ``[rfc4271:5:transitive] [rfc4271:5:partial]``, where a single
+    ``.search()`` would silently drop the first).
+
+    When ``guard_marker`` is given (comment lines only: ``"#"`` or
+    ``"//"``), a match is dropped if that same marker recurs between the
+    line's own leading marker and the match — the same commented-out-code
+    rule ``_COMMENT_TAG_RE`` callers apply, generalized to a search that
+    can find more than one match per line, so illustrative commented-out
+    code (e.g. ``#   - require foo   # [rfc4271:5.1.2] ...``) stays
+    excluded regardless of which pass finds its bracket.
+    """
+    tags: List[str] = []
+    for m in _RFC_SHAPED_BRACKET_RE.finditer(text):
+        if guard_marker is not None:
+            before = text[len(guard_marker) : m.start()]
+            if guard_marker in before:
+                continue
+        for t in _split_tag_group(m.group(1)):
+            if _TAG_RE.match(t) and t not in tags:
+                tags.append(t)
+    return tags
+
+
+def _merge_tags(rfc_tags: List[str], legacy_tags: List[str]) -> List[str]:
+    """Merge RFC-shaped and legacy tag lists, RFC-shaped first, deduped.
+
+    ``rfc_tags`` already contains every RFC-shaped tag in natural
+    left-to-right document order (including any the legacy pass also
+    found, since the legacy pass never looks past the last bracket).
+    Legacy-only tags — non-RFC-shaped tags like bare numerics or
+    ``frame:ack.sent`` — are appended after, preserving their relative
+    order, so a line with no RFC-shaped tags reproduces the legacy
+    result exactly.
+    """
+    if not rfc_tags:
+        return legacy_tags
+    combined = list(rfc_tags)
+    combined.extend(t for t in legacy_tags if t not in combined)
+    return combined
+
+
 def parse_rfc_tags(line_text: str) -> List[str]:
-    """Parse RFC bracket tags from a single line of source.
+    r"""Parse RFC bracket tags from a single line of source.
 
     Supports:
     - Inline code annotations: ``require x; # [rfc9000:4.1]``
     - Pure tag comments: ``# [rfc9000:4.1, rfc9000:8.1]``
     - Descriptive comment annotations: ``# Description text [rfc4271:8]``
+    - RFC-shaped tags anywhere on the line: ``# [rfc4271:1.1] "quoted RFC
+      text..."``, multiple bracket groups, and ``//`` comments inside
+      embedded C++ blocks (e.g. ``// note. [rfc4271:4.3]``).
 
-    Returns list of validated tag strings.
+    Returns list of validated tag strings, in left-to-right document
+    order.
 
     Lines that are commented-out code (e.g. ``#require foo # [8]``) are
     skipped to avoid false-positive tag matches.  Pure tag-only comments
     like ``# [8]`` are still parsed.
+
+    ``//`` comment lines only ever contribute RFC-shaped tags, never the
+    permissive ``[\w:.,\s]+`` class ``_COMMENT_TAG_RE`` accepts for
+    ``#`` lines: embedded C++ comments routinely end in an unrelated
+    bracketed remark (an array index, a TODO note), so admitting the
+    permissive class there would manufacture new phantom annotations
+    with no corresponding benefit — every real ``//``-tagged line in the
+    corpus is already RFC-shaped.
     """
     stripped = line_text.strip()
+
     if stripped.startswith("#"):
         # Comment lines: use _COMMENT_TAG_RE which matches [tag] at end
         # of line without requiring '#' before it.  This allows descriptive
         # annotations like "# Description text [rfc4271:8]".
+        legacy_tags: List[str] = []
         m = _COMMENT_TAG_RE.search(stripped)
-        if not m:
-            return []
-        # Reject commented-out code: if there is a second '#' between the
-        # leading '#' and the bracket, the tag is on an inline comment of
-        # commented-out code (e.g. "#require foo # [8]").
-        # Trade-off: "## Section [tag]" markdown headings are also rejected.
-        # Ivy files don't use markdown headings, so this is acceptable.
-        before_bracket = stripped[1 : m.start()]
-        if "#" in before_bracket:
-            return []
-    else:
-        m = _BRACKET_RE.search(line_text)
-        if not m:
-            return []
-    raw = m.group(1)
-    candidates = [t.strip() for t in raw.split(",") if t.strip()]
-    return [t for t in candidates if _TAG_RE.match(t)]
+        if m is not None:
+            # Reject commented-out code: if there is a second '#' between
+            # the leading '#' and the bracket, the tag is on an inline
+            # comment of commented-out code (e.g. "#require foo # [8]").
+            # Trade-off: "## Section [tag]" markdown headings are also
+            # rejected. Ivy files don't use markdown headings, so this
+            # is acceptable.
+            before_bracket = stripped[1 : m.start()]
+            if "#" not in before_bracket:
+                legacy_tags = [
+                    t for t in _split_tag_group(m.group(1)) if _TAG_RE.match(t)
+                ]
+        rfc_tags = _rfc_shaped_tags(stripped, guard_marker="#")
+        return _merge_tags(rfc_tags, legacy_tags)
+
+    if stripped.startswith("//"):
+        # Embedded-C++ comment lines: RFC-shaped tags only (see docstring).
+        return _rfc_shaped_tags(stripped, guard_marker="//")
+
+    # Code line with a possible inline "# [...]" comment.
+    legacy_tags = []
+    m = _BRACKET_RE.search(line_text)
+    if m is not None:
+        legacy_tags = [t for t in _split_tag_group(m.group(1)) if _TAG_RE.match(t)]
+
+    # Recover RFC-shaped tags anywhere in the inline comment — including
+    # a tag not immediately after '#' (e.g. "# optional attribute [tag]",
+    # which _BRACKET_RE can't match even though the tag itself is at EOL)
+    # and a tag followed by trailing prose. Scoped to text at-or-after the
+    # first '#' so a bracket inside pre-comment code or a string literal
+    # is never considered.
+    hash_idx = line_text.find("#")
+    rfc_tags = (
+        _rfc_shaped_tags(line_text[hash_idx:], guard_marker=None)
+        if hash_idx != -1
+        else []
+    )
+    return _merge_tags(rfc_tags, legacy_tags)
 
 
 def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation]:

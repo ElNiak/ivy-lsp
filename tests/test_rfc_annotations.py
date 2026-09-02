@@ -1,6 +1,7 @@
 """Tests for RFC annotation parsing and manifest loading."""
 
 import os
+import re
 import tempfile
 
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
@@ -104,6 +105,185 @@ class TestParseRfcTags:
     def test_markdown_heading_with_tag_rejected(self):
         """## headings have a second '#' which triggers the commented-out code guard."""
         assert parse_rfc_tags("## Section [rfc4271:8]") == []
+
+
+class TestRfcShapedTagAnywhereOnLine:
+    r"""RFC-shaped tags are recognized anywhere on the line, not just at EOL.
+
+    Both regressions were found live in the real BGP corpus:
+    ``_BRACKET_RE``/``_COMMENT_TAG_RE`` anchor on ``\s*$``, so a tag
+    followed by any prose -- a citation, a trailing clause, even a
+    single trailing colon -- was silently invisible to every coverage
+    number this project publishes. Every case below is copied verbatim
+    (or trivially minimized) from real annotations in
+    ``protocol-testing/bgp/bgp_stack/bgp_fsm.ivy``,
+    ``bgp_utils/bgp_time.ivy``, ``bgp_stack/bgp_path_attribute.ivy``,
+    ``bgp_tests/speaker_tests/*.ivy``, and ``bgp_utils/bgp_ser_update.ivy``.
+
+    Recovery is deliberately restricted to the ``rfc\d+:`` prefix shape:
+    a bare word or number (``[chris]``, ``[8]``) never matches, so this
+    cannot turn a stray bracketed note into a phantom annotation -- see
+    ``TestRfcShapedTagSafety`` below for the adversarial cases this is
+    guarding against.
+    """
+
+    # -- Cause 1: tag followed by prose, comment lines --
+
+    def test_comment_line_tag_then_quoted_prose(self):
+        """bgp_speaker_behavior.ivy:54 -- tag then an RFC quotation."""
+        line = (
+            '# [rfc4271:1.1] "A given BGP speaker sets the value of its '
+            "BGP Identifier to"
+        )
+        assert parse_rfc_tags(line) == ["rfc4271:1.1"]
+
+    def test_comment_line_prefix_then_tag_then_colon_quote(self):
+        """bgp_update_message.ivy:115 -- 'Per [tag]: "..."' pattern."""
+        line = '# Per [rfc4271:4.3]: "An UPDATE message might advertise only routes'
+        assert parse_rfc_tags(line) == ["rfc4271:4.3"]
+
+    def test_comment_line_tag_then_trailing_clause(self):
+        """bgp_fsm.ivy:17 -- tag then a long explanatory clause."""
+        line = (
+            "# [rfc4271:8.2.2] Idle's start events (1, 3) move the FSM to "
+            "Connect, and the"
+        )
+        assert parse_rfc_tags(line) == ["rfc4271:8.2.2"]
+
+    def test_comment_line_tag_then_trailing_colon(self):
+        """bgp_path_attribute.ivy:541 -- tag immediately followed by ':'."""
+        line = "    # Wire-size per [rfc4271:4.3] & [rfc4271:5.1.2]:"
+        assert parse_rfc_tags(line) == ["rfc4271:4.3", "rfc4271:5.1.2"]
+
+    # -- Cause 1: tag followed by prose, code lines with inline comments --
+
+    def test_code_line_inline_comment_tag_then_trailing_note(self):
+        """bgp_fsm.ivy:234 -- inline comment, tag then a '-- note'."""
+        line = "        require true; # [rfc4271:8.2.2:holdtimer] -- state check via bgp_time.ivy:61"
+        assert parse_rfc_tags(line) == ["rfc4271:8.2.2:holdtimer"]
+
+    def test_code_line_inline_comment_tag_then_word(self):
+        """bgp_time.ivy:27 -- inline comment, tag then a trailing word."""
+        line = "connect_retry_time(C) := 120;    # [rfc4271:10] suggested default"
+        assert parse_rfc_tags(line) == ["rfc4271:10"]
+
+    def test_code_line_inline_comment_descriptive_prefix_before_tag(self):
+        """bgp_path_attribute.ivy:487 -- words between '#' and '[', tag at EOL.
+
+        ``_BRACKET_RE`` requires '#' to be followed only by whitespace
+        before '[', so this was invisible even though the tag itself
+        sits at the true end of line.
+        """
+        line = "        require f.optional;    # optional attribute [rfc4271:5.1.7]"
+        assert parse_rfc_tags(line) == ["rfc4271:5.1.7"]
+
+    # -- Cause 2: '//' embedded-C++ comment syntax --
+
+    def test_cpp_comment_line_tag_then_prose(self):
+        """bgp_ser_update.ivy:71 -- '//' comment, tag then prose."""
+        line = "        // inside an AS_PATH attribute. [rfc4271:4.3]"
+        assert parse_rfc_tags(line) == ["rfc4271:4.3"]
+
+    def test_cpp_comment_line_tag_then_prose_2(self):
+        """bgp_ser_update.ivy:307."""
+        line = "                // fixed length we know up front. [rfc4271:4.3]"
+        assert parse_rfc_tags(line) == ["rfc4271:4.3"]
+
+    def test_cpp_comment_line_tag_then_prose_3(self):
+        """bgp_ser_update.ivy:485."""
+        line = (
+            "            // which landed in res between (offset+1) and "
+            "res.size(). [rfc4271:4.3]"
+        )
+        assert parse_rfc_tags(line) == ["rfc4271:4.3"]
+
+    def test_cpp_comment_line_two_bracket_groups_both_recovered(self):
+        """bgp_ser_update.ivy:343 -- two SEPARATE bracket groups on one line.
+
+        A single ``.search()`` only ever finds the first satisfying
+        match, so both the old end-anchored regex (had it applied to
+        '//' at all) and a naive single-match unanchored regex would
+        silently drop ``rfc4271:5:transitive``. Both tags must survive,
+        in left-to-right document order.
+        """
+        line = (
+            "                // RFC 4271 Section 5 flag bytes per attribute "
+            "class [rfc4271:5:transitive] [rfc4271:5:partial]"
+        )
+        assert parse_rfc_tags(line) == ["rfc4271:5:transitive", "rfc4271:5:partial"]
+
+    # -- Multi-bracket lines found on '#' comment lines (silent first-tag drop) --
+
+    def test_hash_comment_two_bracket_groups_both_recovered(self):
+        """bgp_speaker_test_fsm_events.ivy:3.
+
+        Before this fix, ``_COMMENT_TAG_RE`` (single ``.search()``, end
+        anchored) already matched this line -- but only captured the
+        LAST bracket, silently dropping ``rfc4271:8.1``. The line counted
+        as "parsed" in the old 170-annotation total, but the requirement
+        was never actually credited.
+        """
+        line = "# BGP FSM Event Compliance Test [rfc4271:8.1] [rfc4271:8.2.2]"
+        assert parse_rfc_tags(line) == ["rfc4271:8.1", "rfc4271:8.2.2"]
+
+    def test_hash_comment_two_bracket_groups_both_recovered_2(self):
+        """bgp_path_attribute.ivy:311 -- same silent-drop shape."""
+        line = (
+            "# Track received AS_PATH for iBGP/eBGP mutation checking "
+            "[rfc4271:5.1.2:internal] [rfc4271:5.1.2:external]"
+        )
+        assert parse_rfc_tags(line) == [
+            "rfc4271:5.1.2:internal",
+            "rfc4271:5.1.2:external",
+        ]
+
+    # -- Regression guard: commented-out code stays excluded --
+
+    def test_commented_out_code_with_prose_tag_still_rejected(self):
+        """bgp_path_attribute.ivy:515-518 -- illustrative commented-out code.
+
+        These lines carry a genuine ``rfc4271:...``-shaped tag, but are
+        themselves inside a ``#``-commented-out block (a second '#'
+        precedes the bracket). The unanchored RFC-shaped pass must
+        respect the same commented-out-code guard as the legacy regex,
+        applied per bracket-group -- not just once for the whole line.
+        """
+        lines = [
+            "#   - require as_values.end > 0   # [rfc4271:5.1.2] non-empty AS_SEQUENCE segment",
+            "#   - require transitive          # [rfc4271:5] well-known MUST be transitive",
+            "#   - require ~optional           # [rfc4271:5] well-known = not optional",
+            "#   - require ~partial            # [rfc4271:5] MUST NOT be partial for well-known",
+        ]
+        for line in lines:
+            assert parse_rfc_tags(line) == [], line
+
+    def test_markdown_heading_with_prose_tag_still_rejected(self):
+        """A '##' heading with a non-EOL tag is still commented-out-code shaped."""
+        assert parse_rfc_tags("## Section [rfc4271:8] more text") == []
+
+
+class TestRfcShapedTagSafety:
+    r"""Adversarial cases the ``rfc\d+:`` prefix requirement must reject.
+
+    These are exactly the shapes that would become new phantom
+    annotations if '//' lines were routed through the *permissive*
+    ``_COMMENT_TAG_RE`` character class (``[\w:.,\s]+``, validated only
+    by the equally permissive ``_TAG_RE``) instead of only the new
+    RFC-shaped-anywhere pass. QUIC already carries annotations of this
+    exact bare-word shape today (e.g. a trailing ``[chris]`` note); nothing
+    about this fix may add to that set for '//' lines specifically, since
+    C++ comments routinely end in an unrelated bracketed remark.
+    """
+
+    def test_cpp_comment_trailing_bracket_not_rfc_shaped_rejected(self):
+        """A '//' comment ending in a non-tag bracket must not be parsed."""
+        assert parse_rfc_tags("// patch res[offset]") == []
+
+    def test_cpp_comment_bare_numeric_not_rfc_shaped_rejected(self):
+        assert parse_rfc_tags("// see the buffer at index [3]") == []
+
+    def test_cpp_comment_bare_word_not_rfc_shaped_rejected(self):
+        assert parse_rfc_tags("// still not implemented [chris]") == []
 
 
 class TestParseFileRfcAnnotations:
@@ -354,3 +534,110 @@ class TestNormalizeTagToManifestIds:
         keys = {"rfc9000:4.1", "rfc9000:4.1.1"}
         result = normalize_tag_to_manifest_ids("rfc9000:4", keys)
         assert result == {"rfc9000:4.1", "rfc9000:4.1.1"}
+
+
+# ---------------------------------------------------------------------------
+# Parity guard: the parser must not be blind to any real rfcNNNN: tag
+# ---------------------------------------------------------------------------
+
+# A naive, deliberately dumb independent scan: any bracket that starts with
+# "rfc" + digits + ":" is a candidate RFC tag, wherever it sits on the line.
+# This does NOT know about comment syntax, EOL anchoring, or the
+# commented-out-code guard -- it is intentionally a different, much
+# simpler implementation than the parser, so the two disagreeing is
+# meaningful signal rather than the same blind spot reproducing itself.
+_NAIVE_RFC_TAG_SCAN_RE = re.compile(r"\[rfc\d+:")
+
+# Lines that are genuinely commented-out illustrative code, not real
+# annotations: bgp_stack/bgp_path_attribute.ivy:515-518 (1-indexed), a
+# `#`-commented-out require block ("#   - require as_values.end > 0   #
+# [rfc4271:5.1.2] ..."). The leading '#' plus a second '#' before the
+# bracket is exactly the commented-out-code shape parse_rfc_tags rejects
+# by design (see TestRfcShapedTagAnywhereOnLine
+# .test_commented_out_code_with_prose_tag_still_rejected for the same
+# lines as a unit test). Keyed by 0-indexed line number to match
+# RfcAnnotation.line's convention directly, so this list needs no
+# off-by-one translation against what the parser reports.
+_KNOWN_EXCLUDED_LINES = {
+    (
+        "bgp_stack/bgp_path_attribute.ivy",
+        514,
+    ),  # 1-indexed 515: "as_values.end > 0" commented-out require
+    (
+        "bgp_stack/bgp_path_attribute.ivy",
+        515,
+    ),  # 1-indexed 516: "transitive" commented-out require
+    (
+        "bgp_stack/bgp_path_attribute.ivy",
+        516,
+    ),  # 1-indexed 517: "~optional" commented-out require
+    (
+        "bgp_stack/bgp_path_attribute.ivy",
+        517,
+    ),  # 1-indexed 518: "~partial" commented-out require
+}
+
+
+class TestRfcAnnotationParserParity:
+    """Guard against the parser going blind to a class of real annotations again.
+
+    The defect this module was fixed for existed because every coverage
+    number this project ever published was computed *through* the
+    parser, so its blind spot reproduced perfectly in every count and
+    looked rigorous. It was found by accident. This test compares the
+    parser against a second, independent, much dumber implementation
+    (``_NAIVE_RFC_TAG_SCAN_RE``) over the real BGP corpus, so the *next*
+    blind spot fails a test instead of silently under-reporting coverage
+    for months.
+    """
+
+    def test_parser_sees_every_naive_rfc_tag_line(self, bgp_protocol_dir):
+        missed: list[str] = []
+        excluded_but_still_missing: list[str] = []
+        seen_excluded: set[tuple[str, int]] = set()
+
+        for dirpath, _dirs, filenames in os.walk(bgp_protocol_dir):
+            for fname in sorted(filenames):
+                if not fname.endswith(".ivy"):
+                    continue
+                fpath = os.path.join(dirpath, fname)
+                rel = os.path.relpath(fpath, bgp_protocol_dir)
+                with open(fpath, encoding="utf-8", errors="replace") as f:
+                    source = f.read()
+                lines = source.split("\n")
+
+                naive_hit_lines = {
+                    i
+                    for i, line in enumerate(lines)
+                    if _NAIVE_RFC_TAG_SCAN_RE.search(line)
+                }
+                if not naive_hit_lines:
+                    continue
+
+                parsed_lines = {
+                    ann.line
+                    for ann in parse_file_rfc_annotations(source, rel)
+                    if any(re.match(r"^rfc\d+:", t) for t in ann.tags)
+                }
+
+                for i in sorted(naive_hit_lines - parsed_lines):
+                    key = (rel, i)
+                    if key in _KNOWN_EXCLUDED_LINES:
+                        seen_excluded.add(key)
+                        continue
+                    missed.append(f"{rel}:{i + 1}: {lines[i].strip()}")
+
+        assert not missed, (
+            "Parser is blind to a real [rfcNNNN:...] tag the naive scan "
+            "found (not in the known-excluded list) -- this is exactly "
+            "the class of bug this guard exists to catch:\n" + "\n".join(missed)
+        )
+
+        # The exclusion list must earn its keep: every entry should
+        # actually be hit by the naive scan on the real corpus, or it is
+        # dead weight silently widening what the guard tolerates.
+        stale = _KNOWN_EXCLUDED_LINES - seen_excluded
+        assert not stale, (
+            f"Exclusion list entries never triggered by the naive scan "
+            f"(remove them, they no longer guard anything real): {sorted(stale)}"
+        )
