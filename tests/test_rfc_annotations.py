@@ -286,6 +286,83 @@ class TestRfcShapedTagSafety:
         assert parse_rfc_tags("// still not implemented [chris]") == []
 
 
+class TestMergeDoesNotResurrectAmbiguousBareNumerics:
+    r"""A stray bare-numeric bracket must not ride in on a real RFC tag.
+
+    Before this fix: ``# desc [rfc4271:5] more [8]`` -- two independent
+    bracket groups, not one comma-separated list -- would merge into
+    ``['rfc4271:5', '8']``. Because that list is not *all* bare-numeric,
+    ``_is_rfc_annotation`` accepted it via its "any non-bare-numeric tag
+    keeps the whole set" rule, a rule designed for a single bracket's
+    intentional comma list (e.g. ``[8, rfc9000:4.1]``, still covered by
+    ``TestParseRfcTags.test_mixed_valid_and_empty_tags``-adjacent cases
+    in ``TestParseFileRfcAnnotations``), not for two unrelated brackets
+    that happen to share a line. "8" would then reach
+    ``normalize_tag_to_manifest_ids`` and prefix-expand to every
+    ``rfcNNNN:8.*`` requirement in the manifest -- a coverage-inflation
+    path in the very tool whose *deflation* this module was just fixed
+    for. The legacy-only bare numeral must now pass the same
+    ``_is_rfc_annotation`` check it would face standing alone.
+    """
+
+    def test_bare_numeric_in_separate_bracket_does_not_ride_along(self):
+        line = "# desc [rfc4271:5] more [8]"
+        tags = parse_rfc_tags(line)
+        assert tags == ["rfc4271:5"]
+        assert "8" not in tags
+
+        # End-to-end: the annotation that actually reaches compute_coverage
+        # carries only the real tag, so "8" cannot prefix-expand downstream.
+        anns = parse_file_rfc_annotations(line, "test.ivy")
+        assert len(anns) == 1
+        assert anns[0].tags == ["rfc4271:5"]
+
+    def test_bare_numeric_in_separate_bracket_code_line_does_not_ride_along(self):
+        """Same shape, code-line branch (inline '#' comment, not a comment line).
+
+        _BRACKET_RE requires '#' immediately followed by '[', so it only
+        reaches a bare-numeric bracket here via a genuinely separate
+        second '#' -- the code-line branch has no "second comment
+        marker" guard at all (unlike the comment-line branch), so this
+        is the shape that actually exercises the shared merge filter on
+        this branch.
+        """
+        line = "require x; # foo [rfc4271:5] # [8]"
+        tags = parse_rfc_tags(line)
+        assert tags == ["rfc4271:5"]
+        assert "8" not in tags
+
+    def test_single_bracket_comma_list_still_keeps_bare_numeric(self):
+        """Regression guard: unaffected pre-existing single-bracket behavior.
+
+        Same-bracket mixed lists (test_mixed_bare_and_qualified_accepted)
+        are untouched -- only cross-bracket merging is filtered.
+        """
+        assert parse_rfc_tags("require x; # [8, rfc9000:4.1]") == [
+            "8",
+            "rfc9000:4.1",
+        ]
+
+
+class TestHashScopeIsNotALexer:
+    """The code-line branch's '#'-scoping comment overclaimed protection.
+
+    ``line_text.find("#")`` is a plain character search, not a lexer --
+    it cannot distinguish a genuine Ivy/C++ comment marker from a '#'
+    character that happens to appear inside a string literal earlier on
+    the same line. This test pins the ACTUAL current behavior (the tag
+    IS extracted from inside the string) so the corrected comment
+    cannot silently drift back to overclaiming a protection that was
+    never implemented. No corpus instance of this shape exists today; a
+    real fix needs genuine tokenization and is deliberately deferred
+    (see the fix report) rather than bolted on here.
+    """
+
+    def test_hash_inside_string_literal_is_still_scanned(self):
+        line = 'x := "# [rfc4271:5]";'
+        assert parse_rfc_tags(line) == ["rfc4271:5"]
+
+
 class TestParseFileRfcAnnotations:
     def test_single_annotation(self):
         source = "require x > 0; # [rfc9000:4.1]\nrequire y > 0;"

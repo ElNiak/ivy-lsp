@@ -171,7 +171,9 @@ def _rfc_shaped_tags(text: str, guard_marker: Optional[str]) -> List[str]:
     return tags
 
 
-def _merge_tags(rfc_tags: List[str], legacy_tags: List[str]) -> List[str]:
+def _merge_tags(
+    line_text: str, rfc_tags: List[str], legacy_tags: List[str]
+) -> List[str]:
     """Merge RFC-shaped and legacy tag lists, RFC-shaped first, deduped.
 
     ``rfc_tags`` already contains every RFC-shaped tag in natural
@@ -181,9 +183,29 @@ def _merge_tags(rfc_tags: List[str], legacy_tags: List[str]) -> List[str]:
     ``frame:ack.sent`` — are appended after, preserving their relative
     order, so a line with no RFC-shaped tags reproduces the legacy
     result exactly.
+
+    When ``rfc_tags`` is non-empty, a legacy-only bare-numeric tag must
+    still pass ``_is_rfc_annotation`` on its own before being admitted.
+    Without this, two independent, unrelated bracket groups on one line
+    — a real RFC tag from the new pass, and an ambiguous bare number
+    (an array index, a struct field marker) the legacy pass separately
+    found at end-of-line — would merge into a single annotation and let
+    the bare number ride in on the real tag's credibility. It would then
+    reach ``normalize_tag_to_manifest_ids`` and prefix-expand to every
+    ``rfcNNNN:<N>.*`` requirement in the manifest downstream: a
+    coverage-inflation path in the very tool whose *deflation* this
+    module was fixed for. The bare numeral must earn inclusion the same
+    way it would if it were the line's only tag; a single bracket's own
+    comma-separated mixed list (e.g. ``[8, rfc9000:4.1]``) is unaffected
+    since that never populates ``rfc_tags`` in the first place — the
+    unanchored regex requires every comma-separated element to itself be
+    RFC-shaped.
     """
     if not rfc_tags:
         return legacy_tags
+    if legacy_tags and all(_BARE_NUMERIC_RE.match(t) for t in legacy_tags):
+        if not _is_rfc_annotation(line_text, legacy_tags):
+            legacy_tags = []
     combined = list(rfc_tags)
     combined.extend(t for t in legacy_tags if t not in combined)
     return combined
@@ -236,7 +258,7 @@ def parse_rfc_tags(line_text: str) -> List[str]:
                     t for t in _split_tag_group(m.group(1)) if _TAG_RE.match(t)
                 ]
         rfc_tags = _rfc_shaped_tags(stripped, guard_marker="#")
-        return _merge_tags(rfc_tags, legacy_tags)
+        return _merge_tags(line_text, rfc_tags, legacy_tags)
 
     if stripped.startswith("//"):
         # Embedded-C++ comment lines: RFC-shaped tags only (see docstring).
@@ -252,15 +274,22 @@ def parse_rfc_tags(line_text: str) -> List[str]:
     # a tag not immediately after '#' (e.g. "# optional attribute [tag]",
     # which _BRACKET_RE can't match even though the tag itself is at EOL)
     # and a tag followed by trailing prose. Scoped to text at-or-after the
-    # first '#' so a bracket inside pre-comment code or a string literal
-    # is never considered.
+    # first '#' character, so a bracket in code before any '#' is never
+    # considered. This is a plain character search, not a lexer: a '#'
+    # occurring inside a string literal before the real comment (e.g.
+    # `x := "# [rfc4271:5]";`) is indistinguishable from a genuine
+    # comment marker here and WILL be scanned -- see
+    # TestHashScopeIsNotALexer in test_rfc_annotations.py. No known
+    # corpus instance of this shape exists; a real fix needs genuine
+    # tokenization and is deliberately deferred rather than bolted on
+    # here.
     hash_idx = line_text.find("#")
     rfc_tags = (
         _rfc_shaped_tags(line_text[hash_idx:], guard_marker=None)
         if hash_idx != -1
         else []
     )
-    return _merge_tags(rfc_tags, legacy_tags)
+    return _merge_tags(line_text, rfc_tags, legacy_tags)
 
 
 def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation]:
