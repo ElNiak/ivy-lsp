@@ -304,3 +304,26 @@ async def test_open_payload_type_extra_key_is_not_flagged(
     assert (
         "warnings" not in result
     ), f"{event_type} must not warn on ad-hoc evidence key {extra_key!r}"
+
+
+def test_closed_and_open_types_cover_the_full_registry() -> None:
+    """Every _VALID_EVENT_TYPES member is either closed-tested or open-exempt.
+
+    Mirrors the plugin's guard in tests/test_journal_schema_validation.py for
+    journaling-contract.md §3's "adding a new event type" checklist: a type
+    added to the registry without being routed to either
+    `_CLOSED_TYPE_PAYLOADS` (closed, key-set enforced above) or the real
+    `_OPEN_PAYLOAD_TYPES` registry constant (deliberately open) would
+    otherwise carry zero test coverage from this file, with nothing failing
+    to say so. `_CLOSED_TYPE_PAYLOADS` stays hard-coded rather than derived
+    from the registry -- deriving it would make this assertion vacuous.
+    """
+    from ivy_lsp.mcp.tools.workflow_state import _OPEN_PAYLOAD_TYPES, _VALID_EVENT_TYPES
+
+    closed_types = {event_type for event_type, _, _ in _CLOSED_TYPE_PAYLOADS}
+    uncovered = _VALID_EVENT_TYPES - closed_types - _OPEN_PAYLOAD_TYPES
+    assert not uncovered, (
+        f"event type(s) {sorted(uncovered)} are neither in "
+        "_CLOSED_TYPE_PAYLOADS above nor in the registry's _OPEN_PAYLOAD_TYPES "
+        "-- add a case to one of them"
+    )

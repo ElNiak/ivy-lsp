@@ -253,8 +253,11 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         - get_build: {success, has_build, state, protocol_dir}
         - set_build: {success, protocol_dir}
         - append_journal: {success, protocol_dir, ts, journal_size, rotated,
-          warnings?} (warnings present only when the payload is missing a
-          required field for a known event_type)
+          warnings?} (warnings present when the payload is missing a
+          required field for a known event_type, or when it carries a key
+          outside that type's closed required/optional set -- the latter
+          check is skipped for the four open-payload types in
+          _OPEN_PAYLOAD_TYPES)
         - get_journal: {success, entries, count, total, protocol_dir}
 
         Use set at workflow start, append_journal for progress events,
@@ -537,8 +540,14 @@ def _handle_append_journal(
     # other known type is closed and an extra key is a drift signal exactly
     # like a missing required one -- same warn-and-write treatment, never a
     # dropped entry.
+    #
+    # No `allowed and` guard: a closed event type registered with an empty
+    # required/optional schema (never happens today -- every registered
+    # closed type has at least one required field, per journaling-contract.md
+    # §3 -- but nothing prevents it) must still flag every payload key as
+    # undocumented, not silently exempt itself because `allowed` is falsy.
     allowed = set(schema.get("required", ())) | set(schema.get("optional", ()))
-    if allowed and event_type not in _OPEN_PAYLOAD_TYPES:
+    if event_type not in _OPEN_PAYLOAD_TYPES:
         extra = sorted(set(payload) - allowed)
         if extra:
             warnings.append(
