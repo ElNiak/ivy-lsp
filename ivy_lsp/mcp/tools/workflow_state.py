@@ -16,6 +16,7 @@ from uuid import uuid4
 import yaml
 
 from ivy_lsp.mcp.tools import error_response, safe_tool
+from ivy_lsp.mcp.tools.journal_locking import journal_lock
 
 logger = logging.getLogger(__name__)
 
@@ -198,9 +199,19 @@ def _read_active_state(state_path: str) -> dict | None:
         return None
 
 
+def _journal_file(state_path: str) -> str:
+    """Return the journal path for a ``.panther-ivy`` state directory.
+
+    Single source for the path so ``_read_journal``, ``_write_journal`` and
+    ``journal_lock`` cannot drift onto different files -- an advisory lock on
+    a different path protects nothing.
+    """
+    return os.path.join(state_path, _JOURNAL_FILE)
+
+
 def _read_journal(state_path: str) -> list[dict]:
     """Read the journal YAML file, returning an empty list on missing/corrupt."""
-    filepath = os.path.join(state_path, _JOURNAL_FILE)
+    filepath = _journal_file(state_path)
     if not os.path.exists(filepath):
         return []
     try:
@@ -213,7 +224,7 @@ def _read_journal(state_path: str) -> list[dict]:
 
 def _write_journal(state_path: str, entries: list[dict]) -> None:
     """Write the journal YAML file."""
-    filepath = os.path.join(state_path, _JOURNAL_FILE)
+    filepath = _journal_file(state_path)
     with open(filepath, "w") as f:
         yaml.safe_dump(entries, f, default_flow_style=False)
 
@@ -335,19 +346,23 @@ def _handle_set(
     phase_transition: dict[str, str] | None = None
     if previous_phase and previous_phase != phase:
         phase_transition = {"from": previous_phase, "to": phase}
-        entries = _read_journal(state_path)
-        entries.append(
-            {
-                "ts": started,
-                "type": "phase_transition",
-                "workflow": workflow,
-                "phase": phase,
-                "payload": phase_transition,
-                # event_id: see _handle_append_journal's comment below.
-                "event_id": uuid4().hex[:12],
-            }
-        )
-        _write_journal(state_path, entries)
+        # One critical section over read-modify-write: the plugin's hook
+        # processes append to this same file, and flock only serialises
+        # writers that both take it.
+        with journal_lock(_journal_file(state_path)):
+            entries = _read_journal(state_path)
+            entries.append(
+                {
+                    "ts": started,
+                    "type": "phase_transition",
+                    "workflow": workflow,
+                    "phase": phase,
+                    "payload": phase_transition,
+                    # event_id: see _handle_append_journal's comment below.
+                    "event_id": uuid4().hex[:12],
+                }
+            )
+            _write_journal(state_path, entries)
 
     logger.info("Workflow state set: %s/%s in %s", workflow, phase, protocol_dir)
     return {
@@ -569,29 +584,34 @@ def _handle_append_journal(
     phase = active.get("phase") if active else None
 
     ts = datetime.now(timezone.utc).isoformat()
-    entries = _read_journal(state_path)
-    # event_id mirrors hooks/scripts/lib/workflow_state/schema.py::new_event_id.
-    # Deliberately duplicated rather than shared: separate packages, separate
-    # processes. Cross-repo agreement is enforced by the plugin's
-    # tests/test_event_types_parity.py envelope check.
-    entries.append(
-        {
-            "ts": ts,
-            "type": event_type,
-            "workflow": workflow,
-            "phase": phase,
-            "payload": payload,
-            "event_id": uuid4().hex[:12],
-        }
-    )
-    _write_journal(state_path, entries)
-
     rotated = False
-    journal_size = len(entries)
-    if journal_size > 200:
-        _rotate_journal(state_path, entries)
-        rotated = True
-        journal_size -= journal_size // 2
+    # One critical section spanning read, write and rotate: a plugin hook
+    # appending between our read and our write would be silently dropped, and
+    # one landing mid-rotation would be archived and truncated in one step.
+    # journal_lock is not re-entrant, so _rotate_journal must not take it.
+    with journal_lock(_journal_file(state_path)):
+        entries = _read_journal(state_path)
+        # event_id mirrors hooks/scripts/lib/workflow_state/schema.py::new_event_id.
+        # Deliberately duplicated rather than shared: separate packages, separate
+        # processes. Cross-repo agreement is enforced by the plugin's
+        # tests/test_event_types_parity.py envelope check.
+        entries.append(
+            {
+                "ts": ts,
+                "type": event_type,
+                "workflow": workflow,
+                "phase": phase,
+                "payload": payload,
+                "event_id": uuid4().hex[:12],
+            }
+        )
+        _write_journal(state_path, entries)
+
+        journal_size = len(entries)
+        if journal_size > 200:
+            _rotate_journal(state_path, entries)
+            rotated = True
+            journal_size -= journal_size // 2
 
     logger.info("Journal event appended: %s in %s", event_type, protocol_dir)
     result: dict[str, Any] = {
@@ -607,7 +627,13 @@ def _handle_append_journal(
 
 
 def _rotate_journal(state_path: str, entries: list[dict]) -> None:
-    """Archive oldest half of journal entries."""
+    """Archive oldest half of journal entries.
+
+    Callers must already hold ``journal_lock``. This function deliberately
+    does NOT take it: ``flock`` on a second descriptor from the same process
+    blocks on the first, so locking here would self-deadlock its only caller,
+    ``_handle_append_journal``.
+    """
     split_at = len(entries) // 2
     archive_entries = entries[:split_at]
     keep_entries = entries[split_at:]
