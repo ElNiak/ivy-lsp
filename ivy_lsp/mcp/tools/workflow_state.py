@@ -337,6 +337,12 @@ def _handle_set(
         "workflow": workflow,
         "phase": phase,
         "started": started,
+        # Mirrors hooks/scripts/lib/workflow_state/active.py (panther-ivy-plugin):
+        # is_workflow_stale reads last_activity first. _handle_set already
+        # re-stamps `started` on every phase change, so reuse that value
+        # rather than a second now() call -- every phase advance through this
+        # tool refreshes last_activity as a side effect.
+        "last_activity": started,
     }
 
     filepath = os.path.join(state_path, _ACTIVE_WORKFLOW_FILE)

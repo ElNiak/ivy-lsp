@@ -103,7 +103,7 @@ async def test_set_response_is_trimmed(workflow_tool):
 
 @pytest.mark.asyncio
 async def test_set_persists_full_data_to_file(workflow_tool):
-    """The YAML file persists the canonical 3-field active-workflow schema."""
+    """The YAML file persists the canonical 4-field active-workflow schema."""
     tool_fn, ctx, tmp_path = workflow_tool
 
     await tool_fn(
@@ -122,9 +122,18 @@ async def test_set_persists_full_data_to_file(workflow_tool):
     assert data["phase"] == "scoped"
     assert "started" in data
     # Regression guard for the journaling-contract.md §4 invariant: the YAML
-    # carries the 3-field current-state triple only; composition history
+    # carries the 4-field current-state schema only; composition history
     # lives in the workflow-journal pending_dispatch / workflow_resumed pair.
-    assert set(data.keys()) == {"workflow", "phase", "started"}
+    # last_activity mirrors the plugin-side hooks/scripts/lib/workflow_state/
+    # active.py schema (panther-ivy-plugin) so is_workflow_stale's SessionStart
+    # cleanup reads a genuine activity signal regardless of which surface
+    # (this MCP tool or the plugin's hook scripts) wrote the file.
+    assert set(data.keys()) == {"workflow", "phase", "started", "last_activity"}
+    # _handle_set already re-stamps `started` on every phase change (see
+    # test_set_surfaces_phase_transition_when_phase_changes below), so
+    # last_activity reuses that same timestamp rather than a second
+    # datetime.now() call -- the two must always agree for a single set().
+    assert data["last_activity"] == data["started"]
 
 
 @pytest.mark.asyncio
