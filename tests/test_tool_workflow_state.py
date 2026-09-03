@@ -133,6 +133,12 @@ async def test_set_persists_full_data_to_file(workflow_tool):
     # test_set_surfaces_phase_transition_when_phase_changes below), so
     # last_activity reuses that same timestamp rather than a second
     # datetime.now() call -- the two must always agree for a single set().
+    # This equality is an artifact of that re-stamping, not a property of
+    # the schema: if `started` is later fixed to mean "true workflow
+    # start" (preserved across phase transitions, as it already does on
+    # the plugin side in hooks/scripts/lib/workflow_state/active.py),
+    # this assertion goes false on any phase transition and must be
+    # DELETED, not preserved or loosened.
     assert data["last_activity"] == data["started"]
 
 
