@@ -339,9 +339,11 @@ def _handle_set(
         "started": started,
         # Mirrors hooks/scripts/lib/workflow_state/active.py (panther-ivy-plugin):
         # is_workflow_stale reads last_activity first. _handle_set already
-        # re-stamps `started` on every phase change, so reuse that value
-        # rather than a second now() call -- every phase advance through this
-        # tool refreshes last_activity as a side effect.
+        # re-stamps `started` on every set call, not just on a phase change
+        # (the previous_phase != phase check below gates only the journal's
+        # phase_transition entry), so reuse that value rather than a second
+        # now() call -- every set call through this tool refreshes
+        # last_activity as a side effect.
         "last_activity": started,
     }
 

@@ -129,7 +129,9 @@ async def test_set_persists_full_data_to_file(workflow_tool):
     # cleanup reads a genuine activity signal regardless of which surface
     # (this MCP tool or the plugin's hook scripts) wrote the file.
     assert set(data.keys()) == {"workflow", "phase", "started", "last_activity"}
-    # _handle_set already re-stamps `started` on every phase change (see
+    # _handle_set already re-stamps `started` on every set call, not just
+    # on a phase change (the previous_phase != phase check gates only the
+    # journal's phase_transition entry -- see
     # test_set_surfaces_phase_transition_when_phase_changes below), so
     # last_activity reuses that same timestamp rather than a second
     # datetime.now() call -- the two must always agree for a single set().
