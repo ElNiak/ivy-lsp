@@ -189,10 +189,13 @@ class RequirementNode:
     bracket_tags: List[str] = field(
         default_factory=list
     )  # parsed from "# [4]" or "# [rfc9000:4.1, rfc9000:8.1]"
-    extraction_tier: str = ""  # "ast" | "lexer" | "regex"; stamped by the extractor
-    # that built this node. "" means "nobody recorded this" and must never be
-    # emitted by an extractor -- it exists only as the from_dict() default is
-    # deliberately absent (see from_dict) so a pre-stamp dict raises instead.
+    # An "ast" node and a "lexer" node can describe the same file with
+    # different fidelity, so a set of extraction_tier values is only
+    # meaningful together with the tier that produced it. "" means
+    # "unstamped" and must never be emitted by an extractor -- from_dict()
+    # reads this key strictly (no default) so a pre-stamp artifact raises
+    # instead of silently defaulting to "".
+    extraction_tier: str = ""  # "ast" | "lexer" | "regex"
     end_col: int = 0  # 0-based; 0 falls through to _DEFAULT_END_COLUMN at to_lsp()
 
     def to_dict(self) -> dict:
