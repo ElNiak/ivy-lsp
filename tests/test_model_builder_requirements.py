@@ -10,6 +10,7 @@ way this process could build it. See ``ivy_lsp/mcp/model_builder.py``.
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -231,8 +232,17 @@ class TestOfflineGraphIsAcceptable:
 
 @pytest.mark.unit
 class TestOfflineRouteEndToEnd:
-    def _fake_context(self, manifest, requirement_graph):
-        idx = SimpleNamespace(manifest=manifest, requirement_graph=requirement_graph)
+    def _fake_context(
+        self,
+        manifest,
+        requirement_graph,
+        index_dir="/fake/protocol-testing/p/.ivy-index",
+    ):
+        idx = SimpleNamespace(
+            manifest=manifest,
+            requirement_graph=requirement_graph,
+            index_dir=index_dir,
+        )
         return SimpleNamespace(
             has_index=lambda: True,
             protocol_indexes={"p": idx},
@@ -241,7 +251,11 @@ class TestOfflineRouteEndToEnd:
     def test_acceptable_manifest_returns_cached_graph_without_reading_files(
         self, tmp_path, monkeypatch
     ):
-        """(f) An acceptable cached graph is returned verbatim; no file I/O."""
+        """(f) An acceptable cached graph is returned verbatim; no file I/O.
+
+        "Verbatim" now means the same object, remapped in place.
+        """
+        from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
         from ivy_lsp.mcp import model_builder
 
         monkeypatch.setattr(model_builder, "tier1_available", lambda: True)
@@ -251,7 +265,10 @@ class TestOfflineRouteEndToEnd:
 
         monkeypatch.setattr("builtins.open", _fail_open)
 
-        sentinel = object()
+        # remap_paths() only touches in-memory paths (os.path.realpath), so
+        # an empty ScopedRequirementModel exercises the "no file I/O" claim
+        # while still being a legitimate target for the F1 remap call below.
+        sentinel = ScopedRequirementModel()
         manifest = {
             "version": 2,  # INDEX_FORMAT_VERSION at HEAD; see index_builder.py
             "default_parse_tier": "ast",
@@ -269,6 +286,61 @@ class TestOfflineRouteEndToEnd:
         )
 
         assert graph is sentinel
+
+    def test_accepted_offline_graph_is_remapped_to_absolute_paths(
+        self, tmp_path, monkeypatch
+    ):
+        """F1: the accepted graph's node paths/ids are canonicalized to absolute form.
+
+        Mirrors offline_index_loader.py:107. index_builder.py:224-225 stores
+        relative ``file``/``id`` on every node written to the pickle. The
+        live route below builds with absolute paths, so a caller doing
+        ``get_all_requirements_in_file`` with an absolute path against an
+        un-remapped cached graph would silently find nothing.
+        """
+        from ivy_lsp.core.analysis.requirement_graph import RequirementNode
+        from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+        from ivy_lsp.mcp import model_builder
+
+        monkeypatch.setattr(model_builder, "tier1_available", lambda: True)
+
+        proto_dir = tmp_path / "protocol-testing" / "p"
+        proto_dir.mkdir(parents=True)
+        index_dir = str(proto_dir / ".ivy-index")
+
+        graph = ScopedRequirementModel()
+        graph.add_requirement(
+            RequirementNode(
+                id="reqtest.ivy:10",
+                kind="require",
+                formula_text="x > 0",
+                line=10,
+                col=0,
+                file="reqtest.ivy",  # relative, as written by index_builder.py
+                monitor_action="send",
+                mixin_kind="before",
+                extraction_tier="ast",
+            )
+        )
+
+        manifest = {"version": 2, "default_parse_tier": "ast", "tier1_available": True}
+        ctx = self._fake_context(manifest, graph, index_dir=index_dir)
+
+        result = model_builder.build_requirement_graph(
+            root=str(tmp_path),
+            ivy_files=[],
+            resolver=None,
+            include_paths=[],
+            exclude_dirs=frozenset(),
+            workspace_context=ctx,
+        )
+
+        assert result is graph
+        abs_path = os.path.join(str(proto_dir), "reqtest.ivy")
+        found = result.get_all_requirements_in_file(abs_path)
+        assert len(found) == 1
+        assert found[0].file == abs_path
+        assert found[0].id == f"{abs_path}:10"
 
     def test_unacceptable_manifest_falls_through_to_live_build(
         self, tmp_path, monkeypatch

@@ -201,6 +201,14 @@ def build_requirement_graph(
                 if idx.requirement_graph is not None and _offline_graph_is_acceptable(
                     idx.manifest, tier1_here
                 ):
+                    # index_builder.py:224-225 stores relative file/id on
+                    # every node; the live route below always builds with
+                    # abs_path. Mirror offline_index_loader.py:107 so
+                    # file-scoped queries (remove_file,
+                    # get_all_requirements_in_file, ...) work identically
+                    # whether the graph came from this route or that one.
+                    # Idempotent, so safe even if already remapped.
+                    idx.requirement_graph.remap_paths(os.path.dirname(idx.index_dir))
                     logger.info("Loaded requirement graph from offline index")
                     return idx.requirement_graph
     except Exception:
