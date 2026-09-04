@@ -11,7 +11,12 @@ from _ivy_samples import SAMPLE_IVY_MAIN, SAMPLE_IVY_TYPES
 
 from ivy_lsp.core.workspace.detection import WorkspaceConfig
 from ivy_lsp.infra.utils.hashing import file_sha256 as _file_sha256
-from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, IndexBuilder, cli_index
+from ivy_lsp.lsp.index_builder import (
+    INDEX_FORMAT_VERSION,
+    TIER_LEXER,
+    IndexBuilder,
+    cli_index,
+)
 
 # ---------------------------------------------------------------------------
 # Fixture: force Tier 3 (regex) when ivy module unavailable
@@ -795,6 +800,24 @@ class TestParserCapabilityInIndex:
         manifest = _read_index_json(proto_dir, "manifest.json")
         assert "default_parse_tier" in manifest
         assert manifest["tier1_available"] is True
+
+    def test_manifest_tier1_available_independent_of_fast_flag(self, tmp_path):
+        # tier1_available is capability (ivy importable), default_parse_tier
+        # is policy (the fast flag); fast=True must not fold the two
+        # together -- capability stays True even though policy picks lexer.
+        pytest.importorskip("ivy")
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path,
+            "quic",
+            {"main.ivy": SAMPLE_IVY_MAIN},
+        )
+        config = _make_workspace_config(ws_root)
+        builder = IndexBuilder(ws_root, config, fast=True)
+        builder.build_protocol(proto_dir)
+
+        manifest = _read_index_json(proto_dir, "manifest.json")
+        assert manifest["tier1_available"] is True
+        assert manifest["default_parse_tier"] == TIER_LEXER
 
 
 class TestExports:
