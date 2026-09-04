@@ -29,6 +29,18 @@ from ivy_lsp.mcp.tools._helpers import (
 logger = logging.getLogger(__name__)
 
 
+def _extraction_tiers(graph: Any) -> list[str]:
+    """Sorted, deduplicated extraction tiers behind *graph*'s requirement nodes.
+
+    Lets a response carry which tier(s) -- "ast" | "lexer" | "regex" --
+    produced its requirement count, so a caller comparing two coverage
+    numbers can tell whether the model changed or only the extractor did.
+    """
+    if graph is None:
+        return []
+    return sorted({r.extraction_tier for r in graph.requirements.values()})
+
+
 def register_traceability_tools(mcp: Any, ctx: Any) -> None:
     """Register traceability-related MCP tools."""
     # Coverage baseline cache: stores last coverage stats result per scope.
@@ -50,6 +62,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         model, err = await get_model_or_error(ctx)
         if err:
             return err
+
+        extraction_tiers = _extraction_tiers(await ctx.get_req_graph())
 
         from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
         from ivy_lsp.core.semantic.rfc_annotations import (
@@ -155,6 +169,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "covered": sum(1 for m in matrix if m["covered"]),
             "uncovered": sum(1 for m in matrix if not m["covered"]),
             "matrix": matrix,
+            "extraction_tiers": extraction_tiers,
         }
         if warnings:
             result["warnings"] = warnings
@@ -169,6 +184,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         model, err = await get_model_or_error(ctx)
         if err:
             return err
+
+        extraction_tiers = _extraction_tiers(await ctx.get_req_graph())
 
         from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
         from ivy_lsp.core.semantic.rfc_annotations import (
@@ -223,6 +240,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "_covered_ids": [],
                 "counting_method": "manifest_annotations",
                 "scope": relative_path,
+                "extraction_tiers": extraction_tiers,
             }
 
         req_ids = {r.id for r in requirements}
@@ -312,6 +330,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "_uncovered_ids_full": uncovered_ids,
             "_covered_ids": covered_ids,
             "counting_method": "manifest_annotations",
+            "extraction_tiers": extraction_tiers,
         }
         if coverage_warnings:
             result["warnings"] = coverage_warnings
@@ -356,6 +375,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return err
         server_proxy = await ctx.make_viz_server_proxy()
         result = handle_coverage_gaps(server_proxy, params)
+        result["extraction_tiers"] = _extraction_tiers(await ctx.get_req_graph())
 
         # C4 fix: override RFC uncovered requirements using the same
         # logic as _ivy_requirement_coverage() so stats and gaps agree.
@@ -521,6 +541,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "unchanged_covered": unchanged_covered,
             "unchanged_uncovered": unchanged_uncovered,
             "summary": summary,
+            # Two baselines are compared here -- report each side's tier(s)
+            # under its own key rather than inventing a single merged value
+            # that would hide a tier change on only one side.
+            "baseline_extraction_tiers": baseline.get("extraction_tiers", []),
+            "current_extraction_tiers": current.get("extraction_tiers", []),
         }
 
     # ------------------------------------------------------------------
