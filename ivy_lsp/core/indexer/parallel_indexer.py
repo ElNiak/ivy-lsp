@@ -102,35 +102,50 @@ def worker_parse_file(
         logger.warning("Worker: parse failed for %s: %s", filepath, e)
 
     if syms is not None:
-        # Parse succeeded. Extract requirements/exports with the AST in a
-        # try/except of their own, deliberately separate from the parse
-        # try/except above: an extractor bug must not be caught by that
-        # block and fall through to the fallback lexer scan below, which
-        # would demote these already-good AST symbols to fallback quality.
+        # Parse succeeded. Extract requirements and exports with the AST
+        # each in a try/except of their own, deliberately separate from
+        # the parse try/except above (an extractor bug must not be caught
+        # by that block and fall through to the fallback lexer scan
+        # below, which would demote these already-good AST symbols to
+        # fallback quality) and from each other (mirroring
+        # scope_manager.py's _extract_file_requirements /
+        # _extract_file_exports_imports): a failure in one extractor must
+        # not null out the other's result, which never even ran and
+        # would likely have succeeded independently.
         requirements: List[dict] = []
         writes: List[Tuple[str, str, int]] = []
         exports: Optional[dict] = None
         extraction_errors: List[str] = []
         try:
-            from ivy_lsp.core.analysis.requirement_extractor import (
-                extract_exports_imports_full,
-                extract_requirements,
-            )
+            from ivy_lsp.core.analysis.requirement_extractor import extract_requirements
 
             reqs, writes = extract_requirements(source, filepath, ast=ast_obj)
             requirements = [r.to_dict() for r in reqs]
-            info = extract_exports_imports_full(ast_obj, filepath, source)
-            exports = info.to_dict()
         except Exception as e:
             logger.warning(
-                "Worker: requirement/export extraction failed for %s: %s",
+                "Worker: requirement extraction failed for %s: %s",
                 filepath,
                 e,
             )
             requirements = []
             writes = []
-            exports = None
             extraction_errors.append(f"Requirement extraction failed: {e}")
+
+        try:
+            from ivy_lsp.core.analysis.requirement_extractor import (
+                extract_exports_imports_full,
+            )
+
+            info = extract_exports_imports_full(ast_obj, filepath, source)
+            exports = info.to_dict()
+        except Exception as e:
+            logger.warning(
+                "Worker: export extraction failed for %s: %s",
+                filepath,
+                e,
+            )
+            exports = None
+            extraction_errors.append(f"Export extraction failed: {e}")
 
         return WorkerResult(
             filepath=filepath,
