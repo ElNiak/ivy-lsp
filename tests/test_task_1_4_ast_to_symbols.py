@@ -864,3 +864,183 @@ attribute frame.rst_stream.handle.weight = "0.02"
         # Should be findable at root level
         root_constants = [s for s in symbols if s.kind == SymbolKind.Constant]
         assert len(root_constants) >= 1, "Expected at least one root-level Constant"
+
+
+# ---------------------------------------------------------------------------
+# Test: declarations merged in through ``include`` that carry no location
+# ---------------------------------------------------------------------------
+# An ``after``/``before`` mixin inside an ``object`` (or ``module``) in an
+# included file becomes a synthetic ``ActionDecl`` (``o.a[afterN]``) with no
+# ``lineno`` and ``defines()`` returning ``(name, None)``. The decl-level
+# include check cannot see it is foreign, so it lands in the including file's
+# outline at line 0. Measured on the real bgp workspace: 4054 of 5234 symbols
+# were such phantoms. The statements inside that body keep their own
+# ``lineno.filename``: the textual file under ``include``, the instantiation
+# site under ``instance``.
+# ---------------------------------------------------------------------------
+
+
+_INCLUDED_OBJECT_MIXIN_LIB = (
+    "#lang ivy1.7\n\n"
+    "object o = {\n"
+    "    type t\n"
+    "    action a(x:t) = {\n"
+    "        require x = x\n"
+    "    }\n"
+    "    after a {\n"
+    "        ensure true\n"
+    "    }\n"
+    "}\n"
+)
+
+_INCLUDED_MODULE_MIXIN_LIB = (
+    "#lang ivy1.7\n\n"
+    "module m(t) = {\n"
+    "    action a(x:t) = {\n"
+    "        require x = x\n"
+    "    }\n"
+    "    after a {\n"
+    "        ensure true\n"
+    "    }\n"
+    "}\n"
+)
+
+_MAIN_INCLUDING_LIB = (
+    "#lang ivy1.7\n\n"
+    "include lib\n\n"
+    "export action main_act = {\n"
+    "    require true\n"
+    "}\n"
+)
+
+_MAIN_INSTANTIATING_LIB_MODULE = (
+    "#lang ivy1.7\n\n"
+    "include lib\n\n"
+    "type u\n"
+    "instance i : m(u)\n\n"
+    "export action main_act = {\n"
+    "    require true\n"
+    "}\n"
+)
+
+
+def _flatten(symbols):
+    out = []
+    for sym in symbols:
+        out.append(sym)
+        out.extend(_flatten(sym.children))
+    return out
+
+
+def _mixin_symbols(symbols):
+    return [s for s in _flatten(symbols) if "[after" in s.name or "[before" in s.name]
+
+
+def _parse_with_lib(tmp_path, lib_source, main_source):
+    lib_path = tmp_path / "lib.ivy"
+    main_path = tmp_path / "main.ivy"
+    lib_path.write_text(lib_source)
+    main_path.write_text(main_source)
+
+    def resolver(name, from_file):
+        return str(lib_path) if name == "lib" else None
+
+    wrapper = IvyParserWrapper(resolve_callback=resolver)
+    result = wrapper.parse(main_source, str(main_path))
+    assert result.success, f"Parse failed: {result.errors}"
+    return ast_to_symbols(result.ast, str(main_path), main_source)
+
+
+class TestIncludedMixinNotAttributedToIncludingFile:
+    """A location-less declaration belongs to the file its body names."""
+
+    def test_main_outline_excludes_included_object_mixin(self, tmp_path):
+        pytest.importorskip("ivy")
+        symbols = _parse_with_lib(
+            tmp_path, _INCLUDED_OBJECT_MIXIN_LIB, _MAIN_INCLUDING_LIB
+        )
+        names = [s.name for s in _flatten(symbols)]
+        assert "main_act" in names
+        assert _mixin_symbols(symbols) == [], (
+            "the included object's mixin must not appear in main.ivy's outline, "
+            f"got {names}"
+        )
+        assert not any(n == "o" or n.startswith("o.") for n in names), names
+
+    def test_lib_parsed_standalone_keeps_its_mixin_symbol(self, tmp_path):
+        """Proves the fix is attribution, not loss."""
+        pytest.importorskip("ivy")
+        lib_path = tmp_path / "lib.ivy"
+        lib_path.write_text(_INCLUDED_OBJECT_MIXIN_LIB)
+        wrapper = IvyParserWrapper()
+        result = wrapper.parse(_INCLUDED_OBJECT_MIXIN_LIB, str(lib_path))
+        assert result.success, f"Parse failed: {result.errors}"
+        symbols = ast_to_symbols(result.ast, str(lib_path), _INCLUDED_OBJECT_MIXIN_LIB)
+        assert len(_mixin_symbols(symbols)) == 1, [s.name for s in _flatten(symbols)]
+
+    def test_local_instance_of_included_module_keeps_its_mixin_symbol(self, tmp_path):
+        """The instantiation site is local, so the synthetic mixin is local too.
+
+        Guards against the over-correction of dropping every location-less
+        declaration: on bgp 225 of 4069 are local instance expansions.
+        """
+        pytest.importorskip("ivy")
+        symbols = _parse_with_lib(
+            tmp_path, _INCLUDED_MODULE_MIXIN_LIB, _MAIN_INSTANTIATING_LIB_MODULE
+        )
+        names = [s.name for s in _flatten(symbols)]
+        assert "main_act" in names
+        assert "i" in names
+        assert len(_mixin_symbols(symbols)) == 1, names
+
+
+class _Loc:
+    def __init__(self, filename):
+        self.filename = filename
+
+
+class _Node:
+    """Minimal stand-in for an Ivy AST node: ``args`` plus optional ``lineno``."""
+
+    def __init__(self, args=(), filename=None):
+        self.args = tuple(args)
+        self.lineno = _Loc(filename) if filename else None
+
+    def defines(self):
+        return []
+
+
+class TestDescendantRuleDefaults:
+    """Pins the descendant rule's two default biases for shapes bgp never had.
+
+    The rule runs only when the declaration and its direct arguments carry no
+    location (a direct argument with one is decided by the older strategy 3),
+    so every fixture here keeps the located nodes at least two levels down.
+    """
+
+    def test_no_located_descendant_is_treated_as_local(self):
+        from ivy_lsp.core.parsing.ast_to_symbols import is_from_included_file
+
+        decl = _Node(args=[_Node(args=[_Node()])])
+        assert is_from_included_file(decl, "/abs/main.ivy") is False
+
+    def test_any_local_descendant_keeps_the_declaration(self):
+        from ivy_lsp.core.parsing.ast_to_symbols import is_from_included_file
+
+        decl = _Node(
+            args=[
+                _Node(
+                    args=[
+                        _Node(filename="/abs/lib.ivy"),
+                        _Node(args=[_Node(filename="/abs/main.ivy")]),
+                    ]
+                )
+            ]
+        )
+        assert is_from_included_file(decl, "/abs/main.ivy") is False
+
+    def test_only_foreign_descendants_marks_it_foreign(self):
+        from ivy_lsp.core.parsing.ast_to_symbols import is_from_included_file
+
+        decl = _Node(args=[_Node(args=[_Node(filename="/abs/lib.ivy")])])
+        assert is_from_included_file(decl, "/abs/main.ivy") is True

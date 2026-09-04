@@ -985,7 +985,41 @@ def is_from_included_file(decl: Any, abs_filename: Optional[str]) -> bool:
                 except (TypeError, ValueError):
                     pass
 
-    return False
+    # Strategy 4: the declaration itself has no location, so ask its body.
+    # An ``after``/``before`` mixin inside an included ``object``/``module``
+    # becomes a synthetic ``ActionDecl`` (``o.a[afterN]``) whose own location
+    # is absent, but the statements inside it keep theirs: the textual file
+    # under ``include``, the instantiation site under ``instance``. Measured
+    # on bgp, every such declaration is either all-foreign or all-local
+    # (3844 vs 225 of 4069), so "foreign unless some descendant is local" is
+    # exact there and errs toward keeping a symbol elsewhere.
+    return _all_located_descendants_foreign(decl, abs_filename)
+
+
+def _all_located_descendants_foreign(decl: Any, abs_filename: str) -> bool:
+    """Return True if *decl* has located descendants and none is in this file."""
+    found_foreign = False
+    seen: set[int] = set()
+    stack = list(getattr(decl, "args", ()) or ())
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        stack.extend(getattr(node, "args", ()) or ())
+        lineno = getattr(node, "lineno", None)
+        node_filename = (
+            getattr(lineno, "filename", None) if lineno is not None else None
+        )
+        if not node_filename:
+            continue
+        try:
+            if os.path.abspath(node_filename) == abs_filename:
+                return False
+        except (TypeError, ValueError):
+            continue
+        found_foreign = True
+    return found_foreign
 
 
 def _loc_to_tuple(
