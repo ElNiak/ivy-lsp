@@ -589,3 +589,103 @@ class TestWorkerExtractsRequirementsAndExports:
         with indexer_b._exports_lock:
             exports_b = dict(indexer_b._file_export_imports)
         assert exports_a == exports_b
+
+
+# ---------------------------------------------------------------------------
+# Task 7: Tier-1 requirements must be attributed to the file their statement
+# lives in, not to whichever file happens to be the extraction root.
+#
+# ``is_from_included_file`` (ast_to_symbols.py) is a decl-level pre-filter
+# keyed on ``ActionDecl.defines()``'s location. For a mixin ("before"/
+# "after") action nested inside an ``object`` block, the mixer's mangled,
+# dotted name (e.g. ``spec.lib_step[before2]``) carries no location at all --
+# ``defines()`` returns ``[(name, None)]`` for it -- so the pre-filter cannot
+# tell it is foreign and lets it through. Measured on the real bgp workspace:
+# 405 of 1818 post-include ActionDecls carry no ``lineno.filename`` this way.
+# The requirement *statement* inside that body (the ``RequiresAction`` node
+# itself) always keeps its own correct ``lineno.filename`` regardless --
+# confirmed by probing this exact fixture -- which is what the
+# statement-level check must key on instead.
+# ---------------------------------------------------------------------------
+
+
+_INCLUDE_LIB_SOURCE = (
+    "#lang ivy1.7\n\n"
+    "type cid\n\n"
+    "object spec = {\n"
+    "    action lib_step(x:cid, y:cid) = { }\n\n"
+    "    before lib_step {\n"
+    "        require x ~=\n"
+    "            y; # [rfc4271:6.2]\n"
+    "    }\n"
+    "}\n\n"
+    "export spec.lib_step\n"
+)
+
+_INCLUDE_MAIN_SOURCE = (
+    "#lang ivy1.7\n\n"
+    "include lib\n\n"
+    "action main_step(x:cid, y:cid) = { }\n\n"
+    "before main_step {\n"
+    "    require x ~=\n"
+    "        y; # [rfc9999:0]\n"
+    "}\n\n"
+    "export action main_step\n"
+)
+
+
+class TestIncludedRequirementsNotAttributedToIncludingFile:
+    """Task 7: a requirement statement belongs to the file it is written in."""
+
+    def test_main_file_gets_only_its_own_requirement(self, tmp_path):
+        pytest.importorskip("ivy")
+        from ivy_lsp.core.analysis.requirement_extractor import (
+            extract_requirements_full,
+        )
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+        lib_path = tmp_path / "lib.ivy"
+        main_path = tmp_path / "main.ivy"
+        lib_path.write_text(_INCLUDE_LIB_SOURCE)
+        main_path.write_text(_INCLUDE_MAIN_SOURCE)
+
+        def resolver(name, from_file):
+            return str(lib_path) if name == "lib" else None
+
+        wrapper = IvyParserWrapper(resolve_callback=resolver)
+        result = wrapper.parse(_INCLUDE_MAIN_SOURCE, str(main_path))
+        assert result.success, f"Parse failed: {result.errors}"
+
+        reqs, _writes = extract_requirements_full(
+            result.ast, str(main_path), _INCLUDE_MAIN_SOURCE
+        )
+        assert len(reqs) == 1, (
+            "expected exactly the one requirement written in main.ivy itself, "
+            f"got {[(r.file, r.line) for r in reqs]}"
+        )
+        assert reqs[0].file == str(main_path)
+        assert reqs[0].line == 7
+
+    def test_lib_file_parsed_standalone_still_yields_its_own_requirement(
+        self, tmp_path
+    ):
+        """Proves the fix is attribution, not loss: lib.ivy alone finds it."""
+        pytest.importorskip("ivy")
+        from ivy_lsp.core.analysis.requirement_extractor import (
+            extract_requirements_full,
+        )
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+        lib_path = tmp_path / "lib.ivy"
+        lib_path.write_text(_INCLUDE_LIB_SOURCE)
+
+        wrapper = IvyParserWrapper()
+        result = wrapper.parse(_INCLUDE_LIB_SOURCE, str(lib_path))
+        assert result.success, f"Parse failed: {result.errors}"
+
+        reqs, _writes = extract_requirements_full(
+            result.ast, str(lib_path), _INCLUDE_LIB_SOURCE
+        )
+        assert len(reqs) == 1
+        assert reqs[0].file == str(lib_path)
+        assert reqs[0].line == 8

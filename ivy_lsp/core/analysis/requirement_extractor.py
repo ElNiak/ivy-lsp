@@ -50,7 +50,15 @@ def extract_requirements_full(
         if is_from_included_file(decl, abs_filepath):
             continue
         try:
-            _process_decl(decl, filepath, source_lines, mixin_map, requirements, writes)
+            _process_decl(
+                decl,
+                filepath,
+                abs_filepath,
+                source_lines,
+                mixin_map,
+                requirements,
+                writes,
+            )
         except Exception:
             logger.warning(
                 "Failed to extract requirements from %s in %s",
@@ -167,6 +175,7 @@ def extract_exports_imports_full(
 def _process_decl(
     decl: Any,
     filepath: str,
+    abs_filepath: Optional[str],
     source_lines: List[str],
     mixin_map: Dict[str, str],
     requirements: List[RequirementNode],
@@ -203,6 +212,7 @@ def _process_decl(
     _walk_body(
         body,
         filepath,
+        abs_filepath,
         source_lines,
         monitor_action,
         mixin_kind,
@@ -226,9 +236,36 @@ def _get_action_body(decl: Any) -> Any:
     return None
 
 
+def _statement_is_foreign(node: Any, abs_filepath: Optional[str]) -> bool:
+    """Return True if *node*'s own location names a different file.
+
+    Declarations that arrive through ``include`` (or through ``instance``
+    module expansion) can lack a source location once merged into the
+    compiled AST (measured on bgp: 405 of 1818 post-include ``ActionDecl``s
+    carry no ``lineno.filename``, so the decl-level ``is_from_included_file``
+    pre-filter cannot see they are foreign) -- but the requirement
+    *statement* itself always carries its own ``lineno.filename``: under
+    ``include`` that is the textual file it was written in, under
+    ``instance`` it is the instantiation site. Either way it is present and
+    trustworthy, which is what this authoritative, statement-level check
+    relies on.
+    """
+    if abs_filepath is None:
+        return False
+    lineno = getattr(node, "lineno", None)
+    node_filename = getattr(lineno, "filename", None) if lineno is not None else None
+    if not node_filename:
+        return False
+    try:
+        return os.path.abspath(node_filename) != abs_filepath
+    except (TypeError, ValueError):
+        return False
+
+
 def _walk_body(
     node: Any,
     filepath: str,
+    abs_filepath: Optional[str],
     source_lines: List[str],
     monitor_action: str,
     mixin_kind: str,
@@ -247,56 +284,61 @@ def _walk_body(
 
     # Requirement statements
     if isinstance(node, iact.RequiresAction):
-        _add_requirement(
-            node,
-            "require",
-            filepath,
-            source_lines,
-            monitor_action,
-            mixin_kind,
-            requirements,
-        )
+        if not _statement_is_foreign(node, abs_filepath):
+            _add_requirement(
+                node,
+                "require",
+                filepath,
+                source_lines,
+                monitor_action,
+                mixin_kind,
+                requirements,
+            )
         return
 
     if isinstance(node, iact.EnsuresAction):
-        _add_requirement(
-            node,
-            "ensure",
-            filepath,
-            source_lines,
-            monitor_action,
-            mixin_kind,
-            requirements,
-        )
+        if not _statement_is_foreign(node, abs_filepath):
+            _add_requirement(
+                node,
+                "ensure",
+                filepath,
+                source_lines,
+                monitor_action,
+                mixin_kind,
+                requirements,
+            )
         return
 
     if isinstance(node, iact.AssumeAction):
-        _add_requirement(
-            node,
-            "assume",
-            filepath,
-            source_lines,
-            monitor_action,
-            mixin_kind,
-            requirements,
-        )
+        if not _statement_is_foreign(node, abs_filepath):
+            _add_requirement(
+                node,
+                "assume",
+                filepath,
+                source_lines,
+                monitor_action,
+                mixin_kind,
+                requirements,
+            )
         return
 
     if isinstance(node, iact.AssertAction):
-        _add_requirement(
-            node,
-            "assert",
-            filepath,
-            source_lines,
-            monitor_action,
-            mixin_kind,
-            requirements,
-        )
+        if not _statement_is_foreign(node, abs_filepath):
+            _add_requirement(
+                node,
+                "assert",
+                filepath,
+                source_lines,
+                monitor_action,
+                mixin_kind,
+                requirements,
+            )
         return
 
     # Assignment: track state variable writes
     if isinstance(node, iact.AssignAction):
-        _add_write(node, filepath, writes)
+        if not _statement_is_foreign(node, abs_filepath):
+            _add_write(node, filepath, writes)
         # Don't return — assignment may not have sub-actions but be safe
         return
 
@@ -306,6 +348,7 @@ def _walk_body(
             _walk_body(
                 arg,
                 filepath,
+                abs_filepath,
                 source_lines,
                 monitor_action,
                 mixin_kind,
@@ -320,6 +363,7 @@ def _walk_body(
             _walk_body(
                 arg,
                 filepath,
+                abs_filepath,
                 source_lines,
                 monitor_action,
                 mixin_kind,
@@ -334,6 +378,7 @@ def _walk_body(
             _walk_body(
                 node.args[-1],
                 filepath,
+                abs_filepath,
                 source_lines,
                 monitor_action,
                 mixin_kind,
@@ -352,6 +397,7 @@ def _walk_body(
             _walk_body(
                 arg,
                 filepath,
+                abs_filepath,
                 source_lines,
                 monitor_action,
                 mixin_kind,
