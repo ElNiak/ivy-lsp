@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
@@ -209,24 +210,115 @@ def _journal_file(state_path: str) -> str:
     return os.path.join(state_path, _JOURNAL_FILE)
 
 
-def _read_journal(state_path: str) -> list[dict]:
-    """Read the journal YAML file, returning an empty list on missing/corrupt."""
-    filepath = _journal_file(state_path)
+class JournalUnreadableError(Exception):
+    """The journal exists but cannot be parsed as a list of entries.
+
+    Callers must not fall back to ``[]``: a writer that does so appends one
+    entry onto an assumed-empty history and replaces the damaged file with
+    it. That path once replaced 826 live entries with one. Mirror of the
+    plugin's ``hooks/scripts/lib/workflow_state/schema.py`` exception.
+    """
+
+
+def _load_entries(filepath: str) -> list[dict]:
+    """Read a YAML entry list, or raise :class:`JournalUnreadableError`.
+
+    Returns:
+        The entry list, or ``[]`` only when the file does not exist. An empty
+        existing file parses to ``None`` and is unreadable: it is the
+        signature of a truncated write, not of an empty history.
+
+    Raises:
+        JournalUnreadableError: The file exists but is unparseable or parses
+            to something other than a list.
+    """
     if not os.path.exists(filepath):
         return []
     try:
         with open(filepath) as f:
             loaded = yaml.safe_load(f)
-        return loaded if isinstance(loaded, list) else []
-    except (OSError, yaml.YAMLError):
-        return []
+    except (OSError, yaml.YAMLError) as exc:
+        raise JournalUnreadableError(
+            f"cannot parse journal at {filepath}: {exc}"
+        ) from exc
+    if not isinstance(loaded, list):
+        raise JournalUnreadableError(
+            f"journal at {filepath} parsed to {type(loaded).__name__}, expected a list"
+        )
+    return loaded
+
+
+def _read_journal(state_path: str) -> list[dict]:
+    """Read the journal of a ``.panther-ivy`` state directory; see _load_entries."""
+    return _load_entries(_journal_file(state_path))
+
+
+def _dump_yaml_atomic(path: str, data: Any) -> None:
+    """Serialise *data* to *path* through a same-directory temp file and rename.
+
+    ``open(path, "w")`` truncates before the bytes land, so a crash, a full
+    disk, or a serialisation error left the journal empty. Same-directory
+    placement keeps the rename on one filesystem, which is what makes it
+    atomic.
+    """
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=parent, prefix=os.path.basename(path) + ".", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w") as f:
+            yaml.safe_dump(data, f, default_flow_style=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+        # The rename lives in the directory entry; without this a crash can
+        # leave it pointing at the unlinked temp inode.
+        dir_fd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _write_journal(state_path: str, entries: list[dict]) -> None:
-    """Write the journal YAML file."""
-    filepath = _journal_file(state_path)
-    with open(filepath, "w") as f:
-        yaml.safe_dump(entries, f, default_flow_style=False)
+    """Write the journal YAML file atomically."""
+    _dump_yaml_atomic(_journal_file(state_path), entries)
+
+
+def _load_or_quarantine(state_path: str, warnings: list[str]) -> list[dict]:
+    """Read the journal for a write; quarantine it if it cannot be read.
+
+    Callers must hold ``journal_lock``. The damaged bytes move to a sibling
+    ``<name>.corrupt-<UTC stamp>`` file, same naming as the plugin's hook, so
+    one search finds both repos' quarantines. If the rename finds the file
+    gone, the plugin's hook quarantined first and started a fresh journal;
+    re-read it rather than assume empty, or this append would discard the
+    entry that writer just made.
+    """
+    try:
+        return _read_journal(state_path)
+    except JournalUnreadableError as exc:
+        journal_path = _journal_file(state_path)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+        quarantine = f"{journal_path}.corrupt-{stamp}"
+        try:
+            os.replace(journal_path, quarantine)
+        except FileNotFoundError:
+            return _read_journal(state_path)
+        message = (
+            f"{exc}; moved to {os.path.basename(quarantine)} and started a "
+            "fresh journal -- recover it by hand"
+        )
+        logger.warning("[ivy-journal] %s", message)
+        warnings.append(f"[ivy-journal] {message}")
+        return []
 
 
 def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
@@ -258,7 +350,9 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         go through ``error_response()``.
 
         Modes (return shapes):
-        - set: {success, protocol_dir, started, phase_transition}
+        - set: {success, protocol_dir, started, phase_transition, warnings?}
+          (warnings present when a phase transition found the journal
+          unreadable and quarantined it)
         - get: {success, active, workflow, phase, protocol_dir, ...}
         - clear: {success, protocol_dir}
         - get_build: {success, has_build, state, protocol_dir}
@@ -268,8 +362,13 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
           required field for a known event_type, or when it carries a key
           outside that type's closed required/optional set -- the latter
           check is skipped for the four open-payload types in
-          _OPEN_PAYLOAD_TYPES)
-        - get_journal: {success, entries, count, total, protocol_dir}
+          _OPEN_PAYLOAD_TYPES; also when an unreadable journal was moved to
+          a sibling ``.corrupt-<stamp>`` file and a fresh one started, or
+          when rotation was skipped because the archive is unreadable)
+        - get_journal: {success, entries, count, total, protocol_dir};
+          {success: false, message} when the journal exists but cannot be
+          parsed -- the bytes are left in place for the next write to
+          quarantine
 
         Use set at workflow start, append_journal for progress events,
         get_journal to resume after session break.
@@ -352,13 +451,14 @@ def _handle_set(
         yaml.safe_dump(data, f)
 
     phase_transition: dict[str, str] | None = None
+    warnings: list[str] = []
     if previous_phase and previous_phase != phase:
         phase_transition = {"from": previous_phase, "to": phase}
         # One critical section over read-modify-write: the plugin's hook
         # processes append to this same file, and flock only serialises
         # writers that both take it.
         with journal_lock(_journal_file(state_path)):
-            entries = _read_journal(state_path)
+            entries = _load_or_quarantine(state_path, warnings)
             entries.append(
                 {
                     "ts": started,
@@ -373,12 +473,15 @@ def _handle_set(
             _write_journal(state_path, entries)
 
     logger.info("Workflow state set: %s/%s in %s", workflow, phase, protocol_dir)
-    return {
+    result: dict = {
         "success": True,
         "protocol_dir": protocol_dir,
         "started": started,
         "phase_transition": phase_transition,
     }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def _handle_get(ctx: Any, protocol: str | None) -> dict:
@@ -598,7 +701,7 @@ def _handle_append_journal(
     # one landing mid-rotation would be archived and truncated in one step.
     # journal_lock is not re-entrant, so _rotate_journal must not take it.
     with journal_lock(_journal_file(state_path)):
-        entries = _read_journal(state_path)
+        entries = _load_or_quarantine(state_path, warnings)
         # event_id mirrors hooks/scripts/lib/workflow_state/schema.py::new_event_id.
         # Deliberately duplicated rather than shared: separate packages, separate
         # processes. Cross-repo agreement is enforced by the plugin's
@@ -617,9 +720,9 @@ def _handle_append_journal(
 
         journal_size = len(entries)
         if journal_size > 200:
-            _rotate_journal(state_path, entries)
-            rotated = True
-            journal_size -= journal_size // 2
+            rotated = _rotate_journal(state_path, entries, warnings)
+            if rotated:
+                journal_size -= journal_size // 2
 
     logger.info("Journal event appended: %s in %s", event_type, protocol_dir)
     result: dict[str, Any] = {
@@ -634,8 +737,8 @@ def _handle_append_journal(
     return result
 
 
-def _rotate_journal(state_path: str, entries: list[dict]) -> None:
-    """Archive oldest half of journal entries.
+def _rotate_journal(state_path: str, entries: list[dict], warnings: list[str]) -> bool:
+    """Archive oldest half of journal entries; return whether rotation ran.
 
     Callers must already hold ``journal_lock``. This function deliberately
     does NOT take it: ``flock`` on a second descriptor from the same process
@@ -651,20 +754,23 @@ def _rotate_journal(state_path: str, entries: list[dict]) -> None:
     archive_name = datetime.now(timezone.utc).strftime("%Y-%m-%d") + ".yaml"
     archive_path = os.path.join(archive_dir, archive_name)
 
-    existing: list[dict] = []
-    if os.path.exists(archive_path):
-        try:
-            with open(archive_path) as f:
-                loaded = yaml.safe_load(f)
-                if isinstance(loaded, list):
-                    existing = loaded
-        except (OSError, yaml.YAMLError):
-            pass
+    try:
+        existing = _load_entries(archive_path)
+    except JournalUnreadableError as exc:
+        # Rotation is maintenance, not a write path: an unreadable archive is
+        # left exactly as it is rather than overwritten by the half being
+        # rotated out.
+        message = f"skipping rotation: {exc}"
+        logger.warning("[ivy-journal] %s", message)
+        warnings.append(f"[ivy-journal] {message}")
+        return False
 
-    with open(archive_path, "w") as f:
-        yaml.safe_dump(existing + archive_entries, f, default_flow_style=False)
-
+    # Archive first, truncate second, both atomically. A crash between the
+    # two leaves the archived half present in both files -- visible and
+    # recoverable by hand rather than lost.
+    _dump_yaml_atomic(archive_path, existing + archive_entries)
     _write_journal(state_path, keep_entries)
+    return True
 
 
 def _handle_get_journal(
@@ -680,7 +786,12 @@ def _handle_get_journal(
             "message": "No protocol directory resolved.",
         }
 
-    entries = _read_journal(_state_dir(protocol_dir))
+    try:
+        entries = _read_journal(_state_dir(protocol_dir))
+    except JournalUnreadableError as exc:
+        # A read must not quarantine: leave the bytes for the next write to
+        # preserve, and say so instead of reporting an empty history.
+        return error_response(str(exc))
     result_entries = entries[-last_n:] if last_n < len(entries) else entries
     return {
         "success": True,
