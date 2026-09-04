@@ -284,3 +284,146 @@ class TestExtractRequirementsImportableWithoutIvy:
         )
         assert proc.returncode == 0, proc.stderr
         assert "OK" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# R3: extraction tier flips on test-file count (deep_indexer.py:108-130).
+#
+# `use_parallel = num_workers != 1 and len(test_files) > 3` means a require
+# statement whose content never changes is stamped "ast" when its protocol
+# has 3 test files and "lexer" the moment a fourth, otherwise-irrelevant
+# export-only test file is added to the SAME protocol -- with no parameter
+# controlling the switch. This is pinned below as a discriminating,
+# self-removing xfail(strict=True): Task 4a's fix must make the assertion
+# hold, which turns this into a hard failure the moment it lands.
+#
+# The two configurations are built INCREMENTALLY under one shared
+# ``proto_dir`` (not via separate ``tmp_path``-parametrised runs) so that
+# ``RequirementNode.id`` -- which embeds the absolute file path
+# (``f"{filepath}:{line}"``, requirement_extractor.py / light_mode_extractor.py)
+# -- is byte-identical for the three unchanged files across both views.
+# Without that, comparing two independently-rooted fixtures would make the
+# id sets differ trivially by path prefix, masking whether the tier flip is
+# the *only* thing that changed.
+# ---------------------------------------------------------------------------
+
+
+def _write_deep_index_test_file(
+    proto_dir: Path, name: str, n: int, *, with_require: bool
+) -> None:
+    """Write ``<name>_test_<n>.ivy``: self-contained, no ``include``.
+
+    ``has_exports`` (test_scope.py:30) requires an ``export action`` for
+    the deep indexer to treat this file as a test entry point at all
+    (``deep_indexer.py:81-83``: ``test_files = [f for f, info in
+    self._file_export_imports.items() if info.has_exports]``). When
+    ``with_require`` is True the file also carries a ``require`` wrapped
+    over 2+ physical lines with an ``# [rfc...]`` tag, inside the file
+    itself -- never via ``include`` -- so Tier 1's include-origin skip
+    (``requirement_extractor.py:49-50``) never excludes it, and the
+    single-physical-line regex tier can't see it either.
+    """
+    action = f"step_{n}"
+    decl = f"action {action}(x:cid, y:cid) = {{ }}\n\n"
+    if with_require:
+        decl += (
+            f"before {action} {{\n"
+            "    require x ~=\n"
+            f"        y; # [rfc9999:{n}]\n"
+            "}\n\n"
+        )
+    decl += f"export action {action}\n"
+    source = "#lang ivy1.7\n\ntype cid\n\n" + decl
+    (proto_dir / f"{name}_test_{n}.ivy").write_text(source)
+
+
+def _requirement_view(proto_dir: Path) -> set:
+    """Index ``proto_dir`` via the real dispatch; return ``{(id, tier)}``.
+
+    Drives the exact code the defect lives in
+    (``deep_indexer.py:108-130``): Phase 1 (``_fast_index_all_files``)
+    populates ``_file_export_imports`` from the real files on disk, then
+    ``_deep_index_from_tests()`` -- called synchronously here rather than
+    via ``index_workspace()``'s background thread, matching the pattern
+    already established in ``test_deep_index_progress.py`` -- runs the
+    real serial-vs-parallel dispatch and its extractor calls.
+    """
+    from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+    from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+    from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+    parser = IvyParserWrapper()
+    resolver = IncludeResolver(str(proto_dir))
+    indexer = WorkspaceIndexer(str(proto_dir), parser, resolver)
+    indexer._fast_index_all_files()
+    indexer._deep_index_from_tests()
+    return {
+        (node.id, node.extraction_tier)
+        for node in indexer.requirement_graph.requirements.values()
+    }
+
+
+class TestExtractionTierStableAcrossTestFileCount:
+    """R3: deep_indexer.py:108-130's dispatch must not flip tier by count."""
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="R3: extraction tier flips on test-file count (deep_indexer.py:109)",
+    )
+    def test_extraction_tier_stable_across_test_file_count(self, tmp_path, monkeypatch):
+        pytest.importorskip("ivy")
+        from ivy_lsp.infra.config import get_config, reset_config
+
+        # Pin worker count: parse_workers defaults to 0 ("!= 1", so the
+        # parallel branch is reachable), but a dev shell exporting
+        # IVY_LSP_PARSE_WORKERS=1 would force BOTH configurations serial
+        # (both "ast"), hiding the switch this test targets for the wrong
+        # reason.
+        monkeypatch.setenv("IVY_LSP_PARSE_WORKERS", "0")
+        reset_config()
+        try:
+            assert get_config().parse_workers != 1
+
+            name = "detproto"
+            proto_dir = tmp_path / "protocol-testing" / name / f"{name}_tests"
+            proto_dir.mkdir(parents=True)
+
+            # n_test_files=3: exactly 3 requirement-bearing test files.
+            # len(test_files) == 3, "3 > 3" is False -> serial dispatch,
+            # Tier 1 (AST) extraction.
+            for n in range(3):
+                _write_deep_index_test_file(proto_dir, name, n, with_require=True)
+            view_3 = _requirement_view(proto_dir)
+
+            # n_test_files=4: the same 3 files, UNCHANGED, plus a 4th test
+            # file that has an export (so it counts toward test_files) but
+            # no require of its own (so it contributes zero nodes to the
+            # graph -- it exists only to flip the switch). len(test_files)
+            # == 4, "4 > 3" is True -> parallel dispatch, light-mode
+            # (lexer) extraction for ALL FOUR files, including the three
+            # whose content never changed.
+            _write_deep_index_test_file(proto_dir, name, 3, with_require=False)
+            view_4 = _requirement_view(proto_dir)
+
+            assert view_3, "fixture produced no requirements at n=3; proves nothing"
+            assert view_4, "fixture produced no requirements at n=4; proves nothing"
+
+            ids_3 = {req_id for req_id, _tier in view_3}
+            ids_4 = {req_id for req_id, _tier in view_4}
+            id_diff = ids_3 ^ ids_4
+
+            assert view_3 == view_4, (
+                "extraction tier is not stable across test-file count "
+                "(R3, deep_indexer.py:108-130):\n"
+                f"view_3 (n=3 test files, serial dispatch)   = {sorted(view_3)!r}\n"
+                f"view_4 (n=4 test files, parallel dispatch) = {sorted(view_4)!r}\n"
+                f"id/line symmetric difference = {sorted(id_diff)!r} -- "
+                + (
+                    "only extraction_tier differs (ids and lines are identical)"
+                    if not id_diff
+                    else "the SET of requirement ids/lines differs too, "
+                    "not just the tier"
+                )
+            )
+        finally:
+            reset_config()
