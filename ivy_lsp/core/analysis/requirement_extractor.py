@@ -424,15 +424,24 @@ def _get_line(node: Any) -> int:
     return 0
 
 
+# The Ivy parser attaches a process-global, monotonically increasing label
+# ("[asrt1]", "[asrt2]", ...) to every unlabelled require/assert/ensure --
+# see ivy_parser.py's `label_counter` / `newlabel('asrt')` / `addlabel`.
+# `LabeledFormula.__str__` renders it as a literal prefix, so without
+# stripping it here formula_text would depend on how many formulas this
+# process has already parsed rather than on the source file alone.
+_ASRT_LABEL_RE = re.compile(r"^\[asrt\d+\]\s*")
+
+
 def _formula_to_text(node: Any) -> str:
     """Convert a requirement node's formula to text."""
     if not node.args:
-        return str(node)
+        return _ASRT_LABEL_RE.sub("", str(node))
     formula = node.args[0]
     try:
-        return str(formula)
+        return _ASRT_LABEL_RE.sub("", str(formula))
     except Exception:
-        return repr(formula)
+        return _ASRT_LABEL_RE.sub("", repr(formula))
 
 
 def _extract_bracket_tags(source_lines: List[str], line: int) -> List[str]:

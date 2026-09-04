@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import gzip
 import pickle
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -427,6 +426,81 @@ class TestExtractionTierStableAcrossTestFileCount:
 
 
 # ---------------------------------------------------------------------------
+# Task 4b: Tier-1 formula_text must be a pure function of the source file.
+#
+# ivy_parser.py's `label_counter`/`newlabel('asrt')`/`addlabel` attaches a
+# process-global, monotonically increasing "[asrtN]" label to every
+# unlabelled require/assert/ensure, and `_formula_to_text` used to render it
+# verbatim via `str(formula)`. So byte-identical source produced different
+# formula_text depending on how many formulas the process had already
+# parsed -- silently breaking `coverage_hints.py:239`'s
+# `formula_text.strip() == "false"` check for every Tier-1 node.
+# ---------------------------------------------------------------------------
+
+
+class TestFormulaTextPureFunctionOfSource:
+    """Task 4b: formula_text must not depend on process-parse history."""
+
+    def test_repeat_parse_of_identical_source_yields_equal_formula_text(self, tmp_path):
+        """Parse the same wrapped-require + export-action source twice.
+
+        Reuses `_write_deep_index_test_file` (the Task 4a fixture builder)
+        so the source is byte-identical to what the real deep indexer
+        writes: one require wrapped across two physical lines, plus an
+        `export action`.
+        """
+        pytest.importorskip("ivy")
+        from ivy_lsp.core.analysis.requirement_extractor import (
+            extract_requirements_full,
+        )
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+        _write_deep_index_test_file(tmp_path, "purity", 0, with_require=True)
+        source = (tmp_path / "purity_test_0.ivy").read_text()
+
+        texts = []
+        for _ in range(2):
+            wrapper = IvyParserWrapper()
+            result = wrapper.parse(source, "purity_test_0.ivy")
+            assert result.success, f"Parse failed: {result.errors}"
+            reqs, _writes = extract_requirements_full(
+                result.ast, "purity_test_0.ivy", source
+            )
+            assert reqs, "fixture produced no requirements; proves nothing"
+            texts.append(reqs[0].formula_text)
+
+        assert not texts[0].startswith("[asrt"), texts[0]
+        assert not texts[1].startswith("[asrt"), texts[1]
+        assert texts[0] == texts[1], (
+            "formula_text differs between two in-process parses of "
+            f"byte-identical source: {texts[0]!r} != {texts[1]!r}"
+        )
+
+    def test_require_false_formula_text_strips_to_bare_false(self):
+        """The exact comparison `coverage_hints.py:239` performs."""
+        pytest.importorskip("ivy")
+        from ivy_lsp.core.analysis.requirement_extractor import (
+            extract_requirements_full,
+        )
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+        source = (
+            "#lang ivy1.7\n\n"
+            "action send = {\n"
+            "    require false;\n"
+            "}\n"
+            "export action send\n"
+        )
+        wrapper = IvyParserWrapper()
+        result = wrapper.parse(source, "false_req.ivy")
+        assert result.success, f"Parse failed: {result.errors}"
+
+        reqs, _writes = extract_requirements_full(result.ast, "false_req.ivy", source)
+        assert len(reqs) == 1
+        assert reqs[0].formula_text.strip() == "false"
+
+
+# ---------------------------------------------------------------------------
 # Task 4a: the worker must extract requirements/exports with the AST it
 # already has, instead of the parent falling back to light-mode extraction
 # once symbols cross the process boundary as plain dicts.
@@ -438,35 +512,12 @@ class TestExtractionTierStableAcrossTestFileCount:
 # ``ParallelDeepIndexer.SERIAL_THRESHOLD`` == 3) is exercised
 # deterministically regardless of ``IVY_LSP_PARSE_WORKERS``.
 #
-# ``RequirementNode.formula_text`` is normalized before comparison: the
-# underlying ``ivy`` library stamps a monotonically increasing "[asrtN]"
-# label into every comparison formula's ``str()`` output, keyed off a
-# process-global counter that increments on every ``IvyParserWrapper().
-# parse()`` call regardless of file content (verified directly: parsing
-# the identical source 4x in one process yields "[asrt1]", "[asrt3]",
-# "[asrt5]", "[asrt7]" -- and a plain "require x > 0" shows the same
-# pattern with "[asrt2]", "[asrt4]", "[asrt6]"). Serial parses all files
-# in one process so the counter accumulates across files; parallel
-# splits files across worker (sub)processes, each with its own counter
-# state -- so the label differs between serial and parallel even though
-# the requirement's real content is byte-identical. This is a pre-
-# existing Ivy-internal artifact orthogonal to Task 4a's extraction_tier
-# defect (parsing -- and thus this label -- happens in the worker in
-# both the pre- and post-fix code; only *where the extraction dispatch
-# happens* changed), so it is normalized out rather than treated as a
-# parity failure.
+# ``RequirementNode.formula_text`` is compared with plain dataclass
+# equality (Task 4b made it a pure function of source, so the underlying
+# ``ivy`` library's process-global "[asrtN]" assertion-label counter no
+# longer leaks into the text -- see requirement_extractor.py's
+# ``_formula_to_text`` and its module-level ``_ASRT_LABEL_RE``).
 # ---------------------------------------------------------------------------
-
-_ASRT_LABEL_RE = re.compile(r"^\[asrt\d+\] ")
-
-
-def _normalize_formula_text(reqs: list) -> list:
-    """Strip Ivy's process-global "[asrtN]" counter prefix for comparison."""
-    from dataclasses import replace
-
-    return [
-        replace(r, formula_text=_ASRT_LABEL_RE.sub("", r.formula_text)) for r in reqs
-    ]
 
 
 def _build_indexer(proto_dir: Path):
@@ -525,7 +576,7 @@ class TestWorkerExtractsRequirementsAndExports:
         )
 
         assert reqs_a, "fixture produced no requirements; proves nothing"
-        assert _normalize_formula_text(reqs_a) == _normalize_formula_text(reqs_b), (
+        assert reqs_a == reqs_b, (
             "serial and parallel requirement graphs diverge:\n"
             f"serial   = {reqs_a!r}\n"
             f"parallel = {reqs_b!r}"
