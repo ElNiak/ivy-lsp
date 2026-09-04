@@ -993,18 +993,35 @@ class TestIncludedMixinNotAttributedToIncludingFile:
         assert "i" in names
         assert len(_mixin_symbols(symbols)) == 1, names
 
+    def test_local_instance_expansion_symbols_sit_on_the_instance_line(self, tmp_path):
+        """An expansion has no location of its own; its body names the site.
+
+        ``instance i : m(u)`` is line 5 (0-based) of the main fixture. Every
+        symbol the expansion produces must land there rather than at the
+        zero range the keyword scan falls back to.
+        """
+        pytest.importorskip("ivy")
+        symbols = _parse_with_lib(
+            tmp_path, _INCLUDED_MODULE_MIXIN_LIB, _MAIN_INSTANTIATING_LIB_MODULE
+        )
+        flat = _flatten(symbols)
+        assert _mixin_symbols(symbols)[0].range[0] == 5
+        at_zero = [s.name for s in flat if s.range == (0, 0, 0, 0)]
+        assert at_zero == [], at_zero
+
 
 class _Loc:
-    def __init__(self, filename):
+    def __init__(self, filename, line=1):
         self.filename = filename
+        self.line = line
 
 
 class _Node:
     """Minimal stand-in for an Ivy AST node: ``args`` plus optional ``lineno``."""
 
-    def __init__(self, args=(), filename=None):
+    def __init__(self, args=(), filename=None, line=1):
         self.args = tuple(args)
-        self.lineno = _Loc(filename) if filename else None
+        self.lineno = _Loc(filename, line) if filename else None
 
     def defines(self):
         return []
@@ -1044,3 +1061,35 @@ class TestDescendantRuleDefaults:
 
         decl = _Node(args=[_Node(args=[_Node(filename="/abs/lib.ivy")])])
         assert is_from_included_file(decl, "/abs/main.ivy") is True
+
+
+class TestAnchorUnlocatedSymbols:
+    """Pins the anchoring pass on shapes the bgp corpus never exercised."""
+
+    _SOURCE = "#lang ivy1.7\n\ntype u\ninstance i : m(u)\n\naction z = {}\n"
+
+    def _sym(self, name, rng=(0, 0, 0, 0)):
+        return IvySymbol(name=name, kind=SymbolKind.Method, range=rng)
+
+    def test_no_local_descendant_leaves_the_zero_range(self):
+        from ivy_lsp.core.parsing.ast_to_symbols import _anchor_unlocated_symbols
+
+        syms = [self._sym("i.a[after1]")]
+        decl = _Node(args=[_Node(args=[_Node()])])
+        _anchor_unlocated_symbols(syms, decl, "/abs/main.ivy", self._SOURCE)
+        assert syms[0].range == (0, 0, 0, 0)
+
+    def test_first_local_descendant_in_source_order_wins(self):
+        from ivy_lsp.core.parsing.ast_to_symbols import _anchor_unlocated_symbols
+
+        syms = [self._sym("i.a[after1]"), self._sym("kept", (5, 0, 5, 13))]
+        decl = _Node(
+            args=[
+                _Node(args=[_Node(filename="/abs/lib.ivy", line=9)]),
+                _Node(args=[_Node(filename="/abs/main.ivy", line=4)]),
+                _Node(filename="/abs/main.ivy", line=6),
+            ]
+        )
+        _anchor_unlocated_symbols(syms, decl, "/abs/main.ivy", self._SOURCE)
+        assert syms[0].range == (3, 0, 3, len("instance i : m(u)"))
+        assert syms[1].range == (5, 0, 5, 13), "a located symbol is never moved"

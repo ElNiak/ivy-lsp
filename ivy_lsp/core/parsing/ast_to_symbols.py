@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from lsprotocol.types import SymbolKind
 
@@ -48,6 +48,7 @@ def ast_to_symbols(ivy_obj: Any, filename: str, source: str) -> List[IvySymbol]:
             if is_from_included_file(decl, abs_filename):
                 continue
             syms = _convert_decl(decl, filename, source)
+            _anchor_unlocated_symbols(syms, decl, abs_filename, source)
             flat_symbols.extend(syms)
         except Exception:
             logger.warning(
@@ -58,6 +59,69 @@ def ast_to_symbols(ivy_obj: Any, filename: str, source: str) -> List[IvySymbol]:
             )
 
     return _reconstruct_hierarchy(flat_symbols)
+
+
+_NO_RANGE = (0, 0, 0, 0)
+
+
+def _anchor_unlocated_symbols(
+    syms: List[IvySymbol], decl: Any, abs_filename: Optional[str], source: str
+) -> None:
+    """Give symbols that fell to the zero range the line their body names.
+
+    An ``instance`` expansion carries no location of its own and its
+    synthetic names (``i.a[afterN]``) never match the keyword scan, but its
+    statements are located at the instantiation site in this file. That is
+    where a reader would look for it.
+    """
+    if not any(s.range == _NO_RANGE for s in syms):
+        return
+    loc = _first_local_location(decl, abs_filename)
+    if loc is None:
+        return
+    rng = ivy_location_to_range(loc, source)
+    anchored = (rng.start.line, rng.start.character, rng.end.line, rng.end.character)
+    if anchored == _NO_RANGE:
+        return
+    for sym in syms:
+        if sym.range == _NO_RANGE:
+            sym.range = anchored
+
+
+def _first_local_location(decl: Any, abs_filename: Optional[str]) -> Any:
+    """Return the first descendant location that names *abs_filename*, else None."""
+    if abs_filename is None:
+        return None
+    for lineno, is_local in _located_descendants(decl, abs_filename):
+        if is_local:
+            return lineno
+    return None
+
+
+def _located_descendants(decl: Any, abs_filename: str) -> Iterator[Tuple[Any, bool]]:
+    """Yield ``(lineno, is_local)`` for every located descendant of *decl*.
+
+    Pre-order, source order, each node once; a location whose filename cannot
+    be normalised is skipped rather than guessed at.
+    """
+    seen: set[int] = set()
+    stack = list(reversed(getattr(decl, "args", ()) or ()))
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        stack.extend(reversed(getattr(node, "args", ()) or ()))
+        lineno = getattr(node, "lineno", None)
+        node_filename = (
+            getattr(lineno, "filename", None) if lineno is not None else None
+        )
+        if not node_filename:
+            continue
+        try:
+            yield lineno, os.path.abspath(node_filename) == abs_filename
+        except (TypeError, ValueError):
+            continue
 
 
 # ---------------------------------------------------------------------------
@@ -999,25 +1063,9 @@ def is_from_included_file(decl: Any, abs_filename: Optional[str]) -> bool:
 def _all_located_descendants_foreign(decl: Any, abs_filename: str) -> bool:
     """Return True if *decl* has located descendants and none is in this file."""
     found_foreign = False
-    seen: set[int] = set()
-    stack = list(getattr(decl, "args", ()) or ())
-    while stack:
-        node = stack.pop()
-        if id(node) in seen:
-            continue
-        seen.add(id(node))
-        stack.extend(getattr(node, "args", ()) or ())
-        lineno = getattr(node, "lineno", None)
-        node_filename = (
-            getattr(lineno, "filename", None) if lineno is not None else None
-        )
-        if not node_filename:
-            continue
-        try:
-            if os.path.abspath(node_filename) == abs_filename:
-                return False
-        except (TypeError, ValueError):
-            continue
+    for _lineno, is_local in _located_descendants(decl, abs_filename):
+        if is_local:
+            return False
         found_foreign = True
     return found_foreign
 
