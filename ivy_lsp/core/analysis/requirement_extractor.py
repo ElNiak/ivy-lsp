@@ -62,6 +62,39 @@ def extract_requirements_full(
     return requirements, writes
 
 
+def extract_requirements(
+    source: str,
+    filepath: str,
+    *,
+    ast: Any = None,
+) -> Tuple[List[RequirementNode], List[Tuple[str, str, int]]]:
+    """Dispatch to full (AST-based) or light-mode requirement extraction.
+
+    The choice is entirely driven by ``ast``: ``ast is not None`` selects
+    ``extract_requirements_full``, otherwise ``extract_requirements_light``
+    is used. Callers must compute ``ast`` as
+    ``result.ast if (result.success and result.ast is not None) else None``
+    (matching ``deep_indexer.py``'s guard) rather than gating on
+    ``result.success`` alone -- a successful parse whose ``result.ast`` is
+    unexpectedly ``None`` must fall through to light mode, not reach
+    ``extract_requirements_full(None, ...)``, which silently returns no
+    requirements at all.
+
+    Callers keep their own try/except and graph-mutation policy; this
+    dispatcher only decides the tier.
+
+    Returns:
+        A tuple of (requirements, writes), same shape as
+        ``extract_requirements_full``/``extract_requirements_light``.
+    """
+    if ast is not None:
+        return extract_requirements_full(ast, filepath, source)
+
+    from ivy_lsp.core.analysis.light_mode_extractor import extract_requirements_light
+
+    return extract_requirements_light(source, filepath)
+
+
 def extract_exports_imports_full(
     ast_obj: Any,
     filepath: str,

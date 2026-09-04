@@ -15,14 +15,11 @@ import os
 import re
 from typing import TYPE_CHECKING, Any, List, Optional
 
-from ivy_lsp.core.analysis.light_mode_extractor import (
-    extract_exports_imports_light,
-    extract_requirements_light,
-)
+from ivy_lsp.core.analysis.light_mode_extractor import extract_exports_imports_light
 from ivy_lsp.core.analysis.mirror import Mirror, MirrorId, MirrorRole
 from ivy_lsp.core.analysis.requirement_extractor import (
     extract_exports_imports_full,
-    extract_requirements_full,
+    extract_requirements,
 )
 from ivy_lsp.core.analysis.test_scope import TestScope, detect_test_role
 from ivy_lsp.core.parsing.symbols import IvySymbol
@@ -225,10 +222,8 @@ class ScopeManagerMixin(_ScopeManagerBase):
     ) -> None:
         """Extract requirements from a single file and add to the graph."""
         try:
-            if result.success:
-                reqs, writes = extract_requirements_full(result.ast, filepath, source)
-            else:
-                reqs, writes = extract_requirements_light(source, filepath)
+            ast = result.ast if (result.success and result.ast is not None) else None
+            reqs, writes = extract_requirements(source, filepath, ast=ast)
             self._requirement_graph.add_file_requirements(filepath, reqs, writes)
         except Exception:
             logger.warning(
