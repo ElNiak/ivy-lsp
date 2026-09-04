@@ -29,15 +29,21 @@ from ivy_lsp.mcp.tools._helpers import (
 logger = logging.getLogger(__name__)
 
 
-def _extraction_tiers(graph: Any) -> list[str]:
+def _extraction_tiers(graph: Any) -> list[str] | None:
     """Sorted, deduplicated extraction tiers behind *graph*'s requirement nodes.
 
     Lets a response carry which tier(s) -- "ast" | "lexer" | "regex" --
     produced its requirement count, so a caller comparing two coverage
     numbers can tell whether the model changed or only the extractor did.
+
+    Returns ``None`` when *graph* itself is unavailable (mid-build, on
+    cooldown, or permanently failed) -- distinct from ``[]``, which means
+    the graph exists but genuinely holds no requirements. Collapsing both
+    into ``[]`` would make "no requirements" and "couldn't check" look
+    identical to a caller.
     """
     if graph is None:
-        return []
+        return None
     return sorted({r.extraction_tier for r in graph.requirements.values()})
 
 

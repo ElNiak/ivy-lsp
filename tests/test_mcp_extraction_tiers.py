@@ -194,6 +194,62 @@ class TestCoverageExtractionTiers:
         assert data.get("extraction_tiers") == []
 
 
+class TestCoverageExtractionTiersWhenGraphUnavailable:
+    """F4: extraction_tiers is None (JSON null) when the graph is unavailable.
+
+    Distinct from ``[]``, which means a genuinely empty graph.
+    ``ctx.get_req_graph()`` returns ``None`` whenever another coroutine is
+    mid-build, the builder is in cooldown, or it failed permanently.
+    Passing no pre-built graph against a workspace with no .ivy files
+    reproduces the "build failed, now on cooldown" case of that
+    deterministically: LazyAsyncBuilder.get() runs the real build once
+    (returns None because there are no files to index), then serves that
+    cached None for the rest of the test.
+    """
+
+    @pytest.mark.asyncio
+    async def test_matrix_mode_reports_none_when_graph_unavailable(self, tmp_path):
+        root = _workspace_with_manifest(tmp_path)
+        mcp = _get_mcp_app(str(root))
+        result = await mcp.call_tool("ivy_coverage", {"mode": "matrix"})
+        data = json.loads(_extract_text(result))
+        assert "extraction_tiers" in data
+        assert data["extraction_tiers"] is None
+
+    @pytest.mark.asyncio
+    async def test_stats_mode_reports_none_when_graph_unavailable(self, tmp_path):
+        root = _workspace_with_manifest(tmp_path)
+        mcp = _get_mcp_app(str(root))
+        result = await mcp.call_tool("ivy_coverage", {"mode": "stats"})
+        data = json.loads(_extract_text(result))
+        assert "extraction_tiers" in data
+        assert data["extraction_tiers"] is None
+
+    @pytest.mark.asyncio
+    async def test_gaps_mode_reports_none_when_graph_unavailable(self, tmp_path):
+        root = _workspace_with_manifest(tmp_path)
+        mcp = _get_mcp_app(str(root))
+        result = await mcp.call_tool("ivy_coverage", {"mode": "gaps"})
+        data = json.loads(_extract_text(result))
+        assert "extraction_tiers" in data
+        assert data["extraction_tiers"] is None
+
+    @pytest.mark.asyncio
+    async def test_diff_mode_reports_none_per_side_when_graph_unavailable(
+        self, tmp_path
+    ):
+        root = _workspace_with_manifest(tmp_path)
+        mcp = _get_mcp_app(str(root))
+        stats_result = await mcp.call_tool("ivy_coverage", {"mode": "stats"})
+        stats_data = json.loads(_extract_text(stats_result))
+        assert stats_data.get("total", 0) > 0, "fixture must produce total > 0"
+
+        diff_result = await mcp.call_tool("ivy_coverage", {"mode": "diff"})
+        diff_data = json.loads(_extract_text(diff_result))
+        assert diff_data.get("baseline_extraction_tiers") is None
+        assert diff_data.get("current_extraction_tiers") is None
+
+
 # ---------------------------------------------------------------------------
 # ivy_extract_requirements
 # ---------------------------------------------------------------------------
