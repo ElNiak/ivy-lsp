@@ -189,8 +189,53 @@ class RequirementNode:
     bracket_tags: List[str] = field(
         default_factory=list
     )  # parsed from "# [4]" or "# [rfc9000:4.1, rfc9000:8.1]"
-    ast_node: Any = None  # reference to original AST node
+    extraction_tier: str = ""  # "ast" | "lexer" | "regex"; stamped by the extractor
+    # that built this node. "" means "nobody recorded this" and must never be
+    # emitted by an extractor -- it exists only as the from_dict() default is
+    # deliberately absent (see from_dict) so a pre-stamp dict raises instead.
     end_col: int = 0  # 0-based; 0 falls through to _DEFAULT_END_COLUMN at to_lsp()
+
+    def to_dict(self) -> dict:
+        """Serialize to a plain dictionary for cross-process transfer."""
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "formula_text": self.formula_text,
+            "line": self.line,
+            "col": self.col,
+            "file": self.file,
+            "monitor_action": self.monitor_action,
+            "mixin_kind": self.mixin_kind,
+            "bracket_tags": list(self.bracket_tags),
+            "extraction_tier": self.extraction_tier,
+            "end_col": self.end_col,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "RequirementNode":
+        """Deserialize from a plain dictionary.
+
+        Reads ``extraction_tier`` strictly (``d["extraction_tier"]``, no
+        default) so a pre-stamp dict from a stale ``requirements.json``
+        raises ``KeyError`` instead of silently defaulting to ``""`` --
+        defaulting would fabricate provenance the extractor never recorded
+        and defeat the point of the tier stamp. ``col``, ``bracket_tags``,
+        and ``end_col`` fall back to their dataclass defaults since those
+        were already optional/absent in the pre-Task-2 wire format.
+        """
+        return cls(
+            id=d["id"],
+            kind=d["kind"],
+            formula_text=d["formula_text"],
+            line=d["line"],
+            col=d.get("col", 0),
+            file=d["file"],
+            monitor_action=d["monitor_action"],
+            mixin_kind=d["mixin_kind"],
+            bracket_tags=list(d.get("bracket_tags", [])),
+            extraction_tier=d["extraction_tier"],
+            end_col=d.get("end_col", 0),
+        )
 
 
 @dataclass
@@ -255,6 +300,12 @@ class EdgeType(Enum):
 # Graph
 # ---------------------------------------------------------------------------
 
+# Bumped whenever RequirementGraph's pickled shape changes incompatibly.
+# __setstate__ rejects any pickle stamped with a different value instead of
+# silently upgrading it -- a stale graph predates the extraction_tier stamp
+# on RequirementNode and must be treated as a fresh index, not patched in.
+REQUIREMENT_GRAPH_FORMAT = 2
+
 
 class RequirementGraph:
     """Graph of requirements, state variables, actions, and properties.
@@ -269,6 +320,7 @@ class RequirementGraph:
     def __init__(self) -> None:
         """Initialize empty graph with lock and adjacency indices."""
         self._lock = threading.RLock()
+        self._format: int = REQUIREMENT_GRAPH_FORMAT
 
         self.requirements: Dict[str, RequirementNode] = {}
         self.state_vars: Dict[str, StateVarNode] = {}
@@ -300,7 +352,21 @@ class RequirementGraph:
         return state
 
     def __setstate__(self, state: dict) -> None:
-        """Rebuild the RLock after deserialization."""
+        """Rebuild the RLock after deserialization.
+
+        Rejects a state stamped with a stale ``_format`` instead of
+        silently accepting it: an old-format pickle predates the
+        extraction_tier stamp on RequirementNode and must be treated as
+        a fresh index, not upgraded in place (no backward-compat shim).
+        The caller (``_load_pickle`` in ``workspace/context.py``) already
+        catches broad ``Exception`` and returns ``None``, so raising here
+        is sufficient to make a stale pickle behave like a missing one.
+        """
+        if state.get("_format") != REQUIREMENT_GRAPH_FORMAT:
+            raise ValueError(
+                "Stale RequirementGraph pickle format: expected "
+                f"{REQUIREMENT_GRAPH_FORMAT!r}, got {state.get('_format')!r}"
+            )
         self.__dict__.update(state)
         self._lock = threading.RLock()
 

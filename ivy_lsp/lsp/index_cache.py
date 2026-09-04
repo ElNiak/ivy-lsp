@@ -79,7 +79,7 @@ def classify_files(
     Returns:
         ClassifyResult with populated maps for cache hits and lists for misses.
     """
-    from ivy_lsp.lsp.index_builder import TIER_UNKNOWN
+    from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, TIER_UNKNOWN
 
     result = ClassifyResult()
     if tier_labels:
@@ -87,15 +87,21 @@ def classify_files(
     else:
         result.tier_counts = {}
 
-    caches_valid = all(
-        isinstance(c, dict)
-        for c in [
-            cached.symbols,
-            cached.includes_raw,
-            cached.exports,
-            cached.requirements,
-            cached.manifest,
-        ]
+    # The isinstance() check on cached.manifest must short-circuit before
+    # cached.manifest.get("version") -- `and` guarantees that ordering, so
+    # a non-dict manifest never reaches .get() below.
+    caches_valid = (
+        all(
+            isinstance(c, dict)
+            for c in [
+                cached.symbols,
+                cached.includes_raw,
+                cached.exports,
+                cached.requirements,
+                cached.manifest,
+            ]
+        )
+        and cached.manifest.get("version") == INDEX_FORMAT_VERSION
     )
 
     if force or not caches_valid:

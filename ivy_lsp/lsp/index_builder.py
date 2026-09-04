@@ -49,6 +49,13 @@ TIER_LEXER = "lexer"
 TIER_REGEX = "regex"
 TIER_UNKNOWN = "unknown"
 
+# Bumped whenever the on-disk requirements.json / manifest.json shape
+# changes incompatibly. classify_files() in index_cache.py rejects a
+# cached manifest stamped with a different version instead of silently
+# reusing it -- a stale manifest predates RequirementNode.extraction_tier
+# and its dicts would raise KeyError in RequirementNode.from_dict().
+INDEX_FORMAT_VERSION = 2
+
 # Completeness labels — used in manifest entries.
 COMPLETENESS_COMPLETE = "complete"
 COMPLETENESS_PARTIAL = "partial"
@@ -218,18 +225,7 @@ def _extract_one_file(
         for r in reqs:
             r.file = rel_path
             r.id = remap_node_id(r.id, lambda _p: rel_path)
-        requirements = [
-            {
-                "id": r.id,
-                "kind": r.kind,
-                "formula_text": r.formula_text,
-                "line": r.line,
-                "file": r.file,
-                "monitor_action": r.monitor_action,
-                "mixin_kind": r.mixin_kind,
-            }
-            for r in reqs
-        ]
+        requirements = [r.to_dict() for r in reqs]
     except Exception as exc:
         req_error = f"requirement error: {rel_path}: {exc}"
 
@@ -421,16 +417,7 @@ class IndexBuilder:
             for rel_path, reqs_list in requirements_map.items():
                 for req_dict in reqs_list:
                     try:
-                        node = RequirementNode(
-                            id=req_dict["id"],
-                            kind=req_dict["kind"],
-                            formula_text=req_dict["formula_text"],
-                            line=req_dict["line"],
-                            col=0,
-                            file=req_dict["file"],
-                            monitor_action=req_dict["monitor_action"],
-                            mixin_kind=req_dict.get("mixin_kind", ""),
-                        )
+                        node = RequirementNode.from_dict(req_dict)
                         req_graph.add_requirement(node)
                     except Exception:
                         pass
@@ -694,7 +681,7 @@ class IndexBuilder:
         # Build manifest
         default_tier = TIER_LEXER if self.fast else TIER_AST
         manifest = {
-            "version": 1,
+            "version": INDEX_FORMAT_VERSION,
             "protocol": protocol,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "builder_version": _BUILDER_VERSION,

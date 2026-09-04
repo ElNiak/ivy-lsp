@@ -352,6 +352,7 @@ def _extract_from_block(
                 monitor_action=monitor_action,
                 mixin_kind=mixin_kind,
                 bracket_tags=bracket_tags,
+                extraction_tier="regex",
             )
         )
 

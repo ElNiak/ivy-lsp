@@ -178,7 +178,6 @@ def test_create_requirement_node():
     assert node.monitor_action == "some_action"
     assert node.mixin_kind == "before"
     assert node.bracket_tags == []
-    assert node.ast_node is None
 
 
 def test_create_requirement_node_with_optional_fields():
@@ -192,10 +191,12 @@ def test_create_requirement_node_with_optional_fields():
         monitor_action="act",
         mixin_kind="after",
         bracket_tags=["4"],
-        ast_node="fake_ast",
+        extraction_tier="lexer",
+        end_col=42,
     )
     assert node.bracket_tags == ["4"]
-    assert node.ast_node == "fake_ast"
+    assert node.extraction_tier == "lexer"
+    assert node.end_col == 42
 
 
 def test_create_state_var_node():

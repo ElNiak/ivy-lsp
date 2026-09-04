@@ -11,7 +11,7 @@ from _ivy_samples import SAMPLE_IVY_MAIN, SAMPLE_IVY_TYPES
 
 from ivy_lsp.core.workspace.detection import WorkspaceConfig
 from ivy_lsp.infra.utils.hashing import file_sha256 as _file_sha256
-from ivy_lsp.lsp.index_builder import IndexBuilder, cli_index
+from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, IndexBuilder, cli_index
 
 # ---------------------------------------------------------------------------
 # Fixture: force Tier 3 (regex) when ivy module unavailable
@@ -198,7 +198,7 @@ class TestManifest:
 
         manifest = _read_index_json(proto_dir, "manifest.json")
 
-        assert manifest["version"] == 1
+        assert manifest["version"] == INDEX_FORMAT_VERSION
         assert manifest["protocol"] == "quic"
         assert "created_at" in manifest
         assert "builder_version" in manifest

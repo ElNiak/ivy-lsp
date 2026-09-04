@@ -360,7 +360,7 @@ def _add_requirement(
             monitor_action=monitor_action,
             mixin_kind=mixin_kind,
             bracket_tags=bracket_tags,
-            ast_node=node.args[0] if node.args else None,
+            extraction_tier="ast",
             end_col=end_col,
         )
     )
