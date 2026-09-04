@@ -1,0 +1,305 @@
+"""Tests for the MCP requirement graph's AST-aware live route.
+
+Also covers the offline-index acceptance predicate. Task 5A:
+``build_requirement_graph`` parses each file with the real Ivy
+parser when Tier 1 is available, extracts requirements from the AST via
+the ``extract_requirements(..., ast=...)`` dispatcher, and accepts a
+cached offline graph only when its manifest proves it was built the same
+way this process could build it. See ``ivy_lsp/mcp/model_builder.py``.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+# A minimal but syntactically valid Ivy module: one export action with a
+# require statement wrapped across two physical lines (between "require"
+# and the terminating ";"), reusing the shape of WRAPPED_REQUIRE_SOURCE in
+# tests/test_requirement_extraction_determinism.py. Wrapping matters here
+# because it is the concrete case that distinguishes the AST/lexer tiers
+# from the regex fallback.
+REQUIREMENT_SOURCE = """#lang ivy1.7
+
+type t
+interpret t -> int
+
+export action send(x:t) = {
+    require x >
+        0;
+}
+"""
+
+
+def _write_workspace(tmp_path):
+    """Create a tmp_path workspace with one .ivy file; return its relative path."""
+    (tmp_path / "reqtest.ivy").write_text(REQUIREMENT_SOURCE)
+    return "reqtest.ivy"
+
+
+@pytest.mark.unit
+class TestLiveRouteUsesAst:
+    def test_ast_tier_when_parser_available(self, tmp_path):
+        """(a) With the real parser, every node is stamped 'ast'."""
+        pytest.importorskip("ivy")
+        from ivy_lsp.mcp.model_builder import build_requirement_graph
+
+        rel = _write_workspace(tmp_path)
+        graph = build_requirement_graph(
+            root=str(tmp_path),
+            ivy_files=[rel],
+            resolver=None,
+            include_paths=[],
+            exclude_dirs=frozenset(),
+        )
+
+        assert graph is not None
+        assert graph.requirements, "expected at least one requirement node"
+        for req in graph.requirements.values():
+            assert req.extraction_tier == "ast"
+
+    def test_parse_exception_falls_back_to_light_tier(self, tmp_path, monkeypatch):
+        """(b) A parse exception must not escape and must fall back.
+
+        A TimeoutError from the parser falls back to the light-mode tier
+        for that file, not 'ast'.
+        """
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+        from ivy_lsp.mcp.model_builder import build_requirement_graph
+
+        def _raise(self, source, filename="<string>", timeout=None):
+            raise TimeoutError("simulated parser lock timeout")
+
+        monkeypatch.setattr(IvyParserWrapper, "parse", _raise)
+
+        rel = _write_workspace(tmp_path)
+        graph = build_requirement_graph(
+            root=str(tmp_path),
+            ivy_files=[rel],
+            resolver=None,
+            include_paths=[],
+            exclude_dirs=frozenset(),
+        )
+
+        assert graph is not None
+        assert graph.requirements, "expected at least one requirement node"
+        for req in graph.requirements.values():
+            assert req.extraction_tier != "ast"
+            assert req.extraction_tier != ""
+
+    def test_tier1_unavailable_skips_parse_entirely(self, tmp_path, monkeypatch):
+        """(c) tier1_available() False means the parser is never invoked.
+
+        Not even attempted and caught.
+        """
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+        from ivy_lsp.mcp import model_builder
+
+        def _must_not_be_called(self, source, filename="<string>", timeout=None):
+            raise AssertionError("must not be called")
+
+        monkeypatch.setattr(IvyParserWrapper, "parse", _must_not_be_called)
+        monkeypatch.setattr(model_builder, "tier1_available", lambda: False)
+
+        rel = _write_workspace(tmp_path)
+        graph = model_builder.build_requirement_graph(
+            root=str(tmp_path),
+            ivy_files=[rel],
+            resolver=None,
+            include_paths=[],
+            exclude_dirs=frozenset(),
+        )
+
+        assert graph is not None
+        assert graph.requirements, "expected at least one requirement node"
+        for req in graph.requirements.values():
+            assert req.extraction_tier != "ast"
+
+
+@pytest.mark.unit
+class TestResolverParity:
+    def test_resolve_callback_kwarg_takes_precedence(self, tmp_path, monkeypatch):
+        """(d) resolve_callback kwarg, when given, is what the wrapper receives."""
+        from ivy_lsp.core.parsing import parser_session
+        from ivy_lsp.mcp import model_builder
+
+        monkeypatch.setattr(model_builder, "tier1_available", lambda: True)
+
+        captured = {}
+        real_init = parser_session.IvyParserWrapper.__init__
+
+        def _record_init(self, resolve_callback=None):
+            captured["resolve_callback"] = resolve_callback
+            real_init(self, resolve_callback=resolve_callback)
+
+        monkeypatch.setattr(parser_session.IvyParserWrapper, "__init__", _record_init)
+
+        sentinel = object()
+        rel = _write_workspace(tmp_path)
+        model_builder.build_requirement_graph(
+            root=str(tmp_path),
+            ivy_files=[rel],
+            resolver=None,
+            include_paths=[],
+            exclude_dirs=frozenset(),
+            resolve_callback=sentinel,
+        )
+
+        assert captured["resolve_callback"] is sentinel
+
+    def test_resolver_dot_resolve_used_when_no_kwarg(self, tmp_path, monkeypatch):
+        """(d) Without resolve_callback, resolver.resolve is used instead."""
+        from ivy_lsp.core.parsing import parser_session
+        from ivy_lsp.mcp import model_builder
+
+        monkeypatch.setattr(model_builder, "tier1_available", lambda: True)
+
+        captured = {}
+        real_init = parser_session.IvyParserWrapper.__init__
+
+        def _record_init(self, resolve_callback=None):
+            captured["resolve_callback"] = resolve_callback
+            real_init(self, resolve_callback=resolve_callback)
+
+        monkeypatch.setattr(parser_session.IvyParserWrapper, "__init__", _record_init)
+
+        def _bound_resolve(inc_name, from_file):
+            return None
+
+        resolver = SimpleNamespace(resolve=_bound_resolve)
+        rel = _write_workspace(tmp_path)
+        model_builder.build_requirement_graph(
+            root=str(tmp_path),
+            ivy_files=[rel],
+            resolver=resolver,
+            include_paths=[],
+            exclude_dirs=frozenset(),
+        )
+
+        assert captured["resolve_callback"] is _bound_resolve
+
+
+@pytest.mark.unit
+class TestOfflineGraphIsAcceptable:
+    def test_matching_manifest_accepted_when_tier1_here(self):
+        from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
+
+        manifest = {"version": 2, "default_parse_tier": "ast", "tier1_available": True}
+        assert _offline_graph_is_acceptable(manifest, tier1_here=True) is True
+
+    def test_lexer_default_tier_rejected_when_tier1_here(self):
+        from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
+
+        manifest = {
+            "version": 2,
+            "default_parse_tier": "lexer",
+            "tier1_available": True,
+        }
+        assert _offline_graph_is_acceptable(manifest, tier1_here=True) is False
+
+    def test_builder_without_tier1_rejected_when_tier1_here(self):
+        from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
+
+        manifest = {
+            "version": 2,
+            "default_parse_tier": "ast",
+            "tier1_available": False,
+        }
+        assert _offline_graph_is_acceptable(manifest, tier1_here=True) is False
+
+    def test_wrong_version_rejected_when_tier1_here(self):
+        from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
+
+        manifest = {"version": 1, "default_parse_tier": "ast", "tier1_available": True}
+        assert _offline_graph_is_acceptable(manifest, tier1_here=True) is False
+
+    @pytest.mark.parametrize(
+        "manifest",
+        [
+            {"version": 1, "default_parse_tier": "ast", "tier1_available": True},
+            {"version": 2, "default_parse_tier": "lexer", "tier1_available": True},
+            {"version": 2, "default_parse_tier": "ast", "tier1_available": False},
+        ],
+    )
+    def test_any_manifest_accepted_when_tier1_not_here(self, manifest):
+        """The MCP process cannot do better than the pickle anyway."""
+        from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
+
+        assert _offline_graph_is_acceptable(manifest, tier1_here=False) is True
+
+
+@pytest.mark.unit
+class TestOfflineRouteEndToEnd:
+    def _fake_context(self, manifest, requirement_graph):
+        idx = SimpleNamespace(manifest=manifest, requirement_graph=requirement_graph)
+        return SimpleNamespace(
+            has_index=lambda: True,
+            protocol_indexes={"p": idx},
+        )
+
+    def test_acceptable_manifest_returns_cached_graph_without_reading_files(
+        self, tmp_path, monkeypatch
+    ):
+        """(f) An acceptable cached graph is returned verbatim; no file I/O."""
+        from ivy_lsp.mcp import model_builder
+
+        monkeypatch.setattr(model_builder, "tier1_available", lambda: True)
+
+        def _fail_open(*args, **kwargs):
+            raise AssertionError("must not read any file for an acceptable cache")
+
+        monkeypatch.setattr("builtins.open", _fail_open)
+
+        sentinel = object()
+        manifest = {
+            "version": 2,  # INDEX_FORMAT_VERSION at HEAD; see index_builder.py
+            "default_parse_tier": "ast",
+            "tier1_available": True,
+        }
+        ctx = self._fake_context(manifest, sentinel)
+
+        graph = model_builder.build_requirement_graph(
+            root=str(tmp_path),
+            ivy_files=[],
+            resolver=None,
+            include_paths=[],
+            exclude_dirs=frozenset(),
+            workspace_context=ctx,
+        )
+
+        assert graph is sentinel
+
+    def test_unacceptable_manifest_falls_through_to_live_build(
+        self, tmp_path, monkeypatch
+    ):
+        """(f) A --fast manifest with tier1_available here falls through.
+
+        The live build runs for real rather than returning the stale
+        cached graph.
+        """
+        from ivy_lsp.mcp import model_builder
+
+        monkeypatch.setattr(model_builder, "tier1_available", lambda: True)
+
+        sentinel = object()
+        manifest = {
+            "version": 2,
+            "default_parse_tier": "lexer",
+            "tier1_available": True,
+        }
+        ctx = self._fake_context(manifest, sentinel)
+
+        rel = _write_workspace(tmp_path)
+        graph = model_builder.build_requirement_graph(
+            root=str(tmp_path),
+            ivy_files=[rel],
+            resolver=None,
+            include_paths=[],
+            exclude_dirs=frozenset(),
+            workspace_context=ctx,
+        )
+
+        assert graph is not None
+        assert graph is not sentinel
+        assert graph.requirements

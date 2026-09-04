@@ -10,11 +10,20 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections import Counter
 from typing import Any, Callable
 
+from ivy_lsp.core.analysis.requirement_extractor import extract_requirements
+from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+from ivy_lsp.core.parsing.tiered_extractor import tier1_available
 from ivy_lsp.infra.utils.name_utils import get_last_component
 
 logger = logging.getLogger(__name__)
+
+# Matches the index builder's default (index_builder.py's parser_timeout);
+# bounds how long one file's parse can block a lazy build whose callers
+# wait up to 15s for get_or_wait().
+_PARSE_LOCK_TIMEOUT_S = 5.0
 
 
 def build_mcp_model(
@@ -113,6 +122,34 @@ def build_mcp_model(
     return model
 
 
+def _offline_graph_is_acceptable(manifest: dict, tier1_here: bool) -> bool:
+    """Decide whether a cached offline requirement graph may be reused.
+
+    This is a provenance check, not a per-node inspection: it asks how the
+    index *was built*, never what tier any individual requirement carries.
+    Per-node inspection would reject any pickle with one timed-out file and
+    force a live rebuild that hits the very same timeout -- the rule has to
+    be policy (was this index built at Tier 1?) AND capability (can this
+    process even do better right now?), combined with OR.
+
+    Args:
+        manifest: The offline index's manifest.json content.
+        tier1_here: Whether this MCP process can itself run Tier 1
+            (``tier1_available()``).
+
+    Returns:
+        True if the cached graph should be used as-is.
+    """
+    from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, TIER_AST
+
+    built_at_tier1 = (
+        manifest.get("version") == INDEX_FORMAT_VERSION
+        and manifest.get("default_parse_tier") == TIER_AST
+        and manifest.get("tier1_available") is True
+    )
+    return built_at_tier1 or not tier1_here
+
+
 def build_requirement_graph(
     root: str,
     ivy_files: list[str],
@@ -124,6 +161,7 @@ def build_requirement_graph(
     workspace_context: Any = None,
     find_ivy_files_cached_fn: Any = None,
     populate_semantic_model_fn: Callable[[Any], None] | None = None,
+    resolve_callback: Callable[..., Any] | None = None,
 ) -> Any:
     """Build a RequirementGraph from workspace .ivy files.
 
@@ -144,15 +182,25 @@ def build_requirement_graph(
         populate_semantic_model_fn: Optional callback ``(graph) -> None``
             called after a successful build to mirror graph data into the
             SemanticModel.
+        resolve_callback: Include-resolution callback passed straight to
+            ``IvyParserWrapper``. Falls back to ``resolver.resolve`` when
+            omitted, so both the requirement graph and the symbol model
+            resolve includes identically.
 
     Returns:
         A RequirementGraph instance, or None if the build failed.
     """
+    # Single capability probe for this build: decides both whether a cached
+    # offline graph is acceptable and whether the live route may parse.
+    tier1_here = tier1_available()
+
     # Try offline index before doing the expensive build
     try:
         if workspace_context is not None and workspace_context.has_index():
             for _proto, idx in workspace_context.protocol_indexes.items():
-                if idx.requirement_graph is not None:
+                if idx.requirement_graph is not None and _offline_graph_is_acceptable(
+                    idx.manifest, tier1_here
+                ):
                     logger.info("Loaded requirement graph from offline index")
                     return idx.requirement_graph
     except Exception:
@@ -162,9 +210,6 @@ def build_requirement_graph(
         )
 
     try:
-        from ivy_lsp.core.analysis.light_mode_extractor import (
-            extract_requirements_light,
-        )
         from ivy_lsp.core.analysis.requirement_graph import (
             ActionNode,
             RequirementGraph,
@@ -175,6 +220,16 @@ def build_requirement_graph(
         graph = RequirementGraph()
         all_writes: list[tuple[str, str, int]] = []
         known_vars: set[str] = set()
+
+        parser_wrapper = None
+        if tier1_here:
+            parser_wrapper = IvyParserWrapper(
+                resolve_callback=(
+                    resolve_callback
+                    if resolve_callback is not None
+                    else getattr(resolver, "resolve", None)
+                )
+            )
 
         discovered = (
             find_ivy_files_cached_fn(root)
@@ -206,7 +261,27 @@ def build_requirement_graph(
                 continue
 
             files_scanned += 1
-            reqs, writes = extract_requirements_light(source, abs_path)
+
+            ast = None
+            if parser_wrapper is not None:
+                # Nothing may escape from the parse step: TimeoutError (lock
+                # contention), RuntimeError (Z3/ivy missing), or anything
+                # else falls back to the light-mode tier for this one file
+                # rather than aborting the whole build.
+                try:
+                    pr = parser_wrapper.parse(
+                        source, filename=abs_path, timeout=_PARSE_LOCK_TIMEOUT_S
+                    )
+                    ast = pr.ast if pr.success else None
+                except Exception as exc:
+                    logger.debug(
+                        "Parse failed for %s (%s); falling back to light tier",
+                        rel_path,
+                        type(exc).__name__,
+                    )
+                    ast = None
+
+            reqs, writes = extract_requirements(source, abs_path, ast=ast)
             if not reqs and not writes:
                 continue
 
@@ -224,6 +299,8 @@ def build_requirement_graph(
             files_scanned,
             t1 - t0,
         )
+        tier_counts = Counter(r.extraction_tier for r in graph.requirements.values())
+        logger.info("Requirement graph: extraction tiers — %s", dict(tier_counts))
 
         # Create ActionNodes from monitor_action references
         for req in graph.requirements.values():

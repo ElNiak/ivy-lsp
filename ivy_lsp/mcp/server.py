@@ -469,6 +469,7 @@ class McpServerState:
             workspace_context=self.workspace_context,
             find_ivy_files_cached_fn=self.find_ivy_files_cached,
             populate_semantic_model_fn=self._populate_semantic_model_from_graph,
+            resolve_callback=self.make_resolve_callback(),
         )
 
     # --- Visualization server proxy ---
