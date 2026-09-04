@@ -129,7 +129,7 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
         "required": (
             "workflow",
             "phase_after_resume",
-            "source_pending_dispatch_index",
+            "source_pending_dispatch_event_id",
         ),
         "optional": ("g0_cycle",),
     },
@@ -642,11 +642,10 @@ def _handle_append_journal(
                 )
 
     # Shape validation: presence, not truthiness. Contract §3 declares
-    # session_start.resumed_from as "(str or null)", and
-    # workflow_resumed.source_pending_dispatch_index is 0 for the first
-    # hand-off — a truthiness test (`not payload.get(f)`) would false-warn
-    # on both. Known blind spot: a required field that is present but
-    # empty (e.g. artifact="") is not caught.
+    # session_start.resumed_from as "(str or null)" — a truthiness test
+    # (`not payload.get(f)`) would false-warn on it. Known blind spot: a
+    # required field that is present but empty (e.g. artifact="") is not
+    # caught.
     #
     # Known type missing a required field warns and still writes; it is
     # never converted into an error_response — dropping a real event

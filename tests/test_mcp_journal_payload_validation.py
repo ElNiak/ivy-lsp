@@ -152,16 +152,54 @@ async def test_unknown_event_type_still_rejected(workflow_tool):
 
 
 @pytest.mark.asyncio
-async def test_presence_not_truthiness_zero_value_does_not_warn(workflow_tool):
-    """workflow_resumed.source_pending_dispatch_index=0 must not false-warn.
+async def test_presence_not_truthiness_null_value_does_not_warn(workflow_tool):
+    """session_start.resumed_from=null must not false-warn.
 
-    Contract §3: source_pending_dispatch_index is 0 for the first hand-off.
-    A truthiness check (`not payload.get(f)`) would incorrectly warn here;
-    the check must be presence-based (`f not in payload`).
+    Contract §3 allows a null ``resumed_from`` on a cold start. A truthiness
+    check (`not payload.get(f)`) would incorrectly warn here; the check must
+    be presence-based (`f not in payload`).
     """
     tool_fn, ctx, tmp_path = workflow_tool
 
     result = await tool_fn(
+        action="append_journal",
+        event_type="session_start",
+        state=json.dumps({"resumed_from": None}),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert "warnings" not in result
+
+
+@pytest.mark.asyncio
+async def test_workflow_resumed_references_the_consumed_dispatch_by_event_id(
+    workflow_tool,
+):
+    """The consumed pending_dispatch is named by event_id, not a list index.
+
+    A list position is renumbered by rotation and was never a journal
+    position anyway (the orchestrator reads a last-N window). The old
+    integer key is now an undocumented extra and must warn.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    good = await tool_fn(
+        action="append_journal",
+        event_type="workflow_resumed",
+        state=json.dumps(
+            {
+                "workflow": "refine",
+                "phase_after_resume": "init",
+                "source_pending_dispatch_event_id": "0123456789ab",
+            }
+        ),
+        protocol="bgp",
+    )
+    assert good["success"] is True
+    assert "warnings" not in good
+
+    stale = await tool_fn(
         action="append_journal",
         event_type="workflow_resumed",
         state=json.dumps(
@@ -173,9 +211,10 @@ async def test_presence_not_truthiness_zero_value_does_not_warn(workflow_tool):
         ),
         protocol="bgp",
     )
-
-    assert result["success"] is True
-    assert "warnings" not in result
+    assert stale["success"] is True
+    warnings = stale.get("warnings", [])
+    assert any("source_pending_dispatch_event_id" in w for w in warnings), warnings
+    assert any("source_pending_dispatch_index" in w for w in warnings), warnings
 
 
 @pytest.mark.asyncio
@@ -229,7 +268,7 @@ _CLOSED_TYPE_PAYLOADS = [
         {
             "workflow": "refine",
             "phase_after_resume": "init",
-            "source_pending_dispatch_index": 0,
+            "source_pending_dispatch_event_id": "0123456789ab",
         },
         "bogus_extra",
     ),
