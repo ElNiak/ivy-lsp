@@ -235,7 +235,7 @@ class ScopeManagerMixin(_ScopeManagerBase):
     ) -> None:
         """Extract export/import declarations and store in the index."""
         try:
-            if result.success:
+            if result.success and result.ast is not None:
                 info = extract_exports_imports_full(result.ast, filepath, source)
             else:
                 info = extract_exports_imports_light(source, filepath)

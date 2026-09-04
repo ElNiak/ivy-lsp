@@ -749,6 +749,27 @@ after send {
 }
 """
 
+# Self-contained (no include, unlike SAMPLE_IVY_MAIN) so Tier 1 always
+# succeeds regardless of workspace layout. Uses the "export action name(...)
+# = {...}" inline form (not a bare "export name") because that is the
+# concrete case where the AST and light-mode (regex/lexer) export
+# extractors diverge: the light EXPORT_RE pattern
+# "(?:action\\s+)?export\\s+([\\w.]+)" expects an optional "action" BEFORE
+# "export", so on "export action send(...)" it captures the literal word
+# "action" instead of the exported name "send". The AST walk in
+# extract_exports_imports_full does not have this bug.
+SAMPLE_IVY_EXPORT_IMPORT_SELF_CONTAINED = """\
+#lang ivy1.7
+
+type packet
+action recv(p: packet)
+
+export action send(p: packet) = {
+}
+
+import recv
+"""
+
 
 class TestParserCapabilityInIndex:
     """Task 6: the index writer is AST-grade when Tier 1 is available."""
@@ -839,3 +860,44 @@ class TestExports:
         main_exports = exports["main.ivy"]
         assert "send" in main_exports.get("exports", [])
         assert "recv" in main_exports.get("imports", [])
+
+
+class TestExportsUseAstWhenAvailable:
+    """F7(a): exports are AST-grade when Tier 1 succeeded.
+
+    index_builder.py used to call extract_exports_imports_light
+    unconditionally, even when result.ast was populated, so one artifact
+    carried AST-grade requirements alongside lexer-grade exports.
+    """
+
+    def test_ast_grade_exports_match_full_extractor(self, tmp_path):
+        pytest.importorskip("ivy")
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path,
+            "quic",
+            {"main.ivy": SAMPLE_IVY_EXPORT_IMPORT_SELF_CONTAINED},
+        )
+        config = _make_workspace_config(ws_root)
+        builder = IndexBuilder(ws_root, config)  # fast=False (default)
+        builder.build_protocol(proto_dir)
+
+        exports = _read_index_json(proto_dir, "exports.json")
+        main_exports = exports["main.ivy"]
+
+        from ivy_lsp.core.analysis.requirement_extractor import (
+            extract_exports_imports_full,
+        )
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+        main_path = os.path.join(proto_dir, "main.ivy")
+        parsed = IvyParserWrapper().parse(
+            SAMPLE_IVY_EXPORT_IMPORT_SELF_CONTAINED, filename=main_path
+        )
+        assert (
+            parsed.success and parsed.ast is not None
+        ), "fixture must parse at Tier 1 for this test to be meaningful"
+
+        expected = extract_exports_imports_full(
+            parsed.ast, main_path, SAMPLE_IVY_EXPORT_IMPORT_SELF_CONTAINED
+        ).to_dict()
+        assert main_exports == expected

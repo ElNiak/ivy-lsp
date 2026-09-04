@@ -148,7 +148,10 @@ def _extract_one_file(
         collection fields are empty.
     """
     from ivy_lsp.core.analysis.light_mode_extractor import extract_exports_imports_light
-    from ivy_lsp.core.analysis.requirement_extractor import extract_requirements
+    from ivy_lsp.core.analysis.requirement_extractor import (
+        extract_exports_imports_full,
+        extract_requirements,
+    )
     from ivy_lsp.core.indexer.include_resolver import IncludeResolver
     from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
     from ivy_lsp.infra.utils.path_normalize import remap_node_id
@@ -205,7 +208,15 @@ def _extract_one_file(
 
     # -- Exports / imports ---------------------------------------------------
     try:
-        export_info = extract_exports_imports_light(source, filepath)
+        # AST-grade when Tier 1 produced one, mirroring the deep-indexer
+        # worker (parallel_indexer.py) -- otherwise one artifact would
+        # carry AST-grade requirements (below) alongside lexer-grade
+        # exports, e.g. misreading "export action name(...) = {...}" as
+        # exporting the literal word "action".
+        if result.ast is not None:
+            export_info = extract_exports_imports_full(result.ast, filepath, source)
+        else:
+            export_info = extract_exports_imports_light(source, filepath)
         exports = export_info.to_dict()
         export_error: Optional[str] = None
     except Exception as exc:

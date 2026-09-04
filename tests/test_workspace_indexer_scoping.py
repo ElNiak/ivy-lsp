@@ -112,6 +112,31 @@ class TestExportImportExtraction:
         mock_full.assert_called_once_with(result.ast, filepath, source)
         assert indexer._file_export_imports[filepath] is expected
 
+    def test_light_mode_when_success_but_no_ast(self):
+        """F7(b): success alone is not enough -- ast must also be present.
+
+        A parse can report success=True with ast=None. Using the
+        AST-grade extractor there would silently no-op (it guards on
+        ``ast_obj is None`` internally and returns an empty result), so
+        the guard here must match the sibling requirement-extraction
+        guard at _extract_file_requirements
+        (``result.success and result.ast is not None``).
+        """
+        indexer, _, _ = _make_indexer()
+        result = _make_parse_result(success=True, ast=None)
+        filepath = "/fake/test.ivy"
+        source = "export quic.send\n"
+        expected = _make_export_import_info(filepath, exports=["quic.send"])
+
+        with patch(
+            "ivy_lsp.core.indexer.scope_manager.extract_exports_imports_light",
+            return_value=expected,
+        ) as mock_light:
+            indexer._extract_file_exports_imports(filepath, result, source)
+
+        mock_light.assert_called_once_with(source, filepath)
+        assert indexer._file_export_imports[filepath] is expected
+
     def test_light_mode_on_failed_parse(self):
         indexer, _, _ = _make_indexer()
         result = _make_parse_result(success=False)
