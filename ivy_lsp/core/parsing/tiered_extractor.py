@@ -18,7 +18,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 from lsprotocol.types import SymbolKind
 
@@ -52,6 +52,8 @@ class ExtractionResult:
     tier_used: int = 0
     timing_ms: float = 0.0
     errors: List[TierError] = field(default_factory=list)
+    ast: Any = None
+    """The parsed Ivy AST, set only when Tier 1 (parser) succeeded."""
 
     @property
     def symbol_count(self) -> int:
@@ -89,6 +91,30 @@ _INDIVIDUAL_DECL_RE = re.compile(r"^\s*individual\s+([\w.]+)\s*:\s*(\w+)", re.MU
 _OBJECT_DECL_RE = re.compile(
     r"^\s*(object|module|isolate)\s+([\w.]+)\s*(?:=\s*\{)?", re.MULTILINE
 )
+
+# ---------------------------------------------------------------------------
+# Capability probe (shared with the MCP side)
+# ---------------------------------------------------------------------------
+
+
+def tier1_available() -> bool:
+    """Report whether Tier 1 (the real Ivy parser) is importable.
+
+    Unlike :meth:`TieredExtractor.probe_tiers`, which checks the LSP's own
+    ``ast_to_symbols``/``IvyParserWrapper`` wrapper modules, this checks the
+    ``ivy`` package itself -- the capability those wrappers depend on. No
+    caching: Python's own import cache already makes repeated calls cheap,
+    and a cache here would fight ``monkeypatch`` in tests.
+
+    Returns:
+        ``True`` iff ``import ivy.ivy_parser`` succeeds.
+    """
+    try:
+        import ivy.ivy_parser  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
 
 # ---------------------------------------------------------------------------
 # TieredExtractor
@@ -197,7 +223,9 @@ class TieredExtractor:
         if self._parser_available is not False and force_tier in (0, 1):
             t0 = time.monotonic()
             try:
-                symbols, includes, references = self._try_parser(source, filepath)
+                symbols, includes, references, ast_obj = self._try_parser(
+                    source, filepath
+                )
                 elapsed = (time.monotonic() - t0) * 1000
                 logger.debug(
                     "%s: tier=1 (parser) succeeded, %d symbols, %d includes (%.1fms)",
@@ -213,6 +241,7 @@ class TieredExtractor:
                     tier_used=1,
                     timing_ms=elapsed,
                     errors=errors,
+                    ast=ast_obj,
                 )
                 self._trace_result(filepath, result)
                 return result
@@ -320,7 +349,7 @@ class TieredExtractor:
 
     def _try_parser(
         self, source: str, filepath: str
-    ) -> Tuple[List[IvySymbol], List[str], List[SymbolReference]]:
+    ) -> Tuple[List[IvySymbol], List[str], List[SymbolReference], Any]:
         """Tier 1: Full PLY parser via IvyParserWrapper + ast_to_symbols.
 
         Raises ImportError if ivy package is unavailable.
@@ -357,7 +386,7 @@ class TieredExtractor:
             )
             references = []
 
-        return symbols, includes, references
+        return symbols, includes, references, result.ast
 
     def _try_lexer(
         self, source: str, filepath: str

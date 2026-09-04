@@ -147,10 +147,8 @@ def _extract_one_file(
         If the file cannot be read, ``result.error`` is set and all other
         collection fields are empty.
     """
-    from ivy_lsp.core.analysis.light_mode_extractor import (
-        extract_exports_imports_light,
-        extract_requirements_light,
-    )
+    from ivy_lsp.core.analysis.light_mode_extractor import extract_exports_imports_light
+    from ivy_lsp.core.analysis.requirement_extractor import extract_requirements
     from ivy_lsp.core.indexer.include_resolver import IncludeResolver
     from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
     from ivy_lsp.infra.utils.path_normalize import remap_node_id
@@ -221,7 +219,7 @@ def _extract_one_file(
     requirements: list = []
     req_error: Optional[str] = None
     try:
-        reqs, _writes = extract_requirements_light(source, filepath)
+        reqs, _writes = extract_requirements(source, filepath, ast=result.ast)
         for r in reqs:
             r.file = rel_path
             r.id = remap_node_id(r.id, lambda _p: rel_path)
@@ -674,11 +672,16 @@ class IndexBuilder:
         )
 
         # -- 10. Write output to .ivy-index/ --------------------------------
+        from ivy_lsp.core.parsing.tiered_extractor import tier1_available
         from ivy_lsp.lsp.index_writer import write_index_artifacts
 
         index_dir = os.path.join(protocol_dir, ".ivy-index")
 
-        # Build manifest
+        # Build manifest. default_parse_tier is policy (fast or not); it is
+        # deliberately kept separate from tier1_available, which is capability
+        # (whether the ivy parser is importable in this builder process) --
+        # a fast build's policy choice must not be conflated with what the
+        # process could actually do.
         default_tier = TIER_LEXER if self.fast else TIER_AST
         manifest = {
             "version": INDEX_FORMAT_VERSION,
@@ -686,6 +689,7 @@ class IndexBuilder:
             "created_at": datetime.now(timezone.utc).isoformat(),
             "builder_version": _BUILDER_VERSION,
             "default_parse_tier": default_tier,
+            "tier1_available": tier1_available(),
             "files": manifest_files,
         }
 

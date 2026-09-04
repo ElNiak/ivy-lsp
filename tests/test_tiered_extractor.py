@@ -407,3 +407,66 @@ class TestPopulateModelFromSymbols:
         type_nodes = list(model.get_nodes_by_type(TypeNode))
         assert len(type_nodes) == 1
         assert type_nodes[0].qualified_name == "frame.this"
+
+
+# ---------------------------------------------------------------------------
+# Tier 1 (parser): the AST is retained on ExtractionResult
+# ---------------------------------------------------------------------------
+
+
+class TestTier1Ast:
+    """``ExtractionResult.ast`` is set only when Tier 1 (parser) succeeded."""
+
+    _VALID_SOURCE = (
+        "#lang ivy1.7\n\n"
+        "type t\n"
+        "interpret t -> int\n\n"
+        "action send(x:t) = {\n"
+        "    require x > 0;\n"
+        "}\n"
+    )
+
+    def test_ast_present_when_tier1_succeeds(self):
+        pytest.importorskip("ivy")
+
+        ext = TieredExtractor()
+        result = ext.extract(self._VALID_SOURCE, "ast_present.ivy")
+
+        assert result.tier_used == 1
+        assert result.ast is not None
+
+    def test_ast_none_when_tier1_skipped(self):
+        ext = TieredExtractor(skip_tier1=True)
+        result = ext.extract(self._VALID_SOURCE, "ast_skipped.ivy")
+
+        assert result.tier_used != 1
+        assert result.ast is None
+
+
+# ---------------------------------------------------------------------------
+# tier1_available(): shared capability probe (imports ivy.ivy_parser)
+# ---------------------------------------------------------------------------
+
+
+class TestTier1Available:
+    """``tier1_available()`` reports whether ``ivy.ivy_parser`` is importable."""
+
+    def test_true_when_ivy_parser_importable(self):
+        pytest.importorskip("ivy")
+        from ivy_lsp.core.parsing.tiered_extractor import tier1_available
+
+        assert tier1_available() is True
+
+    def test_false_when_ivy_parser_import_blocked(self, monkeypatch):
+        import sys
+
+        # Setting sys.modules[name] = None is CPython's documented signal to
+        # the import system that the module must not be importable: any
+        # subsequent "import ivy.ivy_parser" raises ImportError even though
+        # the real module was already cached. Verified empirically before
+        # relying on it here.
+        monkeypatch.setitem(sys.modules, "ivy.ivy_parser", None)
+
+        from ivy_lsp.core.parsing.tiered_extractor import tier1_available
+
+        assert tier1_available() is False

@@ -724,6 +724,79 @@ class TestRequirements:
         assert "monitor_action" in req
 
 
+# A require statement whose formula spans two physical lines. This is the
+# same shape as WRAPPED_REQUIRE_SOURCE in test_requirement_extraction_
+# determinism.py: REQUIRE_RE's line-based capture can't span the embedded
+# newline, so the regex/lexer path is blind to it, while the real Ivy
+# parser (Tier 1) is not -- it is the concrete case that distinguishes
+# "ast" from "lexer"/"regex" requirement extraction.
+SAMPLE_IVY_WRAPPED_REQUIRE = """\
+#lang ivy1.7
+
+type packet
+action send(p: packet)
+
+export send
+
+after send {
+    require p ~=
+        0;
+}
+"""
+
+
+class TestParserCapabilityInIndex:
+    """Task 6: the index writer is AST-grade when Tier 1 is available."""
+
+    def test_ast_tier_requirements_on_full_build(self, tmp_path):
+        pytest.importorskip("ivy")
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path,
+            "quic",
+            {"main.ivy": SAMPLE_IVY_WRAPPED_REQUIRE},
+        )
+        config = _make_workspace_config(ws_root)
+        builder = IndexBuilder(ws_root, config)  # fast=False (default)
+        builder.build_protocol(proto_dir)
+
+        reqs = _read_index_json(proto_dir, "requirements.json")
+        main_reqs = reqs["main.ivy"]
+        assert len(main_reqs) >= 1
+        assert {r["extraction_tier"] for r in main_reqs} == {"ast"}
+
+    def test_non_ast_tier_requirements_on_fast_build(self, tmp_path):
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path,
+            "quic",
+            {"main.ivy": SAMPLE_IVY_MAIN},
+        )
+        config = _make_workspace_config(ws_root)
+        builder = IndexBuilder(ws_root, config, fast=True)
+        builder.build_protocol(proto_dir)
+
+        reqs = _read_index_json(proto_dir, "requirements.json")
+        main_reqs = reqs["main.ivy"]
+        assert len(main_reqs) >= 1
+        for r in main_reqs:
+            assert r["extraction_tier"] != "ast"
+            assert r["extraction_tier"] != ""
+
+    def test_manifest_records_tier1_available(self, tmp_path):
+        pytest.importorskip("ivy")
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path,
+            "quic",
+            {"main.ivy": SAMPLE_IVY_MAIN},
+        )
+        config = _make_workspace_config(ws_root)
+        builder = IndexBuilder(ws_root, config)
+        builder.build_protocol(proto_dir)
+
+        manifest = _read_index_json(proto_dir, "manifest.json")
+        assert "default_parse_tier" in manifest
+        assert manifest["tier1_available"] is True
+
+
 class TestExports:
     """Test exports.json output."""
 
