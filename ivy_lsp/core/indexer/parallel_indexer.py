@@ -8,7 +8,7 @@ import sys
 import threading
 from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +22,13 @@ class WorkerResult:
     symbols: List[dict]
     errors: List[str] = field(default_factory=list)
     includes: List[str] = field(default_factory=list)
+    # Requirements/exports extracted with the AST while it is still in the
+    # worker process. Plain dicts/tuples only -- this crosses a ``spawn``
+    # process boundary (see ivy_lsp/infra/utils/process.py), so no AST or
+    # other live object may be attached here.
+    requirements: List[dict] = field(default_factory=list)
+    writes: List[Tuple[str, str, int]] = field(default_factory=list)
+    exports: Optional[dict] = None
 
 
 from ivy_lsp.infra.utils.process import worker_init as _worker_init
@@ -54,6 +61,8 @@ def worker_parse_file(
         )
 
     # Try full parser first
+    syms = None
+    ast_obj = None
     try:
         from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
@@ -69,23 +78,19 @@ def worker_parse_file(
         result = parser.parse(source, filepath)
         if result.success and result.ast is not None:
             syms = ast_to_symbols(result.ast, filepath, source)
-            return WorkerResult(
-                filepath=filepath,
-                success=True,
-                symbols=[s.to_dict() for s in syms],
-                errors=[],
-            )
-        # Parse ran but failed — record errors for diagnostics
-        error_strs = []
-        if hasattr(result, "errors") and result.errors:
-            from ivy_lsp.infra.utils.ivy_output import format_ivy_error
+            ast_obj = result.ast
+        else:
+            # Parse ran but failed — record errors for diagnostics
+            error_strs = []
+            if hasattr(result, "errors") and result.errors:
+                from ivy_lsp.infra.utils.ivy_output import format_ivy_error
 
-            error_strs = [format_ivy_error(e) for e in result.errors]
-        logger.debug(
-            "Worker: parse returned success=False for %s: %s",
-            filepath,
-            "; ".join(error_strs) if error_strs else "(no error details)",
-        )
+                error_strs = [format_ivy_error(e) for e in result.errors]
+            logger.debug(
+                "Worker: parse returned success=False for %s: %s",
+                filepath,
+                "; ".join(error_strs) if error_strs else "(no error details)",
+            )
     except ImportError as e:
         logger.warning(
             "Worker: ivy import failed for %s: %s (sys.path has %d entries)",
@@ -95,6 +100,47 @@ def worker_parse_file(
         )
     except Exception as e:
         logger.warning("Worker: parse failed for %s: %s", filepath, e)
+
+    if syms is not None:
+        # Parse succeeded. Extract requirements/exports with the AST in a
+        # try/except of their own, deliberately separate from the parse
+        # try/except above: an extractor bug must not be caught by that
+        # block and fall through to the fallback lexer scan below, which
+        # would demote these already-good AST symbols to fallback quality.
+        requirements: List[dict] = []
+        writes: List[Tuple[str, str, int]] = []
+        exports: Optional[dict] = None
+        extraction_errors: List[str] = []
+        try:
+            from ivy_lsp.core.analysis.requirement_extractor import (
+                extract_exports_imports_full,
+                extract_requirements,
+            )
+
+            reqs, writes = extract_requirements(source, filepath, ast=ast_obj)
+            requirements = [r.to_dict() for r in reqs]
+            info = extract_exports_imports_full(ast_obj, filepath, source)
+            exports = info.to_dict()
+        except Exception as e:
+            logger.warning(
+                "Worker: requirement/export extraction failed for %s: %s",
+                filepath,
+                e,
+            )
+            requirements = []
+            writes = []
+            exports = None
+            extraction_errors.append(f"Requirement extraction failed: {e}")
+
+        return WorkerResult(
+            filepath=filepath,
+            success=True,
+            symbols=[s.to_dict() for s in syms],
+            errors=extraction_errors,
+            requirements=requirements,
+            writes=writes,
+            exports=exports,
+        )
 
     # Fallback: lexer-based scan
     from ivy_lsp.core.parsing.fallback_scanner import fallback_scan

@@ -13,10 +13,6 @@ import os
 import time
 from typing import TYPE_CHECKING, Any, List, Optional
 
-from ivy_lsp.core.analysis.light_mode_extractor import (
-    extract_exports_imports_light,
-    extract_requirements_light,
-)
 from ivy_lsp.core.parsing.symbols import IvySymbol, SymbolTable
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import LogCategory, LogEvent
@@ -114,11 +110,6 @@ class DeepIndexMixin(_DeepIndexBase):
         if use_parallel:
             if self._stop_requested.is_set():
                 return
-            logger.warning(
-                "Parallel deep indexing uses light-mode extraction only "
-                "(T2/T3 semantic tiers skipped). Set 'ivy.lsp.parseWorkers' "
-                "to 1 in VS Code settings for full semantic analysis."
-            )
             try:
                 self._deep_index_parallel(test_files, num_workers)
             except RuntimeError as e:
@@ -292,6 +283,8 @@ class DeepIndexMixin(_DeepIndexBase):
         if self._stop_requested.is_set():
             return
 
+        from ivy_lsp.core.analysis.requirement_graph import RequirementNode
+        from ivy_lsp.core.analysis.test_scope import ExportImportInfo
         from ivy_lsp.core.indexer.parallel_indexer import ParallelDeepIndexer
         from ivy_lsp.core.parsing.symbols import IvySymbol as _IvySymbol
 
@@ -314,23 +307,31 @@ class DeepIndexMixin(_DeepIndexBase):
             if worker_result.success:
                 symbols = [_IvySymbol.from_dict(d) for d in worker_result.symbols]
                 self._upgrade_file_symbols(filepath, symbols, None)
-                # Re-extract requirements and exports with light-mode
-                # extractors.  ASTs can't cross process boundaries so
-                # full extraction isn't possible, but re-running light
-                # mode ensures consistency with the serial path.
+                # Requirements and exports were already extracted in the
+                # worker (which still had the AST) so parallel indexing
+                # stamps "ast", exactly like the serial path -- no
+                # test-file count may change the tier.  On worker-side
+                # extraction failure, worker_result.requirements/exports
+                # ship empty/None, matching what serial does when
+                # _extract_file_requirements's try/except swallows a
+                # failure: the file's old nodes are removed and nothing
+                # new is added.
                 try:
+                    self._requirement_graph.remove_file(filepath)
+                    reqs = [
+                        RequirementNode.from_dict(d) for d in worker_result.requirements
+                    ]
+                    self._requirement_graph.add_file_requirements(
+                        filepath, reqs, worker_result.writes
+                    )
+                    if worker_result.exports is not None:
+                        info = ExportImportInfo.from_dict(worker_result.exports)
+                        with self._exports_lock:
+                            self._file_export_imports[filepath] = info
+
                     source = self._read_source(filepath)
                     if source is None:
                         raise OSError(f"Cannot read {filepath}")
-                    # Remove Phase 1 light requirements before re-adding
-                    self._requirement_graph.remove_file(filepath)
-                    reqs, writes = extract_requirements_light(source, filepath)
-                    self._requirement_graph.add_file_requirements(
-                        filepath, reqs, writes
-                    )
-                    info = extract_exports_imports_light(source, filepath)
-                    with self._exports_lock:
-                        self._file_export_imports[filepath] = info
                     # Inline T1+T2+T3 (same pattern as serial path) so
                     # the subsequent bulk T1+T2 run can skip these files.
                     if self._analysis_pipeline is not None:
@@ -369,7 +370,7 @@ class DeepIndexMixin(_DeepIndexBase):
                             )
                 except Exception:
                     logger.debug(
-                        "Parallel: light extraction failed for %s",
+                        "Parallel: requirement graph update failed for %s",
                         filepath,
                         exc_info=True,
                     )

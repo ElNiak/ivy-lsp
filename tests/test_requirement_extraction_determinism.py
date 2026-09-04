@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import gzip
 import pickle
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -366,10 +367,6 @@ def _requirement_view(proto_dir: Path) -> set:
 class TestExtractionTierStableAcrossTestFileCount:
     """R3: deep_indexer.py:108-130's dispatch must not flip tier by count."""
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="R3: extraction tier flips on test-file count (deep_indexer.py:109)",
-    )
     def test_extraction_tier_stable_across_test_file_count(self, tmp_path, monkeypatch):
         pytest.importorskip("ivy")
         from ivy_lsp.infra.config import get_config, reset_config
@@ -427,3 +424,117 @@ class TestExtractionTierStableAcrossTestFileCount:
             )
         finally:
             reset_config()
+
+
+# ---------------------------------------------------------------------------
+# Task 4a: the worker must extract requirements/exports with the AST it
+# already has, instead of the parent falling back to light-mode extraction
+# once symbols cross the process boundary as plain dicts.
+#
+# Drives ``_deep_index_serial``/``_deep_index_parallel`` directly on two
+# fresh indexers over the SAME on-disk protocol (rather than relying on the
+# >3-file-count threshold inside ``_deep_index_from_tests_impl``), so the
+# parallel branch's real ``ProcessPoolExecutor`` dispatch (4 files >
+# ``ParallelDeepIndexer.SERIAL_THRESHOLD`` == 3) is exercised
+# deterministically regardless of ``IVY_LSP_PARSE_WORKERS``.
+#
+# ``RequirementNode.formula_text`` is normalized before comparison: the
+# underlying ``ivy`` library stamps a monotonically increasing "[asrtN]"
+# label into every comparison formula's ``str()`` output, keyed off a
+# process-global counter that increments on every ``IvyParserWrapper().
+# parse()`` call regardless of file content (verified directly: parsing
+# the identical source 4x in one process yields "[asrt1]", "[asrt3]",
+# "[asrt5]", "[asrt7]" -- and a plain "require x > 0" shows the same
+# pattern with "[asrt2]", "[asrt4]", "[asrt6]"). Serial parses all files
+# in one process so the counter accumulates across files; parallel
+# splits files across worker (sub)processes, each with its own counter
+# state -- so the label differs between serial and parallel even though
+# the requirement's real content is byte-identical. This is a pre-
+# existing Ivy-internal artifact orthogonal to Task 4a's extraction_tier
+# defect (parsing -- and thus this label -- happens in the worker in
+# both the pre- and post-fix code; only *where the extraction dispatch
+# happens* changed), so it is normalized out rather than treated as a
+# parity failure.
+# ---------------------------------------------------------------------------
+
+_ASRT_LABEL_RE = re.compile(r"^\[asrt\d+\] ")
+
+
+def _normalize_formula_text(reqs: list) -> list:
+    """Strip Ivy's process-global "[asrtN]" counter prefix for comparison."""
+    from dataclasses import replace
+
+    return [
+        replace(r, formula_text=_ASRT_LABEL_RE.sub("", r.formula_text)) for r in reqs
+    ]
+
+
+def _build_indexer(proto_dir: Path):
+    """Create a fresh ``WorkspaceIndexer`` over ``proto_dir`` and fast-index it."""
+    from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+    from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+    from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+    parser = IvyParserWrapper()
+    resolver = IncludeResolver(str(proto_dir))
+    indexer = WorkspaceIndexer(str(proto_dir), parser, resolver)
+    indexer._fast_index_all_files()
+    return indexer
+
+
+class TestWorkerExtractsRequirementsAndExports:
+    """Task 4a: serial and parallel deep indexing must be extraction-identical."""
+
+    def test_serial_and_parallel_produce_identical_requirements_and_exports(
+        self, tmp_path
+    ):
+        pytest.importorskip("ivy")
+
+        name = "parityproto"
+        proto_dir = tmp_path / "protocol-testing" / name / f"{name}_tests"
+        proto_dir.mkdir(parents=True)
+        for n in range(4):
+            _write_deep_index_test_file(proto_dir, name, n, with_require=True)
+
+        indexer_a = _build_indexer(proto_dir)
+        indexer_b = _build_indexer(proto_dir)
+
+        with indexer_a._exports_lock:
+            test_files_a = sorted(
+                f
+                for f, info in indexer_a._file_export_imports.items()
+                if info.has_exports
+            )
+        with indexer_b._exports_lock:
+            test_files_b = sorted(
+                f
+                for f, info in indexer_b._file_export_imports.items()
+                if info.has_exports
+            )
+        assert test_files_a == test_files_b
+        assert len(test_files_a) == 4, "fixture must exceed SERIAL_THRESHOLD (3)"
+
+        indexer_a._deep_index_serial(test_files_a)
+        indexer_b._deep_index_parallel(test_files_b, num_workers=2)
+
+        reqs_a = sorted(
+            indexer_a.requirement_graph.requirements.values(), key=lambda r: r.id
+        )
+        reqs_b = sorted(
+            indexer_b.requirement_graph.requirements.values(), key=lambda r: r.id
+        )
+
+        assert reqs_a, "fixture produced no requirements; proves nothing"
+        assert _normalize_formula_text(reqs_a) == _normalize_formula_text(reqs_b), (
+            "serial and parallel requirement graphs diverge:\n"
+            f"serial   = {reqs_a!r}\n"
+            f"parallel = {reqs_b!r}"
+        )
+        assert {r.extraction_tier for r in reqs_a} == {"ast"}
+        assert {r.extraction_tier for r in reqs_b} == {"ast"}
+
+        with indexer_a._exports_lock:
+            exports_a = dict(indexer_a._file_export_imports)
+        with indexer_b._exports_lock:
+            exports_b = dict(indexer_b._file_export_imports)
+        assert exports_a == exports_b
