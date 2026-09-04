@@ -18,7 +18,6 @@ from ivy_lsp.core.rfc.analyzer import RfcAnalyzer
 from ivy_lsp.core.rfc.parser import RfcSection, parse_rfc_text
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, safe_tool
-from ivy_lsp.mcp.tools.traceability import _extraction_tiers
 
 logger = logging.getLogger(__name__)
 
@@ -271,12 +270,6 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                 error_response("Either rfc_text or rfc_source must be provided")
             )
 
-        # Computed once and attached to whichever branch below succeeds --
-        # these "requirements" are freshly parsed from rfc_text, not read
-        # from the requirement graph, but the tier(s) behind the graph are
-        # still surfaced here for consistency with ivy_coverage.
-        extraction_tiers = _extraction_tiers(await ctx.get_req_graph())
-
         if output == "manifest":
             if not rfc_name:
                 return _tc.finish(
@@ -285,7 +278,6 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
             result_data = await _ivy_generate_manifest(
                 rfc_name, rfc_text, protocol, base_section
             )
-            result_data["extraction_tiers"] = extraction_tiers
             # Add metadata if we fetched the source
             if fetch_result:
                 import datetime
@@ -303,7 +295,6 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
             structured = await _ivy_extract_requirements_logic(
                 rfc_text, rfc_name, base_section
             )
-            structured["extraction_tiers"] = extraction_tiers
             return _tc.finish(structured)
 
     # --- ivy_manifest tool ---

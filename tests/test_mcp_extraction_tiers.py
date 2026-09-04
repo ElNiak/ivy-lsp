@@ -6,9 +6,11 @@ file pins that every MCP response reporting requirement counts also reports
 which tier(s) produced them, so a caller comparing two coverage numbers can
 tell whether the model changed or only the extractor did.
 
-Covers the five handlers that gained the ``extraction_tiers`` field:
-``ivy_coverage`` (mode="matrix"|"stats"|"gaps"|"diff") and
-``ivy_extract_requirements``.
+Covers the four ``ivy_coverage`` modes ("matrix"|"stats"|"gaps"|"diff")
+that carry the ``extraction_tiers`` field. ``ivy_extract_requirements``
+does not (see F5 in the whole-branch review): its "requirements" are
+freshly parsed from RFC text, not read from the workspace requirement
+graph, so the graph's tier(s) describe an unrelated thing entirely.
 """
 
 from __future__ import annotations
@@ -255,21 +257,26 @@ class TestCoverageExtractionTiersWhenGraphUnavailable:
 # ---------------------------------------------------------------------------
 
 
-class TestExtractRequirementsExtractionTiers:
+class TestExtractRequirementsHasNoExtractionTiers:
+    """F5: ivy_extract_requirements never reports extraction_tiers.
+
+    Its "requirements" are freshly parsed from RFC text, not read from the
+    workspace requirement graph -- the graph's tier(s) describe an
+    unrelated thing and must not be attached to this response.
+    """
+
     @pytest.mark.asyncio
-    async def test_structured_output_reports_extraction_tiers(self, tmp_path):
-        """ivy_extract_requirements(output='structured') carries tiers."""
+    async def test_structured_output_has_no_extraction_tiers(self, tmp_path):
         mcp = _get_mcp_app(str(tmp_path), requirement_graph=_mixed_tier_graph())
         result = await mcp.call_tool(
             "ivy_extract_requirements",
             {"rfc_text": "The sender MUST send data.", "output": "structured"},
         )
         data = json.loads(_extract_text(result))
-        assert data.get("extraction_tiers") == ["ast", "lexer"]
+        assert "extraction_tiers" not in data
 
     @pytest.mark.asyncio
-    async def test_manifest_output_reports_extraction_tiers(self, tmp_path):
-        """ivy_extract_requirements(output='manifest') carries tiers."""
+    async def test_manifest_output_has_no_extraction_tiers(self, tmp_path):
         mcp = _get_mcp_app(str(tmp_path), requirement_graph=_mixed_tier_graph())
         result = await mcp.call_tool(
             "ivy_extract_requirements",
@@ -280,15 +287,4 @@ class TestExtractRequirementsExtractionTiers:
             },
         )
         data = json.loads(_extract_text(result))
-        assert data.get("extraction_tiers") == ["ast", "lexer"]
-
-    @pytest.mark.asyncio
-    async def test_empty_graph_reports_empty_extraction_tiers(self, tmp_path):
-        """An empty requirement graph -> extraction_tiers: []."""
-        mcp = _get_mcp_app(str(tmp_path), requirement_graph=RequirementGraph())
-        result = await mcp.call_tool(
-            "ivy_extract_requirements",
-            {"rfc_text": "The sender MUST send data.", "output": "structured"},
-        )
-        data = json.loads(_extract_text(result))
-        assert data.get("extraction_tiers") == []
+        assert "extraction_tiers" not in data
