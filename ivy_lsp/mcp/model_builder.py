@@ -299,7 +299,13 @@ def build_requirement_graph(
                     )
                     ast = pr.ast if pr.success else None
                 except Exception as exc:
-                    logger.debug(
+                    # WARNING, not debug: the MCP server runs both
+                    # LazyAsyncBuilders (semantic model + requirement graph)
+                    # through the same process-global parser lock
+                    # (server.py), so a lock-contention timeout here is a
+                    # real, silent quality degradation for this file that
+                    # must be visible without turning on debug logging.
+                    logger.warning(
                         "Parse failed for %s (%s); falling back to light tier",
                         rel_path,
                         type(exc).__name__,
