@@ -187,7 +187,12 @@ class TestOfflineGraphIsAcceptable:
         from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
 
         manifest = {"version": 2, "default_parse_tier": "ast", "tier1_available": True}
-        assert _offline_graph_is_acceptable(manifest, tier1_here=True) is True
+        assert (
+            _offline_graph_is_acceptable(
+                manifest, tier1_here=True, staleness_status="fresh"
+            )
+            is True
+        )
 
     def test_lexer_default_tier_rejected_when_tier1_here(self):
         from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
@@ -197,7 +202,12 @@ class TestOfflineGraphIsAcceptable:
             "default_parse_tier": "lexer",
             "tier1_available": True,
         }
-        assert _offline_graph_is_acceptable(manifest, tier1_here=True) is False
+        assert (
+            _offline_graph_is_acceptable(
+                manifest, tier1_here=True, staleness_status="fresh"
+            )
+            is False
+        )
 
     def test_builder_without_tier1_rejected_when_tier1_here(self):
         from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
@@ -207,13 +217,23 @@ class TestOfflineGraphIsAcceptable:
             "default_parse_tier": "ast",
             "tier1_available": False,
         }
-        assert _offline_graph_is_acceptable(manifest, tier1_here=True) is False
+        assert (
+            _offline_graph_is_acceptable(
+                manifest, tier1_here=True, staleness_status="fresh"
+            )
+            is False
+        )
 
     def test_wrong_version_rejected_when_tier1_here(self):
         from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
 
         manifest = {"version": 1, "default_parse_tier": "ast", "tier1_available": True}
-        assert _offline_graph_is_acceptable(manifest, tier1_here=True) is False
+        assert (
+            _offline_graph_is_acceptable(
+                manifest, tier1_here=True, staleness_status="fresh"
+            )
+            is False
+        )
 
     @pytest.mark.parametrize(
         "manifest",
@@ -227,7 +247,56 @@ class TestOfflineGraphIsAcceptable:
         """The MCP process cannot do better than the pickle anyway."""
         from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
 
-        assert _offline_graph_is_acceptable(manifest, tier1_here=False) is True
+        assert (
+            _offline_graph_is_acceptable(
+                manifest, tier1_here=False, staleness_status="fresh"
+            )
+            is True
+        )
+
+    @pytest.mark.parametrize("staleness_status", ["fresh", "stale_minor"])
+    def test_matching_manifest_accepted_at_acceptable_staleness(self, staleness_status):
+        from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
+
+        manifest = {"version": 2, "default_parse_tier": "ast", "tier1_available": True}
+        assert (
+            _offline_graph_is_acceptable(
+                manifest, tier1_here=True, staleness_status=staleness_status
+            )
+            is True
+        )
+
+    def test_stale_major_rejected_even_with_matching_manifest(self):
+        """F2: staleness is an independent gate, not folded into provenance.
+
+        A provenance-valid manifest (would otherwise be accepted) must
+        still be rejected once its source files have all changed.
+        """
+        from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
+
+        manifest = {"version": 2, "default_parse_tier": "ast", "tier1_available": True}
+        assert (
+            _offline_graph_is_acceptable(
+                manifest, tier1_here=True, staleness_status="stale_major"
+            )
+            is False
+        )
+
+    def test_stale_major_rejected_even_when_tier1_not_here(self):
+        """Staleness must gate the ``not tier1_here`` escape hatch too."""
+        from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
+
+        manifest = {
+            "version": 1,
+            "default_parse_tier": "lexer",
+            "tier1_available": False,
+        }
+        assert (
+            _offline_graph_is_acceptable(
+                manifest, tier1_here=False, staleness_status="stale_major"
+            )
+            is False
+        )
 
 
 @pytest.mark.unit
@@ -237,11 +306,13 @@ class TestOfflineRouteEndToEnd:
         manifest,
         requirement_graph,
         index_dir="/fake/protocol-testing/p/.ivy-index",
+        staleness_status="fresh",
     ):
         idx = SimpleNamespace(
             manifest=manifest,
             requirement_graph=requirement_graph,
             index_dir=index_dir,
+            staleness=SimpleNamespace(status=staleness_status),
         )
         return SimpleNamespace(
             has_index=lambda: True,
@@ -361,6 +432,40 @@ class TestOfflineRouteEndToEnd:
             "tier1_available": True,
         }
         ctx = self._fake_context(manifest, sentinel)
+
+        rel = _write_workspace(tmp_path)
+        graph = model_builder.build_requirement_graph(
+            root=str(tmp_path),
+            ivy_files=[rel],
+            resolver=None,
+            include_paths=[],
+            exclude_dirs=frozenset(),
+            workspace_context=ctx,
+        )
+
+        assert graph is not None
+        assert graph is not sentinel
+
+    def test_stale_major_offline_graph_falls_through_to_live_build(
+        self, tmp_path, monkeypatch
+    ):
+        """F2: a provenance-valid but stale_major cached graph is not served.
+
+        Unlike test_unacceptable_manifest_falls_through_to_live_build (bad
+        provenance), this manifest would otherwise pass every provenance
+        check -- only staleness makes it unacceptable.
+        """
+        from ivy_lsp.mcp import model_builder
+
+        monkeypatch.setattr(model_builder, "tier1_available", lambda: True)
+
+        sentinel = object()
+        manifest = {
+            "version": 2,
+            "default_parse_tier": "ast",
+            "tier1_available": True,
+        }
+        ctx = self._fake_context(manifest, sentinel, staleness_status="stale_major")
 
         rel = _write_workspace(tmp_path)
         graph = model_builder.build_requirement_graph(

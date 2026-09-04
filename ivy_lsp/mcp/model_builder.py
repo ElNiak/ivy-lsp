@@ -25,6 +25,13 @@ logger = logging.getLogger(__name__)
 # wait up to 15s for get_or_wait().
 _PARSE_LOCK_TIMEOUT_S = 5.0
 
+# Staleness statuses under which a cached offline index (semantic model OR
+# requirement graph) may be served as-is. A provenance-valid pickle whose
+# source files have all since changed (stale_major) must not be trusted
+# just because it was built the "right" way -- both offline routes read
+# this one constant so they can never drift apart on the threshold.
+_ACCEPTABLE_STALENESS = ("fresh", "stale_minor")
+
 
 def build_mcp_model(
     workspace_context: Any,
@@ -80,7 +87,7 @@ def build_mcp_model(
                 if idx.semantic_model is None:
                     skipped_protos.append(f"{proto}(no model)")
                     continue
-                if idx.staleness.status not in ("fresh", "stale_minor"):
+                if idx.staleness.status not in _ACCEPTABLE_STALENESS:
                     skipped_protos.append(f"{proto}({idx.staleness.status})")
                     continue
                 merged.merge_from(idx.semantic_model)
@@ -122,7 +129,9 @@ def build_mcp_model(
     return model
 
 
-def _offline_graph_is_acceptable(manifest: dict, tier1_here: bool) -> bool:
+def _offline_graph_is_acceptable(
+    manifest: dict, tier1_here: bool, staleness_status: str
+) -> bool:
     """Decide whether a cached offline requirement graph may be reused.
 
     This is a provenance check, not a per-node inspection: it asks how the
@@ -130,16 +139,24 @@ def _offline_graph_is_acceptable(manifest: dict, tier1_here: bool) -> bool:
     Per-node inspection would reject any pickle with one timed-out file and
     force a live rebuild that hits the very same timeout -- the rule has to
     be policy (was this index built at Tier 1?) AND capability (can this
-    process even do better right now?), combined with OR.
+    process even do better right now?), combined with OR. Staleness is a
+    separate, independent gate: a pickle can be provenance-valid and still
+    describe source files that have since changed, so it is ANDed on top
+    rather than folded into the OR above.
 
     Args:
         manifest: The offline index's manifest.json content.
         tier1_here: Whether this MCP process can itself run Tier 1
             (``tier1_available()``).
+        staleness_status: The protocol index's ``staleness.status``
+            (``"fresh"`` | ``"stale_minor"`` | ``"stale_major"``).
 
     Returns:
         True if the cached graph should be used as-is.
     """
+    if staleness_status not in _ACCEPTABLE_STALENESS:
+        return False
+
     from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, TIER_AST
 
     built_at_tier1 = (
@@ -199,7 +216,7 @@ def build_requirement_graph(
         if workspace_context is not None and workspace_context.has_index():
             for _proto, idx in workspace_context.protocol_indexes.items():
                 if idx.requirement_graph is not None and _offline_graph_is_acceptable(
-                    idx.manifest, tier1_here
+                    idx.manifest, tier1_here, idx.staleness.status
                 ):
                     # index_builder.py:224-225 stores relative file/id on
                     # every node; the live route below always builds with
