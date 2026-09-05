@@ -29,8 +29,8 @@
 
 ivy-lsp:
 - Create `ivy_lsp/mcp/tools/verify_journal.py` — pure event derivation (`verify_result_events`) and the writer (`journal_verify_result`). One responsibility: turn a verify result into journal entries and append them safely.
-- Modify `ivy_lsp/mcp/tools/workflow_state.py` — extract `_append_journal_entries` from `_handle_append_journal` (`:697-724` at `029729c`); handler behaviour unchanged.
-- Modify `ivy_lsp/mcp/tools/verification.py` — call the writer at the single post-run point (`:222-225`); fix the docstring's non-existent `status` key (`:50`).
+- Modify `ivy_lsp/mcp/tools/workflow_state.py` — extract `_append_journal_entries` from `_handle_append_journal` (`:696-724` at `029729c`); handler behaviour unchanged.
+- Modify `ivy_lsp/mcp/tools/verification.py` — call the writer at the single post-run point inside `ivy_verify` (`:229-232`; the identical four lines at `:387-390` belong to `ivy_compile` and stay untouched); fix the docstring's non-existent `status` key (`:50`).
 - Modify `ivy_lsp/mcp/tools/formatters/verification.py` — render `warnings` in `_format_ivy_verify` (before its `return` at `:68`).
 - Create `tests/test_verify_journal.py` — table tests for the derivation; filesystem tests for the writer and the batch helper.
 - Modify `tests/test_tools_verification.py` — one handler-level test (journal written once; cache hit writes nothing).
@@ -38,7 +38,7 @@ ivy-lsp:
 - Create `docs/superpowers/plans/2026-09-05-ivy-verify-result-deviations.md` — when the first deviation occurs.
 
 plugin (Task 5 only):
-- Modify `skills/refine-ops/SKILL.md:120-147` — replace the model-instructed producer block.
+- Modify `skills/refine-ops/SKILL.md:122-147` — replace the model-instructed producer block.
 - Modify `.claude/rules/journaling-contract.md` §3 `verify_result` row — writer column.
 
 ---
@@ -66,7 +66,7 @@ Anything else modified or untracked: stop and report; do not continue.
 
 Run from the ivy-lsp root:
 `grep -n "def _handle_append_journal\|with journal_lock(_journal_file(state_path))\|def _rotate_journal" ivy_lsp/mcp/tools/workflow_state.py`
-Expected three hits (at `029729c`: 612, 702, 739). `grep -n "inject_scope_metadata(result, scope, _resolved_scope)" ivy_lsp/mcp/tools/verification.py` → one hit (222). `grep -n "isolate_summary = \[" ivy_lsp/infra/utils/ivy_output.py` → one hit (275). If a line moved, note the new number in the ledger; if a symbol is gone, stop and report.
+Expected three hits (at `029729c`: 612, 702, 739). `grep -n "inject_scope_metadata(result, scope, _resolved_scope)" ivy_lsp/mcp/tools/verification.py` → two hits (229 inside `ivy_verify`, 387 inside `ivy_compile`). `grep -n "isolate_summary = \[" ivy_lsp/infra/utils/ivy_output.py` → one hit (275). If a line moved, note the new number in the ledger; if a symbol is gone, stop and report.
 
 - [ ] **Step 3: ivy-lsp baseline**
 
@@ -265,7 +265,7 @@ Pre-commit runs black/isort/ruff; if it reformats, re-stage the same two paths a
 ### Task 2: Batch append helper in `workflow_state.py`
 
 **Files:**
-- Modify: `ivy_lsp/mcp/tools/workflow_state.py:697-724` (the critical section of `_handle_append_journal`) and add `_append_journal_entries` directly above `_rotate_journal` (`:739`).
+- Modify: `ivy_lsp/mcp/tools/workflow_state.py:696-724` (the critical section of `_handle_append_journal`) and add `_append_journal_entries` directly above `_rotate_journal` (`:739`).
 - Test: `tests/test_verify_journal.py` (append a batch test); existing `tests/test_tool_workflow_state.py` and `tests/test_mcp_journal_payload_validation.py` must stay green unchanged.
 
 **Interfaces:**
@@ -386,7 +386,7 @@ def _append_journal_entries(
     return journal_size, rotated
 ```
 
-Then replace, inside `_handle_append_journal`, the block from `ts = datetime.now(timezone.utc).isoformat()` through the end of the `with journal_lock(...)` block (`:697-724` at `029729c`; the four-line comment about the critical section moves into the helper's docstring above) with:
+Then replace, inside `_handle_append_journal`, the block from `ts = datetime.now(timezone.utc).isoformat()` through the end of the `with journal_lock(...)` block (`:696-724` at `029729c`; the four-line comment about the critical section moves into the helper's docstring above) with:
 
 ```python
     ts = datetime.now(timezone.utc).isoformat()
@@ -435,7 +435,7 @@ Claude-Session: https://claude.ai/code/session_01W5jEEpe2aSZXgaRBj32Wda
 - Test: `tests/test_verify_journal.py`
 
 **Interfaces:**
-- Consumes: `verify_result_events` (Task 1); `_append_journal_entries`, `_resolve_protocol_dir(ctx, protocol)`, `_ensure_state_dir(protocol_dir)`, `_read_active_state(state_path)` from `workflow_state`; `resolve_effective_protocol(protocol, test_file, workspace_ctx)` from `_helpers`.
+- Consumes: `verify_result_events` (Task 1); `_append_journal_entries`, `_resolve_protocol_dir(ctx, protocol)`, `_state_dir(protocol_dir)`, `_read_active_state(state_path)` from `workflow_state`; `resolve_effective_protocol(protocol, test_file, workspace_ctx)` from `_helpers` — its third argument is `ctx.workspace_context` (the object carrying `protocol_indexes`), not `ctx.active_workspace`.
 - Produces: `journal_verify_result(ctx: Any, relative_path: str, requested_isolate: str | None, result: dict) -> list[str]` — returns warning strings (empty when events were written); never raises. Task 4 consumes it. Exact warning texts:
   - `verify_result not journalled: nothing verified (timed out, no isolate requested)`
   - `verify_result not journalled: isolate_summary is empty`
@@ -443,7 +443,7 @@ Claude-Session: https://claude.ai/code/session_01W5jEEpe2aSZXgaRBj32Wda
   - `verify_result not journalled: no active workflow for protocol <name>`
   - `verify_result not journalled: <ExceptionType>: <message>`
 
-  (The first text is a refinement of the spec §3.1 list, which named only the empty-summary case; record it as deviation entry 1: D2 distinguishes the two.)
+  (The first text is a refinement of the spec §3.1 list, which named only the empty-summary case; it is deviation entry 10 in the log: D2 distinguishes the two.)
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -556,7 +556,8 @@ def test_writer_timeout_without_isolate_warns(tmp_path: Path) -> None:
         _result([], timed_out=True),
     )
     assert warnings == [
-        "verify_result not journalled: nothing verified (timed out, no isolate requested)"
+        "verify_result not journalled: nothing verified "
+        "(timed out, no isolate requested)"
     ]
     assert _journal_entries(state_path) == []
 
@@ -584,10 +585,23 @@ def test_writer_quarantines_unreadable_journal(tmp_path: Path) -> None:
     warnings = journal_verify_result(
         _Ctx(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, _result(_TWO_ISOLATES)
     )
-    assert any("quarantin" in w for w in warnings), warnings
+    assert any("started a fresh journal" in w for w in warnings), warnings
     assert len(_journal_entries(state_path)) == 2
-    quarantined = [p for p in os.listdir(state_path) if p.startswith("workflow-journal") and p != "workflow-journal.yaml"]
-    assert quarantined, os.listdir(state_path)
+    quarantined = [
+        p for p in os.listdir(state_path)
+        if p.startswith("workflow-journal.yaml.corrupt-")
+    ]
+    assert len(quarantined) == 1, os.listdir(state_path)
+
+
+def test_writer_does_not_create_state_dir_when_no_workflow(tmp_path: Path) -> None:
+    proto = tmp_path / "protocol-testing" / "bgp"
+    proto.mkdir(parents=True)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, _result(_TWO_ISOLATES)
+    )
+    assert warnings == ["verify_result not journalled: no active workflow for protocol bgp"]
+    assert not (proto / ".panther-ivy").exists()
 
 
 def test_writer_never_raises(tmp_path: Path) -> None:
@@ -604,7 +618,7 @@ def test_writer_never_raises(tmp_path: Path) -> None:
     assert warnings == ["verify_result not journalled: OSError: disk full"]
 ```
 
-Before relying on the quarantine assertions, read `_load_or_quarantine` (`workflow_state.py:295-323`) for the exact warning wording and the quarantined filename pattern, and adjust the two `assert`s to the real strings; record the strings in the report.
+The quarantine wording and filename come from `_load_or_quarantine` (`workflow_state.py:295-323`): the warning is `[ivy-journal] <exc>; moved to workflow-journal.yaml.corrupt-<UTC stamp> and started a fresh journal -- recover it by hand`, and the lock file `workflow-journal.yaml.lock` always exists beside the journal, which is why the assertion matches the `.corrupt-` prefix and not a bare `workflow-journal` prefix.
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
@@ -625,9 +639,9 @@ from uuid import uuid4
 from ivy_lsp.mcp.tools._helpers import resolve_effective_protocol
 from ivy_lsp.mcp.tools.workflow_state import (
     _append_journal_entries,
-    _ensure_state_dir,
     _read_active_state,
     _resolve_protocol_dir,
+    _state_dir,
 )
 
 logger = logging.getLogger(__name__)
@@ -664,17 +678,25 @@ def _journal(
     events = verify_result_events(result, requested_isolate)
     if not events:
         if result.get("timed_out"):
-            return [f"{_NOT_JOURNALLED}nothing verified (timed out, no isolate requested)"]
+            return [
+                f"{_NOT_JOURNALLED}nothing verified "
+                "(timed out, no isolate requested)"
+            ]
         return [f"{_NOT_JOURNALLED}isolate_summary is empty"]
 
+    # resolve_effective_protocol's third argument is the WorkspaceContext
+    # (it reads .protocol_indexes), not ActiveWorkspace -- see traceability.py:85.
     protocol = resolve_effective_protocol(
-        None, relative_path, getattr(ctx, "active_workspace", None)
+        None, relative_path, getattr(ctx, "workspace_context", None)
     )
     protocol_dir = _resolve_protocol_dir(ctx, protocol)
     if protocol_dir is None:
         return [f"{_NOT_JOURNALLED}no protocol resolved for {relative_path}"]
 
-    state_path = _ensure_state_dir(protocol_dir)
+    # _state_dir, not _ensure_state_dir: an ad-hoc verify outside a workflow
+    # must not leave a .panther-ivy/ behind. The directory exists whenever an
+    # active-workflow file does.
+    state_path = _state_dir(protocol_dir)
     active = _read_active_state(state_path)
     if active is None:
         name = protocol or os.path.basename(protocol_dir)
@@ -700,12 +722,12 @@ def _journal(
     return warnings
 ```
 
-If importing `workflow_state` from `verify_journal` at module import time raises a circular-import error when `ivy_lsp.mcp.tools` is imported (check with `python3 -c "import ivy_lsp.mcp.tools.verify_journal"` from the ivy-lsp root), move the four `workflow_state` imports inside `_journal` and record the move in the deviation log.
+`ivy_lsp/mcp/tools/__init__.py` imports `verification` and `workflow_state` at its bottom (`:820-830`), after `error_response`/`safe_tool` are defined, so `verify_journal` importing `workflow_state` and `_helpers` at module level creates no cycle (verified by review 2026-09-05). Do not move the imports into `_journal`: `test_writer_never_raises` patches `verify_journal._append_journal_entries` and needs the module-level name.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `python3 -m pytest -p no:cacheprovider -q tests/test_verify_journal.py`
-Expected: all pass (8 derivation + 2 batch + 8 writer = 18).
+Expected: all pass (8 derivation + 2 batch + 9 writer = 19).
 
 - [ ] **Step 5: Commit**
 
@@ -727,7 +749,7 @@ Claude-Session: https://claude.ai/code/session_01W5jEEpe2aSZXgaRBj32Wda
 ### Task 4: Wire into `ivy_verify` and render warnings
 
 **Files:**
-- Modify: `ivy_lsp/mcp/tools/verification.py:50` (docstring) and `:222-225` (post-run point)
+- Modify: `ivy_lsp/mcp/tools/verification.py:50` (docstring) and `:229-232` (the post-run return inside `ivy_verify` only)
 - Modify: `ivy_lsp/mcp/tools/formatters/verification.py:60-68` (`_format_ivy_verify` tail)
 - Test: `tests/test_tools_verification.py` (new class), `tests/test_formatters.py` (`TestVerifyFormatter`)
 
@@ -737,7 +759,7 @@ Claude-Session: https://claude.ai/code/session_01W5jEEpe2aSZXgaRBj32Wda
 
 - [ ] **Step 1: Write the failing tests**
 
-Add to `tests/test_tools_verification.py` (imports `json`, `AsyncMock`, `patch`, `get_mcp_app`, `extract_text` already exist there; add `import os` and `import yaml` if missing):
+Add to `tests/test_tools_verification.py` (`json`, `AsyncMock`, `patch`, `get_mcp_app`, `extract_text` and `pytest` are already imported there; add `import yaml` at the top — it is not imported yet):
 
 ```python
 def _verify_result(summary):
@@ -818,7 +840,7 @@ class TestVerifyJournalsResult:
         assert not (state / "workflow-journal.yaml").exists()
 ```
 
-The cache assertions depend on `use_cache=True` returning the first run's dict with `cached: True` (`verification.py:120-123`) — if the second call is not cached because the cache keys on `isolate` or mtimes differently than assumed, read `verification_cache.py::cache_is_fresh` and adapt the second call's arguments; record it in the deviation log.
+The cache assertions hold at `029729c`: Phase 3 (`verification.py:184-198`) populates `_verify_cache` even when the first call used `use_cache=False`, `cache_is_fresh` is mtime-only and `t.ivy` has no includes, so the second call with `use_cache=True` early-returns at `:118-123` with `cached: True` and never reaches the producer. `IVY_LSP_RAW_JSON=1` (set by `tests/conftest.py` for every module except `test_formatters`) makes `_format_result` return the raw dict before its `success` check (`__init__.py:365`), so `json.loads(extract_text(first))` works although `first["success"]` is False.
 
 Add to `tests/test_formatters.py` inside `class TestVerifyFormatter`:
 
@@ -846,7 +868,7 @@ Expected: the journal test fails with `FileNotFoundError: .../workflow-journal.y
 
 - [ ] **Step 3: Wire the producer and the formatter**
 
-In `ivy_lsp/mcp/tools/verification.py`, replace the return lines (`:222-225`):
+In `ivy_lsp/mcp/tools/verification.py`, replace the return lines of **`ivy_verify`** (`:229-232`, the first occurrence, immediately after the `max_raw` truncation block at `:218-227`; the identical four lines at `:387-390` are `ivy_compile`'s and must not change — use an Edit anchored with the preceding `max_raw` context, never a global replace):
 
 ```python
             inject_scope_metadata(result, scope, _resolved_scope)
@@ -867,7 +889,7 @@ with
             _tt[0] = result
             return _tt[0]
 ```
-(The local import matches the file's existing `from ivy_lsp.infra.config import get_config` pattern at `:217` and avoids an import cycle through `ivy_lsp.mcp.tools`.) The two cached early returns at `:120-123` and `:145-151` stay untouched.
+(The local import matches the file's existing `from ivy_lsp.infra.config import get_config` pattern at `:218`; a module-level import would also be cycle-free, the local one keeps the handler's imports where its siblings are.) The two cached early returns at `:120-123` and `:145-151` stay untouched.
 
 In the same file, change the docstring line `Returns: {file, status: OK|FAIL, diagnostics: [...], cached: bool, duration_s — wall-clock seconds}` (`:50`) to `Returns: {success: bool, diagnostics: [{file, line, severity, message}], check_results, cached: bool, duration_seconds, warnings: [str] when the run could not be journalled}`.
 
@@ -911,7 +933,7 @@ Claude-Session: https://claude.ai/code/session_01W5jEEpe2aSZXgaRBj32Wda
 ### Task 5: Remove the model-instructed producer (plugin, last)
 
 **Files:**
-- Modify: `skills/refine-ops/SKILL.md:120-147` (plugin root)
+- Modify: `skills/refine-ops/SKILL.md:122-147` (plugin root)
 - Modify: `.claude/rules/journaling-contract.md` §3, the `verify_result` row (plugin root)
 - Test: plugin `tests/test_event_types_parity.py` and the full plugin suite.
 
@@ -920,24 +942,41 @@ Claude-Session: https://claude.ai/code/session_01W5jEEpe2aSZXgaRBj32Wda
 
 - [ ] **Step 1: Ordering gate**
 
-Run `ListAgents`. If a session named `hooks-contract-repair` is listed, send it one factual note (SendMessage, no wait): this task will edit `skills/refine-ops/SKILL.md:120-147` and the `verify_result` row of `.claude/rules/journaling-contract.md` §3, and asks whether its B4 §3 edits have landed. If B4 is not landed and the session is busy, WIP-commit nothing, finish nothing else (there is nothing else), and report the task as blocked on B4 with the exact edits below in the report. Otherwise `git -C <plugin repo root> status --short` must show only `.lsp.json`.
+Check whether hooks-B slice B4 has landed: `git -C <plugin repo root> log --oneline -15` shows B4's commits when it has (at 2026-09-05 10:30 the log already carried `8812c78 docs(hooks): reconcile §9 ...` and `11ac8c6 style(hooks): keep B4's added lines within 88 columns`, so B4 is very likely landed). Then run `ListAgents`: if a session named `hooks-contract-repair` is listed, send it one factual note (SendMessage, no wait) that this task edits `skills/refine-ops/SKILL.md:122-147` and the `verify_result` row of `.claude/rules/journaling-contract.md` §3. If that session is busy AND its B4 commits are not in the log, stop this task and report it blocked on B4 with the exact edits below. Otherwise `git -C <plugin repo root> status --short` must show only `.lsp.json` before you edit.
 
 - [ ] **Step 2: Write the failing test**
 
-There is no plugin code path to test; the check is textual. Add to the plugin's `tests/test_manifests.py` (or a new `tests/test_refine_ops_no_manual_verify_result.py` if that file has no skill-text tests) a test that fails today:
+There is no plugin code path to test; the check is textual. Create `tests/test_refine_ops_no_manual_verify_result.py` in the plugin (`tests/test_manifests.py` has no `PLUGIN_ROOT`; it uses a `plugin_root` fixture from `tests/conftest.py:19`):
 
 ```python
+"""The refine-ops skill must not instruct a manual verify_result append.
+
+ivy_verify journals verify_result itself (ivy-lsp spec 2026-09-05); a
+second, model-driven writer would double-write every isolate.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.unit
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+SKILL = PLUGIN_ROOT / "skills" / "refine-ops" / "SKILL.md"
+
+
 def test_refine_ops_does_not_instruct_a_manual_verify_result_append() -> None:
-    """ivy_verify journals verify_result itself (ivy-lsp spec 2026-09-05); the skill must not double-write."""
-    text = (PLUGIN_ROOT / "skills" / "refine-ops" / "SKILL.md").read_text()
+    text = SKILL.read_text()
     assert 'event_type="verify_result"' not in text
-    assert "ivy_verify journals" in text
+    assert "`ivy_verify` journals one `verify_result" in text
 ```
-`PLUGIN_ROOT` is the plugin directory (`Path(__file__).resolve().parent.parent`).
+The second needle matches the replacement prose in Step 4 exactly (backticks included) and matches nothing in the current file.
 
 - [ ] **Step 3: Run the test to verify it fails**
 
-Run from the plugin root: `python3 -m pytest -p no:cacheprovider -q <the test file> -k manual_verify_result`
+Run from the plugin root: `python3 -m pytest -p no:cacheprovider -q tests/test_refine_ops_no_manual_verify_result.py`
 Expected: FAIL on the first assertion (the skill still contains `event_type="verify_result"`).
 
 - [ ] **Step 4: Replace the block and the contract row**
@@ -954,12 +993,12 @@ In `.claude/rules/journaling-contract.md` §3, change the `verify_result` row's 
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
-Run from the plugin root: `python3 -m pytest -p no:cacheprovider -q tests/test_event_types_parity.py <the test file>` → all pass. Then the full plugin suite: failing names compared to `baseline-plugin-failing-names.txt` (the `ps` artifacts are expected under the sandbox).
+Run from the plugin root: `python3 -m pytest -p no:cacheprovider -q tests/test_event_types_parity.py tests/test_refine_ops_no_manual_verify_result.py` → all pass. Then the full plugin suite: failing names compared to `baseline-plugin-failing-names.txt` (the `ps` artifacts are expected under the sandbox).
 
 - [ ] **Step 6: Commit**
 
 `git -C <plugin repo root> status --short` (only `.lsp.json` foreign), then
-`git -C <plugin repo root> add plugins/panther-ivy-plugin/skills/refine-ops/SKILL.md plugins/panther-ivy-plugin/.claude/rules/journaling-contract.md plugins/panther-ivy-plugin/tests/<the test file>`
+`git -C <plugin repo root> add plugins/panther-ivy-plugin/skills/refine-ops/SKILL.md plugins/panther-ivy-plugin/.claude/rules/journaling-contract.md plugins/panther-ivy-plugin/tests/test_refine_ops_no_manual_verify_result.py`
 ```
 docs(refine-ops): ivy_verify journals verify_result itself; drop the manual append
 
@@ -988,5 +1027,5 @@ Run from the ivy-lsp root with the sandbox OFF (real `ivy_check` is not needed; 
 - §2 D1–D5: Task 1 (D1, D2 statuses and timeout rule, D5 no duration), Task 3 (D3 gate and warnings), Task 4 (cache hit journals nothing; warnings rendered), Task 5 (D4 ordering last, peer note). Covered.
 - §3.1–3.4 components: Tasks 1, 3 (verify_journal), 2 (batch helper), 4 (handler + formatter). §3.4's known limit (FAIL runs render through `format_error`) is out of scope and stays recorded in the spec.
 - §5 error handling: `test_writer_never_raises`, quarantine test, partial-summary-on-timeout test.
-- §7 testing: derivation table, filesystem writer tests including one-lock assertion, handler-level test with cache, formatter test, parity, gate. The spec's "handler response unchanged before/after extraction" is covered by the existing `test_tool_workflow_state.py` rotation and `journal_size` assertions staying green in Task 2.
+- §7 testing: derivation table, filesystem writer tests including the one-lock assertion and the no-state-dir-created check, handler-level test with cache, formatter test, parity, gate. The spec's "handler response unchanged before/after extraction" is covered by the existing `test_tool_workflow_state.py` rotation and `journal_size` assertions staying green in Task 2.
 - Names consistent across tasks: `verify_result_events`, `journal_verify_result`, `_append_journal_entries`, `EVENT_TYPE`, `_Ctx`, `_state_dir`, `_activate`, `_result`.
