@@ -37,3 +37,6 @@ place before any task ran.
     empty-event case. D2 distinguishes a timed-out run with no requested isolate from an empty summary, so the plan adds
     `verify_result not journalled: nothing verified (timed out, no isolate requested)` for the former. Spec wording refined,
     decision unchanged.
+11. **Task 1 Step 1 (Info).** Plan: the Task 1 test module imports `pytest`. Code: no test in
+    `tests/test_verify_journal.py` uses it, before or after the Task 3 writer tests (Task 1 review ruling R1).
+    Done: `import pytest` removed in Task 3.

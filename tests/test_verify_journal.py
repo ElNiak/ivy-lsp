@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import MagicMock, patch
 
-import pytest
 import yaml
 
 IVY_ROOT = Path(__file__).resolve().parent.parent
 if str(IVY_ROOT) not in sys.path:
     sys.path.insert(0, str(IVY_ROOT))
 
-from ivy_lsp.mcp.tools.verify_journal import verify_result_events  # noqa: E402
+from ivy_lsp.mcp.tools.verify_journal import (  # noqa: E402
+    journal_verify_result,
+    verify_result_events,
+)
 
 
 def _result(summary: list[dict], *, timed_out: bool = False) -> dict:
@@ -148,3 +152,184 @@ def test_append_journal_entries_rotates_past_200(tmp_path: Path) -> None:
     assert rotated is True
     assert size == 101
     assert os.path.isdir(os.path.join(state_path, "journal-archive"))
+
+
+@dataclass
+class _Ctx:
+    """Minimal ToolContext stand-in (mirrors tests/test_mcp_journal_payload_validation.py)."""
+
+    root: str
+    active_workspace: Any = None
+    include_resolver: Any = field(default_factory=MagicMock)
+
+
+def _activate(state_path: str, workflow: str = "refine", phase: str = "verify") -> None:
+    with open(os.path.join(state_path, "active-workflow"), "w") as f:
+        yaml.safe_dump({"workflow": workflow, "phase": phase}, f)
+
+
+def _journal_entries(state_path: str) -> list[dict]:
+    path = os.path.join(state_path, "workflow-journal.yaml")
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        return yaml.safe_load(f) or []
+
+
+_TWO_ISOLATES = [
+    {"name": "iso_a", "passed": 2, "failed": 0, "by_type": {}},
+    {"name": "iso_b", "passed": 0, "failed": 1, "by_type": {}},
+]
+
+
+def test_writer_appends_one_event_per_isolate_with_workflow_and_phase(
+    tmp_path: Path,
+) -> None:
+    from ivy_lsp.mcp.tools import workflow_state
+
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+    lock_calls: list[str] = []
+    real_lock = workflow_state.journal_lock
+
+    def counting_lock(journal_path: str):
+        lock_calls.append(journal_path)
+        return real_lock(journal_path)
+
+    with patch.object(workflow_state, "journal_lock", counting_lock):
+        warnings = journal_verify_result(
+            _Ctx(root=str(tmp_path)),
+            "protocol-testing/bgp/bgp_tests/x.ivy",
+            None,
+            _result(_TWO_ISOLATES),
+        )
+
+    assert warnings == []
+    assert len(lock_calls) == 1
+    entries = _journal_entries(state_path)
+    assert [(e["type"], e["workflow"], e["phase"], e["payload"]) for e in entries] == [
+        ("verify_result", "refine", "verify", {"status": "PASS", "isolate": "iso_a"}),
+        ("verify_result", "refine", "verify", {"status": "FAIL", "isolate": "iso_b"}),
+    ]
+    assert len({e["event_id"] for e in entries}) == 2
+    assert all(len(e["event_id"]) == 12 for e in entries)
+
+
+def test_writer_without_active_workflow_writes_nothing_and_warns(
+    tmp_path: Path,
+) -> None:
+    state_path = _state_dir(tmp_path)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)),
+        "protocol-testing/bgp/bgp_tests/x.ivy",
+        None,
+        _result(_TWO_ISOLATES),
+    )
+    assert warnings == [
+        "verify_result not journalled: no active workflow for protocol bgp"
+    ]
+    assert _journal_entries(state_path) == []
+
+
+def test_writer_with_unresolvable_protocol_warns(tmp_path: Path) -> None:
+    (tmp_path / "protocol-testing").mkdir()
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)), "scratch/x.ivy", None, _result(_TWO_ISOLATES)
+    )
+    assert warnings == [
+        "verify_result not journalled: no protocol resolved for scratch/x.ivy"
+    ]
+
+
+def test_writer_empty_summary_warns_without_touching_journal(tmp_path: Path) -> None:
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, _result([])
+    )
+    assert warnings == ["verify_result not journalled: isolate_summary is empty"]
+    assert _journal_entries(state_path) == []
+
+
+def test_writer_timeout_without_isolate_warns(tmp_path: Path) -> None:
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)),
+        "protocol-testing/bgp/x.ivy",
+        None,
+        _result([], timed_out=True),
+    )
+    assert warnings == [
+        "verify_result not journalled: nothing verified "
+        "(timed out, no isolate requested)"
+    ]
+    assert _journal_entries(state_path) == []
+
+
+def test_writer_timeout_with_isolate_writes_not_run(tmp_path: Path) -> None:
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)),
+        "protocol-testing/bgp/x.ivy",
+        "iso_a",
+        _result([], timed_out=True),
+    )
+    assert warnings == []
+    assert [e["payload"] for e in _journal_entries(state_path)] == [
+        {"status": "NOT_RUN", "isolate": "iso_a"}
+    ]
+
+
+def test_writer_quarantines_unreadable_journal(tmp_path: Path) -> None:
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+    with open(os.path.join(state_path, "workflow-journal.yaml"), "w") as f:
+        f.write("not: [a list\n")
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)),
+        "protocol-testing/bgp/x.ivy",
+        None,
+        _result(_TWO_ISOLATES),
+    )
+    assert any("started a fresh journal" in w for w in warnings), warnings
+    assert len(_journal_entries(state_path)) == 2
+    quarantined = [
+        p
+        for p in os.listdir(state_path)
+        if p.startswith("workflow-journal.yaml.corrupt-")
+    ]
+    assert len(quarantined) == 1, os.listdir(state_path)
+
+
+def test_writer_does_not_create_state_dir_when_no_workflow(tmp_path: Path) -> None:
+    proto = tmp_path / "protocol-testing" / "bgp"
+    proto.mkdir(parents=True)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)),
+        "protocol-testing/bgp/x.ivy",
+        None,
+        _result(_TWO_ISOLATES),
+    )
+    assert warnings == [
+        "verify_result not journalled: no active workflow for protocol bgp"
+    ]
+    assert not (proto / ".panther-ivy").exists()
+
+
+def test_writer_never_raises(tmp_path: Path) -> None:
+    from ivy_lsp.mcp.tools import verify_journal
+
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+    with patch.object(
+        verify_journal, "_append_journal_entries", side_effect=OSError("disk full")
+    ):
+        warnings = journal_verify_result(
+            _Ctx(root=str(tmp_path)),
+            "protocol-testing/bgp/x.ivy",
+            None,
+            _result(_TWO_ISOLATES),
+        )
+    assert warnings == ["verify_result not journalled: OSError: disk full"]
