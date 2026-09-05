@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+import yaml
 
 IVY_ROOT = Path(__file__).resolve().parent.parent
 if str(IVY_ROOT) not in sys.path:
@@ -85,3 +88,63 @@ def test_timeout_ignores_partial_summary() -> None:
 def test_entry_without_name_is_skipped() -> None:
     summary = [{"passed": 1, "failed": 0, "by_type": {}}]
     assert verify_result_events(_result(summary), None) == []
+
+
+def _state_dir(tmp_path: Path, protocol: str = "bgp") -> str:
+    state = tmp_path / "protocol-testing" / protocol / ".panther-ivy"
+    state.mkdir(parents=True)
+    return str(state)
+
+
+def _entry(status: str, isolate: str) -> dict:
+    return {
+        "ts": "2026-09-05T00:00:00+00:00",
+        "type": "verify_result",
+        "workflow": "refine",
+        "phase": "verify",
+        "payload": {"status": status, "isolate": isolate},
+        "event_id": f"id-{isolate}",
+    }
+
+
+def test_append_journal_entries_writes_batch_under_one_lock(tmp_path: Path) -> None:
+    from ivy_lsp.mcp.tools import workflow_state
+
+    state_path = _state_dir(tmp_path)
+    lock_calls: list[str] = []
+    real_lock = workflow_state.journal_lock
+
+    def counting_lock(journal_path: str):
+        lock_calls.append(journal_path)
+        return real_lock(journal_path)
+
+    warnings: list[str] = []
+    with patch.object(workflow_state, "journal_lock", counting_lock):
+        size, rotated = workflow_state._append_journal_entries(
+            state_path,
+            [_entry("PASS", "iso_a"), _entry("FAIL", "iso_b"), _entry("PASS", "iso_c")],
+            warnings,
+        )
+
+    assert (size, rotated) == (3, False)
+    assert warnings == []
+    assert lock_calls == [os.path.join(state_path, "workflow-journal.yaml")]
+    with open(os.path.join(state_path, "workflow-journal.yaml")) as f:
+        entries = yaml.safe_load(f)
+    assert [e["payload"]["isolate"] for e in entries] == ["iso_a", "iso_b", "iso_c"]
+
+
+def test_append_journal_entries_rotates_past_200(tmp_path: Path) -> None:
+    from ivy_lsp.mcp.tools import workflow_state
+
+    state_path = _state_dir(tmp_path)
+    warnings: list[str] = []
+    workflow_state._append_journal_entries(
+        state_path, [_entry("PASS", f"iso_{i}") for i in range(199)], warnings
+    )
+    size, rotated = workflow_state._append_journal_entries(
+        state_path, [_entry("PASS", "iso_x"), _entry("PASS", "iso_y")], warnings
+    )
+    assert rotated is True
+    assert size == 101
+    assert os.path.isdir(os.path.join(state_path, "journal-archive"))

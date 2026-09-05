@@ -694,34 +694,19 @@ def _handle_append_journal(
     phase = active.get("phase") if active else None
 
     ts = datetime.now(timezone.utc).isoformat()
-    rotated = False
-    # One critical section spanning read, write and rotate: a plugin hook
-    # appending between our read and our write would be silently dropped, and
-    # one landing mid-rotation would be archived and truncated in one step.
-    # journal_lock is not re-entrant, so _rotate_journal must not take it.
-    with journal_lock(_journal_file(state_path)):
-        entries = _load_or_quarantine(state_path, warnings)
-        # event_id mirrors hooks/scripts/lib/workflow_state/schema.py::new_event_id.
-        # Deliberately duplicated rather than shared: separate packages, separate
-        # processes. Cross-repo agreement is enforced by the plugin's
-        # tests/test_event_types_parity.py envelope check.
-        entries.append(
-            {
-                "ts": ts,
-                "type": event_type,
-                "workflow": workflow,
-                "phase": phase,
-                "payload": payload,
-                "event_id": uuid4().hex[:12],
-            }
-        )
-        _write_journal(state_path, entries)
-
-        journal_size = len(entries)
-        if journal_size > 200:
-            rotated = _rotate_journal(state_path, entries, warnings)
-            if rotated:
-                journal_size -= journal_size // 2
+    # event_id mirrors hooks/scripts/lib/workflow_state/schema.py::new_event_id.
+    # Deliberately duplicated rather than shared: separate packages, separate
+    # processes. Cross-repo agreement is enforced by the plugin's
+    # tests/test_event_types_parity.py envelope check.
+    entry = {
+        "ts": ts,
+        "type": event_type,
+        "workflow": workflow,
+        "phase": phase,
+        "payload": payload,
+        "event_id": uuid4().hex[:12],
+    }
+    journal_size, rotated = _append_journal_entries(state_path, [entry], warnings)
 
     logger.info("Journal event appended: %s in %s", event_type, protocol_dir)
     result: dict[str, Any] = {
@@ -736,13 +721,46 @@ def _handle_append_journal(
     return result
 
 
+def _append_journal_entries(
+    state_path: str, new_entries: list[dict], warnings: list[str]
+) -> tuple[int, bool]:
+    """Append complete journal envelopes under one lock; return (size, rotated).
+
+    One critical section spans read, write and rotate: a plugin hook
+    appending between the read and the write would be silently dropped, and
+    one landing mid-rotation would be archived and truncated in one step.
+    ``journal_lock`` is not re-entrant, so ``_rotate_journal`` must not take it.
+
+    Args:
+        state_path: The protocol's ``.panther-ivy`` directory.
+        new_entries: Envelopes with ``ts``, ``type``, ``workflow``, ``phase``,
+            ``payload`` and ``event_id`` already set.
+        warnings: Collector for quarantine and rotation warnings.
+
+    Returns:
+        The journal size after the write (post-rotation when it ran) and
+        whether rotation ran.
+    """
+    rotated = False
+    with journal_lock(_journal_file(state_path)):
+        entries = _load_or_quarantine(state_path, warnings)
+        entries.extend(new_entries)
+        _write_journal(state_path, entries)
+        journal_size = len(entries)
+        if journal_size > 200:
+            rotated = _rotate_journal(state_path, entries, warnings)
+            if rotated:
+                journal_size -= journal_size // 2
+    return journal_size, rotated
+
+
 def _rotate_journal(state_path: str, entries: list[dict], warnings: list[str]) -> bool:
     """Archive oldest half of journal entries; return whether rotation ran.
 
     Callers must already hold ``journal_lock``. This function deliberately
     does NOT take it: ``flock`` on a second descriptor from the same process
     blocks on the first, so locking here would self-deadlock its only caller,
-    ``_handle_append_journal``.
+    ``_append_journal_entries``.
     """
     split_at = len(entries) // 2
     archive_entries = entries[:split_at]
