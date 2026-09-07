@@ -45,20 +45,48 @@ def get_file_mtime(abs_path: str) -> float:
         return 0.0
 
 
-def get_include_mtimes(abs_path: str, basename_cache_fn: Any) -> dict[str, float]:
-    """Get mtimes for the file's transitive include closure."""
+def get_include_mtimes(
+    abs_path: str, resolver: Any, *, max_files: int = 500
+) -> dict[str, float]:
+    """Get mtimes for the file's transitive include closure.
+
+    Walks includes breadth-first through ``resolver.resolve``, which applies
+    the real search order (same directory, staging, workspace root, stdlib).
+    Resolving a basename against the including file's own directory instead --
+    the previous approach -- yielded paths that frequently did not exist, and a
+    non-existent path has mtime 0.0 both when cached and when re-checked, so an
+    edited include could never invalidate the entry.
+
+    Args:
+        abs_path: Absolute path of the entry file.
+        resolver: Object exposing ``resolve(include_name, from_file)`` and
+            returning an absolute path or None.
+        max_files: Upper bound on closure size, guarding a pathological graph.
+
+    Returns:
+        Mapping of absolute include path to its mtime.
+    """
     mtimes: dict[str, float] = {}
-    try:
-        with open(abs_path, encoding="utf-8", errors="replace") as f:
-            source = f.read()
+    seen: set[str] = {abs_path}
+    queue: list[str] = [abs_path]
+    while queue and len(mtimes) < max_files:
+        current = queue.pop(0)
+        try:
+            with open(current, encoding="utf-8", errors="replace") as f:
+                source = f.read()
+        except OSError:
+            continue
         for m in INCLUDE_RE.finditer(source):
-            inc_name = m.group(1)
-            candidates = basename_cache_fn(inc_name)
-            if candidates:
-                inc_path = os.path.join(os.path.dirname(abs_path), candidates[0])
-                mtimes[inc_path] = get_file_mtime(inc_path)
-    except OSError:
-        pass
+            try:
+                inc_path = resolver.resolve(m.group(1), current)
+            except Exception:  # a resolver miss must not fail the whole verify
+                logger.debug("include resolution failed for %s", m.group(1))
+                inc_path = None
+            if not inc_path or inc_path in seen:
+                continue
+            seen.add(inc_path)
+            mtimes[inc_path] = get_file_mtime(inc_path)
+            queue.append(inc_path)
     return mtimes
 
 
@@ -84,8 +112,14 @@ def cache_per_isolate_results(
     abs_path: str,
     raw_output: str,
     full_result: dict[str, Any],
+    include_mtimes: dict[str, float] | None = None,
 ) -> None:
-    """Extract per-isolate status from verification output and cache each."""
+    """Extract per-isolate status from verification output and cache each.
+
+    ``include_mtimes`` is the entry file's include closure, shared with the
+    whole-file cache entry. Omitting it leaves per-isolate entries with an
+    empty closure, which no include edit can ever invalidate.
+    """
     for m in ISOLATE_STATUS_RE.finditer(raw_output):
         iso_name = m.group(1)
         status = m.group(2)
@@ -110,7 +144,7 @@ def cache_per_isolate_results(
                     "isolate": iso_name,
                 },
                 file_mtime=get_file_mtime(abs_path),
-                include_mtimes={},
+                include_mtimes=dict(include_mtimes or {}),
             )
             evict_oldest(cache)
 

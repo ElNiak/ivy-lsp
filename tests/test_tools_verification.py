@@ -301,3 +301,169 @@ class TestVerifyJournalsResult:
         ]
         assert not state.exists()
         assert not (state / "workflow-journal.yaml").exists()
+
+
+# ---------------------------------------------------------------------------
+# compact mode must keep the machine-addressable counterexample
+# ---------------------------------------------------------------------------
+
+_CEX_OUTPUT = (
+    "The following assertion at line 42 is not always true:\n"
+    "  require conn_state = connected\n"
+    "\n"
+    "Counterexample:\n"
+    "  Step 0:\n"
+    "    Action: protocol.send\n"
+    "    conn_state = idle\n"
+    "    pkt_count = 0\n"
+)
+
+
+def _failing_result_with_counterexample():
+    return {
+        "success": False,
+        "diagnostics": [],
+        "diagnostic_count": 0,
+        "error_summary": "1 check failed",
+        "check_results": {
+            "total": 1,
+            "passed": 0,
+            "failed": 1,
+            "isolate_summary": [
+                {"name": "iso_a", "passed": 0, "failed": 1, "by_type": {}}
+            ],
+            "failed_checks": [],
+        },
+        "raw_output": _CEX_OUTPUT,
+        "duration_seconds": 0.5,
+    }
+
+
+class TestCompactKeepsCounterexample:
+    """compact=True strips raw_output but retains the structured counterexample.
+
+    The structure is the only machine-addressable form of the failure -- the
+    assertion line and per-step assignments -- and unlike raw_output it is
+    bounded in size, so context-window pressure is not a reason to drop it.
+    """
+
+    @pytest.mark.asyncio
+    async def test_compact_default_keeps_structured_counterexample(self, tmp_path):
+        proto = tmp_path / "protocol-testing" / "bgp" / "bgp_tests"
+        proto.mkdir(parents=True)
+        (proto / "t.ivy").write_text("#lang ivy1.7\n\ntype cid\n")
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+
+        with patch(
+            "ivy_lsp.mcp.tools.verification.shared_ivy_check",
+            new_callable=AsyncMock,
+            return_value=_failing_result_with_counterexample(),
+        ):
+            with patch("shutil.which", return_value="/usr/bin/ivy_check"):
+                result = json.loads(
+                    extract_text(
+                        await mcp.call_tool(
+                            "ivy_verify",
+                            {"relative_path": "protocol-testing/bgp/bgp_tests/t.ivy"},
+                        )
+                    )
+                )
+
+        assert "raw_output" not in result
+
+        cex = result.get("counterexample")
+        assert cex is not None, "structured counterexample dropped under compact=True"
+        assert cex["assertion_line"] == 42
+        assert len(cex["steps"]) == 1
+        assert cex["steps"][0]["action"] == "protocol.send"
+        assert cex["steps"][0]["assignments"]["conn_state"] == "idle"
+
+        assert result.get("counterexample_trace")
+
+
+# ---------------------------------------------------------------------------
+# cache invalidation must follow the transitive include closure
+# ---------------------------------------------------------------------------
+
+
+class _BasenameResolver:
+    """Minimal stand-in for IncludeResolver.resolve over a flat directory."""
+
+    def __init__(self, root):
+        self._root = root
+
+    def resolve(self, include_name, from_file):
+        candidate = self._root / f"{include_name}.ivy"
+        return str(candidate) if candidate.exists() else None
+
+
+class TestIncludeClosureInvalidation:
+    """The cache must key on the whole include closure, not direct includes.
+
+    A two-hop chain is the minimum that distinguishes the two: a direct-only
+    walk sees b.ivy but never c.ivy, so editing c.ivy leaves a stale entry
+    reporting a verification result for source that no longer exists.
+    """
+
+    def _chain(self, tmp_path):
+        (tmp_path / "a.ivy").write_text("#lang ivy1.7\ninclude b\n")
+        (tmp_path / "b.ivy").write_text("#lang ivy1.7\ninclude c\n")
+        (tmp_path / "c.ivy").write_text("#lang ivy1.7\ntype cid\n")
+        return _BasenameResolver(tmp_path)
+
+    def test_closure_reaches_the_second_hop(self, tmp_path):
+        from ivy_lsp.mcp.tools.verification_cache import get_include_mtimes
+
+        resolver = self._chain(tmp_path)
+        mtimes = get_include_mtimes(str(tmp_path / "a.ivy"), resolver)
+
+        assert str(tmp_path / "b.ivy") in mtimes, "direct include missing"
+        assert str(tmp_path / "c.ivy") in mtimes, "transitive include not reached"
+        assert all(v > 0 for v in mtimes.values()), "closure holds unresolved paths"
+
+    def test_editing_a_transitive_include_invalidates(self, tmp_path):
+        import os
+
+        from ivy_lsp.mcp.tools.verification_cache import (
+            CacheEntry,
+            cache_is_fresh,
+            get_file_mtime,
+            get_include_mtimes,
+        )
+
+        resolver = self._chain(tmp_path)
+        abs_path = str(tmp_path / "a.ivy")
+        entry = CacheEntry(
+            result={"success": True},
+            file_mtime=get_file_mtime(abs_path),
+            include_mtimes=get_include_mtimes(abs_path, resolver),
+        )
+        assert cache_is_fresh(entry, abs_path)
+
+        deep = tmp_path / "c.ivy"
+        deep.write_text("#lang ivy1.7\ntype cid\ntype other\n")
+        os.utime(deep, (1, 1))
+
+        assert not cache_is_fresh(entry, abs_path), "stale entry survived an edit"
+
+    def test_per_isolate_entries_carry_the_closure(self, tmp_path):
+        from ivy_lsp.mcp.tools.verification_cache import (
+            cache_per_isolate_results,
+            get_include_mtimes,
+        )
+
+        resolver = self._chain(tmp_path)
+        abs_path = str(tmp_path / "a.ivy")
+        closure = get_include_mtimes(abs_path, resolver)
+        cache = {}
+
+        cache_per_isolate_results(
+            cache,
+            abs_path,
+            "  isolate iso_a: PASS\n",
+            {"diagnostics": [], "duration_seconds": 0.1},
+            include_mtimes=closure,
+        )
+
+        entry = cache[(abs_path, "iso_a")]
+        assert entry.include_mtimes == closure, "per-isolate entry lost the closure"

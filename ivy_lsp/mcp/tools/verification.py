@@ -57,9 +57,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             relative_path: Relative path to the .ivy file to check.
             isolate: Optional isolate name to check in isolation.
             use_cache: When True, return cached result if available.
-            compact: When True (default), strip raw_output and full
-                counterexample from the result to reduce context window usage.
-                Only counterexample_trace (formatted summary) is kept.
+            compact: When True (default), strip raw_output to reduce context
+                window usage. Both the structured counterexample and its
+                formatted counterexample_trace summary are kept.
             scope: Optional test scope name.  When set and the workspace
                 context has a matching scope, the scope name is included in
                 the result summary.  Empty string (default) = no scoping.
@@ -186,21 +186,23 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 result["cached"] = False
 
                 # Phase 3: Write to cache under lock
+                include_mtimes = get_include_mtimes(abs_path, ctx.include_resolver)
                 async with _verify_cache_lock:
                     _verify_cache[cache_key] = CacheEntry(
                         result=dict(result),
                         file_mtime=get_file_mtime(abs_path),
-                        include_mtimes=get_include_mtimes(
-                            abs_path,
-                            lambda name: ctx.get_basename_cache().get(name, []),
-                        ),
+                        include_mtimes=include_mtimes,
                     )
                     evict_oldest(_verify_cache)
 
                     if isolate is None:
                         raw_output = result.get("raw_output", "")
                         cache_per_isolate_results(
-                            _verify_cache, abs_path, raw_output, result
+                            _verify_cache,
+                            abs_path,
+                            raw_output,
+                            result,
+                            include_mtimes=include_mtimes,
                         )
 
                     _verify_in_flight.discard(cache_key)
@@ -209,10 +211,12 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     _verify_in_flight.discard(cache_key)
                 raise
 
-            # Strip verbose fields in compact mode
+            # Strip verbose fields in compact mode. The structured
+            # counterexample stays: it is the machine-addressable form
+            # (assertion, assertion_line, per-step assignments) callers need to
+            # locate a failure, and it is bounded in size unlike raw_output.
             if compact:
                 result.pop("raw_output", None)
-                result.pop("counterexample", None)
 
             # Trim raw output regardless of compact mode
             from ivy_lsp.infra.config import get_config
