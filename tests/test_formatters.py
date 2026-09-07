@@ -149,6 +149,23 @@ class TestVerifyFormatter:
         )
         assert "quic_connection" in md
 
+    def test_warnings_section(self):
+        md = format_tool_result(
+            "ivy_verify",
+            {
+                "success": True,
+                "duration_seconds": 1.0,
+                "diagnostics": [],
+                "warnings": [
+                    "verify_result not journalled: no active workflow for protocol bgp"
+                ],
+            },
+        )
+        assert "### Warnings" in md
+        assert (
+            "- verify_result not journalled: no active workflow for protocol bgp" in md
+        )
+
 
 # ---------------------------------------------------------------------------
 # ivy_compile

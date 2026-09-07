@@ -47,7 +47,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict:
         """Runs ivy_check on an Ivy file to verify formal properties.
 
-        Returns: {file, status: OK|FAIL, diagnostics: [{file, line, severity, message}], cached: bool, duration_s — wall-clock seconds}
+        Returns: {success: bool, diagnostics: [{file, line, severity, message}], check_results, cached: bool, duration_seconds, warnings: [str] when the run could not be journalled}
 
         Run ivy_compile first to catch compilation errors. For fast structural lint, use ivy_diagnostics mode=structural.
 
@@ -227,6 +227,14 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     )
 
             inject_scope_metadata(result, scope, _resolved_scope)
+
+            from ivy_lsp.mcp.tools.verify_journal import journal_verify_result
+
+            journal_warnings = journal_verify_result(
+                ctx, relative_path, isolate, result
+            )
+            if journal_warnings:
+                result.setdefault("warnings", []).extend(journal_warnings)
 
             _tt[0] = result
             return _tt[0]

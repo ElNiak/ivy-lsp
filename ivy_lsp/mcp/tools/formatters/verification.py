@@ -65,6 +65,13 @@ def _format_ivy_verify(data: dict) -> str:
         parts.append(_section("Counterexample"))
         parts.append(_code_block(cex_trace))
 
+    warnings = data.get("warnings", [])
+    if warnings:
+        parts.append("")
+        parts.append(_section("Warnings"))
+        for w in warnings:
+            parts.append(f"- {w}")
+
     return "\n".join(parts)
 
 

@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import yaml
 
 IVY_ROOT = Path(__file__).resolve().parent.parent
 if str(IVY_ROOT) not in sys.path:
@@ -194,3 +195,105 @@ class TestIvyDiagnosticsMCP:
         text = extract_text(result)
         data = json.loads(text)
         assert data["success"] is False
+
+
+# ---------------------------------------------------------------------------
+# verify_result journaling (spec 2026-09-05)
+# ---------------------------------------------------------------------------
+
+
+def _verify_result(summary):
+    failed = sum(e["failed"] for e in summary)
+    return {
+        "success": failed == 0,
+        "diagnostics": [],
+        "diagnostic_count": 0,
+        "error_summary": "",
+        "check_results": {
+            "total": sum(e["passed"] + e["failed"] for e in summary),
+            "passed": sum(e["passed"] for e in summary),
+            "failed": failed,
+            "isolate_summary": summary,
+            "failed_checks": [],
+        },
+        "raw_output": "",
+        "duration_seconds": 0.5,
+    }
+
+
+class TestVerifyJournalsResult:
+    def _workspace(self, tmp_path, active: bool):
+        proto = tmp_path / "protocol-testing" / "bgp"
+        (proto / "bgp_tests").mkdir(parents=True)
+        (proto / "bgp_tests" / "t.ivy").write_text("#lang ivy1.7\n\ntype cid\n")
+        state = proto / ".panther-ivy"
+        state.mkdir()
+        if active:
+            (state / "active-workflow").write_text("workflow: refine\nphase: verify\n")
+        return state
+
+    @pytest.mark.asyncio
+    async def test_completed_run_journals_once_and_cache_hit_journals_nothing(
+        self, tmp_path
+    ):
+        state = self._workspace(tmp_path, active=True)
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+        summary = [
+            {"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}},
+            {"name": "iso_b", "passed": 0, "failed": 1, "by_type": {}},
+        ]
+        with patch(
+            "ivy_lsp.mcp.tools.verification.shared_ivy_check",
+            new_callable=AsyncMock,
+            return_value=_verify_result(summary),
+        ):
+            first = json.loads(
+                extract_text(
+                    await mcp.call_tool(
+                        "ivy_verify",
+                        {"relative_path": "protocol-testing/bgp/bgp_tests/t.ivy"},
+                    )
+                )
+            )
+            second = json.loads(
+                extract_text(
+                    await mcp.call_tool(
+                        "ivy_verify",
+                        {
+                            "relative_path": "protocol-testing/bgp/bgp_tests/t.ivy",
+                            "use_cache": True,
+                        },
+                    )
+                )
+            )
+        assert "warnings" not in first or first["warnings"] == []
+        assert second.get("cached") is True
+        with open(state / "workflow-journal.yaml") as f:
+            entries = yaml.safe_load(f)
+        assert [e["payload"] for e in entries] == [
+            {"status": "PASS", "isolate": "iso_a"},
+            {"status": "FAIL", "isolate": "iso_b"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_no_active_workflow_yields_warning_and_no_journal(self, tmp_path):
+        state = self._workspace(tmp_path, active=False)
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+        summary = [{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]
+        with patch(
+            "ivy_lsp.mcp.tools.verification.shared_ivy_check",
+            new_callable=AsyncMock,
+            return_value=_verify_result(summary),
+        ):
+            data = json.loads(
+                extract_text(
+                    await mcp.call_tool(
+                        "ivy_verify",
+                        {"relative_path": "protocol-testing/bgp/bgp_tests/t.ivy"},
+                    )
+                )
+            )
+        assert data["warnings"] == [
+            "verify_result not journalled: no active workflow for protocol bgp"
+        ]
+        assert not (state / "workflow-journal.yaml").exists()
