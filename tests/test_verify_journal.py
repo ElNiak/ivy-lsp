@@ -156,7 +156,10 @@ def test_append_journal_entries_rotates_past_200(tmp_path: Path) -> None:
 
 @dataclass
 class _Ctx:
-    """Minimal ToolContext stand-in (mirrors tests/test_mcp_journal_payload_validation.py)."""
+    """Minimal ToolContext stand-in.
+
+    Mirrors tests/test_mcp_journal_payload_validation.py.
+    """
 
     root: str
     active_workspace: Any = None
@@ -333,3 +336,30 @@ def test_writer_never_raises(tmp_path: Path) -> None:
             _result(_TWO_ISOLATES),
         )
     assert warnings == ["verify_result not journalled: OSError: disk full"]
+
+
+def test_writer_keeps_warnings_collected_before_a_failing_append(
+    tmp_path: Path,
+) -> None:
+    from ivy_lsp.mcp.tools import verify_journal
+
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+
+    def append_then_fail(_state_path: str, _entries: list, warnings: list) -> None:
+        warnings.append("[ivy-journal] pre-existing")
+        raise OSError("disk full")
+
+    with patch.object(
+        verify_journal, "_append_journal_entries", side_effect=append_then_fail
+    ):
+        warnings = journal_verify_result(
+            _Ctx(root=str(tmp_path)),
+            "protocol-testing/bgp/x.ivy",
+            None,
+            _result(_TWO_ISOLATES),
+        )
+    assert warnings == [
+        "[ivy-journal] pre-existing",
+        "verify_result not journalled: OSError: disk full",
+    ]
