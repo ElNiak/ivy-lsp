@@ -49,3 +49,14 @@ place before any task ran.
     `tests/test_verify_journal.py` checks the returned size, not the on-disk journal, and the 199+2 rotating path has no
     lock-count assertion. `tests/test_journal_integrity.py` covers on-disk rotation. Candidate for a later test-hardening
     commit, outside this plan.
+14. **Task 3 (Info, parked; found in the Task 4 review).** `_journal` derives the events before it checks for an active
+    workflow, so an ad-hoc `ivy_verify` outside any workflow whose run enumerated no isolates returns
+    `verify_result not journalled: isolate_summary is empty` rather than the no-active-workflow warning. Spec §3.1 names
+    that warning for every empty-event case and the Task 3 tests pin "warn before any protocol resolution", so the
+    ordering stays; an ad-hoc verify always gets one not-journalled line either way. Candidate follow-up: check the
+    workflow first when the summary is empty, if the wording ever misleads.
+15. **Task 5 Step 4 (Warning, prose).** Plan: the replacement paragraph in `skills/refine-ops/SKILL.md` is the whole
+    new block. Review: the removed HARD-GATE also carried the lesson that library isolates passing while the protocol
+    isolate went unchecked was once reported as a clean run, and no other line of the skill states it. Done (plugin
+    7038b6b): the mandated paragraph is kept byte-identical (the new test's needle depends on it) and one paragraph
+    follows it: read `check_results.isolate_summary` before reporting a run as clean.
