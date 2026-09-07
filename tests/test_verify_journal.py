@@ -371,7 +371,7 @@ def test_writer_keeps_warnings_collected_before_a_failing_append(
 # ---------------------------------------------------------------------------
 
 
-def _aborted(summary: list[dict]) -> dict:
+def _aborted_result(summary: list[dict]) -> dict:
     """A run that died without timing out: ``success`` False, no failed check."""
     result = _result(summary)
     result["success"] = False
@@ -404,7 +404,7 @@ def test_all_isolates_without_evaluated_checks_yield_nothing() -> None:
 
 
 def test_aborted_run_with_requested_isolate_yields_one_not_run() -> None:
-    result = _aborted(
+    result = _aborted_result(
         [
             {"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}},
             {"name": "iso_b", "passed": 0, "failed": 0, "by_type": {}},
@@ -417,7 +417,9 @@ def test_aborted_run_with_requested_isolate_yields_one_not_run() -> None:
 
 
 def test_aborted_run_without_requested_isolate_yields_nothing() -> None:
-    result = _aborted([{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}])
+    result = _aborted_result(
+        [{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]
+    )
     assert verify_result_events(result, None) == []
     assert unevaluated_isolates(result) == []
 
@@ -467,7 +469,7 @@ def test_writer_aborted_run_without_isolate_warns(tmp_path: Path) -> None:
         _Ctx(root=str(tmp_path)),
         "protocol-testing/bgp/x.ivy",
         None,
-        _aborted([{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]),
+        _aborted_result([{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]),
     )
     assert warnings == [
         "verify_result not journalled: nothing verified "

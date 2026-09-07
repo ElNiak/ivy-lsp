@@ -35,6 +35,11 @@ def _isolate_summary(result: dict) -> list[dict]:
     return (result.get("check_results") or {}).get("isolate_summary") or []
 
 
+def _evaluated(entry: dict) -> bool:
+    """Whether any of the isolate's checks actually ran."""
+    return entry.get("passed", 0) > 0 or entry.get("failed", 0) > 0
+
+
 def _aborted(result: dict) -> bool:
     """Whether the run died without timing out instead of finishing its checks.
 
@@ -74,10 +79,9 @@ def verify_result_events(result: dict, requested_isolate: str | None) -> list[di
         name = entry.get("name")
         if not name:
             continue
-        passed = entry.get("passed", 0)
-        failed = entry.get("failed", 0)
-        if passed <= 0 and failed <= 0:
+        if not _evaluated(entry):
             continue
+        failed = entry.get("failed", 0)
         events.append({"status": "FAIL" if failed > 0 else "PASS", "isolate": name})
     return events
 
@@ -102,9 +106,7 @@ def unevaluated_isolates(result: dict) -> list[str]:
     return [
         entry["name"]
         for entry in _isolate_summary(result)
-        if entry.get("name")
-        and entry.get("passed", 0) == 0
-        and entry.get("failed", 0) == 0
+        if entry.get("name") and not _evaluated(entry)
     ]
 
 
