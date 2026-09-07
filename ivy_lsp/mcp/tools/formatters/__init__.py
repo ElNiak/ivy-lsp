@@ -49,9 +49,32 @@ from ivy_lsp.mcp.tools.formatters.visualization import (
 
 
 def format_error(data: dict) -> str:
-    """Format an error/timeout response as markdown."""
-    msg = data.get("message") or data.get("error") or "Unknown error"
+    """Format an error/timeout response as markdown.
+
+    ``error_summary`` is read alongside ``message`` and ``error`` because a
+    failing ``ivy_verify`` sets only that key: ``verification.py`` fills it from
+    ``extract_error_summary()``, whose whole job is to produce the human-readable
+    one-liner this function wants (a failing check, else ``file:line: message``
+    from the first error diagnostic, else the last line of raw output). Reading
+    only ``message``/``error`` rendered the most informative failure the server
+    produces as the literal ``**Error** -- Unknown error``.
+
+    That mattered less than it looks on Claude Code, which delivers
+    ``structuredContent`` rather than this text (see ``mcp/tools/__init__.py``),
+    so the dict still carried ``error_summary`` and the model still saw it. It
+    matters fully on any MCP client without ``structuredContent`` support, where
+    this string is the only thing the user gets.
+
+    When an explicit ``message`` and an ``error_summary`` both exist they say
+    different things -- the caller's framing and the tool's diagnostic -- so both
+    are emitted rather than the first one winning.
+    """
+    summary = data.get("error_summary")
+    msg = data.get("message") or data.get("error") or summary or "Unknown error"
     parts = [f"**Error** -- {msg}"]
+
+    if summary and summary != msg:
+        parts.append(f"\n{summary}")
 
     note = data.get("note")
     if note:

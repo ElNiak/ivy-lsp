@@ -42,6 +42,42 @@ class TestFormatError:
         assert "timed out" in md.lower()
         assert "ivy_verify" in md
 
+    def test_error_summary_is_shown_when_it_is_the_only_message(self):
+        """A failing ivy_verify sets error_summary and nothing else.
+
+        verification.py fills error_summary from extract_error_summary(), whose
+        job is exactly the one-liner this formatter wants. Reading only
+        message/error rendered the most informative failure the server produces
+        as the literal "Unknown error".
+        """
+        md = format_error(
+            {
+                "success": False,
+                "error_summary": "ping_application.ivy:5: unknown type: ip.endpoint",
+            }
+        )
+        assert "Unknown error" not in md
+        assert "ping_application.ivy:5: unknown type: ip.endpoint" in md
+
+    def test_explicit_message_and_summary_are_both_kept(self):
+        """They say different things: the caller's framing and the diagnostic."""
+        md = format_error(
+            {
+                "success": False,
+                "message": "Docker setup failed (exit 1)",
+                "error_summary": "quic_packet.ivy:12: syntax error",
+            }
+        )
+        assert "Docker setup failed (exit 1)" in md
+        assert "quic_packet.ivy:12: syntax error" in md
+
+    def test_summary_is_not_repeated_when_it_is_the_message(self):
+        md = format_error({"success": False, "error_summary": "boom"})
+        assert md.count("boom") == 1
+
+    def test_unknown_error_still_used_when_nothing_is_carried(self):
+        assert "Unknown error" in format_error({"success": False})
+
 
 # ---------------------------------------------------------------------------
 # format_tool_result dispatch
