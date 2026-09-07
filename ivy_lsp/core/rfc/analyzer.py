@@ -43,13 +43,40 @@ _BARE_RFC_RE = re.compile(r"(?:\[RFC\s*(\d+)\]|RFC\s+(\d+))", re.IGNORECASE)
 _RFC_PREFIX_RE = re.compile(r"\[RFC\s*\d+\]\s*,?\s*$", re.IGNORECASE)
 
 
+# RFC Editor pagination: every page ends with a footer line terminating in
+# "[Page N]", then a form feed, then a header line naming the RFC. These must be
+# removed before lines are joined -- `_join_lines` collapses `\n\s+`, and `\s`
+# matches newlines, so the blank run around a break folds the furniture inline
+# and the sentence splitter then breaks at the footer's "et al.", truncating any
+# sentence that spans the page boundary.
+_PAGE_FOOTER_RE = re.compile(r"^.*\[Page \d+\][ \t]*$", re.MULTILINE)
+_PAGE_HEADER_RE = re.compile(r"^RFC\s+\d+[ \t]{2,}\S.*$", re.MULTILINE)
+
+
+def _strip_page_furniture(text: str) -> str:
+    """Remove RFC page footers, headers, and form feeds from *text*.
+
+    Args:
+        text: Raw RFC section text, possibly spanning a page boundary.
+
+    Returns:
+        The text with page furniture removed. Line structure is otherwise
+        preserved, so the caller's line-joining behaviour is unchanged.
+    """
+    text = _PAGE_FOOTER_RE.sub("", text)
+    text = _PAGE_HEADER_RE.sub("", text)
+    return text.replace("\f", "")
+
+
 def _join_lines(text: str) -> str:
-    return re.sub(r"\n\s+", " ", text).strip()
+    return re.sub(r"\n\s+", " ", _strip_page_furniture(text)).strip()
 
 
 # Abbreviations whose trailing period must never be treated as a sentence
 # boundary, even when followed by a capitalized word (e.g. "i.e. Early Data").
-_ABBREVIATIONS = ("e.g", "i.e", "etc", "vs", "cf")
+# "et al" also guards body-text citations, independently of the page-footer
+# stripping above.
+_ABBREVIATIONS = ("e.g", "i.e", "etc", "vs", "cf", "et al")
 
 _SENTENCE_SPLIT_RE = re.compile(
     "".join(rf"(?<!\b{re.escape(a)})" for a in _ABBREVIATIONS)

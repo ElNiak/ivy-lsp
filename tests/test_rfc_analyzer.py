@@ -121,3 +121,65 @@ class TestCrossReferenceExtraction:
         section = RfcSection(number="1.0", title="Test", start_line=0, text="")
         refs = self.analyzer.extract_cross_references(section)
         assert refs == []
+
+
+# Verbatim from RFC 4271 §4.2 (rfc4271.txt:722-737), the page-13/14 boundary.
+# A normative sentence is split across the break, with the RFC Editor page
+# footer, a form feed, and the page header interposed.
+PAGE_BREAK_TEXT = """\
+         Hold Time MUST be either zero or at least three seconds.  An
+         implementation MAY reject connections on the basis of the Hold
+
+
+
+
+Rekhter, et al.             Standards Track                    [Page 13]
+\f
+RFC 4271                         BGP-4                      January 2006
+
+
+         Time.  The calculated value indicates the maximum number of
+         seconds that may elapse between the receipt of successive
+         KEEPALIVE and/or UPDATE messages from the sender.
+"""
+
+
+class TestPageFurniture:
+    r"""Page footers, headers, and form feeds must not enter statement text.
+
+    `_join_lines` collapses `\n\s+`, and `\s` matches newlines, so the blank
+    run around a page break folds the footer inline. The sentence splitter then
+    breaks at the footer's "et al." (period + capital) and truncates the real
+    sentence.
+    """
+
+    def setup_method(self):
+        self.analyzer = RfcAnalyzer()
+
+    def _statements(self):
+        section = RfcSection(
+            number="4.2",
+            title="OPEN Message Format",
+            start_line=0,
+            text=PAGE_BREAK_TEXT,
+        )
+        return self.analyzer.extract_normative_statements(section, rfc="rfc4271")
+
+    def test_sentence_survives_the_page_break(self):
+        may = [s for s in self._statements() if s.keyword == "MAY"]
+        assert len(may) == 1
+        assert may[0].text == (
+            "An implementation MAY reject connections on the basis of the " "Hold Time."
+        )
+
+    def test_no_page_furniture_leaks_into_any_statement(self):
+        for stmt in self._statements():
+            for junk in ("Rekhter", "[Page", "Standards Track", "January 2006", "\f"):
+                assert junk not in stmt.text, f"{junk!r} leaked into {stmt.text!r}"
+
+    def test_preceding_sentence_still_extracted(self):
+        must = [s for s in self._statements() if s.keyword == "MUST"]
+        assert any(
+            s.text == "Hold Time MUST be either zero or at least three seconds."
+            for s in must
+        )
