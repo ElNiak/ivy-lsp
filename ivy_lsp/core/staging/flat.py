@@ -8,6 +8,7 @@ First sorted path wins for basename collisions.
 from __future__ import annotations
 
 import atexit
+import json
 import logging
 import os
 import shutil
@@ -20,6 +21,44 @@ from ivy_lsp.core.staging.strategy import StagingResult, StagingStrategy
 logger = logging.getLogger(__name__)
 
 _STALE_THRESHOLD_SECS = 3600
+
+# Names the process a staging directory belongs to. Without it the GC judges
+# by mtime alone, and a long-lived server -- whose directory is created once
+# at startup and never rewritten -- ages past the threshold and is deleted
+# while still in use.
+_OWNER_FILENAME = ".ivy-lsp-owner"
+
+# Upper bound on how long a live owner protects its directory. PIDs are
+# recycled, so a dead owner's PID can come back attached to an unrelated
+# process and pin a directory indefinitely; past this age reclaim regardless.
+_MAX_LIFETIME_SECS = 86400
+
+
+def _owner_is_alive(staging_dir: str) -> bool:
+    """Whether *staging_dir* is claimed by a process that still exists.
+
+    An unreadable, missing, or malformed marker returns ``False`` so that
+    directories predating the marker keep the original mtime-only behaviour.
+
+    Args:
+        staging_dir: Absolute path to a candidate staging directory.
+    """
+    try:
+        with open(os.path.join(staging_dir, _OWNER_FILENAME)) as fh:
+            pid = int(json.load(fh)["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # Alive, just owned by another user -- still must not be reclaimed.
+        return True
+    except OSError:
+        return False
+    return True
 
 
 class FlatStagingStrategy(StagingStrategy):
@@ -42,6 +81,7 @@ class FlatStagingStrategy(StagingStrategy):
         staging = tempfile.mkdtemp(prefix="ivy-lsp-stage-")
         atexit.register(lambda d=staging: shutil.rmtree(d, ignore_errors=True))
         self._staging_dir = staging
+        self._write_owner_marker(staging)
         self._staged_files.clear()
         self._collision_map.clear()
 
@@ -128,16 +168,44 @@ class FlatStagingStrategy(StagingStrategy):
         """Basename -> original path from last prepare()."""
         return dict(self._staged_files)
 
+    @staticmethod
+    def _write_owner_marker(staging_dir: str) -> None:
+        """Record which process owns *staging_dir*, so the GC can spare it."""
+        try:
+            with open(os.path.join(staging_dir, _OWNER_FILENAME), "w") as fh:
+                json.dump({"pid": os.getpid(), "created": time.time()}, fh)
+        except OSError:
+            logger.debug(
+                "Could not write staging owner marker in %s",
+                staging_dir,
+                exc_info=True,
+            )
+
     def _cleanup_stale_dirs(self) -> None:
-        """Remove staging directories older than threshold."""
+        """Remove staging directories that are stale AND unowned.
+
+        Age alone is not evidence a directory is abandoned: the MCP server
+        creates its staging directory once at startup and never rewrites it,
+        so an hour later a live server's directory looks exactly like a
+        leaked one. Deleting it breaks every subsequent include resolution.
+        """
         tmpdir = tempfile.gettempdir()
         now = time.time()
+        own = os.path.realpath(self._staging_dir) if self._staging_dir else None
+
         for entry in os.scandir(tmpdir):
-            if entry.name.startswith("ivy-lsp-stage-") and entry.is_dir(
+            if not entry.name.startswith("ivy-lsp-stage-") or not entry.is_dir(
                 follow_symlinks=False
             ):
-                try:
-                    if now - entry.stat().st_mtime > _STALE_THRESHOLD_SECS:
-                        shutil.rmtree(entry.path, ignore_errors=True)
-                except OSError:
-                    pass
+                continue
+            if own is not None and os.path.realpath(entry.path) == own:
+                continue
+            try:
+                age = now - entry.stat().st_mtime
+                if age <= _STALE_THRESHOLD_SECS:
+                    continue
+                if age < _MAX_LIFETIME_SECS and _owner_is_alive(entry.path):
+                    continue
+                shutil.rmtree(entry.path, ignore_errors=True)
+            except OSError:
+                pass
