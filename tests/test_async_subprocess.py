@@ -139,6 +139,30 @@ class TestRunIvySubprocessErrors:
         assert result.success is False
         assert "Timed out" in result.message
 
+    async def test_timeout_keeps_output_written_before_the_kill(self):
+        """A killed process must still surrender what it already emitted.
+
+        ivy_check on an intractable model prints per-isolate progress and then
+        stalls in the solver. Discarding that output leaves the caller unable to
+        tell how far the run got or which isolate stalled -- the run reports
+        nothing at all rather than a partial result.
+        """
+        result = await run_ivy_subprocess(
+            [
+                sys.executable,
+                "-c",
+                "import sys, time; print('isolate iso_a: PASS', flush=True); "
+                "sys.stderr.write('progress\\n'); sys.stderr.flush(); time.sleep(30)",
+            ],
+            timeout=1.0,
+            use_semaphore=False,
+        )
+        assert result.success is False
+        assert "Timed out" in result.message
+        joined = "\n".join(result.output_lines)
+        assert "isolate iso_a: PASS" in joined, "stdout lost on timeout"
+        assert "progress" in joined, "stderr lost on timeout"
+
     async def test_file_not_found(self):
         result = await run_ivy_subprocess(
             ["__nonexistent_ivy_tool__"],

@@ -189,21 +189,33 @@ async def run_ivy_subprocess(
                 )
 
         register_pid(proc.pid, " ".join(str(c) for c in cmd))
+        # shield() keeps the same communicate() call alive across the timeout.
+        # Killing the process closes the pipe write-ends, so awaiting it a
+        # second time yields everything buffered before the kill instead of
+        # nothing at all -- an intractable model otherwise reports neither how
+        # far it got nor which isolate stalled.
+        comm = asyncio.ensure_future(proc.communicate())
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            stdout, stderr = await asyncio.wait_for(
+                asyncio.shield(comm), timeout=timeout
+            )
         except asyncio.TimeoutError:
             _kill_process_tree(proc)
             try:
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
+                stdout, stderr = await asyncio.wait_for(comm, timeout=5.0)
+            except (asyncio.TimeoutError, OSError, ValueError):
+                comm.cancel()
+                stdout, stderr = b"", b""
                 logger.warning(
                     "Process %s (pid=%s) did not exit after kill; may be orphaned",
                     cmd[0],
                     proc.pid,
                 )
+            partial = (stderr + stdout).decode("utf-8", errors="replace")
             return SubprocessResult(
                 success=False,
                 message=f"Timed out after {timeout}s",
+                output_lines=partial.splitlines(),
                 duration=time.monotonic() - start,
             )
         finally:

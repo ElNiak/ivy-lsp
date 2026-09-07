@@ -125,7 +125,15 @@ async def run_ivy_check(
     }
     if timed_out:
         response["timed_out"] = True
-        response["error_summary"] = result.message
+        # Keep whatever the partial output revealed. The bare timeout message
+        # alone says nothing about how far the run got or which isolate stalled,
+        # and the runner now returns the bytes written before the kill.
+        partial_summary = response["error_summary"]
+        response["error_summary"] = (
+            f"{result.message}. {partial_summary}"
+            if partial_summary
+            else result.message
+        )
     log_phase(
         log,
         category=LogCategory.DIAGNOSTIC,
