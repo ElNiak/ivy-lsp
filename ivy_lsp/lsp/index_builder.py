@@ -56,6 +56,11 @@ TIER_UNKNOWN = "unknown"
 # and its dicts would raise KeyError in RequirementNode.from_dict().
 INDEX_FORMAT_VERSION = 2
 
+# Cap on the per-file parse_error stored in the manifest. A formatted Ivy
+# error list can run to thousands of characters; the leading portion names
+# the error and its location, which is what a reader needs.
+_PARSE_ERROR_MAX_CHARS = 500
+
 # Completeness labels — used in manifest entries.
 COMPLETENESS_COMPLETE = "complete"
 COMPLETENESS_PARTIAL = "partial"
@@ -238,6 +243,17 @@ def _extract_one_file(
     except Exception as exc:
         req_error = f"requirement error: {rel_path}: {exc}"
 
+    # -- Tier-1 error details ------------------------------------------------
+    tier1_errors = [
+        {
+            "file": rel_path,
+            "error_type": e.error_type,
+            "message": e.message,
+        }
+        for e in result.errors
+        if e.tier == 1
+    ]
+
     # -- Manifest entry ------------------------------------------------------
     completeness = COMPLETENESS_COMPLETE if not result.errors else COMPLETENESS_PARTIAL
     try:
@@ -253,16 +269,15 @@ def _extract_one_file(
         "parse_tier": tier,
     }
 
-    # -- Tier-1 error details ------------------------------------------------
-    tier1_errors = [
-        {
-            "file": rel_path,
-            "error_type": e.error_type,
-            "message": e.message,
-        }
-        for e in result.errors
-        if e.tier == 1
-    ]
+    # Persist why Tier 1 was abandoned. classify_files() replays a cached
+    # entry verbatim, so without this the reason is gone after one rebuild
+    # and a "lexer" tier becomes unexplainable -- which is the state the
+    # QUIC index was found in.
+    if tier1_errors:
+        first = tier1_errors[0]
+        manifest_entry["parse_error"] = f"{first['error_type']}: {first['message']}"[
+            :_PARSE_ERROR_MAX_CHARS
+        ]
 
     # Aggregate any soft errors into a single string
     soft_errors = [e for e in [export_error, req_error] if e is not None]
@@ -494,7 +509,6 @@ class IndexBuilder:
             TIER_REGEX: 0,
             TIER_UNKNOWN: 0,
         }
-        tier1_failures: List[Dict[str, str]] = []
 
         # Serialise the resolver once so _extract_one_file() can reconstruct it.
         # The staging_dir is included in the config dict so the worker process
@@ -591,7 +605,6 @@ class IndexBuilder:
             manifest_files[rel_path] = file_result.manifest_entry
             tier_label = file_result.tier_label
             tier_counts[tier_label] = tier_counts.get(tier_label, 0) + 1
-            tier1_failures.extend(file_result.tier1_errors)
 
             # Propagate soft errors (export / requirement extraction failures)
             if file_result.error:
@@ -726,18 +739,25 @@ class IndexBuilder:
             elapsed,
         )
 
-        # Summarize tier-1 failures by category for actionable output
+        # Summarize tier-1 failures by category for actionable output.
+        # Sourced from the manifest rather than from this run's extractions,
+        # so a file that degraded on an earlier build and came back as a
+        # cache hit is still reported instead of silently disappearing.
         failure_summary: List[Dict[str, Any]] = []
-        if tier1_failures:
+        degraded = [
+            (rel_path, entry["parse_error"])
+            for rel_path, entry in manifest_files.items()
+            if entry.get("parse_error")
+        ]
+        if degraded:
             # Group by error message to deduplicate
             from collections import Counter
 
             msg_counts: Counter = Counter()
             msg_files: Dict[str, List[str]] = {}
-            for f in tier1_failures:
-                msg = f["message"]
+            for rel_path, msg in degraded:
                 msg_counts[msg] += 1
-                msg_files.setdefault(msg, []).append(f["file"])
+                msg_files.setdefault(msg, []).append(rel_path)
             for msg, count in msg_counts.most_common():
                 files_sample = msg_files[msg][:3]
                 failure_summary.append(
