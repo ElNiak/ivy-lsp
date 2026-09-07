@@ -27,7 +27,7 @@ cannot do it: PASS results carry no isolate names on the wire (rejected in the P
 | # | Question | Decision |
 |---|---|---|
 | D1 | Granularity | One `verify_result` per `isolate_summary` entry. The row's gate ("exactly one per successful run") holds for a single-isolate scratch file and is restated per isolate. |
-| D2 | Which outcomes produce events | Completed runs only: per entry, `PASS` when `failed == 0`, `FAIL` when `failed > 0`. A timed-out run (`timed_out` key) yields one `NOT_RUN` for the requested isolate when `ivy_verify` was called with `isolate=`, else nothing, and ignores any partial `isolate_summary`. A tool exception yields nothing (it never reaches the producer). A cache hit yields nothing (nothing was verified). An empty `isolate_summary` on a completed run yields nothing plus a warning. |
+| D2 | Which outcomes produce events | Completed runs only: per entry, `PASS` when at least one check was evaluated and `failed == 0`, `FAIL` when `failed > 0`. An entry with `passed == 0 and failed == 0` (the parser creates it on the isolate header line, before any check) yields nothing, and one warning names every such isolate. A timed-out run (`timed_out` key) and an aborted run (`success` is False with no `timed_out` and no entry with `failed > 0`) each yield one `NOT_RUN` for the requested isolate when `ivy_verify` was called with `isolate=`, else nothing, and ignore any partial `isolate_summary`. A tool exception yields nothing (it never reaches the producer). A cache hit yields nothing (nothing was verified). An empty `isolate_summary` on a completed run yields nothing plus a warning. *Amended 2026-09-07 after the branch review: the original "`PASS` when `failed == 0`" journalled a `PASS` for an isolate whose checks never ran, and a `PASS` closes an open counterexample.* |
 | D3 | Gate | Active-workflow-only, else warn: append only when `.panther-ivy/active-workflow` exists for the resolved protocol; otherwise journal nothing and add one warning to the tool response naming why. |
 | D4 | Plugin side | Same plan, ordered last: replace the refine-ops instruction block with a note that `ivy_verify` journals the result itself and surfaces a warning when it could not; change §3's writer column. Sequenced after the ivy-lsp commits and after the peer session's hooks-B slice B4 finishes its own §3 edits. |
 | D5 | Details | No `duration_s` (`isolate_summary` has no per-isolate timing; the run-level `duration_seconds` attributed to N isolates would mislead). No `cycle`. PROJECT.md regeneration relies on the next `ivy_workflow_state` `set`/`clear`, which the refine-ops terminal HARD-GATE always performs. |
@@ -42,6 +42,8 @@ derivation plus one locked batch append.
 - `verify_result_events(result: dict, requested_isolate: str | None) -> list[dict]` — pure. Input is the dict `ivy_verify`
   returns before formatting (`core/verification.py:115-127` shape: `success`, `check_results`, `timed_out`, …). Rules are D2.
   Output payloads carry exactly `{"status": ..., "isolate": ...}`. Order follows `isolate_summary`.
+- `unevaluated_isolates(result: dict) -> list[str]` — pure. The named entries of a completed run with `passed == 0 and failed == 0`,
+  in summary order; empty for a timed-out or aborted run (their summary is not trusted at all). Feeds the warning that names them.
 - `journal_verify_result(ctx, relative_path: str, requested_isolate: str | None, result: dict) -> list[str]` — the writer.
   Resolves the protocol with `ivy_lsp/mcp/tools/_helpers.py::resolve_effective_protocol` (`:132`; explicit → inferred from
   the path → sole indexed protocol), passing the workspace context the handler already holds (the plan pins the exact
@@ -53,7 +55,9 @@ derivation plus one locked batch append.
   result is returned to the caller unchanged.
 - Warning texts (exact, so tests can pin them): `verify_result not journalled: no active workflow for protocol <p>`;
   `verify_result not journalled: no protocol resolved for <relative_path>`; `verify_result not journalled: isolate_summary is
-  empty`; `verify_result not journalled: <ExceptionType>: <message>`.
+  empty`; `verify_result not journalled: <ExceptionType>: <message>`; `verify_result not journalled: nothing verified (timed out, no
+  isolate requested)`; `verify_result not journalled: nothing verified (run did not complete, no isolate requested)`;
+  `verify_result not journalled: no evaluated checks for isolates <a, b>` (added alongside any events that were written).
 
 ### 3.2 `ivy_lsp/mcp/tools/workflow_state.py`
 
@@ -98,7 +102,8 @@ per event. Rotation semantics are unchanged (archive oldest half beyond 200 entr
   quarantined by `_load_or_quarantine`, which appends its own warning), an unresolvable protocol, a missing workspace — each
   ends as one warning string in `result["warnings"]`.
 - A partial `isolate_summary` on timeout is ignored deliberately: a `PASS` derived from partial output would close an open
-  counterexample falsely.
+  counterexample falsely. A run that died without a timeout (`success` False, no failing check) is treated the same way, and an
+  isolate that was enumerated but had no check evaluated is never `PASS` (amended D2).
 - `isolate` is always `entry["name"]` from the parser, never `relative_path` (contract §3 HARD-GATE in refine-ops).
 
 ## 6. Plugin task (last)

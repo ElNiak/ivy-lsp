@@ -60,3 +60,10 @@ place before any task ran.
     isolate went unchecked was once reported as a clean run, and no other line of the skill states it. Done (plugin
     7038b6b): the mandated paragraph is kept byte-identical (the new test's needle depends on it) and one paragraph
     follows it: read `check_results.isolate_summary` before reporting a run as clean.
+16. **Spec §2 D2 (Critical, found by the whole-branch review; user decision 2026-09-07).** Spec: `PASS` when
+    `failed == 0`. Code: `parse_check_results` creates an isolate entry on its header line, so an isolate whose checks
+    never ran is `passed 0 / failed 0` and was journalled `PASS`, which closes an open counterexample in
+    `render-project-md.py`; a run that died without a timeout was treated as completed. Decision: skip zero-check
+    isolates and name them in one warning; treat the abort signature (`success` False, no `timed_out`, no failing
+    check) like a timeout. Done (85e584f): `unevaluated_isolates`, the `_aborted` predicate, two new warning
+    strings, nine tests; spec §2/§3.1/§5 amended in the same docs commit as this entry.
