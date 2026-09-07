@@ -23,6 +23,7 @@ from typing import Any
 import anyio
 
 from ivy_lsp.infra.observability import LogCategory, log_phase
+from ivy_lsp.mcp.tool_budgets import BRIDGE_MARGIN_SECS, get_tool_budget
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,53 @@ def _get_bridge_timeout() -> float:
         except (ValueError, TypeError):
             pass
     return 120.0
+
+
+def _request_timeout(parsed: dict[str, Any]) -> float:
+    """Return the deadline budget for one JSON-RPC request, in seconds.
+
+    The bridge is the OUTERMOST timeout layer. A flat budget shorter than a
+    tool's own means that tool can never complete: the watchdog answers the
+    client with a transport error at the flat limit while the server keeps
+    working on a request nobody is waiting for. At the shipped defaults that
+    silently capped every blocking tool -- ivy_verify (900s), ivy_compile and
+    ivy_iut_test (360s), ivy_index (300s) -- at 120s.
+
+    Args:
+        parsed: The decoded JSON-RPC request object.
+
+    Returns:
+        For a ``tools/call``, the tool's own budget plus
+        :data:`BRIDGE_MARGIN_SECS`, so the server's timeout fires first and the
+        client gets a real diagnostic instead of a generic transport error.
+        Every other method keeps the flat bridge timeout.
+    """
+    floor = _get_bridge_timeout()
+    if parsed.get("method") != "tools/call":
+        return floor
+    params = parsed.get("params")
+    name = params.get("name") if isinstance(params, dict) else None
+    if not isinstance(name, str):
+        return floor
+    return max(floor, get_tool_budget(name) + BRIDGE_MARGIN_SECS)
+
+
+def _pending_deadline(
+    entry: Any, fallback_timeout: float
+) -> tuple[float, float] | None:
+    """Unpack a ``pending`` entry into ``(start_time, timeout)``.
+
+    Entries are ``(start_time, timeout)`` tuples; a bare float is tolerated so a
+    stale entry written by an older code path still ages out.
+    """
+    if isinstance(entry, tuple) and len(entry) == 2:
+        start, limit = entry
+        if isinstance(start, (int, float)) and isinstance(limit, (int, float)):
+            return float(start), float(limit)
+        return None
+    if isinstance(entry, (int, float)):
+        return float(entry), fallback_timeout
+    return None
 
 
 def _read_port_from_file(port_file: str) -> int | None:
@@ -148,10 +196,15 @@ async def _forward_to_sidecar(
                 logger.debug("_forward_to_sidecar received EOF sentinel")
                 break
             try:
-                # Track request IDs with timestamps for timeout detection
+                # Track request IDs with a per-request deadline, not a flat
+                # one: see _request_timeout for why a shared budget silently
+                # capped every blocking tool.
                 parsed = json.loads(item)
                 if "id" in parsed and "method" in parsed:
-                    pending[parsed["id"]] = time.monotonic()
+                    pending[parsed["id"]] = (
+                        time.monotonic(),
+                        _request_timeout(parsed),
+                    )
             except (json.JSONDecodeError, TypeError):
                 pass
             msg = JSONRPCMessage.model_validate_json(item)
@@ -259,21 +312,23 @@ async def _timeout_watchdog(
     pending: dict[str | int, Any],
     timeout: float,
 ) -> None:
-    """Periodically check for requests that have exceeded the timeout.
+    """Periodically answer requests that have outlived their own deadline.
 
-    Synthesizes JSON-RPC error responses for timed-out requests so that
-    the client (Claude) does not hang indefinitely.
+    Each pending entry carries its own limit (see :func:`_request_timeout`);
+    *timeout* is only the fallback for an entry that predates that scheme.
+    Synthesizes JSON-RPC error responses so the client does not hang.
     """
     while True:
         await asyncio.sleep(_TIMEOUT_CHECK_INTERVAL)
         now = time.monotonic()
-        timed_out = [
-            req_id
-            for req_id, start_time in list(pending.items())
-            if isinstance(start_time, (int, float)) and (now - start_time) > timeout
-        ]
-        for req_id in timed_out:
-            elapsed = now - pending.pop(req_id, now)
+        timed_out = []
+        for req_id, entry in list(pending.items()):
+            deadline = _pending_deadline(entry, timeout)
+            if deadline is not None and (now - deadline[0]) > deadline[1]:
+                timed_out.append((req_id, deadline))
+        for req_id, (started, limit) in timed_out:
+            pending.pop(req_id, None)
+            elapsed = now - started
             error = {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -281,7 +336,7 @@ async def _timeout_watchdog(
                     "code": -32603,
                     "message": (
                         f"Ivy MCP tool timed out after {elapsed:.0f}s "
-                        f"(limit: {timeout:.0f}s). Run /nct-health to diagnose."
+                        f"(limit: {limit:.0f}s). Run /nct-health to diagnose."
                     ),
                 },
             }
@@ -291,7 +346,7 @@ async def _timeout_watchdog(
                 "Request %s timed out after %.1fs (limit: %.0fs)",
                 req_id,
                 elapsed,
-                timeout,
+                limit,
             )
 
 

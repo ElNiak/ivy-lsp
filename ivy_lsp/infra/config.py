@@ -108,9 +108,13 @@ class ServerConfig:
     # MCP bridge per-request timeout (seconds)
     bridge_timeout: float = 120.0
 
-    # Sidecar delegation timeout (seconds).  When the standalone MCP server
-    # delegates a tool call to the LSP sidecar, this is the maximum time to
-    # wait for the sidecar response before falling back to local execution.
+    # Sidecar delegation FLOOR (seconds).  When the standalone MCP server
+    # delegates a tool call to the LSP sidecar, the wait is
+    # max(this, the tool's own effective timeout) -- so a fast tool still gets
+    # at least this long, and a blocking tool gets its full budget.  It is not
+    # a cap: capping delegation below a tool's own timeout guarantees the wait
+    # expires, the caller re-runs the tool locally, and the sidecar's call is
+    # orphaned -- the work is done twice and the delegation saves nothing.
     sidecar_delegation_timeout: float = 8.0
 
     # Debug tracing

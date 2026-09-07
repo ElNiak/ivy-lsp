@@ -21,35 +21,19 @@ from typing import TYPE_CHECKING, Any
 import anyio
 from mcp.types import CallToolResult, TextContent  # type: ignore[import-not-found]
 
+from ivy_lsp.mcp.tool_budgets import DEFAULT_TIMEOUT, TOOL_TIMEOUTS
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Per-tool timeout configuration (seconds)
 # ---------------------------------------------------------------------------
 
-_TOOL_TIMEOUTS: dict[str, float] = {
-    "ivy_verify": 900.0,
-    "ivy_assumptions": 120.0,
-    "ivy_compile": 360.0,
-    "ivy_model_info": 60.0,
-    "ivy_diagnostics": 120.0,
-    "ivy_analysis": 60.0,
-    "ivy_status": 10.0,
-    "ivy_index": 300.0,
-    "ivy_coverage": 120.0,
-    "ivy_extract_requirements": 30.0,
-    "ivy_manifest": 60.0,
-    "ivy_visualize": 60.0,
-    "ivy_patterns": 60.0,
-    "ivy_quality": 60.0,
-    "ivy_propagation": 60.0,
-    "ivy_rfc": 30.0,
-    "ivy_workspace": 10.0,
-    "ivy_workflow_state": 10.0,
-    "ivy_iut_test": 360.0,
-}
-
-_DEFAULT_TIMEOUT: float = 60.0
+# The table itself lives in ivy_lsp.mcp.tool_budgets so the stdio bridge --
+# the outermost timeout layer -- can read the same numbers without importing
+# the whole tool registry.
+_TOOL_TIMEOUTS = TOOL_TIMEOUTS
+_DEFAULT_TIMEOUT = DEFAULT_TIMEOUT
 
 # ---------------------------------------------------------------------------
 # Per-tool metadata (cost, category, model dependency)
@@ -346,9 +330,16 @@ def _error_result(data: dict) -> CallToolResult:
 
     FastMCP's ``convert_result`` passes ``CallToolResult`` through unchanged,
     so ``isError=True`` is preserved all the way to the JSON-RPC response.
+
+    ``structuredContent`` carries the same dict, matching the success envelope.
+    Claude Code delivers ``structuredContent`` rather than the rendered text, so
+    omitting it here left every decorator-level failure -- timeout, queue
+    starvation, cancellation -- with no machine-readable payload at exactly the
+    moment a consumer most needs one, while successes carried the full dict.
     """
     return CallToolResult(
         content=[TextContent(type="text", text=format_error(data))],
+        structuredContent=data,
         isError=True,
     )
 
@@ -438,7 +429,16 @@ async def _try_sidecar_delegation(tool_name: str, kwargs: dict) -> Any | None:
         return None
     from ivy_lsp.infra.config import get_config as _get_cfg
 
-    sidecar_timeout = _get_cfg().sidecar_delegation_timeout
+    # The delegation budget has to cover the tool's own execution, not just the
+    # handshake -- _cancel_safe_wait_for wraps session.call_tool itself. A flat
+    # 8s is shorter than every blocking tool's budget (ivy_verify: 900s), so the
+    # wait always expired, the caller fell through to local execution, and the
+    # sidecar's already-running call was orphaned: every delegated verify ran
+    # twice, at full cost, and the delegation saved nothing. The configured
+    # value is a floor for fast tools, never a cap on slow ones.
+    sidecar_timeout = max(
+        _get_cfg().sidecar_delegation_timeout, _get_effective_timeout(tool_name)
+    )
     logger.debug(
         "[TOOL-ROUTE] %s -> sidecar (port %s, timeout=%.1fs)",
         tool_name,
