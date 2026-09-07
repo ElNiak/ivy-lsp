@@ -17,6 +17,7 @@ if str(IVY_ROOT) not in sys.path:
 
 from ivy_lsp.mcp.tools.verify_journal import (  # noqa: E402
     journal_verify_result,
+    unevaluated_isolates,
     verify_result_events,
 )
 
@@ -363,3 +364,133 @@ def test_writer_keeps_warnings_collected_before_a_failing_append(
         "[ivy-journal] pre-existing",
         "verify_result not journalled: OSError: disk full",
     ]
+
+
+# ---------------------------------------------------------------------------
+# D2 amendment: no PASS without an evaluated check; an aborted run is NOT_RUN
+# ---------------------------------------------------------------------------
+
+
+def _aborted(summary: list[dict]) -> dict:
+    """A run that died without timing out: ``success`` False, no failed check."""
+    result = _result(summary)
+    result["success"] = False
+    result["timed_out"] = False
+    return result
+
+
+def test_isolate_without_evaluated_checks_is_skipped() -> None:
+    summary = [
+        {"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}},
+        {"name": "iso_b", "passed": 0, "failed": 0, "by_type": {}},
+        {"name": "iso_c", "passed": 0, "failed": 1, "by_type": {}},
+    ]
+    result = _result(summary)
+    assert verify_result_events(result, None) == [
+        {"status": "PASS", "isolate": "iso_a"},
+        {"status": "FAIL", "isolate": "iso_c"},
+    ]
+    assert unevaluated_isolates(result) == ["iso_b"]
+
+
+def test_all_isolates_without_evaluated_checks_yield_nothing() -> None:
+    summary = [
+        {"name": "iso_a", "passed": 0, "failed": 0, "by_type": {}},
+        {"name": "iso_b", "passed": 0, "failed": 0, "by_type": {}},
+    ]
+    result = _result(summary)
+    assert verify_result_events(result, None) == []
+    assert unevaluated_isolates(result) == ["iso_a", "iso_b"]
+
+
+def test_aborted_run_with_requested_isolate_yields_one_not_run() -> None:
+    result = _aborted(
+        [
+            {"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}},
+            {"name": "iso_b", "passed": 0, "failed": 0, "by_type": {}},
+        ]
+    )
+    assert verify_result_events(result, "iso_a") == [
+        {"status": "NOT_RUN", "isolate": "iso_a"}
+    ]
+    assert unevaluated_isolates(result) == []
+
+
+def test_aborted_run_without_requested_isolate_yields_nothing() -> None:
+    result = _aborted([{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}])
+    assert verify_result_events(result, None) == []
+    assert unevaluated_isolates(result) == []
+
+
+def test_run_with_a_failed_check_is_not_aborted() -> None:
+    result = _result([{"name": "iso_a", "passed": 0, "failed": 1, "by_type": {}}])
+    assert result["success"] is False
+    assert verify_result_events(result, "iso_a") == [
+        {"status": "FAIL", "isolate": "iso_a"}
+    ]
+
+
+def test_missing_success_key_is_not_aborted() -> None:
+    result = _result([{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}])
+    del result["success"]
+    assert verify_result_events(result, "iso_a") == [
+        {"status": "PASS", "isolate": "iso_a"}
+    ]
+
+
+def test_writer_skips_unevaluated_isolate_and_warns(tmp_path: Path) -> None:
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)),
+        "protocol-testing/bgp/x.ivy",
+        None,
+        _result(
+            [
+                {"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}},
+                {"name": "iso_b", "passed": 0, "failed": 0, "by_type": {}},
+            ]
+        ),
+    )
+    assert warnings == [
+        "verify_result not journalled: no evaluated checks for isolates iso_b"
+    ]
+    assert [e["payload"] for e in _journal_entries(state_path)] == [
+        {"status": "PASS", "isolate": "iso_a"}
+    ]
+
+
+def test_writer_aborted_run_without_isolate_warns(tmp_path: Path) -> None:
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)),
+        "protocol-testing/bgp/x.ivy",
+        None,
+        _aborted([{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]),
+    )
+    assert warnings == [
+        "verify_result not journalled: nothing verified "
+        "(run did not complete, no isolate requested)"
+    ]
+    assert not os.path.exists(os.path.join(state_path, "workflow-journal.yaml"))
+
+
+def test_writer_all_unevaluated_warns_once_and_writes_nothing(tmp_path: Path) -> None:
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)),
+        "protocol-testing/bgp/x.ivy",
+        None,
+        _result(
+            [
+                {"name": "iso_a", "passed": 0, "failed": 0, "by_type": {}},
+                {"name": "iso_b", "passed": 0, "failed": 0, "by_type": {}},
+            ]
+        ),
+    )
+    assert warnings == [
+        "verify_result not journalled: no evaluated checks for isolates iso_a, iso_b"
+    ]
+    assert not os.path.exists(os.path.join(state_path, "workflow-journal.yaml"))

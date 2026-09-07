@@ -3,7 +3,9 @@
 Derives one event per isolate from a completed ``ivy_check`` run and
 appends them to the protocol's workflow journal under one lock. The
 plugin's journaling contract (§3) fixes the payload to ``status`` and
-``isolate``; this module is the event's only code producer.
+``isolate``; this module is the event's only code producer. An isolate is
+PASS only when at least one of its checks was evaluated; a run that timed
+out or aborted yields NOT_RUN for the requested isolate and nothing else.
 """
 
 from __future__ import annotations
@@ -29,6 +31,22 @@ EVENT_TYPE = "verify_result"
 _NOT_JOURNALLED = "verify_result not journalled: "
 
 
+def _isolate_summary(result: dict) -> list[dict]:
+    return (result.get("check_results") or {}).get("isolate_summary") or []
+
+
+def _aborted(result: dict) -> bool:
+    """Whether the run died without timing out instead of finishing its checks.
+
+    A completed run with failing checks also reports ``success: False``;
+    a ``failed`` count is what tells the two apart. A result without a
+    ``success`` key (an older or partial shape) counts as completed.
+    """
+    if result.get("timed_out") or result.get("success") is not False:
+        return False
+    return not any(e.get("failed", 0) > 0 for e in _isolate_summary(result))
+
+
 def verify_result_events(result: dict, requested_isolate: str | None) -> list[dict]:
     """Derive ``verify_result`` payloads from an ``ivy_verify`` result dict.
 
@@ -38,26 +56,56 @@ def verify_result_events(result: dict, requested_isolate: str | None) -> list[di
         requested_isolate: The run's ``isolate=`` argument, if any.
 
     Returns:
-        One ``{"status", "isolate"}`` payload per isolate the run checked,
-        in ``isolate_summary`` order; a single ``NOT_RUN`` for
-        ``requested_isolate`` when the run timed out; an empty list when
-        nothing was verified. A timed-out run's partial summary is never
-        used: a PASS derived from partial output would close an open
-        counterexample falsely.
+        One ``{"status", "isolate"}`` payload per isolate whose checks were
+        evaluated, in ``isolate_summary`` order; a single ``NOT_RUN`` for
+        ``requested_isolate`` when the run timed out or aborted; an empty
+        list when nothing was verified. Neither a timed-out nor an aborted
+        run's partial summary is ever used: a PASS derived from partial
+        output would close an open counterexample falsely. An isolate whose
+        checks never ran (``passed`` and ``failed`` both zero) yields no
+        event for the same reason -- see ``unevaluated_isolates``.
     """
-    if result.get("timed_out"):
+    if result.get("timed_out") or _aborted(result):
         if requested_isolate:
             return [{"status": "NOT_RUN", "isolate": requested_isolate}]
         return []
-    summary = (result.get("check_results") or {}).get("isolate_summary") or []
     events: list[dict] = []
-    for entry in summary:
+    for entry in _isolate_summary(result):
         name = entry.get("name")
         if not name:
             continue
-        status = "FAIL" if entry.get("failed", 0) > 0 else "PASS"
-        events.append({"status": status, "isolate": name})
+        passed = entry.get("passed", 0)
+        failed = entry.get("failed", 0)
+        if passed <= 0 and failed <= 0:
+            continue
+        events.append({"status": "FAIL" if failed > 0 else "PASS", "isolate": name})
     return events
+
+
+def unevaluated_isolates(result: dict) -> list[str]:
+    """Name the isolates a completed run listed but never evaluated.
+
+    ``parse_check_results`` creates a summary entry on the isolate's header
+    line, so an isolate whose checks never ran is reported as ``passed`` 0 /
+    ``failed`` 0 and is indistinguishable from a clean pass by status alone.
+
+    Args:
+        result: The dict ``ivy_verify`` returns before formatting.
+
+    Returns:
+        The named entries with no evaluated check, in ``isolate_summary``
+        order; empty when the run timed out or aborted, whose summary is not
+        trusted at all.
+    """
+    if result.get("timed_out") or _aborted(result):
+        return []
+    return [
+        entry["name"]
+        for entry in _isolate_summary(result)
+        if entry.get("name")
+        and entry.get("passed", 0) == 0
+        and entry.get("failed", 0) == 0
+    ]
 
 
 def journal_verify_result(
@@ -96,13 +144,24 @@ def _journal(
     warnings: list[str],
 ) -> None:
     events = verify_result_events(result, requested_isolate)
+    unevaluated = unevaluated_isolates(result)
+    if unevaluated:
+        warnings.append(
+            f"{_NOT_JOURNALLED}no evaluated checks for isolates "
+            + ", ".join(unevaluated)
+        )
     if not events:
         if result.get("timed_out"):
             warnings.append(
                 f"{_NOT_JOURNALLED}nothing verified "
                 "(timed out, no isolate requested)"
             )
-        else:
+        elif _aborted(result):
+            warnings.append(
+                f"{_NOT_JOURNALLED}nothing verified "
+                "(run did not complete, no isolate requested)"
+            )
+        elif not _isolate_summary(result):
             warnings.append(f"{_NOT_JOURNALLED}isolate_summary is empty")
         return
 
