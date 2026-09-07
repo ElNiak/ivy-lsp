@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 _TOOL_TIMEOUTS: dict[str, float] = {
     "ivy_verify": 900.0,
+    "ivy_assumptions": 120.0,
     "ivy_compile": 360.0,
     "ivy_model_info": 60.0,
     "ivy_diagnostics": 120.0,
@@ -62,6 +63,13 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
         "needs_model": False,
         "rendering": "hook",
         "tier": "blocking",
+    },
+    "ivy_assumptions": {
+        "cost": "medium",
+        "category": "verification",
+        "needs_model": False,
+        "rendering": "raw",
+        "tier": "slow",
     },
     "ivy_compile": {
         "cost": "high",
@@ -818,6 +826,7 @@ def inject_dispatch_key(result: Any, value: str, key: str = "mode") -> Any:
 
 
 from ivy_lsp.mcp.tools.analysis import register_analysis_tools
+from ivy_lsp.mcp.tools.assumptions import register_assumption_tools
 from ivy_lsp.mcp.tools.iut_testing import register_iut_testing_tools
 from ivy_lsp.mcp.tools.patterns import register_pattern_tools
 from ivy_lsp.mcp.tools.propagation import register_propagation_tools
@@ -846,6 +855,7 @@ def register_all_tools(mcp: Any, ctx: ToolContext) -> None:
     register_iut_testing_tools(mcp, ctx)
     register_workflow_state_tools(mcp, ctx)
     register_rfc_tools(mcp, ctx)
+    register_assumption_tools(mcp, ctx)
 
 
 __all__ = [
@@ -856,6 +866,7 @@ __all__ = [
     "inject_dispatch_key",
     "inject_scope_metadata",
     "register_all_tools",
+    "register_assumption_tools",
     "register_workspace_tools",
     "safe_tool",
 ]
