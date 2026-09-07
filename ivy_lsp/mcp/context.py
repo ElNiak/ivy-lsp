@@ -377,8 +377,18 @@ class ToolContext:
             cache = _get_basename_cache()
 
             def _resolve(inc_name: str, from_file: str) -> str | None:
+                # Must be a real, openable path — this callback doubles as the
+                # parser's file loader, where a marker string is truthy enough
+                # to suppress the parser's own stdlib search yet unopenable.
                 if inc_name in ctx.stdlib_modules:
-                    return f"<stdlib>/{inc_name}.ivy"
+                    resolver = ctx.include_resolver
+                    stdlib_path = (
+                        resolver.resolve_stdlib(inc_name)
+                        if resolver is not None
+                        else None
+                    )
+                    if stdlib_path is not None:
+                        return stdlib_path
                 candidates = cache.get(inc_name)
                 if candidates:
                     return candidates[0]

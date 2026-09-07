@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from collections import Counter
 from typing import Any, Callable
@@ -24,6 +25,11 @@ logger = logging.getLogger(__name__)
 # bounds how long one file's parse can block a lazy build whose callers
 # wait up to 15s for get_or_wait().
 _PARSE_LOCK_TIMEOUT_S = 5.0
+
+# Pulls the module name out of the parser's "module <name>.ivy not found"
+# error so a build can report which includes went unresolved, rather than
+# only how many files degraded.
+_MISSING_MODULE_RE = re.compile(r"module ([A-Za-z0-9_.-]+)\.ivy not found")
 
 # Staleness statuses under which a cached offline index (semantic model OR
 # requirement graph) may be served as-is. A provenance-valid pickle whose
@@ -199,10 +205,11 @@ def build_requirement_graph(
         populate_semantic_model_fn: Optional callback ``(graph) -> None``
             called after a successful build to mirror graph data into the
             SemanticModel.
-        resolve_callback: Include-resolution callback passed straight to
-            ``IvyParserWrapper``. Falls back to ``resolver.resolve`` when
-            omitted, so both the requirement graph and the symbol model
-            resolve includes identically.
+        resolve_callback: Include-resolution fallback, used only when
+            *resolver* is None. ``resolver.resolve`` takes precedence so the
+            requirement graph and the symbol model resolve includes
+            identically; a lint-oriented callback resolves by basename and
+            would otherwise pull variants from other protocols.
 
     Returns:
         A RequirementGraph instance, or None if the build failed.
@@ -248,11 +255,17 @@ def build_requirement_graph(
 
         parser_wrapper = None
         if tier1_here:
+            # Prefer the layer-aware resolver, matching build_mcp_model above.
+            # The lint callback's basename tier answers with the first match in
+            # sort order ("sufficient for lint"), which crosses protocol
+            # boundaries: a quic test would load the APT variant of quic_infer,
+            # and quic files would load bgp's random_value. The callback remains
+            # the fallback for callers that have no resolver.
             parser_wrapper = IvyParserWrapper(
                 resolve_callback=(
-                    resolve_callback
-                    if resolve_callback is not None
-                    else getattr(resolver, "resolve", None)
+                    getattr(resolver, "resolve", None)
+                    if resolver is not None
+                    else resolve_callback
                 )
             )
 
@@ -276,6 +289,13 @@ def build_requirement_graph(
             return None
 
         files_scanned = 0
+        # A parse that *returns* success=False degrades this file to the light
+        # tier just as surely as one that raises, but has no per-file log of
+        # its own (that would be thousands of lines).  Count them instead and
+        # report once, so a systemic include-resolution fault is visible at
+        # INFO without drowning the log.
+        parse_failures = 0
+        unresolved_includes: Counter = Counter()
         for rel_path in discovered:
             abs_path = os.path.join(root, rel_path)
             try:
@@ -298,6 +318,12 @@ def build_requirement_graph(
                         source, filename=abs_path, timeout=_PARSE_LOCK_TIMEOUT_S
                     )
                     ast = pr.ast if pr.success else None
+                    if not pr.success:
+                        parse_failures += 1
+                        for err in pr.errors:
+                            match = _MISSING_MODULE_RE.search(str(err))
+                            if match:
+                                unresolved_includes[match.group(1)] += 1
                 except Exception as exc:
                     # WARNING, not debug: the MCP server runs both
                     # LazyAsyncBuilders (semantic model + requirement graph)
@@ -326,10 +352,30 @@ def build_requirement_graph(
 
         t1 = time.monotonic()
         logger.info(
-            "Requirement graph: file indexing done — %d files in %.1fs",
+            "Requirement graph: file indexing done — %d of %d files parsed in %.1fs "
+            "(%d degraded to the light tier)",
+            files_scanned - parse_failures,
             files_scanned,
             t1 - t0,
+            parse_failures,
         )
+        if parse_failures:
+            top_missing = ", ".join(
+                f"{name} ({count})"
+                for name, count in unresolved_includes.most_common(10)
+            )
+            logger.warning(
+                "Requirement graph: %d/%d files failed to parse and fell back to "
+                "the light extraction tier%s",
+                parse_failures,
+                files_scanned,
+                (
+                    f"; {len(unresolved_includes)} distinct unresolved include(s): "
+                    f"{top_missing}"
+                    if unresolved_includes
+                    else ""
+                ),
+            )
         tier_counts = Counter(r.extraction_tier for r in graph.requirements.values())
         logger.info("Requirement graph: extraction tiers — %s", dict(tier_counts))
 

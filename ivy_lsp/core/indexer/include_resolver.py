@@ -519,6 +519,24 @@ class IncludeResolver:
                 return os.path.realpath(candidate)
         return None
 
+    def resolve_stdlib(self, include_name: str) -> Optional[str]:
+        """Resolve *include_name* against the standard library only.
+
+        Public entry point for callers that need a real, loadable path for a
+        stdlib module rather than a presence marker.  Resolution goes through
+        the same directory this resolver stages from, so a name that is known
+        to some other stdlib copy but absent here returns None instead of a
+        path that cannot be opened.
+
+        Args:
+            include_name: The bare name from ``include X`` (without .ivy).
+
+        Returns:
+            Absolute path to the stdlib .ivy file, or None when the module is
+            not present in the resolved standard library directory.
+        """
+        return self._resolve_via_stdlib(include_name + ".ivy")
+
     def _prune_walk_dirs(self, dirpath: str, dirnames: List[str]) -> bool:
         """Prune *dirnames* in-place and return True if *dirpath* itself should be skipped."""
         dirnames[:] = [

@@ -458,9 +458,21 @@ class ServerSetupMixin(_SetupBase):
                 # fall back to progress-tracked file count.
                 n_files = len(self._indexer._deep_index_progress.file_statuses)
             n_symbols = sum(1 for _ in self._indexer.lookup_all_symbols())
+            # Report coverage, not just volume: "Indexed N files" reads as
+            # complete even when the workspace holds many more.  The resolver
+            # already knows the discoverable set (a dict-keys read once layered
+            # staging is built), so the shortfall costs nothing to surface.
+            n_discovered = n_files
+            _resolver = getattr(self._indexer, "resolver", None)
+            if _resolver is not None:
+                try:
+                    n_discovered = max(n_files, len(_resolver.find_all_ivy_files()))
+                except Exception:
+                    logger.debug("Could not count discoverable files", exc_info=True)
             slog.info(
-                "Indexed %d files, %d symbols",
+                "Indexed %d of %d files, %d symbols",
                 n_files,
+                n_discovered,
                 n_symbols,
                 extra={
                     "event": LogEvent(
@@ -468,18 +480,34 @@ class ServerSetupMixin(_SetupBase):
                         "indexing",
                         {
                             "files": n_files,
+                            "discovered": n_discovered,
                             "symbols": n_symbols,
                             "duration_s": round(index_duration, 3),
                         },
                     )
                 },
             )
+            if n_discovered > n_files:
+                # Reports the gap without claiming what causes it: the
+                # offline-index branch above populates no file cache, so a
+                # shortfall here does not by itself mean those files went
+                # unindexed. Worth surfacing, not worth asserting.
+                logger.info(
+                    "Indexed file count (%d) is below the %d discoverable "
+                    ".ivy files (%d unaccounted for)",
+                    n_files,
+                    n_discovered,
+                    n_discovered - n_files,
+                )
             # Explicit notification bypasses the log-handler rate limiter
             # so clients always see this milestone in the Output channel.
             self.window_log_message(
                 lsp.LogMessageParams(
                     type=lsp.MessageType.Info,
-                    message=f"Indexed {n_files} files, {n_symbols} symbols",
+                    message=(
+                        f"Indexed {n_files} of {n_discovered} files, "
+                        f"{n_symbols} symbols"
+                    ),
                 )
             )
             self._send_model_ready_notification()

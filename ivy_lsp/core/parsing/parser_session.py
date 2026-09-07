@@ -188,6 +188,22 @@ class IvyParserWrapper:
                 if self._resolve_callback is not None:
                     candidate = self._resolve_callback(name, current_file)
 
+                # A lint-oriented callback may answer "this include resolves"
+                # with a marker rather than a loadable path.  Degrade to the
+                # built-in search instead of aborting the parse, but say so:
+                # that search reaches the installed ivy package's stdlib,
+                # which can be an older copy than the workspace one and can
+                # therefore supply a different definition of the same module.
+                if candidate is not None and not os.path.isfile(candidate):
+                    logger.warning(
+                        "Include callback returned a non-file path for %r "
+                        "(from %s): %r -- falling back to the built-in search",
+                        name,
+                        current_file,
+                        candidate,
+                    )
+                    candidate = None
+
                 # Fallback: original 2-level search (same dir + stdlib)
                 if candidate is None:
                     from_dir = os.path.dirname(os.path.abspath(current_file))

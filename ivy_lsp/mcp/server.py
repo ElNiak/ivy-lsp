@@ -309,9 +309,20 @@ class McpServerState:
 
         def _resolve(inc_name: str, from_file: str) -> str | None:
             nonlocal _cache
-            # Accept known stdlib modules
+            # Accept known stdlib modules.  This must return a real, openable
+            # path: the callback is also wired as the parser's file loader
+            # (get_model / get_req_graph), and a marker string would be truthy
+            # enough to suppress the parser's own stdlib search while being
+            # unopenable, aborting the parse at the first stdlib include.
             if inc_name in self.discovered_stdlib:
-                return f"<stdlib>/{inc_name}.ivy"
+                resolver = self._resolver
+                stdlib_path = (
+                    resolver.resolve_stdlib(inc_name) if resolver is not None else None
+                )
+                if stdlib_path is not None:
+                    return stdlib_path
+                # Known to some stdlib copy but absent from the one we stage
+                # from — fall through rather than assert a path we cannot open.
             # Try fast parent-directory resolution first (no cache needed)
             parent_dir = os.path.dirname(from_file)
             candidate = os.path.join(parent_dir, inc_name + ".ivy")
