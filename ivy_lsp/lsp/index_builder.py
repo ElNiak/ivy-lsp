@@ -526,6 +526,12 @@ class IndexBuilder:
         cached = (
             load_cached_index(index_dir_existing) if not self.force else CachedIndex()
         )
+        # Only re-attempt degraded entries when this build could do better
+        # than the one that produced them.
+        from ivy_lsp.core.parsing.tiered_extractor import (
+            tier1_available as _tier1_available,
+        )
+
         cr = classify_files(
             ivy_files=ivy_files,
             protocol_dir=protocol_dir,
@@ -537,6 +543,7 @@ class IndexBuilder:
                 TIER_REGEX: TIER_REGEX,
                 TIER_UNKNOWN: TIER_UNKNOWN,
             },
+            retry_degraded=(not self.fast and _tier1_available()),
         )
         symbols_map = dict(cr.symbols_map)
         includes_raw = dict(cr.includes_raw)

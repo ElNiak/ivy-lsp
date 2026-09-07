@@ -454,6 +454,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         protocol: str = "all",
         fast: bool = False,
         status: bool = False,
+        force: bool = False,
     ) -> dict:
         """Builds or checks the offline .ivy-index/ for semantic model population.
 
@@ -467,9 +468,14 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             protocol: Protocol name (e.g. "quic") or "all" for all protocols.
             fast: Use Tier 2 (lexer) only, skip full parser.
             status: Check staleness without rebuilding.
+            force: Re-extract every file, ignoring the per-file cache. Use to
+                repair an index whose entries are wrong rather than stale --
+                the cache is keyed on file content, so an entry that is wrong
+                for any other reason is never invalidated by editing nothing.
         """
         _tc = ToolTraceContext(
-            "ivy_index", {"protocol": protocol, "fast": fast, "status": status}
+            "ivy_index",
+            {"protocol": protocol, "fast": fast, "status": status, "force": force},
         )
 
         try:
@@ -500,7 +506,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                 proto_dir = os.path.join(ctx.root, "protocol-testing", protocol)
                 return _tc.finish(builder.check_status(proto_dir))
 
-        builder = IndexBuilder(ctx.root, ws_config, fast=fast)
+        builder = IndexBuilder(ctx.root, ws_config, fast=fast, force=force)
         loop = asyncio.get_running_loop()
 
         if protocol == "all":

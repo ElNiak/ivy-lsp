@@ -66,6 +66,7 @@ def classify_files(
     cached: CachedIndex,
     force: bool,
     tier_labels: Dict[str, str] | None = None,
+    retry_degraded: bool = False,
 ) -> ClassifyResult:
     """Split *ivy_files* into cache hits (populate result maps) and extraction targets.
 
@@ -75,11 +76,15 @@ def classify_files(
         cached: Previously loaded index artifacts.
         force: If True, skip cache entirely.
         tier_labels: Mapping of tier label constants for tier counting.
+        retry_degraded: If True, a cached entry whose ``parse_tier`` is not
+            ``"ast"`` is treated as a miss and re-extracted. Callers pass True
+            only when this build could actually do better -- Tier 1 available
+            and not running in fast mode.
 
     Returns:
         ClassifyResult with populated maps for cache hits and lists for misses.
     """
-    from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, TIER_UNKNOWN
+    from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, TIER_AST, TIER_UNKNOWN
 
     result = ClassifyResult()
     if tier_labels:
@@ -132,6 +137,18 @@ def classify_files(
             and rel_path in cached.requirements
             and rel_path in cached.manifest.get("files", {})
         )
+
+        # A degraded tier records a Tier-1 failure that was often transient
+        # (staging torn down mid-build, a parser timeout), not a property of
+        # the file. Keyed on the file's own SHA alone, that verdict would be
+        # replayed forever and no parser fix could ever reach it.
+        if (
+            cached_hit
+            and retry_degraded
+            and cached.manifest["files"][rel_path].get("parse_tier", TIER_UNKNOWN)
+            != TIER_AST
+        ):
+            cached_hit = False
 
         if cached_hit:
             result.cache_hits += 1
