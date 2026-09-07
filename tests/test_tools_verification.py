@@ -227,8 +227,8 @@ class TestVerifyJournalsResult:
         (proto / "bgp_tests").mkdir(parents=True)
         (proto / "bgp_tests" / "t.ivy").write_text("#lang ivy1.7\n\ntype cid\n")
         state = proto / ".panther-ivy"
-        state.mkdir()
         if active:
+            state.mkdir()
             (state / "active-workflow").write_text("workflow: refine\nphase: verify\n")
         return state
 
@@ -247,29 +247,31 @@ class TestVerifyJournalsResult:
             new_callable=AsyncMock,
             return_value=_verify_result(summary),
         ):
-            first = json.loads(
-                extract_text(
-                    await mcp.call_tool(
-                        "ivy_verify",
-                        {"relative_path": "protocol-testing/bgp/bgp_tests/t.ivy"},
+            with patch("shutil.which", return_value="/usr/bin/ivy_check"):
+                first = json.loads(
+                    extract_text(
+                        await mcp.call_tool(
+                            "ivy_verify",
+                            {"relative_path": "protocol-testing/bgp/bgp_tests/t.ivy"},
+                        )
                     )
                 )
-            )
-            second = json.loads(
-                extract_text(
-                    await mcp.call_tool(
-                        "ivy_verify",
-                        {
-                            "relative_path": "protocol-testing/bgp/bgp_tests/t.ivy",
-                            "use_cache": True,
-                        },
+                second = json.loads(
+                    extract_text(
+                        await mcp.call_tool(
+                            "ivy_verify",
+                            {
+                                "relative_path": "protocol-testing/bgp/bgp_tests/t.ivy",
+                                "use_cache": True,
+                            },
+                        )
                     )
                 )
-            )
         assert "warnings" not in first or first["warnings"] == []
         assert second.get("cached") is True
         with open(state / "workflow-journal.yaml") as f:
             entries = yaml.safe_load(f)
+        assert {e["type"] for e in entries} == {"verify_result"}
         assert [e["payload"] for e in entries] == [
             {"status": "PASS", "isolate": "iso_a"},
             {"status": "FAIL", "isolate": "iso_b"},
@@ -285,15 +287,17 @@ class TestVerifyJournalsResult:
             new_callable=AsyncMock,
             return_value=_verify_result(summary),
         ):
-            data = json.loads(
-                extract_text(
-                    await mcp.call_tool(
-                        "ivy_verify",
-                        {"relative_path": "protocol-testing/bgp/bgp_tests/t.ivy"},
+            with patch("shutil.which", return_value="/usr/bin/ivy_check"):
+                data = json.loads(
+                    extract_text(
+                        await mcp.call_tool(
+                            "ivy_verify",
+                            {"relative_path": "protocol-testing/bgp/bgp_tests/t.ivy"},
+                        )
                     )
                 )
-            )
         assert data["warnings"] == [
             "verify_result not journalled: no active workflow for protocol bgp"
         ]
+        assert not state.exists()
         assert not (state / "workflow-journal.yaml").exists()
