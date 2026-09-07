@@ -532,6 +532,19 @@ def write_model_to_index(
             logger.debug("No protocol directories found for index bootstrap")
             return
 
+        # find_ivy_files() honours workspace-relative include_paths and returns
+        # paths relative to the root it is handed, so it must be called once
+        # with the workspace root and the results bucketed per protocol.
+        # Calling it per protocol directory resolves every include_path against
+        # the wrong base and yields nothing.
+        try:
+            discovered = [
+                os.path.normpath(os.path.join(root, p)) for p in find_ivy_files_fn(root)
+            ]
+        except OSError:
+            logger.debug("File discovery failed during index bootstrap", exc_info=True)
+            discovered = []
+
         written = 0
         for proto, proto_dir in proto_dirs.items():
             index_dir = os.path.join(proto_dir, ".ivy-index")
@@ -547,14 +560,16 @@ def write_model_to_index(
                     pass
 
             # Build manifest.json with file mtimes for staleness tracking
+            prefix = os.path.normpath(proto_dir) + os.sep
             files_meta: dict[str, dict] = {}
-            for ivy_path in find_ivy_files_fn(proto_dir):
+            for ivy_path in discovered:
+                if not ivy_path.startswith(prefix):
+                    continue
                 try:
-                    rel = os.path.relpath(ivy_path, proto_dir)
                     stat = os.stat(ivy_path)
                     with open(ivy_path, "rb") as fh:
                         sha = hashlib.sha256(fh.read()).hexdigest()
-                    files_meta[rel] = {
+                    files_meta[os.path.relpath(ivy_path, proto_dir)] = {
                         "mtime": stat.st_mtime,
                         "size": stat.st_size,
                         "sha256": sha,
@@ -562,24 +577,39 @@ def write_model_to_index(
                 except OSError:
                     continue
 
-            manifest = {
-                "version": 1,
-                "protocol": proto,
-                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "builder_version": __version__,
-                "files": files_meta,
-            }
-
             manifest_path = os.path.join(index_dir, "manifest.json")
-            try:
-                with open(manifest_path, "w") as mf:
-                    _json.dump(manifest, mf, indent=2)
-                logger.info(
-                    "Wrote manifest.json for %s (%d files)", proto, len(files_meta)
+
+            # This is a bootstrap, not a rebuild: an IndexBuilder manifest is
+            # always richer (format v2, per-file parse tiers) and replacing it
+            # with this stub both destroys the index and downgrades the format
+            # version, which invalidates every cached entry. An empty file map
+            # is likewise never worth writing.
+            if not files_meta:
+                logger.debug(
+                    "No .ivy files discovered under %s; leaving manifest alone", proto
                 )
-            except OSError:
-                logger.debug("Failed to write manifest for %s", proto, exc_info=True)
-                continue
+            elif os.path.exists(manifest_path):
+                logger.debug(
+                    "manifest.json already exists for %s; not overwriting", proto
+                )
+            else:
+                manifest = {
+                    "version": 1,
+                    "protocol": proto,
+                    "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "builder_version": __version__,
+                    "files": files_meta,
+                }
+                try:
+                    with open(manifest_path, "w") as mf:
+                        _json.dump(manifest, mf, indent=2)
+                    logger.info(
+                        "Wrote manifest.json for %s (%d files)", proto, len(files_meta)
+                    )
+                except OSError:
+                    logger.debug(
+                        "Failed to write manifest for %s", proto, exc_info=True
+                    )
 
             # Write semantic model pickle
             if write_locked_pickle(
