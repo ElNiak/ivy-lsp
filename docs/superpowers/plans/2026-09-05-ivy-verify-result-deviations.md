@@ -40,3 +40,12 @@ place before any task ran.
 11. **Task 1 Step 1 (Info).** Plan: the Task 1 test module imports `pytest`. Code: no test in
     `tests/test_verify_journal.py` uses it, before or after the Task 3 writer tests (Task 1 review ruling R1).
     Done: `import pytest` removed in Task 3.
+12. **Task 3 fix round (Info, structural).** Plan: `_journal` returns a warnings list and `journal_verify_result` returns a
+    fresh one-element list on exception. Review: a quarantine or rotation warning collected by `_append_journal_entries`
+    was dropped when the append raised afterwards. Done (9b9e99e): `journal_verify_result` owns one list, `_journal`
+    appends to it and returns None, and the exception message is appended to that same list; the swallowed exception is
+    logged with `exc_info=True`. Every warning string is unchanged; one test pins the ordering.
+13. **Task 2 review follow-up (Info, parked).** Ruling R4: two test-strength items were not added — the rotation test in
+    `tests/test_verify_journal.py` checks the returned size, not the on-disk journal, and the 199+2 rotating path has no
+    lock-count assertion. `tests/test_journal_integrity.py` covers on-disk rotation. Candidate for a later test-hardening
+    commit, outside this plan.
