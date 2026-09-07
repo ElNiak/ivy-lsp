@@ -327,15 +327,33 @@ def _extract_signature_snapshot() -> Optional[SignatureSnapshot]:
         if sig is None:
             return None
 
+        # Field semantics must match ``ModuleSnapshot.from_ir`` (via
+        # ``extractor._sort_to_ir`` / ``_symbol_to_ir``). This is the second of
+        # two snapshot constructors, and it previously left is_uninterpreted,
+        # domain_sorts and is_relation at their defaults -- so any caller on the
+        # in-process path saw every sort as interpreted and every symbol as
+        # having no domain, silently and with a successful compile.
         sorts = {}
         for name, sort in getattr(sig, "sorts", {}).items():
             arity = getattr(sort, "arity", 0)
-            sorts[name] = SortInfo(name=name, arity=arity)
+            sorts[name] = SortInfo(
+                name=name,
+                arity=arity,
+                is_uninterpreted=type(sort).__name__ == "UninterpretedSort",
+            )
 
         symbols = {}
         for name, sym in getattr(sig, "symbols", {}).items():
-            sort_str = str(getattr(sym, "sort", ""))
-            symbols[name] = SymbolInfo(name=name, sort=sort_str)
+            sort_obj = getattr(sym, "sort", None)
+            sort_str = str(sort_obj) if sort_obj is not None else ""
+            domain_sorts = [str(d) for d in (getattr(sort_obj, "dom", []) or [])]
+            range_sort = str(getattr(sort_obj, "rng", "") or "")
+            symbols[name] = SymbolInfo(
+                name=name,
+                sort=sort_str,
+                domain_sorts=domain_sorts,
+                is_relation=range_sort.lower() == "bool",
+            )
 
         return SignatureSnapshot(
             sorts=sorts,

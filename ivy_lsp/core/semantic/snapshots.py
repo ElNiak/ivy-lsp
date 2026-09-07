@@ -29,6 +29,7 @@ class SymbolInfo:
     params: List[str] = field(default_factory=list)
     is_action: bool = False
     is_relation: bool = False
+    domain_sorts: List[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,7 @@ class ModuleSnapshot:
                 name=name,
                 sort=s.sort_str,
                 is_relation=s.is_relation,
+                domain_sorts=list(s.domain_sorts),
             )
             for name, s in ir.symbols.items()
         }
