@@ -15,6 +15,7 @@ from ivy_lsp.core.verification import run_ivy_show as shared_ivy_show
 from ivy_lsp.infra.observability import trace_tool
 from ivy_lsp.infra.utils.ivy_output import extract_error_summary, parse_ivy_output
 from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_param
+from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, inject_scope_metadata, safe_tool
 from ivy_lsp.mcp.tools._helpers import resolve_scope, validated_path_or_error
 from ivy_lsp.mcp.tools.verification_cache import (
@@ -29,6 +30,33 @@ from ivy_lsp.mcp.tools.verification_cache import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _with_verify_outcome(result: dict, isolate: str | None) -> dict:
+    """Attach ivy_verify's outcome to a result that carries check evidence.
+
+    Every return path of the handler goes through here, the cache hits
+    included: a cached result is returned from an early branch, and leaving it
+    to ``safe_tool``'s default outcome would read its ``success: True`` and
+    answer PASS -- reinstating the vacuous PASS on the path a repeated verify
+    actually takes.
+
+    ``cache_per_isolate_results`` synthesises per-isolate entries from an
+    ``isolate=None`` run's ``isolate X: PASS`` status lines; those carry no
+    ``check_results`` at all, so computing a check-based outcome over one would
+    report a genuinely passing isolate as VACUOUS and a failing one as aborted.
+    They keep the default outcome instead.
+
+    Args:
+        result: The dict the handler is about to return.
+        isolate: The run's ``isolate=`` argument, if any.
+
+    Returns:
+        The same dict, for use in a return expression.
+    """
+    if "check_results" in result:
+        result["outcome"] = _outcome.compute_verify_outcome(result, isolate)
+    return result
 
 
 def register_verification_tools(mcp: Any, ctx: Any) -> None:
@@ -119,7 +147,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     if cache_is_fresh(entry, abs_path):
                         cached_result = dict(entry.result)
                         cached_result["cached"] = True
-                        _tt[0] = cached_result
+                        _tt[0] = _with_verify_outcome(cached_result, isolate)
                         return _tt[0]
                     else:
                         # Stale — remove from cache
@@ -147,7 +175,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                                 if cache_is_fresh(entry, abs_path):
                                     cached_result = dict(entry.result)
                                     cached_result["cached"] = True
-                                    _tt[0] = cached_result
+                                    _tt[0] = _with_verify_outcome(
+                                        cached_result, isolate
+                                    )
                                     return _tt[0]
                             # use_cache=False or cache miss — claim slot for fresh run
                             _verify_in_flight.add(cache_key)
@@ -240,7 +270,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             if journal_warnings:
                 result.setdefault("warnings", []).extend(journal_warnings)
 
-            _tt[0] = result
+            _tt[0] = _with_verify_outcome(result, isolate)
             return _tt[0]
 
     @mcp.tool()

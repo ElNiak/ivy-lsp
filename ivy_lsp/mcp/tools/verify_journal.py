@@ -16,6 +16,9 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from ivy_lsp.mcp.outcome import check_evaluated as _evaluated
+from ivy_lsp.mcp.outcome import isolate_summary as _isolate_summary
+from ivy_lsp.mcp.outcome import run_aborted as _aborted
 from ivy_lsp.mcp.tools._helpers import resolve_effective_protocol
 from ivy_lsp.mcp.tools.workflow_state import (
     _append_journal_entries,
@@ -29,27 +32,6 @@ logger = logging.getLogger(__name__)
 EVENT_TYPE = "verify_result"
 
 _NOT_JOURNALLED = "verify_result not journalled: "
-
-
-def _isolate_summary(result: dict) -> list[dict]:
-    return (result.get("check_results") or {}).get("isolate_summary") or []
-
-
-def _evaluated(entry: dict) -> bool:
-    """Whether any of the isolate's checks actually ran."""
-    return entry.get("passed", 0) > 0 or entry.get("failed", 0) > 0
-
-
-def _aborted(result: dict) -> bool:
-    """Whether the run died without timing out instead of finishing its checks.
-
-    A completed run with failing checks also reports ``success: False``;
-    a ``failed`` count is what tells the two apart. A result without a
-    ``success`` key (an older or partial shape) counts as completed.
-    """
-    if result.get("timed_out") or result.get("success") is not False:
-        return False
-    return not any(e.get("failed", 0) > 0 for e in _isolate_summary(result))
 
 
 def verify_result_events(result: dict, requested_isolate: str | None) -> list[dict]:

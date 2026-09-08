@@ -41,7 +41,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "8c113e86d5adc640e179fb266b5df789096c23b34eec0fc53ce74faa3e6bcee2"
+    "26d36c2cd06c5d68def66806a4da86ff94c6041989cc042ccded65720ff212ca"
 )
 
 PASS = "PASS"
@@ -313,5 +313,150 @@ def default_outcome(tool: str, result: dict) -> dict:
     # per-branch is what let the cancelled branch ship partial=False while
     # _error_result called the same reason partial.
     out["partial"] = is_partial(out["reason"])
+    validate(out)
+    return out
+
+
+def isolate_summary(result: dict) -> list[dict]:
+    """The run's per-isolate summary, or an empty list.
+
+    Args:
+        result: The dict ``run_ivy_check`` returns before formatting.
+
+    Returns:
+        The ``isolate_summary`` entries, in parse order.
+    """
+    return (result.get("check_results") or {}).get("isolate_summary") or []
+
+
+def check_evaluated(entry: dict) -> bool:
+    """Whether any of this isolate's checks actually ran.
+
+    ``parse_check_results`` creates a summary entry on the isolate's header
+    line, before it has seen a single check, so an isolate whose checks never
+    ran reports passed 0 / failed 0 and is indistinguishable from a clean pass
+    by status alone.
+
+    Args:
+        entry: One ``isolate_summary`` entry.
+
+    Returns:
+        True when at least one of the isolate's checks was evaluated.
+    """
+    return entry.get("passed", 0) > 0 or entry.get("failed", 0) > 0
+
+
+def run_aborted(result: dict) -> bool:
+    """Whether the run died without timing out instead of finishing its checks.
+
+    A completed run with failing checks also reports ``success: False``; a
+    non-zero ``failed`` count is what tells the two apart. A result with no
+    ``success`` key (an older or partial shape) counts as completed.
+
+    Args:
+        result: The dict ``run_ivy_check`` returns before formatting.
+
+    Returns:
+        True when the run ended without reaching a verdict.
+    """
+    if result.get("timed_out") or result.get("success") is not False:
+        return False
+    return not any(e.get("failed", 0) > 0 for e in isolate_summary(result))
+
+
+def compute_verify_outcome(result: dict, requested_isolate: str | None) -> dict:
+    """Derive ivy_verify's outcome, refusing to claim more than was checked.
+
+    Args:
+        result: The dict ``run_ivy_check`` returns before formatting.
+        requested_isolate: The run's ``isolate=`` argument, if any.
+
+    Returns:
+        A validated outcome envelope.
+    """
+    if result.get("timed_out"):
+        return _partial_verify(result, "timeout", requested_isolate)
+    if run_aborted(result):
+        return _partial_verify(result, "aborted", requested_isolate)
+
+    entries = isolate_summary(result)
+    subjects = [e["name"] for e in entries if e.get("name") and check_evaluated(e)]
+    unevaluated = [
+        e["name"] for e in entries if e.get("name") and not check_evaluated(e)
+    ]
+    evaluated = sum(
+        e.get("passed", 0) + e.get("failed", 0) for e in entries if check_evaluated(e)
+    )
+    refuted = sum(e.get("failed", 0) for e in entries)
+    ev = evidence(
+        "checks",
+        evaluated=evaluated,
+        discharged=evaluated - refuted,
+        refuted=refuted,
+        subjects=subjects,
+        unevaluated=unevaluated,
+    )
+
+    # `subject` is carried only where `evidence` cannot answer "what did the
+    # caller ask about". Past this branch the requested isolate is provably in
+    # `subjects`, so repeating it on a PASS or FAIL would put one fact in two
+    # places -- the drift this contract exists to prevent.
+    if requested_isolate and requested_isolate not in subjects:
+        return _validated(
+            make(
+                "ivy_verify",
+                VACUOUS,
+                reason="empty_scope",
+                detail=(
+                    f"isolate {requested_isolate!r} was never evaluated; "
+                    f"{evaluated} check(s) ran on other isolates"
+                ),
+                evidence_=ev,
+                subject=requested_isolate,
+            )
+        )
+    if evaluated == 0:
+        return _validated(
+            make(
+                "ivy_verify",
+                VACUOUS,
+                reason="no_obligations",
+                detail="the run completed but evaluated no checks",
+                evidence_=ev,
+            )
+        )
+    if refuted > 0:
+        return _validated(
+            make(
+                "ivy_verify",
+                FAIL,
+                reason="check_failed",
+                detail=f"{refuted} of {evaluated} check(s) refuted",
+                evidence_=ev,
+            )
+        )
+    return _validated(make("ivy_verify", PASS, evidence_=ev))
+
+
+def _partial_verify(result: dict, reason: str, requested_isolate: str | None) -> dict:
+    """An outcome for a run that never reached a verdict.
+
+    The partial summary is deliberately not mined for subjects: a PASS derived
+    from partial output would close an open counterexample falsely.
+    """
+    return _validated(
+        make(
+            "ivy_verify",
+            INCOMPLETE,
+            reason=reason,
+            detail=str(result.get("error_summary") or f"run {reason}"),
+            evidence_=evidence("checks", evaluated=0),
+            partial=is_partial(reason),
+            subject=requested_isolate,
+        )
+    )
+
+
+def _validated(out: dict) -> dict:
     validate(out)
     return out
