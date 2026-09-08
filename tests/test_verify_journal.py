@@ -58,7 +58,7 @@ def test_failed_isolate_yields_fail_others_pass() -> None:
     ]
     assert verify_result_events(_result(summary), None) == [
         {"status": "PASS", "isolate": "iso_a"},
-        {"status": "FAIL", "isolate": "iso_b"},
+        {"status": "FAIL", "isolate": "iso_b", "reason": "check_failed"},
     ]
 
 
@@ -70,10 +70,11 @@ def test_missing_check_results_yields_nothing() -> None:
     assert verify_result_events({"success": False, "error_summary": "boom"}, None) == []
 
 
-def test_timeout_with_requested_isolate_yields_one_not_run() -> None:
+def test_timeout_with_requested_isolate_yields_one_incomplete() -> None:
+    """INCOMPLETE / timeout is the word ``compute_verify_outcome`` gives this run."""
     result = _result([], timed_out=True)
     assert verify_result_events(result, "iso_a") == [
-        {"status": "NOT_RUN", "isolate": "iso_a"}
+        {"status": "INCOMPLETE", "isolate": "iso_a", "reason": "timeout"}
     ]
 
 
@@ -85,7 +86,7 @@ def test_timeout_ignores_partial_summary() -> None:
     """A PASS derived from partial output would close an open counterexample falsely."""
     partial = [{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]
     assert verify_result_events(_result(partial, timed_out=True), "iso_a") == [
-        {"status": "NOT_RUN", "isolate": "iso_a"}
+        {"status": "INCOMPLETE", "isolate": "iso_a", "reason": "timeout"}
     ]
     assert verify_result_events(_result(partial, timed_out=True), None) == []
 
@@ -213,7 +214,12 @@ def test_writer_appends_one_event_per_isolate_with_workflow_and_phase(
     entries = _journal_entries(state_path)
     assert [(e["type"], e["workflow"], e["phase"], e["payload"]) for e in entries] == [
         ("verify_result", "refine", "verify", {"status": "PASS", "isolate": "iso_a"}),
-        ("verify_result", "refine", "verify", {"status": "FAIL", "isolate": "iso_b"}),
+        (
+            "verify_result",
+            "refine",
+            "verify",
+            {"status": "FAIL", "isolate": "iso_b", "reason": "check_failed"},
+        ),
     ]
     assert len({e["event_id"] for e in entries}) == 2
     assert all(len(e["event_id"]) == 12 for e in entries)
@@ -271,7 +277,7 @@ def test_writer_timeout_without_isolate_warns(tmp_path: Path) -> None:
     assert _journal_entries(state_path) == []
 
 
-def test_writer_timeout_with_isolate_writes_not_run(tmp_path: Path) -> None:
+def test_writer_timeout_with_isolate_writes_incomplete(tmp_path: Path) -> None:
     state_path = _state_dir(tmp_path)
     _activate(state_path)
     warnings = journal_verify_result(
@@ -282,7 +288,7 @@ def test_writer_timeout_with_isolate_writes_not_run(tmp_path: Path) -> None:
     )
     assert warnings == []
     assert [e["payload"] for e in _journal_entries(state_path)] == [
-        {"status": "NOT_RUN", "isolate": "iso_a"}
+        {"status": "INCOMPLETE", "isolate": "iso_a", "reason": "timeout"}
     ]
 
 
@@ -388,7 +394,7 @@ def test_isolate_without_evaluated_checks_is_skipped() -> None:
     result = _result(summary)
     assert verify_result_events(result, None) == [
         {"status": "PASS", "isolate": "iso_a"},
-        {"status": "FAIL", "isolate": "iso_c"},
+        {"status": "FAIL", "isolate": "iso_c", "reason": "check_failed"},
     ]
     assert unevaluated_isolates(result) == ["iso_b"]
 
@@ -403,7 +409,8 @@ def test_all_isolates_without_evaluated_checks_yield_nothing() -> None:
     assert unevaluated_isolates(result) == ["iso_a", "iso_b"]
 
 
-def test_aborted_run_with_requested_isolate_yields_one_not_run() -> None:
+def test_aborted_run_with_requested_isolate_yields_one_incomplete() -> None:
+    """A run that died carrying no diagnostics says nothing about the model."""
     result = _aborted_result(
         [
             {"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}},
@@ -411,7 +418,7 @@ def test_aborted_run_with_requested_isolate_yields_one_not_run() -> None:
         ]
     )
     assert verify_result_events(result, "iso_a") == [
-        {"status": "NOT_RUN", "isolate": "iso_a"}
+        {"status": "INCOMPLETE", "isolate": "iso_a", "reason": "aborted"}
     ]
     assert unevaluated_isolates(result) == []
 
@@ -425,10 +432,17 @@ def test_aborted_run_without_requested_isolate_yields_nothing() -> None:
 
 
 def test_run_with_a_failed_check_is_not_aborted() -> None:
+    """And it carries ``check_failed``, which is what opens a counterexample.
+
+    ``render-project-md.py::_collect_open_counterexamples`` reads this reason:
+    only a FAIL that refuted a check has a counterexample to track, so the
+    other FAIL -- ``diagnostic_error``, a model that never loaded -- must be
+    distinguishable in the payload.
+    """
     result = _result([{"name": "iso_a", "passed": 0, "failed": 1, "by_type": {}}])
     assert result["success"] is False
     assert verify_result_events(result, "iso_a") == [
-        {"status": "FAIL", "isolate": "iso_a"}
+        {"status": "FAIL", "isolate": "iso_a", "reason": "check_failed"}
     ]
 
 
@@ -496,3 +510,114 @@ def test_writer_all_unevaluated_warns_once_and_writes_nothing(tmp_path: Path) ->
         "verify_result not journalled: no evaluated checks for isolates iso_a, iso_b"
     ]
     assert not os.path.exists(os.path.join(state_path, "workflow-journal.yaml"))
+
+
+# ---------------------------------------------------------------------------
+# Task 9: the journal speaks the outcome contract's vocabulary
+#
+# Escalated from Task 3c: the journal said NOT_RUN for a run whose outcome
+# said FAIL / diagnostic_error. One run, two surfaces, contradicting words.
+# ---------------------------------------------------------------------------
+
+# The real run_ivy_check shape for a module-not-found run, transcribed from
+# tests/test_verify_outcome.py::_MODULE_NOT_FOUND_RESULT. An invented shape is
+# how Task 3c's tripwire stayed green while the defect shipped.
+_MODULE_NOT_FOUND_RESULT = {
+    "success": False,
+    "diagnostics": [
+        {
+            "file": "bgp_connection.ivy",
+            "line": 27,
+            "severity": "error",
+            "message": "module frobnicate not found",
+            "source": "ivy_check",
+        }
+    ],
+    "diagnostic_count": 1,
+    "error_summary": "bgp_connection.ivy:27: module frobnicate not found",
+    "check_results": {
+        "total": 0,
+        "passed": 0,
+        "failed": 0,
+        "isolate_summary": [],
+        "failed_checks": [],
+    },
+    "raw_output": "bgp_connection.ivy: line 27: error: module frobnicate not found",
+    "duration_seconds": 1.13,
+}
+
+
+def test_load_failure_journals_fail_with_the_outcome_reason() -> None:
+    """compute_verify_outcome calls this FAIL / diagnostic_error; so does the journal.
+
+    The journal said NOT_RUN here, whose PROJECT.md reading is
+    retry_with_budget. Retrying a missing module helps nobody.
+    """
+    assert verify_result_events(_MODULE_NOT_FOUND_RESULT, "this") == [
+        {"status": "FAIL", "isolate": "this", "reason": "diagnostic_error"}
+    ]
+
+
+def test_load_failure_without_a_requested_isolate_journals_nothing() -> None:
+    """There is no isolate to name, and ``isolate`` is a required payload field."""
+    assert verify_result_events(_MODULE_NOT_FOUND_RESULT, None) == []
+
+
+def test_requested_isolate_never_evaluated_journals_vacuous() -> None:
+    """The scope problem is recorded rather than left silent.
+
+    ``compute_verify_outcome`` says VACUOUS / empty_scope for exactly this
+    run; the journal used to emit nothing at all for the requested isolate.
+    """
+    summary = [
+        {"name": "iso_a", "passed": 2, "failed": 0, "by_type": {}},
+        {"name": "iso_b", "passed": 0, "failed": 0, "by_type": {}},
+    ]
+    assert verify_result_events(_result(summary), "iso_b") == [
+        {"status": "PASS", "isolate": "iso_a"},
+        {"status": "VACUOUS", "isolate": "iso_b", "reason": "empty_scope"},
+    ]
+
+
+def test_the_vacuous_isolate_is_not_also_reported_as_unjournalled() -> None:
+    """It IS journalled now, so warning that it was not would contradict the event."""
+    summary = [
+        {"name": "iso_a", "passed": 2, "failed": 0, "by_type": {}},
+        {"name": "iso_b", "passed": 0, "failed": 0, "by_type": {}},
+    ]
+    assert unevaluated_isolates(_result(summary), "iso_b") == []
+    assert unevaluated_isolates(_result(summary)) == ["iso_b"]
+
+
+def test_writer_load_failure_warns_about_the_load_not_about_completion(
+    tmp_path: Path,
+) -> None:
+    """A model that never loaded did not merely fail to complete; say which."""
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)),
+        "protocol-testing/bgp/x.ivy",
+        None,
+        _MODULE_NOT_FOUND_RESULT,
+    )
+    assert warnings == [
+        "verify_result not journalled: nothing verified "
+        "(the model failed to load, no isolate requested)"
+    ]
+    assert _journal_entries(state_path) == []
+
+
+def test_writer_load_failure_with_isolate_writes_fail(tmp_path: Path) -> None:
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)),
+        "protocol-testing/bgp/x.ivy",
+        "this",
+        _MODULE_NOT_FOUND_RESULT,
+    )
+    assert warnings == []
+    assert [e["payload"] for e in _journal_entries(state_path)] == [
+        {"status": "FAIL", "isolate": "this", "reason": "diagnostic_error"}
+    ]

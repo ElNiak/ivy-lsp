@@ -3,9 +3,11 @@
 Derives one event per isolate from a completed ``ivy_check`` run and
 appends them to the protocol's workflow journal under one lock. The
 plugin's journaling contract (§3) fixes the payload to ``status`` and
-``isolate``; this module is the event's only code producer. An isolate is
-PASS only when at least one of its checks was evaluated; a run that timed
-out or aborted yields NOT_RUN for the requested isolate and nothing else.
+``isolate`` plus an optional ``reason``; this module is the event's only
+code producer. Every word it writes is the one
+:func:`ivy_lsp.mcp.outcome.compute_verify_outcome` derived for the same run,
+so the journal and the tool result cannot describe one run differently. An
+isolate is PASS only when at least one of its checks was evaluated.
 """
 
 from __future__ import annotations
@@ -16,9 +18,10 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
+from ivy_lsp.mcp.outcome import ERROR, FAIL, INCOMPLETE, PASS, VACUOUS
 from ivy_lsp.mcp.outcome import check_evaluated as _evaluated
+from ivy_lsp.mcp.outcome import compute_verify_outcome as _verify_outcome
 from ivy_lsp.mcp.outcome import isolate_summary as _isolate_summary
-from ivy_lsp.mcp.outcome import run_aborted as _aborted
 from ivy_lsp.mcp.tools._helpers import resolve_effective_protocol
 from ivy_lsp.mcp.tools.workflow_state import (
     _append_journal_entries,
@@ -33,6 +36,44 @@ EVENT_TYPE = "verify_result"
 
 _NOT_JOURNALLED = "verify_result not journalled: "
 
+# Why nothing was journalled, when the run reached no per-isolate verdict and
+# no isolate was requested. Keyed on the outcome's reason rather than
+# re-testing `timed_out` / `run_aborted` / `load_failed` here: re-deriving the
+# branch order in a second place is how the journal came to call a load
+# failure NOT_RUN while the tool result called the same run FAIL.
+_NO_VERDICT_WARNINGS = {
+    "timeout": "timed out, no isolate requested",
+    "aborted": "run did not complete, no isolate requested",
+    "diagnostic_error": "the model failed to load, no isolate requested",
+}
+
+
+def _has_no_isolate_verdicts(status: str | None, reason: str | None) -> bool:
+    """Whether the run's word describes the whole run rather than one isolate.
+
+    ``compute_verify_outcome`` reaches INCOMPLETE, ERROR and the
+    ``diagnostic_error`` FAIL before it reads a single ``isolate_summary``
+    entry, so there is nothing to spread across isolates. ``check_failed`` is
+    the other FAIL -- the one that did read them -- and it is derived per
+    isolate instead.
+
+    Args:
+        status: The outcome's status.
+        reason: The outcome's reason, from the closed taxonomy.
+
+    Returns:
+        True when the requested isolate should carry the run's own word.
+    """
+    return status in (INCOMPLETE, ERROR) or reason == "diagnostic_error"
+
+
+def _payload(status: str, isolate: str, reason: str | None) -> dict:
+    """One ``verify_result`` payload. ``reason`` is omitted when there is none."""
+    payload = {"status": status, "isolate": isolate}
+    if reason:
+        payload["reason"] = reason
+    return payload
+
 
 def verify_result_events(result: dict, requested_isolate: str | None) -> list[dict]:
     """Derive ``verify_result`` payloads from an ``ivy_verify`` result dict.
@@ -43,18 +84,22 @@ def verify_result_events(result: dict, requested_isolate: str | None) -> list[di
         requested_isolate: The run's ``isolate=`` argument, if any.
 
     Returns:
-        One ``{"status", "isolate"}`` payload per isolate whose checks were
-        evaluated, in ``isolate_summary`` order; a single ``NOT_RUN`` for
-        ``requested_isolate`` when the run timed out or aborted; an empty
-        list when nothing was verified. Neither a timed-out nor an aborted
-        run's partial summary is ever used: a PASS derived from partial
-        output would close an open counterexample falsely. An isolate whose
-        checks never ran (``passed`` and ``failed`` both zero) yields no
-        event for the same reason -- see ``unevaluated_isolates``.
+        One payload per isolate whose checks were evaluated, in
+        ``isolate_summary`` order; a single event carrying the whole run's
+        status for ``requested_isolate`` when the run reached no per-isolate
+        verdict; a trailing ``VACUOUS`` when the requested isolate was never
+        evaluated; an empty list when nothing was verified and no isolate was
+        requested. A run that reached no verdict never has its partial
+        summary mined: a PASS derived from partial output would close an open
+        counterexample falsely. An isolate whose checks never ran (``passed``
+        and ``failed`` both zero) yields no event for the same reason -- see
+        ``unevaluated_isolates``.
     """
-    if result.get("timed_out") or _aborted(result):
+    outcome = _verify_outcome(result, requested_isolate)
+    status, reason = outcome.get("status"), outcome.get("reason")
+    if _has_no_isolate_verdicts(status, reason):
         if requested_isolate:
-            return [{"status": "NOT_RUN", "isolate": requested_isolate}]
+            return [_payload(status, requested_isolate, reason)]
         return []
     events: list[dict] = []
     for entry in _isolate_summary(result):
@@ -63,12 +108,21 @@ def verify_result_events(result: dict, requested_isolate: str | None) -> list[di
             continue
         if not _evaluated(entry):
             continue
-        failed = entry.get("failed", 0)
-        events.append({"status": "FAIL" if failed > 0 else "PASS", "isolate": name})
+        if entry.get("failed", 0) > 0:
+            events.append(_payload(FAIL, name, "check_failed"))
+        else:
+            events.append(_payload(PASS, name, None))
+    # The requested isolate was listed but never reached. Recording the scope
+    # problem is the point: staying silent about it is how a run over the
+    # wrong scope reads as "no news".
+    if status == VACUOUS and reason == "empty_scope" and requested_isolate:
+        events.append(_payload(VACUOUS, requested_isolate, reason))
     return events
 
 
-def unevaluated_isolates(result: dict) -> list[str]:
+def unevaluated_isolates(
+    result: dict, requested_isolate: str | None = None
+) -> list[str]:
     """Name the isolates a completed run listed but never evaluated.
 
     ``parse_check_results`` creates a summary entry on the isolate's header
@@ -77,18 +131,25 @@ def unevaluated_isolates(result: dict) -> list[str]:
 
     Args:
         result: The dict ``ivy_verify`` returns before formatting.
+        requested_isolate: The run's ``isolate=`` argument, if any. Excluded
+            from the result, because ``verify_result_events`` journals it as
+            VACUOUS -- naming it here too would warn that an event was not
+            written while writing it.
 
     Returns:
         The named entries with no evaluated check, in ``isolate_summary``
-        order; empty when the run timed out or aborted, whose summary is not
-        trusted at all.
+        order; empty when the run reached no per-isolate verdict, whose
+        summary is not trusted at all.
     """
-    if result.get("timed_out") or _aborted(result):
+    outcome = _verify_outcome(result, requested_isolate)
+    if _has_no_isolate_verdicts(outcome.get("status"), outcome.get("reason")):
         return []
     return [
         entry["name"]
         for entry in _isolate_summary(result)
-        if entry.get("name") and not _evaluated(entry)
+        if entry.get("name")
+        and not _evaluated(entry)
+        and entry["name"] != requested_isolate
     ]
 
 
@@ -128,23 +189,17 @@ def _journal(
     warnings: list[str],
 ) -> None:
     events = verify_result_events(result, requested_isolate)
-    unevaluated = unevaluated_isolates(result)
+    unevaluated = unevaluated_isolates(result, requested_isolate)
     if unevaluated:
         warnings.append(
             f"{_NOT_JOURNALLED}no evaluated checks for isolates "
             + ", ".join(unevaluated)
         )
     if not events:
-        if result.get("timed_out"):
-            warnings.append(
-                f"{_NOT_JOURNALLED}nothing verified "
-                "(timed out, no isolate requested)"
-            )
-        elif _aborted(result):
-            warnings.append(
-                f"{_NOT_JOURNALLED}nothing verified "
-                "(run did not complete, no isolate requested)"
-            )
+        reason = _verify_outcome(result, requested_isolate).get("reason")
+        detail = _NO_VERDICT_WARNINGS.get(reason or "")
+        if detail:
+            warnings.append(f"{_NOT_JOURNALLED}nothing verified ({detail})")
         elif not _isolate_summary(result):
             warnings.append(f"{_NOT_JOURNALLED}isolate_summary is empty")
         return

@@ -274,7 +274,7 @@ class TestVerifyJournalsResult:
         assert {e["type"] for e in entries} == {"verify_result"}
         assert [e["payload"] for e in entries] == [
             {"status": "PASS", "isolate": "iso_a"},
-            {"status": "FAIL", "isolate": "iso_b"},
+            {"status": "FAIL", "isolate": "iso_b", "reason": "check_failed"},
         ]
 
     @pytest.mark.asyncio

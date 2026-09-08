@@ -143,7 +143,7 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "verify_result": {
         "required": ("status", "isolate"),
-        "optional": ("cycle", "duration_s"),
+        "optional": ("cycle", "duration_s", "reason"),
     },
     "iut_result": {
         "required": ("iut", "verdict"),
