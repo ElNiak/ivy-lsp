@@ -305,6 +305,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "trivial_assertions": trivial_sites,
             "vacuous_requirements": vacuous_ids,
             "index_freshness": _index_freshness(ctx, effective_protocol),
+            "coarse_matches": sum(
+                1 for recs in covered_tags.values() for r in recs if not r["exact"]
+            ),
         }
         if warnings:
             result["warnings"] = warnings
@@ -388,6 +391,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         req_ids = {r.id for r in requirements}
         covered_tags: set[str] = set()
         coverage_warnings: list[str] = []
+        coarse_matches = 0
         for ann in annotations:
             for tag in ann.tags:
                 # Keep resolving with diagnostics for the ambiguity warning
@@ -405,6 +409,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 if exact_id is not None:
                     covered_tags.add(exact_id)
                 else:
+                    coarse_matches += 1
                     coverage_warnings.append(
                         coarse_or_unresolvable_warning(tag, resolution.matched_ids)
                     )
@@ -485,6 +490,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "trivial_assertions": trivial_sites,
             "vacuous_requirements": vacuous_ids,
             "index_freshness": _index_freshness(ctx, effective_protocol),
+            "coarse_matches": coarse_matches,
         }
         if coverage_warnings:
             result["warnings"] = coverage_warnings
