@@ -352,6 +352,19 @@ class WorkspaceContext:
             staleness=staleness,
         )
 
+    @staticmethod
+    def _has_ivy_files(protocol_dir: str) -> bool:
+        """Whether *protocol_dir* contains any ``.ivy`` file at all.
+
+        Stops at the first hit, so the common (populated) case costs one
+        directory read.
+        """
+        for _dirpath, dirnames, filenames in os.walk(protocol_dir):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            if any(f.endswith(".ivy") for f in filenames):
+                return True
+        return False
+
     @classmethod
     def _check_staleness(cls, manifest: dict, protocol_dir: str) -> StalenessInfo:
         """Compare manifest file mtimes against actual file mtimes.
@@ -361,7 +374,14 @@ class WorkspaceContext:
         """
         files_meta = manifest.get("files", {})
         if not files_meta:
-            return StalenessInfo(status="stale_major", changed_files=0, total_files=0)
+            # An empty manifest is ambiguous: either the protocol genuinely has
+            # no .ivy files, or the index was destroyed. Only the second is
+            # stale. Calling both stale made a source-less protocol
+            # permanently stale_major, and since build_mcp_model() accepts the
+            # offline index only when NOTHING was skipped, that one protocol
+            # forced a full workspace rebuild of the semantic model every time.
+            status = "stale_major" if cls._has_ivy_files(protocol_dir) else "fresh"
+            return StalenessInfo(status=status, changed_files=0, total_files=0)
 
         total = len(files_meta)
         changes: List[FileChange] = []

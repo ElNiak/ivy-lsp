@@ -109,6 +109,65 @@ class TestDegradedEntriesAreRetried:
         assert result.cache_hits == 1
 
 
+class TestCacheHitRefreshesMtime:
+    """A SHA-verified cache hit must not carry a stale mtime forward.
+
+    classify_files() validates a hit by SHA-256, but _check_staleness()
+    judges by mtime. Copying the cached entry verbatim kept an outdated
+    mtime, so a file whose timestamp moved without a content change (a
+    checkout, a rebase) read as "modified" on every later staleness check.
+    Past 10% the protocol became stale_major, and build_mcp_model() accepts
+    the offline index only when NOTHING was skipped -- so the semantic model
+    fell back to a full 644-file rebuild and timed out at 600s.
+
+    Measured on the real workspace: bgp 9/49 files drifted, apt 108/330,
+    both by roughly 18 hours, both reported stale_major minutes after a
+    successful rebuild.
+    """
+
+    def test_cache_hit_records_the_current_mtime(self, one_file):
+        proto_dir, rel, sha = one_file
+        path = os.path.join(proto_dir, rel)
+
+        cached = _cached_for(proto_dir, rel, "ast", sha)
+        # Content is unchanged (same SHA) but the timestamp has moved on.
+        cached.manifest["files"][rel]["mtime"] = os.path.getmtime(path) - 60_000
+
+        result = classify_files(
+            ivy_files=[path],
+            protocol_dir=proto_dir,
+            cached=cached,
+            force=False,
+            tier_labels=_TIER_LABELS,
+            retry_degraded=True,
+        )
+
+        assert result.cache_hits == 1, "unchanged content must still hit the cache"
+        recorded = result.manifest_files[rel]["mtime"]
+        assert abs(recorded - os.path.getmtime(path)) <= 1.0, (
+            "cache hit carried a stale mtime forward; staleness will call this "
+            "file modified forever"
+        )
+
+    def test_cache_hit_does_not_mutate_the_cached_manifest(self, one_file):
+        """Refreshing must copy the entry, not edit the loaded index."""
+        proto_dir, rel, sha = one_file
+        cached = _cached_for(proto_dir, rel, "ast", sha)
+        stale = os.path.getmtime(os.path.join(proto_dir, rel)) - 60_000
+        cached.manifest["files"][rel]["mtime"] = stale
+
+        classify_files(
+            ivy_files=[os.path.join(proto_dir, rel)],
+            protocol_dir=proto_dir,
+            cached=cached,
+            force=False,
+            tier_labels=_TIER_LABELS,
+            retry_degraded=True,
+        )
+
+        assert cached.manifest["files"][rel]["mtime"] == stale
+
+
 class TestIvyIndexExposesForce:
     """ivy_index must be able to force a rebuild (D2).
 

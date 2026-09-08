@@ -317,12 +317,29 @@ class TestStalenessDetection:
         assert idx.staleness.changed_files == 2
 
     def test_stale_major_no_files_key(self, ws):
-        """Missing files key in manifest -> stale_major."""
+        """A manifest describing none of the sources that exist -> stale_major."""
+        _make_ivy_file(ws, "quic", "types.ivy")
         _make_manifest(ws, "quic")  # No files_meta
 
         ctx = WorkspaceContext.load(str(ws))
         idx = ctx.protocol_indexes["quic"]
         assert idx.staleness.status == "stale_major"
+
+    def test_empty_manifest_is_fresh_when_there_are_no_sources(self, ws):
+        """A protocol with no .ivy files has nothing to be stale about.
+
+        `patterns` holds zero .ivy files, so its manifest is legitimately
+        empty -- yet an unconditional stale_major made it permanently stale.
+        build_mcp_model() accepts the offline index only when NOTHING was
+        skipped, so that one protocol forced a full 644-file rebuild of the
+        semantic model on every attempt, which timed out at 600s.
+        """
+        _make_manifest(ws, "quic")  # no files_meta, and no .ivy files on disk
+
+        ctx = WorkspaceContext.load(str(ws))
+        idx = ctx.protocol_indexes["quic"]
+        assert idx.staleness.status == "fresh"
+        assert idx.staleness.total_files == 0
 
     def test_stale_deleted_file(self, ws):
         """File in manifest but deleted from disk -> counted as changed."""
@@ -543,6 +560,8 @@ class TestDetect:
                 "types.ivy": {"mtime": actual_mtime},
             },
         )
+        # apt has a source file but a manifest that describes none of it.
+        _make_ivy_file(ws, "apt", "apt_types.ivy")
         _make_manifest(ws, "apt")
 
         result = WorkspaceContext.detect(str(ws))
@@ -553,7 +572,7 @@ class TestDetect:
         assert sorted(result["protocols"]) == ["apt", "quic"]
         assert result["has_index"] is True
         assert result["staleness"]["quic"] == "fresh"
-        assert result["staleness"]["apt"] == "stale_major"  # No files key
+        assert result["staleness"]["apt"] == "stale_major"  # index describes nothing
 
     def test_detect_without_indexes(self, ws):
         """detect() returns empty protocols list when no indexes."""

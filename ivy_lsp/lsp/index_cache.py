@@ -156,10 +156,19 @@ def classify_files(
             result.includes_raw[rel_path] = cached.includes_raw[rel_path]
             result.exports_map[rel_path] = cached.exports[rel_path]
             result.requirements_map[rel_path] = cached.requirements[rel_path]
-            result.manifest_files[rel_path] = cached.manifest["files"][rel_path]
-            cached_tier = cached.manifest["files"][rel_path].get(
-                "parse_tier", TIER_UNKNOWN
-            )
+            # The SHA proved the content is unchanged, so the cached entry is
+            # valid -- but its recorded mtime may predate a checkout or rebase
+            # that rewrote the file with identical bytes. _check_staleness()
+            # judges by mtime, so carrying the old value forward marks the file
+            # "modified" on every later check, and past 10% the whole protocol
+            # reads stale_major. Copy rather than mutate the loaded index.
+            entry = dict(cached.manifest["files"][rel_path])
+            try:
+                entry["mtime"] = os.path.getmtime(filepath)
+            except OSError:
+                pass
+            result.manifest_files[rel_path] = entry
+            cached_tier = entry.get("parse_tier", TIER_UNKNOWN)
             result.tier_counts[cached_tier] = result.tier_counts.get(cached_tier, 0) + 1
         else:
             result.cache_misses += 1
