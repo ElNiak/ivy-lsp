@@ -45,7 +45,10 @@ def _with_verify_outcome(result: dict, isolate: str | None) -> dict:
     ``isolate=None`` run's ``isolate X: PASS`` status lines; those carry no
     ``check_results`` at all, so computing a check-based outcome over one would
     report a genuinely passing isolate as VACUOUS and a failing one as aborted.
-    They keep the default outcome instead.
+    They are skipped here and carry the outcome ``cache_per_isolate_results``
+    built for them, which knows the isolate's verdict directly. Leaving them to
+    the default outcome instead reported a failing isolate as ERROR --
+    ``fix_environment`` when the model is what is wrong.
 
     Args:
         result: The dict the handler is about to return.
