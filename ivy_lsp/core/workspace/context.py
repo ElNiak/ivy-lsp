@@ -535,7 +535,7 @@ class WorkspaceContext:
 # ---------------------------------------------------------------------------
 
 
-def empty_manifest_status(protocol_dir: str) -> str:
+def empty_manifest_status(protocol_dir: str) -> Literal["fresh", "stale_major"]:
     """Classify a manifest whose ``files`` map is empty.
 
     An empty manifest is ambiguous: either the protocol genuinely has no
