@@ -78,6 +78,7 @@ def check_structural_issues(
     """Check for structural problems without full parsing."""
     from ivy_lsp.core.structural_lint import (
         check_commented_out_requires,
+        check_duplicate_includes,
         check_duplicate_tags,
         check_lowercase_params,
     )
@@ -122,6 +123,7 @@ def check_structural_issues(
         helper_diags.extend(
             check_unresolved_includes_raw(source, filepath, resolve_callback=resolve_cb)
         )
+    helper_diags.extend(check_duplicate_includes(source, filepath))
     helper_diags.extend(check_duplicate_tags(source, filepath))
     helper_diags.extend(check_commented_out_requires(source, filepath))
     helper_diags.extend(check_lowercase_params(source, filepath))

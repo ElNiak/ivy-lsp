@@ -357,6 +357,54 @@ def check_unresolved_includes_raw(
     return diags
 
 
+def check_duplicate_includes(
+    source: str,
+    _filepath: str,
+) -> List[IvyDiagnostic]:
+    """Flag an ``include`` of a module the same file already includes.
+
+    Ivy's parser skips a module already present anywhere in the include stack
+    (``ivy_parser.p_top_include_symbol``), so the repeat is inert rather than an
+    error -- which is exactly why it is worth reporting: nothing else will ever
+    tell the author the line does nothing.
+
+    Args:
+        source: The Ivy source text.
+        _filepath: Absolute path to the source file, unused.
+
+    Returns:
+        One ``IvyDiagnostic`` per repeat, anchored on the redundant occurrence
+        rather than the first, since the first is the one doing the work.
+    """
+    diags: List[IvyDiagnostic] = []
+    masked = mask_non_code(source)
+    first_line: Dict[str, int] = {}
+
+    for match in INCLUDE_PATTERN.finditer(masked):
+        name = match.group(1)
+        start = offset_to_position(match.start(1), source)
+        if name not in first_line:
+            first_line[name] = start.line
+            continue
+        end = offset_to_position(match.end(1), source)
+        diags.append(
+            IvyDiagnostic(
+                code="ivy.module.duplicateInclude",
+                message=(
+                    f"'{name}' is already included at line "
+                    f"{first_line[name] + 1}; this line has no effect."
+                ),
+                line=start.line,
+                character=start.character,
+                end_line=start.line,
+                end_character=end.character,
+                severity=lsp.DiagnosticSeverity.Warning,
+                source="ivy-lint",
+            )
+        )
+    return diags
+
+
 _TAG_COMMENT_RE = re.compile(r"#\s*tag\s*=\s*(\w+)")
 
 

@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 from ivy_lsp.core.structural_lint import (
     check_commented_out_requires,
+    check_duplicate_includes,
     check_duplicate_tags,
     check_lowercase_params,
 )
@@ -63,6 +64,7 @@ def _check_structural_issues(
         d.to_mcp_dict()
         for d in check_unresolved_includes_raw(source, filepath, resolve_callback)
     )
+    diags.extend(d.to_mcp_dict() for d in check_duplicate_includes(source, filepath))
     diags.extend(d.to_mcp_dict() for d in check_duplicate_tags(source, filepath))
     diags.extend(
         d.to_mcp_dict() for d in check_commented_out_requires(source, filepath)

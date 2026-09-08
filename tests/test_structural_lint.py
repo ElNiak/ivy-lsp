@@ -619,3 +619,35 @@ class TestDuplicateDeclScopeAnchor:
         source = "#lang ivy1.7\ntype foo\ntype foo\n"
         issues = check_structural_issues(source, "/fake/test.ivy")
         assert _diag_by_code(issues, "ivy.naming.duplicateDecl") is not None
+
+
+class TestDuplicateIncludes:
+    """A repeated include is inert, which is exactly why it needs reporting.
+
+    Ivy's parser skips a module already in the include stack, so the second
+    line neither errors nor does anything. Nothing else in the toolchain tells
+    the author it is dead. One real instance exists in the corpus.
+    """
+
+    def test_repeated_include_is_flagged_on_the_second_occurrence(self):
+        from ivy_lsp.core.structural_lint import check_duplicate_includes
+
+        source = "#lang ivy1.7\ninclude quic_time\ninclude order\ninclude quic_time\n"
+        diags = check_duplicate_includes(source, "/fake/test.ivy")
+        assert len(diags) == 1
+        assert diags[0].code == "ivy.module.duplicateInclude"
+        # Anchored on the redundant line (0-based 3), not the working one.
+        assert diags[0].line == 3
+        assert "line 2" in diags[0].message
+
+    def test_distinct_includes_are_silent(self):
+        from ivy_lsp.core.structural_lint import check_duplicate_includes
+
+        source = "#lang ivy1.7\ninclude quic_time\ninclude order\n"
+        assert check_duplicate_includes(source, "/fake/test.ivy") == []
+
+    def test_a_commented_include_is_not_a_duplicate(self):
+        from ivy_lsp.core.structural_lint import check_duplicate_includes
+
+        source = "#lang ivy1.7\ninclude quic_time\n# include quic_time\n"
+        assert check_duplicate_includes(source, "/fake/test.ivy") == []
