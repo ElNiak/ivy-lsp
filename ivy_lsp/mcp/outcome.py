@@ -41,7 +41,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "28bbc7a64b1c32e233d223065c94748522f0fcb36ebf3e47ab6d9c8d97746186"
+    "8c113e86d5adc640e179fb266b5df789096c23b34eec0fc53ce74faa3e6bcee2"
 )
 
 PASS = "PASS"
@@ -96,6 +96,17 @@ _NEXT_ACTION = {
     ERROR: "fix_environment",
 }
 
+#: Reasons where the run started and was then interrupted, so partial output may
+#: exist and re-polling can help. ``partial`` is a property of the reason, not
+#: the status: ``safe_tool`` acquires its concurrency semaphore before it ever
+#: calls the handler, so a queue_timeout produced nothing, while a run timeout
+#: was killed mid-flight. Both producers -- default_outcome and
+#: tools._error_result -- derive it from here; they disagreed about ``cancelled``
+#: when each decided for itself.
+_PARTIAL_REASONS = frozenset(
+    {"timeout", "cancelled", "aborted", "memory_exhausted", "still_computing"}
+)
+
 
 class ContractViolation(ValueError):
     """An outcome that cannot be true. Raised at construction, not read."""
@@ -117,6 +128,19 @@ def next_action(status: str) -> str:
         return _NEXT_ACTION[status]
     except KeyError:
         raise ContractViolation(f"unknown status {status!r}") from None
+
+
+def is_partial(reason: str | None) -> bool:
+    """Whether work began and was interrupted, so some output may already exist.
+
+    Args:
+        reason: A member of a ``REASONS_BY_STATUS`` set, or None for PASS.
+
+    Returns:
+        True when the run started and was interrupted; False when it never
+        started, and False for a run that reached a verdict of its own.
+    """
+    return reason in _PARTIAL_REASONS
 
 
 def evidence(
@@ -271,7 +295,6 @@ def default_outcome(tool: str, result: dict) -> dict:
             INCOMPLETE,
             reason="timeout",
             detail=str(result.get("error_summary") or "run timed out"),
-            partial=True,
         )
     elif result.get("cancelled"):
         out = make(tool, INCOMPLETE, reason="cancelled", detail="cancelled by user")
@@ -286,5 +309,9 @@ def default_outcome(tool: str, result: dict) -> dict:
             or "unknown error"
         )
         out = make(tool, ERROR, reason="internal_error", detail=detail)
+    # Derived once, after the branch, so no branch can forget it. Setting it
+    # per-branch is what let the cancelled branch ship partial=False while
+    # _error_result called the same reason partial.
+    out["partial"] = is_partial(out["reason"])
     validate(out)
     return out

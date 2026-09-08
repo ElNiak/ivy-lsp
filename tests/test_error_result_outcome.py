@@ -42,8 +42,14 @@ def test_model_not_ready_is_an_environment_error_not_a_measurement():
 
 
 @pytest.mark.parametrize("reason", ["queue_timeout", "timeout", "cancelled", "aborted"])
-def test_decorator_timeouts_are_incomplete_and_partial(reason):
-    """A tool that never ran has not failed. next_action must never be fix_model."""
+def test_decorator_interruptions_are_incomplete(reason):
+    """A tool that never ran has not failed. next_action must never be fix_model.
+
+    ``partial`` is asserted against :func:`~ivy_lsp.mcp.outcome.is_partial`
+    rather than a literal, because it does not follow from INCOMPLETE: a
+    queue_timeout was starved before the handler was ever called, so there is
+    no partial output to go looking for.
+    """
     res = _error_result(
         {"success": False, "message": "boom", "tool": "ivy_verify"},
         status=oc.INCOMPLETE,
@@ -51,7 +57,7 @@ def test_decorator_timeouts_are_incomplete_and_partial(reason):
     )
     out = _outcome_of(res)
     assert out["status"] == oc.INCOMPLETE
-    assert out["partial"] is True
+    assert out["partial"] is oc.is_partial(reason)
     assert oc.next_action(out["status"]) == "retry_with_budget"
     oc.validate(out)
 

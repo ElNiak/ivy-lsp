@@ -353,9 +353,12 @@ def _error_result(
         data: The error payload. Mutated in place to carry ``outcome`` unless
             it already has one -- a caller that computed a richer verdict keeps
             it.
-        status: Contract status for this failure. ERROR means the run never
-            started; INCOMPLETE means it started and did not finish.
-        reason: A member of ``REASONS_BY_STATUS[status]``.
+        status: Contract status for this failure. ERROR is an environment
+            fault; INCOMPLETE is a run that reached no verdict.
+        reason: A member of ``REASONS_BY_STATUS[status]``. It also decides
+            ``partial``, via :func:`~ivy_lsp.mcp.outcome.is_partial` -- the
+            status cannot, because a queue_timeout and a run timeout are both
+            INCOMPLETE and only the first never started.
 
     Returns:
         The error envelope, with ``structuredContent`` carrying *data*.
@@ -366,7 +369,7 @@ def _error_result(
             status,
             reason=reason,
             detail=str(data.get("message") or data.get("error") or "unknown error"),
-            partial=status == _outcome.INCOMPLETE,
+            partial=_outcome.is_partial(reason),
         )
         _outcome.validate(data["outcome"])
     return CallToolResult(
