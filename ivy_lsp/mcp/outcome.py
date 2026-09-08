@@ -41,7 +41,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "a87df7b8e7a2d9f40e4beda126a59f5ec5755123dd897711e378e5134896152f"
+    "d476e0ba84dcad1e305380e5ccb321275c5cd31773758069fdd43838b3416bcc"
 )
 
 PASS = "PASS"
@@ -693,6 +693,177 @@ def compute_coverage_outcome(result: dict) -> dict:
             freshness={"index": freshness},
             confidence={
                 "level": "genuine",
+                "qualifiers": qualifiers,
+                "sources": [],
+            },
+        )
+    )
+
+
+#: Mirrors ``ivy_lsp.lsp.index_builder``'s labels. Duplicated deliberately:
+#: this module is vendored into the plugin, where ``ivy_lsp`` is not importable.
+_TIER_AST = "ast"
+_TIER_LEXER = "lexer"
+
+#: Worst-first, so a roll-up over several protocols reports the mode a caller
+#: needs to know about. One refused process pool is the fact; averaging it
+#: away across six healthy protocols is how the fallback stayed invisible.
+_EXECUTION_MODE_RANK = {"parallel": 0, "sequential": 1, "sequential_fallback": 2}
+
+
+def compute_index_outcome(result: dict) -> dict:
+    """Derive ivy_index's build outcome, carrying the witnesses that explain it.
+
+    Two of the four incidents this addresses are invisible to any status enum.
+    A degraded parse tier and a refused process pool both produce a plausible,
+    complete-looking index; only a witness field can say otherwise.
+
+    The parse-tier witness is deliberately not a ratio. ``default_parse_tier``
+    records build *policy*, not capability, so a ``fast`` build writes ``lexer``
+    for every file even where the parser was importable -- 325 of apt's files,
+    zero parse errors, nothing wrong. Degradation is ``lexer`` output the policy
+    did not ask for, or ``lexer`` output alongside a Tier-1 parse error.
+    Qualifying on the ratio alone would cry wolf on every correct fast build.
+
+    Args:
+        result: The ``ivy_index`` *build* payload, ``{"summaries": [...]}``, as
+            ``IndexBuilder.build_protocol`` and ``build_all`` produce it. The
+            ``status=True`` payloads are a different family -- they report
+            staleness, not a build -- and keep :func:`default_outcome`.
+
+    Returns:
+        A validated outcome envelope.
+    """
+    summaries = result.get("summaries") or []
+
+    # build_protocol returns the refusal rather than raising, so it arrives
+    # here unchanged. One refused protocol is enough: build_mcp_model needs
+    # every protocol's cached graph, so the workspace model is affected too.
+    refused = [s for s in summaries if s.get("status") == "refused_tier_downgrade"]
+    if refused:
+        errors = refused[0].get("errors") or []
+        return _validated(
+            make(
+                "ivy_index",
+                ERROR,
+                reason="schema_downgrade",
+                detail=(
+                    str(errors[0])
+                    if errors
+                    else "refused: this build would downgrade an existing index"
+                ),
+                evidence_=evidence(
+                    "files",
+                    witness={
+                        "granularity": "files",
+                        "refused_protocols": [s.get("protocol") for s in refused],
+                    },
+                ),
+            )
+        )
+
+    indexed = sum(int(s.get("files") or 0) for s in summaries)
+    # A protocol skipped as fresh reports no files_available of its own; its
+    # index already covers every file it names.
+    available = sum(
+        int(s.get("files_available", s.get("files")) or 0) for s in summaries
+    )
+
+    tiers: dict[str, int] = {}
+    for summary in summaries:
+        for tier, count in (summary.get("parse_tiers") or {}).items():
+            tiers[tier] = tiers.get(tier, 0) + int(count or 0)
+
+    parse_errors = sum(int(s.get("parse_errors") or 0) for s in summaries)
+    policies = sorted({s.get("default_parse_tier") for s in summaries} - {None})
+    default_tier = policies[0] if len(policies) == 1 else None
+
+    staging_flags = [
+        s["staging_dir_present"]
+        for s in summaries
+        if s.get("staging_dir_present") is not None
+    ]
+    tier1_flags = [
+        s["tier1_available"] for s in summaries if s.get("tier1_available") is not None
+    ]
+    modes = [s.get("execution_mode") for s in summaries if s.get("execution_mode")]
+
+    witness = {
+        # Files, not protocols: `evaluated` counts .ivy files the index holds
+        # entries for, and files_from_fresh_index says how many of those were
+        # carried over rather than read on this run.
+        "granularity": "files",
+        "parse_tiers": tiers,
+        "default_parse_tier": default_tier,
+        "tier1_available": all(tier1_flags) if tier1_flags else None,
+        "parse_errors": parse_errors,
+        "staging_dir_present": all(staging_flags) if staging_flags else None,
+        "execution_mode": (
+            max(modes, key=lambda m: _EXECUTION_MODE_RANK.get(m, 0)) if modes else None
+        ),
+        "fallback_reason": next(
+            (s.get("fallback_reason") for s in summaries if s.get("fallback_reason")),
+            None,
+        ),
+        "files_from_fresh_index": sum(
+            int(s.get("files") or 0)
+            for s in summaries
+            if s.get("status") == "skipped_fresh"
+        ),
+        "protocols": [
+            {
+                "protocol": s.get("protocol"),
+                "status": s.get("status"),
+                "files": s.get("files"),
+            }
+            for s in summaries
+        ],
+    }
+    ev = evidence(
+        "files",
+        evaluated=indexed,
+        discharged=indexed,
+        skipped=max(available - indexed, 0),
+        witness=witness,
+    )
+
+    if indexed == 0:
+        if available > 0:
+            return _validated(
+                make(
+                    "ivy_index",
+                    VACUOUS,
+                    reason="empty_scope",
+                    detail=f"indexed 0 of {available} available .ivy files",
+                    evidence_=ev,
+                )
+            )
+        return _validated(
+            make(
+                "ivy_index",
+                VACUOUS,
+                reason="no_evidence",
+                detail="no .ivy files found to index",
+                evidence_=ev,
+            )
+        )
+
+    qualifiers = []
+    if tiers.get(_TIER_LEXER, 0) and (default_tier == _TIER_AST or parse_errors > 0):
+        qualifiers.append("lexer_tier_parse")
+    if witness["execution_mode"] == "sequential_fallback":
+        qualifiers.append("sandbox_degraded")
+
+    return _validated(
+        make(
+            "ivy_index",
+            PASS,
+            detail="lexer-tier output counts as degradation only when the build "
+            "policy asked for ast, or when a Tier-1 parse error accompanies it; "
+            "a deliberate fast build is not flagged",
+            evidence_=ev,
+            confidence={
+                "level": "potentially_spurious" if qualifiers else "genuine",
                 "qualifiers": qualifiers,
                 "sources": [],
             },

@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
 from ivy_lsp.infra.observability import ToolTraceContext
+from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import (
     error_response,
     inject_dispatch_key,
@@ -559,7 +560,11 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             except Exception:
                 logger.debug("Staging refresh failed", exc_info=True)
 
-        return _tc.finish({"summaries": summaries})
+        # The status=True returns above are a staleness report, not a build,
+        # and keep default_outcome's PASS -- see its ivy_index comment.
+        build_result: dict = {"summaries": summaries}
+        build_result["outcome"] = _outcome.compute_index_outcome(build_result)
+        return _tc.finish(build_result)
 
 
 # ---------------------------------------------------------------------------

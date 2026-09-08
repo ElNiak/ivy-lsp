@@ -47,6 +47,15 @@ _BUILDER_VERSION = ivy_lsp.__version__
 # Tier labels — used in manifest entries and CLI reporting.
 TIER_AST = "ast"
 TIER_LEXER = "lexer"
+
+#: How the per-file extraction actually ran. ``sequential`` is a deliberate
+#: choice (one worker, or too few cache misses to be worth a pool);
+#: ``sequential_fallback`` is a refused pool, which the Bash sandbox produces
+#: on every call. Conflating the two is how a run whose parallel path never
+#: executed still reported green.
+EXEC_PARALLEL = "parallel"
+EXEC_SEQUENTIAL = "sequential"
+EXEC_SEQUENTIAL_FALLBACK = "sequential_fallback"
 TIER_REGEX = "regex"
 TIER_UNKNOWN = "unknown"
 
@@ -361,6 +370,10 @@ class IndexBuilder:
         self.force = force
         self.workers = max(1, workers)
         self.allow_tier_downgrade = allow_tier_downgrade
+        # Reset per protocol in build_protocol, so build_all cannot report one
+        # protocol's fallback against the next protocol's summary.
+        self._execution_mode = EXEC_SEQUENTIAL
+        self._fallback_reason: Optional[str] = None
 
     # -- Private helpers for build_protocol phases --------------------------
 
@@ -514,12 +527,21 @@ class IndexBuilder:
 
         logger.info("Building index for protocol %s at %s", protocol, protocol_dir)
 
+        self._execution_mode = EXEC_SEQUENTIAL
+        self._fallback_reason = None
+
+        # Counted, not merely tested for emptiness: "indexed 0 files" is a
+        # defect only when sources existed to index, and the two cases are
+        # indistinguishable without this number.
+        available = glob.glob(os.path.join(protocol_dir, "**", "*.ivy"), recursive=True)
+
         # Skip protocols with no .ivy files before investing in staging
-        if not glob.glob(os.path.join(protocol_dir, "**", "*.ivy"), recursive=True):
+        if not available:
             logger.info("No .ivy files in %s, skipping", protocol_dir)
             return {
                 "protocol": protocol,
                 "files": 0,
+                "files_available": 0,
                 "tests": 0,
                 "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
                 "status": "empty",
@@ -532,6 +554,7 @@ class IndexBuilder:
             return {
                 "protocol": protocol,
                 "files": 0,
+                "files_available": len(available),
                 "tests": 0,
                 "elapsed_ms": 0.0,
                 "status": "empty",
@@ -605,6 +628,9 @@ class IndexBuilder:
         parser_timeout = 5.0
 
         if self.workers > 1 and len(files_to_extract) > 3:
+            # Claimed before the attempt; _extract_parallel downgrades it again
+            # if the pool is refused.
+            self._execution_mode = EXEC_PARALLEL
             extraction_results = self._extract_parallel(
                 files_to_extract=files_to_extract,
                 protocol_dir=protocol_dir,
@@ -865,15 +891,32 @@ class IndexBuilder:
         # Remove zero-count tiers for cleaner output
         tier_counts_clean = {k: v for k, v in tier_counts.items() if v > 0}
 
+        # A staging directory that vanished mid-build is why 39 of QUIC's 199
+        # files fell to the lexer tier while every source was fine. None means
+        # no staging path was ever created, which is not the same as one that
+        # was created and is now gone.
+        staging_dir = resolver_config.get("staging_dir")
+        staging_dir_present = os.path.isdir(staging_dir) if staging_dir else None
+
         return {
             "protocol": protocol,
             "files": len(ivy_files),
+            "files_available": len(available),
             "tests": len(scopes),
             "elapsed_ms": round(elapsed, 1),
             "status": "ok",
             "errors": errors if errors else None,
             "parse_tiers": tier_counts_clean,
             "tier1_failures": failure_summary if failure_summary else None,
+            # Policy, capability and outcome, kept apart. `lexer` files under an
+            # `ast` policy, or alongside parse errors, mean degradation; `lexer`
+            # under a `lexer` policy with no parse errors is just a fast build.
+            "default_parse_tier": default_tier,
+            "tier1_available": manifest["tier1_available"],
+            "parse_errors": len(degraded),
+            "staging_dir_present": staging_dir_present,
+            "execution_mode": self._execution_mode,
+            "fallback_reason": self._fallback_reason,
         }
 
     def _extract_parallel(
@@ -913,6 +956,12 @@ class IndexBuilder:
                 initargs=(parent_path,),
             )
         except (PermissionError, OSError) as exc:
+            # Recorded, not merely logged. The Bash sandbox denies
+            # ProcessPoolExecutor unconditionally, and parallel is now the
+            # default, so this is the common path rather than the rare one --
+            # a log line nobody reads is how a degraded run looks green.
+            self._execution_mode = EXEC_SEQUENTIAL_FALLBACK
+            self._fallback_reason = type(exc).__name__
             logger.warning(
                 "ProcessPoolExecutor unavailable (%s), falling back to sequential",
                 exc,
