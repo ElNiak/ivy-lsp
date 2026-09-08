@@ -17,25 +17,39 @@ from ivy_lsp.mcp.tools.formatters.primitives import (
 
 
 def _format_ivy_verify(data: dict) -> str:
-    success = data.get("success", False)
-    if success:
-        status = "PASS"
-    elif data.get("timed_out"):
-        # A timeout verified nothing, so "FAIL" asserts a failure that never
-        # happened -- the same payload carries "nothing verified (timed out)".
-        # Two of the four distinct real failure shapes in the observability
-        # archive are 900 s timeouts.
-        status = "NOT_RUN"
-    else:
-        status = "FAIL"
-    # Deliberately narrower than verify_journal.is_not_run, which is
-    # `timed_out or aborted`. That predicate answers "which isolate verdict may
-    # be recorded", where an aborted run must yield nothing because a PASS from
-    # partial output would close a counterexample falsely. The heading answers a
-    # different question -- "did this run reach a verdict" -- and an aborted run
-    # can carry a counterexample or diagnostics, which is evidence that checking
-    # happened. Widening this to `is_not_run` relabels those as NOT_RUN; do that
-    # only with real payloads in hand, not by making the two look symmetrical.
+    # The status is derived once, in ivy_lsp.mcp.outcome, and only rendered
+    # here. The old timed_out-vs-aborted asymmetry is now a derivation in
+    # compute_verify_outcome: a timeout with nothing evaluated is INCOMPLETE,
+    # while an aborted run carrying a counterexample is FAIL, because
+    # refuted >= 1 is evidence that checking happened. Do not reintroduce a
+    # local predicate here -- two copies of this rule already drifted once, and
+    # the markdown path is not the one Claude Code reads.
+    status = (data.get("outcome") or {}).get("status")
+    if status is None:
+        # Legacy shape, unreachable in production: run_ivy_check always sets
+        # check_results, so _with_verify_outcome attaches an outcome to every
+        # real result, and cache-synthesised entries carry their own. Kept so
+        # the migration stays additive; it dies with `success` in step 8.
+        success = data.get("success", False)
+        if success:
+            status = "PASS"
+        elif data.get("timed_out"):
+            # A timeout verified nothing, so "FAIL" asserts a failure that never
+            # happened -- the same payload carries "nothing verified (timed
+            # out)". Two of the four distinct real failure shapes in the
+            # observability archive are 900 s timeouts.
+            status = "NOT_RUN"
+        else:
+            status = "FAIL"
+        # Deliberately narrower than verify_journal.is_not_run, which is
+        # `timed_out or aborted`. That predicate answers "which isolate verdict
+        # may be recorded", where an aborted run must yield nothing because a
+        # PASS from partial output would close a counterexample falsely. The
+        # heading answers a different question -- "did this run reach a verdict"
+        # -- and an aborted run can carry a counterexample or diagnostics, which
+        # is evidence that checking happened. Widening this to `is_not_run`
+        # relabels those as NOT_RUN; do that only with real payloads in hand,
+        # not by making the two look symmetrical.
     duration = data.get("duration_seconds", 0)
     parts = [f"## Verification: {status}"]
     parts.append(_kv("Duration", f"{duration:.2f}s"))
