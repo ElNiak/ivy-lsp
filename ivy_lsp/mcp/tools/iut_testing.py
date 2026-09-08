@@ -16,6 +16,8 @@ from typing import Any
 
 import yaml
 
+from ivy_lsp.mcp import outcome as _outcome
+
 logger = logging.getLogger(__name__)
 
 _CONFIG_TEMPLATE = {
@@ -226,6 +228,98 @@ def _refine_verdict(subprocess_verdict: str, summary: dict) -> str:
     return subprocess_verdict
 
 
+def _verdict_outcome(result: dict[str, Any]) -> dict:
+    """The outcome a finished IUT run's ``verdict`` implies.
+
+    Derived from ``verdict`` rather than left to ``default_outcome``, which
+    reads ``error`` -- populated here only for the error and timeout verdicts,
+    so a ``fail`` carried ``error: None`` and a protocol test that failed
+    against a real implementation reported PASS.
+
+    ``evaluated=1`` counts **the run**, not the properties checked inside it:
+    the tester exercises many during one test and reports no tally of them, so
+    joining the two would assert a number this function cannot demonstrate it
+    has. ``witness.granularity`` says so on the wire, where a consumer reading
+    ``kind: "checks", evaluated: 1`` would otherwise take it for a single check.
+
+    Args:
+        result: The handler's payload, before ``outcome`` is attached.
+
+    Returns:
+        A validated outcome envelope.
+
+    Raises:
+        ContractViolation: If ``verdict`` is outside the closed vocabulary the
+            handler and :func:`_refine_verdict` produce.
+    """
+    verdict = result.get("verdict")
+    test_name = str(result.get("test_name") or "")
+    detail = str(result.get("error") or "")
+    witness = {
+        "granularity": "test_run",
+        "output_dir": result.get("output_dir") or "",
+        "experiment_summary": result.get("experiment_summary") or {},
+    }
+
+    if verdict == "pass":
+        out = _outcome.make(
+            "ivy_iut_test",
+            _outcome.PASS,
+            evidence_=_outcome.evidence(
+                "checks",
+                evaluated=1,
+                discharged=1,
+                subjects=[test_name],
+                witness=witness,
+            ),
+        )
+    elif verdict == "fail":
+        out = _outcome.make(
+            "ivy_iut_test",
+            _outcome.FAIL,
+            reason="check_failed",
+            detail=detail
+            or f"{test_name} failed against {result.get('iut_name') or 'the IUT'}",
+            evidence_=_outcome.evidence(
+                "checks",
+                evaluated=1,
+                refuted=1,
+                subjects=[test_name],
+                witness=witness,
+            ),
+        )
+    elif verdict == "timeout":
+        out = _outcome.make(
+            "ivy_iut_test",
+            _outcome.INCOMPLETE,
+            reason="timeout",
+            detail=detail or "run timed out",
+            evidence_=_outcome.evidence(
+                "checks", unevaluated=[test_name], witness=witness
+            ),
+        )
+    elif verdict == "error":
+        # A catch-all ``except Exception`` around spawn/communicate produces
+        # this verdict, so the exception class never reaches here; choosing
+        # permission_denied or environment_missing would be a guess about
+        # which one fired.
+        out = _outcome.make(
+            "ivy_iut_test",
+            _outcome.ERROR,
+            reason="internal_error",
+            detail=detail or "the run raised before reaching a verdict",
+            evidence_=_outcome.evidence(
+                "checks", unevaluated=[test_name], witness=witness
+            ),
+        )
+    else:
+        raise _outcome.ContractViolation(f"unknown ivy_iut_test verdict {verdict!r}")
+
+    out["partial"] = _outcome.is_partial(out["reason"])
+    _outcome.validate(out)
+    return out
+
+
 def _resolve_panther_bin(workspace_root: str) -> str | None:
     """Walk up from *workspace_root* looking for ``.venv/bin/panther``.
 
@@ -261,7 +355,7 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict[str, Any]:
         """Runs an Ivy test against an IUT via PANTHER's experiment pipeline.
 
-        Returns: {verdict: pass|fail|timeout, test_name, iut_name, logs: str, duration_s, config_path — generated experiment config}
+        Returns: {verdict: pass|fail|timeout|error, outcome — the contract envelope derived from verdict, test_name, iut_name, logs: str, duration_s, output_dir, experiment_summary, error}
 
         Run ivy_compile first to verify the test compiles. Use ivy_diagnostics mode=full to check for model issues before testing.
 
@@ -369,7 +463,7 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
         if summary:
             verdict = _refine_verdict(verdict, summary)
 
-        return {
+        payload = {
             "verdict": verdict,
             "test_name": test_name,
             "iut_name": iut_name,
@@ -382,3 +476,5 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
             "experiment_summary": summary,
             "error": stderr if verdict in ("error", "timeout") else None,
         }
+        payload["outcome"] = _verdict_outcome(payload)
+        return payload

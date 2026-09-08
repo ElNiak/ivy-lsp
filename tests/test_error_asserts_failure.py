@@ -105,15 +105,3 @@ def test_an_explicit_success_false_keeps_its_own_branch():
     assert out["status"] == oc.ERROR
     assert out["detail"] == "boom"
     oc.validate(out)
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="OPEN: a normally-failing IUT run carries error=None -- "
-    "iut_testing.py:383 populates it only for verdict error/timeout -- so "
-    "rule 4 cannot see it and it still reports PASS. Closing it needs an "
-    "outcome derived from `verdict`, which is out of scope for Task 2e.",
-)
-def test_a_failing_iut_verdict_is_not_yet_caught():
-    out = oc.default_outcome("ivy_iut_test", _iut_result("fail", None))
-    assert out["status"] != oc.PASS
