@@ -356,3 +356,54 @@ def test_valid_monitor_not_flagged():
     hints = compute_coverage_hints(graph, "/test/quic.ivy")
     orphaned = [h for h in hints if h.code == "ivy.monitor.orphanedHook"]
     assert len(orphaned) == 0
+
+
+class TestNoMonitorHasOneProducer:
+    """Two producers answered the same question for the same action.
+
+    ``compute_requirement_diagnostics`` locates actions by regex and
+    ``compute_coverage_hints`` reads them off the requirement graph, and both
+    then ask that graph whether the action has monitors. An unmonitored action
+    therefore collected two Hints differing only in wording. Where a graph
+    exists the graph-based producer wins, because it carries the token-precise
+    spans Phase 5.2b added -- the same rule already applied to
+    ``ivy.action.unguardedWrite`` a few lines above the suppression.
+    """
+
+    @staticmethod
+    def _run():
+        from unittest.mock import MagicMock
+
+        from ivy_lsp.lsp.diagnostics.compute import compute_diagnostics
+
+        indexer = MagicMock()
+        indexer.requirement_graph = _build_hint_graph()
+        indexer.include_graph = None
+        indexer.resolver = MagicMock()
+
+        parse_result = MagicMock()
+        parse_result.success = True
+        parse_result.errors = []
+
+        source = "#lang ivy1.7\n\ntype cid\n\nrelation pkt_count(C:cid)\n\n"
+        source += "\n" * 24 + "action idle(x:cid)\n" + "action send_pkt(x:cid)\n"
+        return compute_diagnostics(
+            None,
+            source,
+            "/test/quic.ivy",
+            indexer=indexer,
+            parse_result=parse_result,
+        )
+
+    def test_one_diagnostic_per_unmonitored_action(self):
+        no_monitor = [
+            d for d in self._run() if getattr(d, "code", None) == "ivy.action.noMonitor"
+        ]
+        assert len(no_monitor) == 1, [d.message for d in no_monitor]
+
+    def test_the_surviving_one_is_the_graph_producer(self):
+        """Identified by wording: the regex producer says 'in scope'."""
+        no_monitor = [
+            d for d in self._run() if getattr(d, "code", None) == "ivy.action.noMonitor"
+        ]
+        assert "monitor requirements" in no_monitor[0].message

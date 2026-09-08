@@ -587,28 +587,51 @@ def compute_diagnostics(
 
     # Requirement analysis diagnostics
     req_diags = compute_requirement_diagnostics(source, filepath, indexer)
-    diags.extend(d.to_lsp() for d in req_diags)
 
     # Semantic model diagnostics
     sem_diags = compute_semantic_diagnostics(semantic_model, filepath, source)
-    diags.extend(d.to_lsp() for d in sem_diags)
 
     # Coverage hint diagnostics (C1)
+    coverage_hints: list[IvyDiagnostic] = []
     if indexer is not None:
         graph = getattr(indexer, "requirement_graph", None)
         if graph is not None:
             from ivy_lsp.core.coverage_hints import compute_coverage_hints
 
-            for hint in compute_coverage_hints(graph, filepath):
-                # Phase 5.2b populates start_col/end_col on graph nodes and
-                # _node_span surfaces them as character/end_character on the
-                # IvyDiagnostic. to_lsp() then produces a token-precise
-                # LSP Range; passing it through unmodified keeps the editor
-                # squiggle aligned with the IR. (Earlier code expanded the
-                # range to the full line; that override masked Phase 5.2b's
-                # column data and contradicted the plan's "token-only
-                # squiggles" outcome.)
-                diags.append(hint.to_lsp())
+            coverage_hints = list(compute_coverage_hints(graph, filepath))
+
+    # noMonitor has two producers that ask the requirement graph the same
+    # question: this one locates actions by regex, compute_coverage_hints reads
+    # them off the graph. Where both fire, the graph one wins -- it carries the
+    # token-precise spans Phase 5.2b added -- which is the rule already applied
+    # to ivy.action.unguardedWrite in check_structural_issues.
+    #
+    # Deduplicated per action rather than suppressed by code, because
+    # compute_coverage_hints only sees actions the graph actually holds: with a
+    # graph present but not yet populated, a blanket suppression drops the
+    # finding entirely instead of deferring it.
+    _hinted_no_monitor_lines = {
+        h.line for h in coverage_hints if h.code == "ivy.action.noMonitor"
+    }
+    if _hinted_no_monitor_lines:
+        req_diags = [
+            d
+            for d in req_diags
+            if not (
+                d.code == "ivy.action.noMonitor" and d.line in _hinted_no_monitor_lines
+            )
+        ]
+
+    diags.extend(d.to_lsp() for d in req_diags)
+    diags.extend(d.to_lsp() for d in sem_diags)
+
+    # Phase 5.2b populates start_col/end_col on graph nodes and _node_span
+    # surfaces them as character/end_character on the IvyDiagnostic. to_lsp()
+    # then produces a token-precise LSP Range; passing it through unmodified
+    # keeps the editor squiggle aligned with the IR. (Earlier code expanded the
+    # range to the full line; that override masked Phase 5.2b's column data and
+    # contradicted the plan's "token-only squiggles" outcome.)
+    diags.extend(hint.to_lsp() for hint in coverage_hints)
 
     # --- Pattern diagnostics (cheap regex checks) ---
     try:
