@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ivy_lsp.core.patterns import INCLUDE_RE
+from ivy_lsp.mcp import outcome as _outcome
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,60 @@ def evict_oldest(cache: dict, max_size: int = CACHE_MAX_SIZE) -> None:
         cache.pop(oldest_key)
 
 
+def _isolate_outcome(
+    iso_name: str, iso_success: bool, full_result: dict[str, Any]
+) -> dict:
+    """The outcome for one parsed ``isolate X: PASS`` status line.
+
+    ``evaluated=1`` counts **the isolate**, not its checks: a status line
+    carries a verdict and no tally, and the ``Isolate X:`` headers the check
+    parser counts from are a different line shape emitted elsewhere in the
+    output, so joining the two would assert a number this function cannot
+    demonstrate it has. ``witness.granularity`` says so on the wire, where a
+    consumer reading ``kind: "checks", evaluated: 1`` would otherwise take it
+    for a single check.
+
+    Args:
+        iso_name: The isolate the status line names.
+        iso_success: Whether its verdict was PASS or OK.
+        full_result: The whole run's result, for its ``error_summary``.
+
+    Returns:
+        A validated outcome envelope.
+    """
+    if iso_success:
+        out = _outcome.make(
+            "ivy_verify",
+            _outcome.PASS,
+            evidence_=_outcome.evidence(
+                "checks",
+                evaluated=1,
+                discharged=1,
+                subjects=[iso_name],
+                witness={"granularity": "isolate"},
+            ),
+        )
+    else:
+        # The run-wide error_summary may describe a different isolate's
+        # failure; the entry's own error_summary field already inherits that
+        # imprecision, and narrowing it is not this function's job.
+        out = _outcome.make(
+            "ivy_verify",
+            _outcome.FAIL,
+            reason="check_failed",
+            detail=full_result.get("error_summary", "") or f"isolate {iso_name} failed",
+            evidence_=_outcome.evidence(
+                "checks",
+                evaluated=1,
+                refuted=1,
+                subjects=[iso_name],
+                witness={"granularity": "isolate"},
+            ),
+        )
+    _outcome.validate(out)
+    return out
+
+
 def cache_per_isolate_results(
     cache: dict,
     abs_path: str,
@@ -119,6 +174,13 @@ def cache_per_isolate_results(
     ``include_mtimes`` is the entry file's include closure, shared with the
     whole-file cache entry. Omitting it leaves per-isolate entries with an
     empty closure, which no include edit can ever invalidate.
+
+    Each entry states its own verdict as an outcome. It carries no
+    ``check_results``, so both later layers leave that verdict alone --
+    ``_with_verify_outcome`` skips a result with no check evidence, and
+    ``safe_tool`` fills in a default only when the key is absent. Without it a
+    failing isolate reached ``default_outcome`` as ERROR / internal_error and
+    advised ``fix_environment``: restart a server, when the model is wrong.
     """
     for m in ISOLATE_STATUS_RE.finditer(raw_output):
         iso_name = m.group(1)
@@ -126,6 +188,7 @@ def cache_per_isolate_results(
         iso_key = (abs_path, iso_name)
         if iso_key not in cache:
             iso_success = status in ("PASS", "OK")
+            iso_outcome = _isolate_outcome(iso_name, iso_success, full_result)
             iso_diags = [
                 d
                 for d in full_result.get("diagnostics", [])
@@ -142,6 +205,7 @@ def cache_per_isolate_results(
                     "duration_seconds": full_result.get("duration_seconds", 0),
                     "cached": False,
                     "isolate": iso_name,
+                    "outcome": iso_outcome,
                 },
                 file_mtime=get_file_mtime(abs_path),
                 include_mtimes=dict(include_mtimes or {}),
