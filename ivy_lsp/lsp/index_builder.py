@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import ivy_lsp
+from ivy_lsp.core.workspace.context import empty_manifest_status
 from ivy_lsp.core.workspace.detection import detect_ivy_workspace
 
 logger = logging.getLogger(__name__)
@@ -949,7 +950,7 @@ class IndexBuilder:
         if not files_meta:
             return {
                 "protocol": protocol,
-                "status": "stale_major",
+                "status": empty_manifest_status(protocol_dir),
                 "changed_files": 0,
                 "total_files": 0,
             }

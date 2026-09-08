@@ -374,13 +374,7 @@ class WorkspaceContext:
         """
         files_meta = manifest.get("files", {})
         if not files_meta:
-            # An empty manifest is ambiguous: either the protocol genuinely has
-            # no .ivy files, or the index was destroyed. Only the second is
-            # stale. Calling both stale made a source-less protocol
-            # permanently stale_major, and since build_mcp_model() accepts the
-            # offline index only when NOTHING was skipped, that one protocol
-            # forced a full workspace rebuild of the semantic model every time.
-            status = "stale_major" if cls._has_ivy_files(protocol_dir) else "fresh"
+            status = empty_manifest_status(protocol_dir)
             return StalenessInfo(status=status, changed_files=0, total_files=0)
 
         total = len(files_meta)
@@ -534,6 +528,38 @@ class WorkspaceContext:
                 if basename == name:
                     return file_path
         return None
+
+
+# ---------------------------------------------------------------------------
+# Shared staleness decision
+# ---------------------------------------------------------------------------
+
+
+def empty_manifest_status(protocol_dir: str) -> str:
+    """Classify a manifest whose ``files`` map is empty.
+
+    An empty manifest is ambiguous: either the protocol genuinely has no
+    ``.ivy`` files, or its index was destroyed. Only the second is stale.
+    Calling both stale made a source-less protocol permanently
+    ``stale_major``, and since ``build_mcp_model()`` accepts the offline index
+    only when NOTHING was skipped, that one protocol forced a full workspace
+    rebuild of the semantic model every time -- a rebuild that exceeds the
+    600-second tool timeout.
+
+    Both staleness surfaces call this -- :meth:`WorkspaceContext._check_staleness`
+    and :meth:`ivy_lsp.lsp.index_builder.IndexBuilder.check_status`. They were
+    duplicate implementations that drifted apart once; re-implementing the
+    branch in either of them reopens that gap.
+
+    Args:
+        protocol_dir: Absolute path to the protocol directory the manifest
+            describes.
+
+    Returns:
+        ``"stale_major"`` when ``.ivy`` sources exist under *protocol_dir*,
+        ``"fresh"`` when none do.
+    """
+    return "stale_major" if WorkspaceContext._has_ivy_files(protocol_dir) else "fresh"
 
 
 # ---------------------------------------------------------------------------
