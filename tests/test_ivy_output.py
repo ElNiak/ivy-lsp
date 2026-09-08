@@ -734,3 +734,36 @@ def test_extract_error_summary_no_check_results_unchanged():
     """Without check_results, existing behavior is preserved."""
     summary = extract_error_summary("last line\n", [])
     assert summary == "last line"
+
+
+# --- syntax errors must name their own file ---
+#
+# A syntax error raised inside an `include` is reported against every file
+# that includes it. Nine coap files all surfaced "line 124: syntax error"
+# while the defect was in one shared file, and the formatted message gave no
+# way to tell them apart -- although the error object carries .filename.
+
+
+class _ParseErrorStub:
+    """Mimics Ivy's ParseError: PLY args plus its own source location."""
+
+    def __init__(self, args, filename=None):
+        self.args = args
+        if filename is not None:
+            self.filename = filename
+
+
+def test_format_ivy_error_syntax_error_names_its_file():
+    err = _ParseErrorStub(
+        (124, "}", "syntax error"),
+        filename="/ws/protocol-testing/coap/coap_stack/coap_message_method.ivy",
+    )
+    result = format_ivy_error(err)
+    assert "coap_message_method.ivy:124" in result, result
+    assert "syntax error" in result
+
+
+def test_format_ivy_error_syntax_error_without_filename_is_unchanged():
+    """Errors carrying no location keep the original wording."""
+    result = format_ivy_error(_ParseErrorStub((124, "}", "syntax error")))
+    assert result == "line 124: syntax error (unexpected token '}')"

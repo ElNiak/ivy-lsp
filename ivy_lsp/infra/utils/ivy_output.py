@@ -427,6 +427,15 @@ def format_ivy_error(error: Any) -> str:
         line = args[0]
         token = args[1] if len(args) > 1 else "?"
         msg = args[2] if len(args) > 2 else "parse error"
+        # A syntax error inside an `include` is reported against every file
+        # that includes it, so the line number alone is ambiguous -- name the
+        # file the error actually came from when the object carries it.
+        filename = getattr(error, "filename", None)
+        if filename:
+            return (
+                f"{os.path.basename(str(filename))}:{line}: "
+                f"{msg} (unexpected token '{token}')"
+            )
         return f"line {line}: {msg} (unexpected token '{token}')"
 
     # Case 3: Raw parser tuples — (symbol_name, loc1, loc2, ...)
