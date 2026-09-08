@@ -11,7 +11,11 @@ import os
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from ivy_lsp.core.structural_lint import check_lowercase_params
+from ivy_lsp.core.structural_lint import (
+    check_commented_out_requires,
+    check_duplicate_tags,
+    check_lowercase_params,
+)
 from ivy_lsp.core.structural_lint import (
     check_structural_issues as _check_structural_issues_core,
 )
@@ -58,6 +62,10 @@ def _check_structural_issues(
     diags.extend(
         d.to_mcp_dict()
         for d in check_unresolved_includes_raw(source, filepath, resolve_callback)
+    )
+    diags.extend(d.to_mcp_dict() for d in check_duplicate_tags(source, filepath))
+    diags.extend(
+        d.to_mcp_dict() for d in check_commented_out_requires(source, filepath)
     )
     diags.extend(d.to_mcp_dict() for d in check_lowercase_params(source, filepath))
     diags.extend(
