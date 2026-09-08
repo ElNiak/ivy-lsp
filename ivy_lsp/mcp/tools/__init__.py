@@ -326,7 +326,12 @@ def _truncate_if_needed(result_str: str) -> str:
     return result_str
 
 
-def _error_result(data: dict) -> CallToolResult:
+def _error_result(
+    data: dict,
+    *,
+    status: str = _outcome.ERROR,
+    reason: str = "internal_error",
+) -> CallToolResult:
     """Build a ``CallToolResult`` with ``isError=True`` from an error dict.
 
     FastMCP's ``convert_result`` passes ``CallToolResult`` through unchanged,
@@ -337,7 +342,33 @@ def _error_result(data: dict) -> CallToolResult:
     omitting it here left every decorator-level failure -- timeout, queue
     starvation, cancellation -- with no machine-readable payload at exactly the
     moment a consumer most needs one, while successes carried the full dict.
+
+    The outcome is attached here rather than inferred downstream from
+    ``success``, because ``safe_tool``'s own insertion point sits in the success
+    branch and never sees these returns. Each caller passes the *status* and
+    *reason* its branch knows: a queued-out call and a crashed one are both
+    falsy, and only the caller can say which.
+
+    Args:
+        data: The error payload. Mutated in place to carry ``outcome`` unless
+            it already has one -- a caller that computed a richer verdict keeps
+            it.
+        status: Contract status for this failure. ERROR means the run never
+            started; INCOMPLETE means it started and did not finish.
+        reason: A member of ``REASONS_BY_STATUS[status]``.
+
+    Returns:
+        The error envelope, with ``structuredContent`` carrying *data*.
     """
+    if "outcome" not in data:
+        data["outcome"] = _outcome.make(
+            data.get("tool", "unknown"),
+            status,
+            reason=reason,
+            detail=str(data.get("message") or data.get("error") or "unknown error"),
+            partial=status == _outcome.INCOMPLETE,
+        )
+        _outcome.validate(data["outcome"])
     return CallToolResult(
         content=[TextContent(type="text", text=format_error(data))],
         structuredContent=data,
@@ -510,7 +541,11 @@ def _check_model_readiness(ctx: Any, tool_name: str) -> dict | None:
                 tool_name,
                 status.get("state"),
             )
-            return _error_result(_model_not_ready_response(tool_name))
+            return _error_result(
+                _model_not_ready_response(tool_name),
+                status=_outcome.ERROR,
+                reason="model_not_ready",
+            )
     return None
 
 
@@ -614,7 +649,9 @@ def safe_tool(_fn=None, *, ctx=None):
                             "message": f"Tool queued too long (>{sem_timeout:.0f}s). Other tools may be stuck.",
                             "timeout": True,
                             "tool": tool_name,
-                        }
+                        },
+                        status=_outcome.INCOMPLETE,
+                        reason="queue_timeout",
                     )
                 try:
                     result = await _cancel_safe_wait_for(
@@ -714,7 +751,9 @@ def safe_tool(_fn=None, *, ctx=None):
                         "message": f"Tool {tool_name} was cancelled.",
                         "cancelled": True,
                         "tool": tool_name,
-                    }
+                    },
+                    status=_outcome.INCOMPLETE,
+                    reason="cancelled",
                 )
             except asyncio.TimeoutError:
                 elapsed = time.monotonic() - start
@@ -742,7 +781,9 @@ def safe_tool(_fn=None, *, ctx=None):
                         "message": f"Tool timed out after {timeout:.0f}s",
                         "timeout": True,
                         "tool": tool_name,
-                    }
+                    },
+                    status=_outcome.INCOMPLETE,
+                    reason="timeout",
                 )
             except RuntimeError as exc:
                 # Defensive catch for anyio cancel-scope mismatches (mcp SDK bug).
@@ -759,7 +800,9 @@ def safe_tool(_fn=None, *, ctx=None):
                             "success": False,
                             "message": f"Internal concurrency error in {tool_name}. Please retry.",
                             "tool": tool_name,
-                        }
+                        },
+                        status=_outcome.INCOMPLETE,
+                        reason="aborted",
                     )
                 raise  # re-raise non-cancel-scope RuntimeErrors
             except Exception as exc:
@@ -787,7 +830,10 @@ def safe_tool(_fn=None, *, ctx=None):
                     {
                         "success": False,
                         "message": f"Internal error in {tool_name}: {exc}",
-                    }
+                        "tool": tool_name,
+                    },
+                    status=_outcome.ERROR,
+                    reason="internal_error",
                 )
             finally:
                 elapsed = time.monotonic() - start
