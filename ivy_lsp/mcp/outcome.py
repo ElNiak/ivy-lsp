@@ -41,7 +41,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "6f901bd2a1131f7971076b2c1c101c9bea90d4ced1acb2a0c468f7a0c6e4de9b"
+    "a87df7b8e7a2d9f40e4beda126a59f5ec5755123dd897711e378e5134896152f"
 )
 
 PASS = "PASS"
@@ -561,6 +561,141 @@ def _partial_verify(result: dict, reason: str, requested_isolate: str | None) ->
             evidence_=evidence("checks", evaluated=0),
             partial=is_partial(reason),
             subject=requested_isolate,
+        )
+    )
+
+
+#: Detection is LEXICAL, deliberately. ``require true`` is caught; ``require x
+#: = x`` and ``require p -> p`` are not. Say so in ``detail``; do not imply
+#: semantic triviality detection. Making this semantic would need an
+#: ``assertion_expr`` field on RfcAnnotation, which bumps INDEX_FORMAT_VERSION
+#: and invalidates the index -- reproducing the very stub-over-index failure
+#: this contract exists to prevent.
+#:
+#: The optional trailing semicolon is load-bearing, not cosmetic: every real
+#: site in the BGP corpus is written ``require true; # [rfc4271:X]``, so a
+#: pattern anchored straight after ``true`` matches the plan's test strings
+#: and nothing on disk.
+_TRIVIAL_ASSERTION_RE = re.compile(r"^\s*(require|assert|ensure)\s+true\s*;?\s*$")
+
+
+def is_trivial_assertion(line: str) -> bool:
+    """Whether a tagged source line asserts nothing.
+
+    Args:
+        line: The annotated line with comments already masked out. Callers
+            holding raw source must blank the comment first, since the tag
+            that selected the line lives in that comment.
+
+    Returns:
+        True for the syntactic forms ``require true``, ``assert true``,
+        ``ensure true``, with or without a terminating semicolon. Nothing
+        else -- see the note above on the lexical scope limit.
+    """
+    return bool(_TRIVIAL_ASSERTION_RE.match(line))
+
+
+def compute_coverage_outcome(result: dict) -> dict:
+    """Derive ivy_coverage's outcome, splitting the ambiguous zero three ways.
+
+    A coverage number of zero used to mean three unrelated things at once: a
+    wedged server, an index too stale to trust, and an honest absence of
+    annotations. The first was repeatedly misdiagnosed as the second and
+    chased with reindexes that could not have helped.
+
+    Args:
+        result: The dict the coverage handler returns before formatting.
+            ``covered`` is expected to be the *honest* count, with
+            requirements whose only exact assertions are trivial already
+            removed.
+
+    Returns:
+        A validated outcome envelope.
+    """
+    if result.get("model_not_ready") or result.get("success") is False:
+        return _validated(
+            make(
+                "ivy_coverage",
+                ERROR,
+                reason="model_not_ready",
+                detail=str(
+                    result.get("error")
+                    or "the semantic model is not ready; restart the MCP server "
+                    "rather than reindexing"
+                ),
+                evidence_=evidence("requirements"),
+            )
+        )
+
+    freshness = result.get("index_freshness", "unknown")
+    if freshness in {"absent", "stale_major"}:
+        return _validated(
+            make(
+                "ivy_coverage",
+                INCOMPLETE,
+                reason="index_stale",
+                detail=f"index is {freshness}; coverage would understate reality",
+                evidence_=evidence("requirements"),
+                freshness={"index": freshness},
+            )
+        )
+
+    covered = result.get("covered", 0)
+    total = result.get("total", 0)
+    witness = {
+        "granularity": "requirements",
+        "covered_raw": result.get("covered_raw", covered),
+        "trivial_assertions": result.get("trivial_assertions", []),
+        "vacuous_requirements": result.get("vacuous_requirements", []),
+    }
+    ev = evidence(
+        "requirements",
+        evaluated=covered,
+        discharged=covered,
+        skipped=max(total - covered, 0),
+        witness=witness,
+    )
+    if result.get("empty_scope"):
+        return _validated(
+            make(
+                "ivy_coverage",
+                VACUOUS,
+                reason="empty_scope",
+                detail="the requested scope holds no RFC annotations, so this "
+                "is a fact about the scope, not about coverage",
+                evidence_=ev,
+                freshness={"index": freshness},
+            )
+        )
+    if covered == 0:
+        return _validated(
+            make(
+                "ivy_coverage",
+                VACUOUS,
+                reason="no_evidence",
+                detail="the model is ready and the index fresh, but no "
+                "requirement has a non-trivial assertion",
+                evidence_=ev,
+                freshness={"index": freshness},
+            )
+        )
+    qualifiers = ["lexical_triviality_only"]
+    if result.get("coarse_matches"):
+        qualifiers.append("coarse_tag_match")
+    return _validated(
+        make(
+            "ivy_coverage",
+            PASS,
+            detail="a requirement counts as covered only when a non-trivial "
+            "assertion witnesses it; triviality is detected lexically, so "
+            "`require true` is caught and `require x = x` is not",
+            evidence_=ev,
+            freshness={"index": freshness},
+            confidence={
+                "level": "genuine",
+                "qualifiers": qualifiers,
+                "sources": [],
+            },
         )
     )
 

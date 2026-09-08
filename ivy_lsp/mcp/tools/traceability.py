@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import logging
 import os
+from pathlib import Path
 from typing import Any, Literal
 
 from ivy_lsp.infra.observability import ToolTraceContext
+from ivy_lsp.infra.utils.source_masking import mask_non_code
+from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, inject_scope_metadata, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
     apply_scope_filter,
@@ -45,6 +48,121 @@ def _extraction_tiers(graph: Any) -> list[str] | None:
     if graph is None:
         return None
     return sorted({r.extraction_tier for r in graph.requirements.values()})
+
+
+#: path -> (mtime, raw lines, comment-masked lines). One read per annotated
+#: file per edit, which is what keeps the witness affordable on a workspace
+#: whose annotations span a few hundred sources.
+_ANNOTATION_LINE_CACHE: dict[str, tuple[float, list[str], list[str]]] = {}
+
+
+def _annotation_lines(path: str) -> tuple[list[str], list[str]]:
+    """Raw and comment-masked lines of *path*, cached on mtime."""
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return [], []
+    hit = _ANNOTATION_LINE_CACHE.get(path)
+    if hit is not None and hit[0] == mtime:
+        return hit[1], hit[2]
+    try:
+        source = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return [], []
+    raw = source.split("\n")
+    masked = mask_non_code(source).split("\n")
+    _ANNOTATION_LINE_CACHE[path] = (mtime, raw, masked)
+    return raw, masked
+
+
+def _annotated_code_line(ann: Any) -> str:
+    """The code an annotation attaches to, with comments masked out.
+
+    Two annotation shapes are legal (see ``parse_file_rfc_annotations``): the
+    tag sits on the code line, or the tag opens a comment on the line above
+    the code it describes. In the second shape the tagged line holds no code
+    at all, so classification has to look ahead to the first line that does.
+    A blank line ends that search -- past it the comment is a section header,
+    not an annotation on the next statement.
+
+    Args:
+        ann: An ``RfcAnnotation``. Its ``line`` is 0-based.
+
+    Returns:
+        The masked source line, or "" when nothing can be attributed.
+    """
+    raw, masked = _annotation_lines(ann.file)
+    i = ann.line
+    if i < 0 or i >= len(masked):
+        return ""
+    if masked[i].strip():
+        return masked[i]
+    j = i + 1
+    while j < len(masked) and not masked[j].strip():
+        if not raw[j].strip():
+            return ""
+        j += 1
+    return masked[j] if j < len(masked) else ""
+
+
+def _trivial_assertion_witness(
+    annotations: list, req_ids: set[str]
+) -> tuple[list[dict], list[str]]:
+    """Requirement ids whose only exact assertions assert nothing.
+
+    A requirement carrying one real check and one ``require true`` stays
+    covered: the real check discharges it and the trivial one is noise. Only
+    a requirement with no non-trivial exact assertion anywhere is demoted.
+
+    Args:
+        annotations: The RfcAnnotation nodes in scope.
+        req_ids: Manifest requirement ids, for exact tag resolution.
+
+    Returns:
+        ``(trivial_sites, vacuous_ids)``. Site ``line`` numbers are 0-based,
+        matching the sibling ``assertions`` records in the same payload.
+    """
+    from ivy_lsp.core.semantic.rfc_annotations import exact_manifest_id
+
+    trivial_sites: list[dict] = []
+    trivial_ids: set[str] = set()
+    real_ids: set[str] = set()
+    for ann in annotations:
+        code = _annotated_code_line(ann)
+        trivial = _outcome.is_trivial_assertion(code)
+        matched = False
+        for tag in ann.tags:
+            exact_id = exact_manifest_id(tag, req_ids)
+            if exact_id is None:
+                continue
+            matched = True
+            (trivial_ids if trivial else real_ids).add(exact_id)
+        if trivial and matched:
+            trivial_sites.append(
+                {
+                    "file": ann.file,
+                    "line": ann.line,
+                    "tags": list(ann.tags),
+                    "text": code.strip(),
+                }
+            )
+    return trivial_sites, sorted(trivial_ids - real_ids)
+
+
+def _index_freshness(ctx: Any, protocol: str | None) -> str:
+    """The cached staleness of *protocol*'s on-disk index, or ``"unknown"``.
+
+    Never reports ``"absent"`` from a missing entry: annotations come from the
+    semantic model, which a full rebuild can populate with no on-disk index at
+    all, so a dict miss says nothing about whether the number is right.
+    """
+    wc = getattr(ctx, "workspace_context", None)
+    if wc is None or not protocol:
+        return "unknown"
+    idx = getattr(wc, "protocol_indexes", {}).get(protocol)
+    if idx is None:
+        return "unknown"
+    return getattr(getattr(idx, "staleness", None), "status", "unknown")
 
 
 def register_traceability_tools(mcp: Any, ctx: Any) -> None:
@@ -156,6 +274,13 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "Coverage cannot be computed."
             )
 
+        # A requirement whose only exact assertions are trivial is not
+        # covered. The assertion records stay visible, like coarse matches:
+        # the annotation work exists, it just does not discharge anything.
+        trivial_sites, vacuous_ids = _trivial_assertion_witness(annotations, req_ids)
+        covered_raw = len(exact_covered_ids)
+        exact_covered_ids -= set(vacuous_ids)
+
         matrix = []
         for req in requirements:
             matrix.append(
@@ -173,12 +298,19 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         result: dict[str, Any] = {
             "total_requirements": len(requirements),
             "covered": sum(1 for m in matrix if m["covered"]),
+            "covered_raw": covered_raw,
             "uncovered": sum(1 for m in matrix if not m["covered"]),
             "matrix": matrix,
             "extraction_tiers": extraction_tiers,
+            "trivial_assertions": trivial_sites,
+            "vacuous_requirements": vacuous_ids,
+            "index_freshness": _index_freshness(ctx, effective_protocol),
         }
         if warnings:
             result["warnings"] = warnings
+        result["outcome"] = _outcome.compute_coverage_outcome(
+            {**result, "total": len(requirements)}
+        )
         return result
 
     async def _ivy_requirement_coverage(
@@ -234,7 +366,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         # FX2 fix: when relative_path scoping yields no annotations,
         # return zero coverage instead of counting global requirements.
         if relative_path and not annotations:
-            return {
+            empty: dict[str, Any] = {
                 "total": 0,
                 "covered": 0,
                 "uncovered": 0,
@@ -247,7 +379,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "counting_method": "manifest_annotations",
                 "scope": relative_path,
                 "extraction_tiers": extraction_tiers,
+                "empty_scope": True,
+                "index_freshness": _index_freshness(ctx, effective_protocol),
             }
+            empty["outcome"] = _outcome.compute_coverage_outcome(empty)
+            return empty
 
         req_ids = {r.id for r in requirements}
         covered_tags: set[str] = set()
@@ -288,6 +424,14 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "RFC annotations found but no requirement manifests loaded. "
                 "Coverage cannot be computed."
             )
+
+        # A requirement whose only exact assertions are trivial is not
+        # covered. Demote before by_level/by_layer so every derived number
+        # in this result -- and the gaps and diff modes that read them --
+        # agrees with the headline count.
+        trivial_sites, vacuous_ids = _trivial_assertion_witness(annotations, req_ids)
+        covered_raw = len(covered_tags)
+        covered_tags -= set(vacuous_ids)
 
         by_level: dict[str, dict] = {}
         by_layer: dict[str, dict] = {}
@@ -337,9 +481,14 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "_covered_ids": covered_ids,
             "counting_method": "manifest_annotations",
             "extraction_tiers": extraction_tiers,
+            "covered_raw": covered_raw,
+            "trivial_assertions": trivial_sites,
+            "vacuous_requirements": vacuous_ids,
+            "index_freshness": _index_freshness(ctx, effective_protocol),
         }
         if coverage_warnings:
             result["warnings"] = coverage_warnings
+        result["outcome"] = _outcome.compute_coverage_outcome(result)
 
         # Add manifests summary
         from ivy_lsp.core.semantic.rfc_annotations import find_manifests
