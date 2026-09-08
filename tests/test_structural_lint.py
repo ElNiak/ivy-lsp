@@ -651,3 +651,53 @@ class TestDuplicateIncludes:
 
         source = "#lang ivy1.7\ninclude quic_time\n# include quic_time\n"
         assert check_duplicate_includes(source, "/fake/test.ivy") == []
+
+
+class TestIncludeNearMiss:
+    """`ivy.include.nearMiss` needed an input, not a producer.
+
+    `_find_near_miss` was written and reachable, but every caller passed
+    `basename_map=None`, so the suggestion branch could never be taken and the
+    code was registered-but-unproducible. Both surfaces now supply the map from
+    a file list they already cache.
+    """
+
+    @staticmethod
+    def _unresolvable(_name, _from_file):
+        return None
+
+    BASENAMES = {"quic_time": ["quic/quic_stack/quic_time.ivy"]}
+
+    def test_a_misspelled_include_suggests_the_real_file(self):
+        from ivy_lsp.core.structural_lint import check_unresolved_includes_raw
+
+        diags = check_unresolved_includes_raw(
+            "#lang ivy1.7\ninclude quic_tyme\n",
+            "f.ivy",
+            self._unresolvable,
+            self.BASENAMES,
+        )
+        assert len(diags) == 1
+        assert diags[0].code == "ivy.include.nearMiss"
+        assert "quic_time" in diags[0].message
+
+    def test_an_unrecognisable_include_gets_no_invented_suggestion(self):
+        from ivy_lsp.core.structural_lint import check_unresolved_includes_raw
+
+        diags = check_unresolved_includes_raw(
+            "#lang ivy1.7\ninclude zzzz_nothing_like_this\n",
+            "f.ivy",
+            self._unresolvable,
+            self.BASENAMES,
+        )
+        assert len(diags) == 1
+        assert diags[0].code == "ivy.module.unresolvedInclude"
+
+    def test_without_the_map_it_falls_back(self):
+        """The pre-change behaviour, kept so the fallback stays intentional."""
+        from ivy_lsp.core.structural_lint import check_unresolved_includes_raw
+
+        diags = check_unresolved_includes_raw(
+            "#lang ivy1.7\ninclude quic_tyme\n", "f.ivy", self._unresolvable
+        )
+        assert diags[0].code == "ivy.module.unresolvedInclude"

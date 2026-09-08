@@ -120,8 +120,21 @@ def check_structural_issues(
     # Helpers return IvyDiagnostic; convert to LSP at this boundary.
     helper_diags: list[IvyDiagnostic] = []
     if resolve_cb is not None:
+        # Basenames of every known .ivy file, so an include that fails to
+        # resolve can be reported as a near miss ("did you mean ...") rather
+        # than a bare failure. find_all_ivy_files() reads the resolver's
+        # cached file->layer map rather than walking the filesystem, and the
+        # map is only consulted for includes that already failed.
+        basename_map: dict[str, list[str]] = {}
+        for path in indexer.resolver.find_all_ivy_files():
+            basename_map.setdefault(os.path.basename(path)[:-4], []).append(path)
         helper_diags.extend(
-            check_unresolved_includes_raw(source, filepath, resolve_callback=resolve_cb)
+            check_unresolved_includes_raw(
+                source,
+                filepath,
+                resolve_callback=resolve_cb,
+                basename_map=basename_map,
+            )
         )
     helper_diags.extend(check_duplicate_includes(source, filepath))
     helper_diags.extend(check_duplicate_tags(source, filepath))

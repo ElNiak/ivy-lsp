@@ -50,6 +50,7 @@ def _check_structural_issues(
     source: str,
     filepath: str,
     resolve_callback: Any = None,
+    basename_map: dict[str, list[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Fast structural checks without full parsing.
 
@@ -62,7 +63,9 @@ def _check_structural_issues(
     ]
     diags.extend(
         d.to_mcp_dict()
-        for d in check_unresolved_includes_raw(source, filepath, resolve_callback)
+        for d in check_unresolved_includes_raw(
+            source, filepath, resolve_callback, basename_map
+        )
     )
     diags.extend(d.to_mcp_dict() for d in check_duplicate_includes(source, filepath))
     diags.extend(d.to_mcp_dict() for d in check_duplicate_tags(source, filepath))
@@ -457,4 +460,9 @@ class ToolContext:
         resolve_callback: Any = None,
     ) -> list[dict[str, Any]]:
         """Fast structural checks without full parsing."""
-        return _check_structural_issues(source, filepath, resolve_callback)
+        # The basename map turns an unresolved include into a near-miss
+        # suggestion. It is a lazy cache, so this is a dict lookup after the
+        # first call rather than a workspace walk per check.
+        return _check_structural_issues(
+            source, filepath, resolve_callback, self.get_basename_cache()
+        )
