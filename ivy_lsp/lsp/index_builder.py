@@ -317,6 +317,7 @@ class IndexBuilder:
         fast: bool = False,
         force: bool = False,
         workers: int = 1,
+        allow_tier_downgrade: bool = False,
     ) -> None:
         """Initialize the builder.
 
@@ -330,14 +331,37 @@ class IndexBuilder:
             force: If ``True``, rebuild even if index appears fresh.
             workers: Number of parallel worker processes for file
                 extraction.  Values < 1 are clamped to 1 (sequential).
+            allow_tier_downgrade: Permit a ``fast`` build to replace an
+                existing ``ast`` index.  Default ``False``, which refuses
+                the write instead -- see :meth:`build_protocol`.
         """
         self.workspace_root = os.path.abspath(workspace_root)
         self.workspace_config = workspace_config
         self.fast = fast
         self.force = force
         self.workers = max(1, workers)
+        self.allow_tier_downgrade = allow_tier_downgrade
 
     # -- Private helpers for build_protocol phases --------------------------
+
+    @staticmethod
+    def _existing_default_tier(index_dir: str) -> Optional[str]:
+        """Return the ``default_parse_tier`` already recorded in *index_dir*.
+
+        Args:
+            index_dir: The protocol's ``.ivy-index`` directory.
+
+        Returns:
+            The recorded tier, or ``None`` when no readable manifest exists.
+            An unreadable manifest reads as absent so a damaged index can
+            always be rebuilt.
+        """
+        manifest_path = os.path.join(index_dir, "manifest.json")
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as fh:
+                return json.load(fh).get("default_parse_tier")
+        except (OSError, ValueError):
+            return None
 
     def _create_protocol_resolver(self, protocol_dir: str) -> Optional[tuple]:
         """Create an IncludeResolver with staging for *protocol_dir*.
@@ -725,6 +749,48 @@ class IndexBuilder:
             "files": manifest_files,
         }
 
+        # A fast build writes `lexer` as policy, not because parsing failed, and
+        # write_index_artifacts replaces manifest.json unconditionally -- so a
+        # fast rebuild silently downgrades a healthy `ast` index and, because
+        # build_mcp_model requires `ast` for the cached graph, sends the whole
+        # workspace back to the full rebuild that the 600s timeout kills.
+        # Measured on apt 2026-09-08: the merged model lost 27% of its nodes
+        # (23,304 -> 16,937) with no error raised anywhere.
+        #
+        # The write is refused rather than warned about, because the operator
+        # who reaches for `fast` is usually the one whose full build just timed
+        # out -- exactly when a warning is least likely to be read and the
+        # damage is worst.
+        existing_tier = self._existing_default_tier(index_dir)
+        if (
+            default_tier == TIER_LEXER
+            and existing_tier == TIER_AST
+            and not self.allow_tier_downgrade
+        ):
+            logger.error(
+                "[%s] refusing fast rebuild: would downgrade an existing "
+                "'%s' index to '%s'. Re-run without fast, or pass "
+                "allow_tier_downgrade to overwrite it deliberately.",
+                protocol,
+                TIER_AST,
+                TIER_LEXER,
+            )
+            return {
+                "protocol": protocol,
+                "files": len(ivy_files),
+                "tests": len(scopes),
+                "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                "status": "refused_tier_downgrade",
+                "errors": [
+                    f"A fast build would replace this protocol's existing "
+                    f"'{TIER_AST}' index with '{TIER_LEXER}'. Nothing was "
+                    f"written. Re-run without fast to keep full-parse "
+                    f"fidelity, or pass allow_tier_downgrade to overwrite."
+                ],
+                "parse_tiers": None,
+                "tier1_failures": None,
+            }
+
         write_index_artifacts(
             index_dir=index_dir,
             manifest=manifest,
@@ -1042,6 +1108,15 @@ def cli_index(args: list) -> int:
         help="Rebuild even if index appears fresh.",
     )
     parser.add_argument(
+        "--allow-tier-downgrade",
+        action="store_true",
+        help=(
+            "Permit --fast to replace an existing full-parse (ast) index. "
+            "Refused by default, because the replacement is silent and costs "
+            "model fidelity."
+        ),
+    )
+    parser.add_argument(
         "--status",
         action="store_true",
         help="Check staleness without rebuilding.",
@@ -1074,6 +1149,7 @@ def cli_index(args: list) -> int:
         fast=parsed.fast,
         force=parsed.force,
         workers=parsed.workers,
+        allow_tier_downgrade=parsed.allow_tier_downgrade,
     )
 
     try:
