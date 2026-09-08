@@ -6,6 +6,7 @@ import logging
 import os
 from typing import Any
 
+from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response
 
 logger = logging.getLogger(__name__)
@@ -52,47 +53,111 @@ def build_viz_params(
     return params, None
 
 
-def model_unavailable_response(ctx: Any) -> dict:
-    """Build a rich error response based on the model's build state."""
+def _typed(payload: dict, tool: str, status: str, reason: str) -> dict:
+    """Attach the outcome its branch decided on, and validate it."""
+    payload["outcome"] = _outcome.make(
+        tool,
+        status,
+        reason=reason,
+        detail=str(payload.get("note") or payload.get("message") or ""),
+        partial=_outcome.is_partial(reason),
+    )
+    _outcome.validate(payload["outcome"])
+    return payload
+
+
+def model_unavailable_response(ctx: Any, tool: str = "unknown") -> dict:
+    """Build a rich error response based on the model's build state.
+
+    Each branch carries its own outcome, so the handlers that return this
+    payload inherit it and ``default_outcome`` defers. The floor cannot make
+    this distinction: every branch here is falsy, so it typed a model that is
+    merely still building as ERROR/internal_error -- ``fix_environment`` for a
+    payload whose own advice is "Try again shortly".
+
+    The verdict comes from ``get_model_status()["state"]``, never from the
+    message text. Matching on the prose is the drift this contract replaces.
+
+    Args:
+        ctx: Workspace context exposing ``get_model_status()``.
+        tool: Bare tool name, recorded on the outcome envelope. Nothing
+            downstream fills it in, so an unnamed caller stays "unknown".
+
+    Returns:
+        The error payload, carrying an ``outcome`` block.
+    """
     status = ctx.get_model_status()
-    if status.get("state") == "not_built":
-        return {
-            "success": False,
-            "message": "Semantic model unavailable",
-            "note": "LSP is still indexing. Results may be incomplete. Try again shortly.",
-        }
-    if status.get("state") == "building":
-        return {
-            "success": False,
-            "message": "Semantic model is currently building",
-            "note": (
-                "The model is being built (this can take 2-4 minutes on first use). "
-                "Try again shortly."
-            ),
-        }
-    if status.get("state") == "failed":
-        return {
-            "success": False,
-            "message": "Semantic model unavailable",
-            "note": (
-                f"Model build failed: {status.get('error', 'unknown')}. "
-                f"Retry in {status.get('retry_in_seconds', '?')}s."
-            ),
-        }
-    return error_response("Semantic model unavailable")
+    state = status.get("state")
+    if state == "not_built":
+        return _typed(
+            {
+                "success": False,
+                "message": "Semantic model unavailable",
+                "note": (
+                    "LSP is still indexing. Results may be incomplete. "
+                    "Try again shortly."
+                ),
+            },
+            tool,
+            _outcome.INCOMPLETE,
+            "still_computing",
+        )
+    if state == "building":
+        return _typed(
+            {
+                "success": False,
+                "message": "Semantic model is currently building",
+                "note": (
+                    "The model is being built (this can take 2-4 minutes on first use). "
+                    "Try again shortly."
+                ),
+            },
+            tool,
+            _outcome.INCOMPLETE,
+            "still_computing",
+        )
+    if state == "failed":
+        return _typed(
+            {
+                "success": False,
+                "message": "Semantic model unavailable",
+                "note": (
+                    f"Model build failed: {status.get('error', 'unknown')}. "
+                    f"Retry in {status.get('retry_in_seconds', '?')}s."
+                ),
+            },
+            tool,
+            _outcome.ERROR,
+            "model_not_ready",
+        )
+    # Reached when the state says ready but get_model() handed back nothing:
+    # no build is in flight, so waiting cannot help.
+    return _typed(
+        error_response("Semantic model unavailable"),
+        tool,
+        _outcome.ERROR,
+        "model_not_ready",
+    )
 
 
-async def get_model_or_error(ctx: Any) -> tuple[Any | None, dict | None]:
+async def get_model_or_error(
+    ctx: Any, tool: str = "unknown"
+) -> tuple[Any | None, dict | None]:
     """Get the semantic model, or return an error response.
 
-    Returns ``(model, None)`` on success, or ``(None, error_dict)`` on failure.
+    Args:
+        ctx: Workspace context exposing ``get_model_status()`` and ``get_model()``.
+        tool: Bare tool name, forwarded onto the outcome envelope.
+
+    Returns:
+        ``(model, None)`` on success, or ``(None, error_dict)`` on failure.
     """
     status = ctx.get_model_status()
     if status.get("state") not in ("ready", "not_built"):
-        return None, model_unavailable_response(ctx)
+        return None, model_unavailable_response(ctx, tool)
     model = await ctx.get_model()
     if model is None:
-        return None, model_unavailable_response(ctx)
+        return None, model_unavailable_response(ctx, tool)
     return model, None
 
 

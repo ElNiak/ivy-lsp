@@ -544,10 +544,14 @@ def _check_model_readiness(ctx: Any, tool_name: str) -> dict | None:
                 tool_name,
                 status.get("state"),
             )
+            # The model is building, and the response says so: "retry this
+            # tool in 30 seconds". Waiting is the action, so this is
+            # INCOMPLETE, not an environment fault to go repair. ERROR belongs
+            # to a build that already failed -- see model_unavailable_response.
             return _error_result(
                 _model_not_ready_response(tool_name),
-                status=_outcome.ERROR,
-                reason="model_not_ready",
+                status=_outcome.INCOMPLETE,
+                reason="still_computing",
             )
     return None
 

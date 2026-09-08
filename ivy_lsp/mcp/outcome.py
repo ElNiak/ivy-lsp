@@ -41,7 +41,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "26d36c2cd06c5d68def66806a4da86ff94c6041989cc042ccded65720ff212ca"
+    "e7577e4186ba2a420ca2a7c017ac9c4bd07d3f253f128cbfb289879f4c9dba70"
 )
 
 PASS = "PASS"
@@ -278,9 +278,10 @@ def default_outcome(tool: str, result: dict) -> dict:
     """Derive an outcome from a bare result dict, with no tool-specific knowledge.
 
     This is the floor every tool gets from ``safe_tool``. Per-tool handlers
-    replace it with a richer one. The important asymmetry: a falsy ``success``
-    is ERROR, not FAIL. FAIL is a claim about the model, and a tool that
-    merely broke has not refuted anything.
+    replace it with a richer one. Two asymmetries matter. An *explicitly*
+    falsy ``success`` is ERROR, not FAIL: FAIL is a claim about the model, and
+    a tool that merely broke has not refuted anything. And a *missing*
+    ``success`` is not falsy at all -- see the branch comment below.
 
     Args:
         tool: Bare tool name.
@@ -298,7 +299,13 @@ def default_outcome(tool: str, result: dict) -> dict:
         )
     elif result.get("cancelled"):
         out = make(tool, INCOMPLETE, reason="cancelled", detail="cancelled by user")
-    elif result.get("success"):
+    elif result.get("success", True):
+        # Absence means the handler returned normally: ``safe_tool``'s success
+        # branch is reached only then, because every exception routes to
+        # _error_result instead. Defaulting to False instead read a missing
+        # field as a negative assertion, so ivy_index -- which returns
+        # {protocol, status, changed_files, total_files} and no success key at
+        # all -- reported ERROR/"unknown error" for a call that worked.
         # An opaque success still asserts one thing: the call did its job.
         out = make(tool, PASS, evidence_=evidence("none", evaluated=1, discharged=1))
     else:

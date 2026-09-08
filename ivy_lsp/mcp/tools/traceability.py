@@ -65,7 +65,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         protocol: str | None = None,
     ) -> dict:
         """RFC requirement-to-annotation traceability matrix."""
-        model, err = await get_model_or_error(ctx)
+        model, err = await get_model_or_error(ctx, "ivy_coverage")
         if err:
             return err
 
@@ -187,7 +187,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         protocol: str | None = None,
     ) -> dict:
         """RFC requirement coverage statistics by level and layer."""
-        model, err = await get_model_or_error(ctx)
+        model, err = await get_model_or_error(ctx, "ivy_coverage")
         if err:
             return err
 
@@ -365,7 +365,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         protocol: str | None = None,
     ) -> dict:
         """Identify coverage gaps: unguarded state vars, uncovered RFC requirements."""
-        model, err = await get_model_or_error(ctx)
+        model, err = await get_model_or_error(ctx, "ivy_coverage")
         if err:
             return err
         from ivy_lsp.lsp.viz_coverage import handle_coverage_gaps
