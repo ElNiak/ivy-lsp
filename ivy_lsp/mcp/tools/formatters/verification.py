@@ -18,7 +18,24 @@ from ivy_lsp.mcp.tools.formatters.primitives import (
 
 def _format_ivy_verify(data: dict) -> str:
     success = data.get("success", False)
-    status = "PASS" if success else "FAIL"
+    if success:
+        status = "PASS"
+    elif data.get("timed_out"):
+        # A timeout verified nothing, so "FAIL" asserts a failure that never
+        # happened -- the same payload carries "nothing verified (timed out)".
+        # Two of the four distinct real failure shapes in the observability
+        # archive are 900 s timeouts.
+        status = "NOT_RUN"
+    else:
+        status = "FAIL"
+    # Deliberately narrower than verify_journal.is_not_run, which is
+    # `timed_out or aborted`. That predicate answers "which isolate verdict may
+    # be recorded", where an aborted run must yield nothing because a PASS from
+    # partial output would close a counterexample falsely. The heading answers a
+    # different question -- "did this run reach a verdict" -- and an aborted run
+    # can carry a counterexample or diagnostics, which is evidence that checking
+    # happened. Widening this to `is_not_run` relabels those as NOT_RUN; do that
+    # only with real payloads in hand, not by making the two look symmetrical.
     duration = data.get("duration_seconds", 0)
     parts = [f"## Verification: {status}"]
     parts.append(_kv("Duration", f"{duration:.2f}s"))

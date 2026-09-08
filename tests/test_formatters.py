@@ -101,6 +101,13 @@ class TestFailureRouting:
                 "success": False,
                 "duration_seconds": 1.5,
                 "error_summary": "conn.ivy:45: invariant failed",
+                "check_results": {
+                    "total": 3,
+                    "passed": 2,
+                    "failed": 1,
+                    "isolate_summary": [{"name": "conn", "passed": 2, "failed": 1}],
+                    "failed_checks": [],
+                },
                 "diagnostics": [
                     {
                         "file": "conn.ivy",
@@ -131,6 +138,129 @@ class TestFailureRouting:
 
     def test_success_is_unaffected(self):
         out = self._route("ivy_verify", {"success": True, "duration_seconds": 0.5})
+        assert "## Verification: PASS" in out
+
+
+class TestTimeoutIsNotAFailure:
+    """A timed-out run verified nothing, so it must not be labelled FAIL.
+
+    Shapes taken from the observability archive: of 24 real captured failing
+    ivy_verify/ivy_compile responses, two of the four distinct shapes are 900 s
+    timeouts, whose own payload carries the warning "nothing verified (timed
+    out, no isolate requested)" while the heading said FAIL.
+
+    `verify_journal.verify_result_events` already wrote NOT_RUN for exactly these
+    runs, so the journal event and the rendered heading disagreed about the same
+    run until 2026-09-08.
+
+    The heading keys on `timed_out` alone, NOT on that function's
+    `timed_out or aborted` rule -- see
+    `test_a_run_that_failed_to_load_is_still_fail_not_not_run` for why the two
+    are deliberately asymmetric.
+    """
+
+    def _route(self, data):
+        from ivy_lsp.mcp.tools import _format_result
+
+        return _format_result("ivy_verify", data)
+
+    def test_timeout_renders_not_run(self):
+        out = self._route(
+            {
+                "success": False,
+                "timed_out": True,
+                "duration_seconds": 900.14,
+                "error_summary": "Timed out after 900.0s",
+                "check_results": {
+                    "total": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "isolate_summary": [],
+                    "failed_checks": [],
+                },
+            }
+        )
+        assert "## Verification: NOT_RUN" in out
+        assert "FAIL" not in out.splitlines()[0]
+
+    def test_timeout_with_partial_failed_checks_is_still_not_run(self):
+        """Partial output from a timed-out run is never trusted.
+
+        verify_journal's docstring is explicit: a PASS derived from a partial
+        summary would close an open counterexample falsely, so the whole run is
+        NOT_RUN regardless of what it collected. The heading follows that rule
+        rather than inventing a softer one.
+        """
+        out = self._route(
+            {
+                "success": False,
+                "timed_out": True,
+                "duration_seconds": 900.05,
+                "check_results": {
+                    "total": 4,
+                    "passed": 1,
+                    "failed": 3,
+                    "isolate_summary": [{"name": "this", "passed": 1, "failed": 3}],
+                    "failed_checks": [],
+                },
+            }
+        )
+        assert "## Verification: NOT_RUN" in out
+
+    def test_a_completed_failure_is_still_fail(self):
+        """A run that evaluated checks and saw one fail is a real FAIL."""
+        out = self._route(
+            {
+                "success": False,
+                "duration_seconds": 1.13,
+                "error_summary": "conn.ivy:45: invariant failed",
+                "check_results": {
+                    "total": 3,
+                    "passed": 2,
+                    "failed": 1,
+                    "isolate_summary": [{"name": "conn", "passed": 2, "failed": 1}],
+                    "failed_checks": [],
+                },
+            }
+        )
+        assert "## Verification: FAIL" in out
+
+    def test_a_run_that_failed_to_load_is_still_fail_not_not_run(self):
+        """The heading keys on `timed_out` only, NOT on verify_journal's rule.
+
+        `verify_journal.verify_result_events` uses `timed_out or aborted`,
+        because it answers "which isolate verdict may be recorded" and a PASS
+        from an aborted run's partial summary would close a counterexample
+        falsely. The heading answers a different question -- "did this run reach
+        a verdict" -- and `_aborted` is too blunt for it: it keys on "no failed
+        isolate in the summary", which is also true of a result carrying a
+        counterexample or diagnostics, and those are evidence that checking
+        happened.
+
+        So the two are deliberately asymmetric. Widening the heading to match
+        the journal would relabel this case and the counterexample case, and
+        that needs real payloads rather than a wish for symmetry.
+        """
+        out = self._route(
+            {
+                "success": False,
+                "duration_seconds": 1.13,
+                "error_summary": "conn.ivy:27: module not found",
+                "diagnostics": [
+                    {
+                        "file": "conn.ivy",
+                        "line": 27,
+                        "severity": "error",
+                        "message": "module not found",
+                    }
+                ],
+            }
+        )
+        assert "## Verification: FAIL" in out
+        assert "conn.ivy:27" in out
+
+    def test_pass_is_unaffected(self):
+        out = self._route({"success": True, "duration_seconds": 0.4})
         assert "## Verification: PASS" in out
 
 
