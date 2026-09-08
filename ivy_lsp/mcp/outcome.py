@@ -41,7 +41,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "e7577e4186ba2a420ca2a7c017ac9c4bd07d3f253f128cbfb289879f4c9dba70"
+    "586185c920f8acd600ffb4bdfb534392161e21ec9182239b5df1a0820fd8320f"
 )
 
 PASS = "PASS"
@@ -280,8 +280,10 @@ def default_outcome(tool: str, result: dict) -> dict:
     This is the floor every tool gets from ``safe_tool``. Per-tool handlers
     replace it with a richer one. Two asymmetries matter. An *explicitly*
     falsy ``success`` is ERROR, not FAIL: FAIL is a claim about the model, and
-    a tool that merely broke has not refuted anything. And a *missing*
-    ``success`` is not falsy at all -- see the branch comment below.
+    a tool that merely broke has not refuted anything. And the absence of a
+    field asserts nothing while a populated one asserts failure -- which is
+    why ``success`` and ``error`` are read for presence, not truthiness alone.
+    See the branch comments below.
 
     Args:
         tool: Bare tool name.
@@ -299,7 +301,27 @@ def default_outcome(tool: str, result: dict) -> dict:
         )
     elif result.get("cancelled"):
         out = make(tool, INCOMPLETE, reason="cancelled", detail="cancelled by user")
-    elif result.get("success", True):
+    elif not result.get("success", True):
+        detail = str(
+            result.get("message")
+            or result.get("error")
+            or result.get("error_summary")
+            or "unknown error"
+        )
+        out = make(tool, ERROR, reason="internal_error", detail=detail)
+    elif result.get("error"):
+        # The other half of the same asymmetry, and the more dangerous half.
+        # The absence of a field asserts nothing -- that is the branch below.
+        # A *populated* field asserts something, and three producers assert
+        # failure this way with no ``success`` key at all: propagation's
+        # "type 'X' not found" on both the variants and impact paths, and
+        # iut_testing's error/timeout verdicts. Reading only ``success``
+        # called all three PASS, which is a false PASS on a genuine failure.
+        # Emptiness, not presence, is the test: iut_testing sets
+        # ``error: None`` on a *passing* run, so a presence-only check would
+        # fail every green protocol test.
+        out = make(tool, ERROR, reason="internal_error", detail=str(result["error"]))
+    else:
         # Absence means the handler returned normally: ``safe_tool``'s success
         # branch is reached only then, because every exception routes to
         # _error_result instead. Defaulting to False instead read a missing
@@ -308,14 +330,6 @@ def default_outcome(tool: str, result: dict) -> dict:
         # all -- reported ERROR/"unknown error" for a call that worked.
         # An opaque success still asserts one thing: the call did its job.
         out = make(tool, PASS, evidence_=evidence("none", evaluated=1, discharged=1))
-    else:
-        detail = str(
-            result.get("message")
-            or result.get("error")
-            or result.get("error_summary")
-            or "unknown error"
-        )
-        out = make(tool, ERROR, reason="internal_error", detail=detail)
     # Derived once, after the branch, so no branch can forget it. Setting it
     # per-branch is what let the cancelled branch ship partial=False while
     # _error_result called the same reason partial.
