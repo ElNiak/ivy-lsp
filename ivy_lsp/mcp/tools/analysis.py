@@ -459,7 +459,21 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict:
         """Builds or checks the offline .ivy-index/ for semantic model population.
 
-        Returns: {protocol, status: built|stale|up_to_date, files_indexed, duration_s, tier — parsing tier used}
+        Returns, by path -- these differ, and none of them is a flat
+        ``{protocol, files_indexed, duration_s, tier}``:
+
+        * build, one protocol or all: ``{"summaries": [...]}``, one entry per
+          protocol from ``IndexBuilder.build_protocol`` --
+          ``{protocol, files, status, parse_errors, ...}`` where ``status`` is
+          ``ok`` | ``skipped_fresh`` | ``refused_tier_downgrade`` | ``empty``.
+        * ``status=True``, one protocol: ``{protocol, status, changed_files,
+          total_files}`` with ``status`` ``fresh`` | ``stale_minor`` |
+          ``stale_major``.
+        * ``status=True, protocol="all"``: ``{"status_reports": [...]}``.
+
+        Every path also carries the ``outcome`` envelope
+        (``ivy_lsp.mcp.outcome``); read ``outcome.status`` for the verdict
+        rather than inferring one from these fields.
 
         Run before ivy_coverage, ivy_visualize, or ivy_diagnostics mode=full. Use status=True to check staleness without rebuilding.
 
