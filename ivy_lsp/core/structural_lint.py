@@ -15,6 +15,7 @@ from lsprotocol import types as lsp
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
 from ivy_lsp.core.parsing.tiered_extractor import INCLUDE_PATTERN
 from ivy_lsp.infra.utils.position_utils import offset_to_position
+from ivy_lsp.infra.utils.source_masking import mask_non_code
 
 
 def check_structural_issues(
@@ -36,6 +37,14 @@ def check_structural_issues(
     """
     diags: List[IvyDiagnostic] = []
     lines = source.split("\n")
+    # Comments and `<<< ... >>>` native blocks blanked, offsets preserved. Every
+    # token scan below reads this rather than `source`: the embedded C++ in a
+    # native block carries its own braces, `//` comments and string literals,
+    # and reading those as Ivy is what made the brace counters below report
+    # failures that were not there. `lines` stays available for the checks that
+    # genuinely want the raw text (the `#lang` header, comment detection).
+    masked = mask_non_code(source)
+    masked_lines = masked.split("\n")
 
     # 1. Missing #lang header
     # Line-only by design: the diagnostic flags the *absence* of a token at
@@ -59,11 +68,7 @@ def check_structural_issues(
     # IvyDiagnostic.data so the corresponding code-action quickfix can
     # locate the offending token without re-scanning the source.
     depth = 0
-    for i, line_text in enumerate(lines):
-        if line_text.strip().startswith("#lang"):
-            code_text = line_text
-        else:
-            code_text = line_text.split("#")[0]
+    for i, code_text in enumerate(masked_lines):
         for col, ch in enumerate(code_text):
             if ch == "{":
                 depth += 1
@@ -112,8 +117,8 @@ def check_structural_issues(
     initialized: set[str] = set()
     in_init = False
     init_depth = 0
-    for i, line_text in enumerate(lines):
-        stripped_line = line_text.strip()
+    for masked_line in masked_lines:
+        stripped_line = masked_line.strip()
         if "after init" in stripped_line:
             in_init = True
             init_depth = 0
@@ -205,21 +210,17 @@ def check_structural_issues(
 
     # 6. Action without require (unguarded state modification)
     _ACTION_RE = re.compile(r"^(\s*)action\s+\w+[^=]*=\s*\{", re.MULTILINE)
-    for m in _ACTION_RE.finditer(source):
+    for m in _ACTION_RE.finditer(masked):
         action_start = m.end()
-        action_line = source[: m.start()].count("\n")
-        line_text = lines[action_line].lstrip()
-        if line_text.startswith("#"):
-            continue
         depth = 1
         pos = action_start
-        while pos < len(source) and depth > 0:
-            if source[pos] == "{":
+        while pos < len(masked) and depth > 0:
+            if masked[pos] == "{":
                 depth += 1
-            elif source[pos] == "}":
+            elif masked[pos] == "}":
                 depth -= 1
             pos += 1
-        action_body = source[action_start : pos - 1] if pos > action_start else ""
+        action_body = masked[action_start : pos - 1] if pos > action_start else ""
         has_require = "require " in action_body or "require(" in action_body
         has_assignment = ":=" in action_body
         if has_assignment and not has_require:
