@@ -102,14 +102,16 @@ def check_structural_issues(
         )
 
     # 3. Missing after init — heuristic for uninitialized mutable state
-    _MUTABLE_RE = re.compile(r"^(?:relation|function)\s+(\w+)", re.MULTILINE)
+    # Leading whitespace is allowed: a relation declared inside an object still
+    # holds mutable state and still needs initialising, and anchoring at column
+    # zero hid 13 such declarations across the corpus. Unlike the duplicate-decl
+    # check below, name scope does not matter here — the question is only whether
+    # some `after init` assigns the name.
+    _MUTABLE_RE = re.compile(r"^[ \t]*(?:relation|function)\s+(\w+)", re.MULTILINE)
     mutable_names: set[str] = set()
     mutable_lines: dict[str, int] = {}
-    for m in _MUTABLE_RE.finditer(source):
+    for m in _MUTABLE_RE.finditer(masked):
         line_no = offset_to_position(m.start(), source).line
-        line_text = lines[line_no].lstrip()
-        if line_text.startswith("#"):
-            continue
         name = m.group(1)
         mutable_names.add(name)
         mutable_lines[name] = line_no
@@ -180,12 +182,14 @@ def check_structural_issues(
     _TOP_DECL_RE = re.compile(
         r"^(relation|function|type|individual)\s+(\w+)", re.MULTILINE
     )
+    # The column-zero anchor is the scope test, not an oversight: `seen_decls`
+    # compares bare names, so it is only sound where names share one namespace.
+    # Allowing leading whitespace takes this from 4 findings to 111 across 25
+    # files — `type this` declared inside six sibling objects is idiomatic Ivy,
+    # not a redeclaration. Widen the anchor only together with scope tracking.
     seen_decls: dict[str, int] = {}
-    for m in _TOP_DECL_RE.finditer(source):
+    for m in _TOP_DECL_RE.finditer(masked):
         line_no = offset_to_position(m.start(), source).line
-        line_text = lines[line_no].lstrip()
-        if line_text.startswith("#"):
-            continue
         name = m.group(2)
         if name in seen_decls:
             start = offset_to_position(m.start(2), source)

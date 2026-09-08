@@ -558,3 +558,64 @@ def test_line_only_missing_init_no_regression():
     d = _diag_by_code(issues, "ivy.state.missingInit")
     assert d is not None
     assert d.end_character is None
+
+
+class TestIndentedDeclarations:
+    """A relation inside an object is still mutable state that needs init.
+
+    The two declaration regexes were both anchored at column zero, but only one
+    of them should be. `_MUTABLE_RE` asks "is this name assigned in some `after
+    init`", a question that does not depend on scope, and the anchor hid 13
+    declarations across the corpus. `_TOP_DECL_RE` asks "is this name declared
+    twice", which is only sound within one namespace -- see the sibling class.
+    """
+
+    def test_indented_relation_is_reported_uninitialized(self):
+        source = "#lang ivy1.7\nobject o = {\n    relation r(X:t)\n}\n"
+        d = _diag_by_code(
+            check_structural_issues(source, "/fake/test.ivy"), "ivy.state.missingInit"
+        )
+        assert d is not None
+        assert "'r'" in d.message
+
+    def test_indented_relation_initialised_in_after_init_is_silent(self):
+        source = (
+            "#lang ivy1.7\n"
+            "object o = {\n"
+            "    relation r(X:t)\n"
+            "    after init {\n"
+            "        r(X) := false\n"
+            "    }\n"
+            "}\n"
+        )
+        issues = check_structural_issues(source, "/fake/test.ivy")
+        assert _diag_by_code(issues, "ivy.state.missingInit") is None
+
+
+class TestDuplicateDeclScopeAnchor:
+    """The column-zero anchor on `_TOP_DECL_RE` is the scope test.
+
+    `seen_decls` compares bare names, so it is only sound where names share a
+    namespace. Allowing indentation took this from 4 findings to 111 across 25
+    corpus files: `type this` inside sibling objects is idiomatic Ivy, not a
+    redeclaration. This pins the behaviour so the anchor is not "fixed" away
+    without adding scope tracking first.
+    """
+
+    def test_same_name_in_sibling_objects_is_not_a_duplicate(self):
+        source = (
+            "#lang ivy1.7\n"
+            "object a = {\n"
+            "    type this\n"
+            "}\n"
+            "object b = {\n"
+            "    type this\n"
+            "}\n"
+        )
+        issues = check_structural_issues(source, "/fake/test.ivy")
+        assert _diag_by_code(issues, "ivy.naming.duplicateDecl") is None
+
+    def test_a_real_top_level_duplicate_still_fires(self):
+        source = "#lang ivy1.7\ntype foo\ntype foo\n"
+        issues = check_structural_issues(source, "/fake/test.ivy")
+        assert _diag_by_code(issues, "ivy.naming.duplicateDecl") is not None
