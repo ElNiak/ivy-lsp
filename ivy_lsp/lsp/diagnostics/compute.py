@@ -84,7 +84,10 @@ def check_structural_issues(
     from ivy_lsp.core.structural_lint import (
         check_structural_issues as _core_check_structural_issues,
     )
-    from ivy_lsp.core.structural_lint import check_unresolved_includes_raw
+    from ivy_lsp.core.structural_lint import (
+        check_totality_over_uninterpreted_sort,
+        check_unresolved_includes_raw,
+    )
 
     # Core structural checks return IvyDiagnostic; convert to LSP at this boundary.
     core_diags = _core_check_structural_issues(source, filepath)
@@ -122,6 +125,7 @@ def check_structural_issues(
     helper_diags.extend(check_duplicate_tags(source, filepath))
     helper_diags.extend(check_commented_out_requires(source, filepath))
     helper_diags.extend(check_lowercase_params(source, filepath))
+    helper_diags.extend(check_totality_over_uninterpreted_sort(source, filepath))
 
     diags.extend(d.to_lsp() for d in helper_diags)
     return diags

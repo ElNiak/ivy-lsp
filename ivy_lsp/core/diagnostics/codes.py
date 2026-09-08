@@ -438,6 +438,24 @@ _reg(
 
 _reg(
     DiagnosticDescriptor(
+        code="ivy.axiom.totalityOverUninterpretedSort",
+        title="Totality axiom over an uninterpreted sort",
+        explanation=(
+            "A totality (trichotomy) axiom over a sort with no interpretation "
+            "verifies cleanly but makes the generated tester unsolvable: the "
+            "sort compiles to an infinite Z3 Int, so totality forces unbounded "
+            "instantiation and no generator converges. Compilation, "
+            "verification and the manifest are all blind to it. Irreflexivity "
+            "and transitivity over the same relation are safe. Confirm with "
+            'ivy_assumptions(mode="audit"); catalog entry #407.'
+        ),
+        default_severity=lsp.DiagnosticSeverity.Error,
+        source="ivy-lint",
+    )
+)
+
+_reg(
+    DiagnosticDescriptor(
         code="ivy.require.commentedOut",
         title="Commented-out require/ensure/assume/assert statement",
         explanation="A requirement keyword appears inside a comment; consider re-enabling or removing it to keep the model accurate.",

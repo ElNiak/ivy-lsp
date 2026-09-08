@@ -15,7 +15,10 @@ from ivy_lsp.core.structural_lint import check_lowercase_params
 from ivy_lsp.core.structural_lint import (
     check_structural_issues as _check_structural_issues_core,
 )
-from ivy_lsp.core.structural_lint import check_unresolved_includes_raw
+from ivy_lsp.core.structural_lint import (
+    check_totality_over_uninterpreted_sort,
+    check_unresolved_includes_raw,
+)
 from ivy_lsp.infra.utils.basename_cache import BasenameCache
 
 
@@ -57,6 +60,10 @@ def _check_structural_issues(
         for d in check_unresolved_includes_raw(source, filepath, resolve_callback)
     )
     diags.extend(d.to_mcp_dict() for d in check_lowercase_params(source, filepath))
+    diags.extend(
+        d.to_mcp_dict()
+        for d in check_totality_over_uninterpreted_sort(source, filepath)
+    )
     return diags
 
 

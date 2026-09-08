@@ -563,3 +563,100 @@ def check_commented_out_requires(
         )
 
     return diags
+
+
+# `relation R(X:T, Y:T)` -- a binary relation whose two argument sorts are named.
+_BINARY_RELATION_DECL_RE = re.compile(
+    r"^\s*relation\s+(\w+)\s*\(\s*\w+\s*:\s*(\w+)\s*,\s*\w+\s*:\s*(\w+)\s*\)",
+    re.MULTILINE,
+)
+# `type T` with nothing after it -- an uninterpreted sort unless a later
+# `interpret T -> ...` gives it a representation.
+_BARE_TYPE_DECL_RE = re.compile(r"^\s*type\s+(\w+)\s*$", re.MULTILINE)
+_INTERPRET_RE = re.compile(r"^\s*interpret\s+(\w+)\s*->", re.MULTILINE)
+_APPLICATION_RE = re.compile(r"\b(\w+)\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)")
+
+
+def check_totality_over_uninterpreted_sort(
+    source: str,
+    _filepath: str,
+) -> List[IvyDiagnostic]:
+    """Flag a totality axiom over a sort this file leaves uninterpreted.
+
+    ``ivy_check`` reasons over a finite abstraction, so such an axiom verifies
+    cleanly, but the generated tester registers the sort with ``mk_int`` -- an
+    infinite Z3 ``Int`` -- and totality then forces MBQI into unbounded
+    instantiation, so no generator ever converges. Compilation, verification and
+    the requirement manifest are all blind to it. Irreflexivity and transitivity
+    over the same relation are harmless (Z3 satisfies them with the empty
+    relation); only totality diverges.
+
+    Deliberately conservative: it fires only when the relation, its argument
+    sort, and the axiom are all declared in this one file and no ``interpret``
+    for that sort appears here either. A sort interpreted in an included file
+    would otherwise be a false positive, and a noisy lint on every edit is worse
+    than a narrow one. ``ivy_assumptions(mode="audit")`` is the sound check --
+    it reads the compiled signature rather than the text.
+
+    Args:
+        source: The Ivy source text.
+        _filepath: Absolute path to the source file (unused).
+
+    Returns:
+        List of ``IvyDiagnostic`` instances, one per offending axiom line.
+    """
+    interpreted = set(_INTERPRET_RE.findall(source))
+    bare_types = {t for t in _BARE_TYPE_DECL_RE.findall(source) if t not in interpreted}
+    if not bare_types:
+        return []
+
+    relation_sorts: Dict[str, Tuple[str, str]] = {
+        m.group(1): (m.group(2), m.group(3))
+        for m in _BINARY_RELATION_DECL_RE.finditer(source)
+    }
+    if not relation_sorts:
+        return []
+
+    diags: List[IvyDiagnostic] = []
+    for i, line in enumerate(source.splitlines()):
+        stripped = line.lstrip()
+        if not stripped.startswith("axiom") or "|" not in line:
+            continue
+
+        by_relation: Dict[str, set] = {}
+        for name, a, b in _APPLICATION_RE.findall(line):
+            by_relation.setdefault(name, set()).add((a, b))
+
+        for name, pairs in by_relation.items():
+            if not any((b, a) in pairs for a, b in pairs if a != b):
+                continue
+            sorts = relation_sorts.get(name)
+            if sorts is None:
+                continue
+            offenders = sorted({s for s in sorts if s in bare_types})
+            if not offenders:
+                continue
+            indent = len(line) - len(stripped)
+            diags.append(
+                IvyDiagnostic(
+                    code="ivy.axiom.totalityOverUninterpretedSort",
+                    message=(
+                        f"Totality axiom over uninterpreted sort "
+                        f"{', '.join(offenders)}. This verifies but makes the "
+                        f"generated tester unsolvable: the sort compiles to an "
+                        f"infinite Z3 Int, so no generator converges and no test "
+                        f"reaches __init. Irreflexivity and transitivity are "
+                        f"safe; totality is not. Confirm with "
+                        f'ivy_assumptions(mode="audit") [#407].'
+                    ),
+                    line=i,  # 0-based
+                    character=indent,
+                    end_line=i,
+                    end_character=len(line),
+                    severity=lsp.DiagnosticSeverity.Error,
+                    source="ivy-lint",
+                )
+            )
+            break  # one finding per axiom line is enough
+
+    return diags
