@@ -82,6 +82,137 @@ def test_aborted_with_a_counterexample_is_fail_not_incomplete():
     oc.validate(out)
 
 
+#: The shape ``run_ivy_check`` actually returns when the model will not load:
+#: ``success`` cleared by the error diagnostic, ``check_results`` present but
+#: empty because ``parse_check_results`` saw no isolate header, and the
+#: diagnostic itself at the top level. Reproduced from the real parsers on
+#: ``bgp_connection.ivy: line 27: error: module frobnicate not found``.
+_MODULE_NOT_FOUND_RESULT = {
+    "success": False,
+    "diagnostics": [
+        {
+            "file": "bgp_connection.ivy",
+            "line": 27,
+            "severity": "error",
+            "message": "module frobnicate not found",
+            "source": "ivy_check",
+        }
+    ],
+    "diagnostic_count": 1,
+    "error_summary": "bgp_connection.ivy:27: module frobnicate not found",
+    "check_results": {
+        "total": 0,
+        "passed": 0,
+        "failed": 0,
+        "isolate_summary": [],
+        "failed_checks": [],
+    },
+    "raw_output": "bgp_connection.ivy: line 27: error: module frobnicate not found",
+    "duration_seconds": 1.13,
+}
+
+
+def test_a_run_that_failed_to_load_is_fail_not_incomplete():
+    """A missing module is a defect in the model, so the action is fix_model.
+
+    The empty isolate_summary makes run_aborted's "no isolate failed" test
+    answer True, which called this INCOMPLETE / aborted / retry_with_budget.
+    Retrying a missing module helps nobody.
+    """
+    out = oc.compute_verify_outcome(_MODULE_NOT_FOUND_RESULT, requested_isolate="this")
+    assert out["status"] == oc.FAIL
+    assert out["reason"] == "diagnostic_error"
+    assert oc.next_action(out["status"]) == "fix_model"
+    assert out["partial"] is False
+    oc.validate(out)
+
+
+def test_the_load_failure_names_what_it_evaluated():
+    """FAIL means "at least one evaluated, at least one refuted".
+
+    A load failure evaluates zero *checks*, so counting checks here would have
+    produced a FAIL contradicting the contract's own definition -- and
+    validate() constrains only PASS, so nothing would have caught it. The
+    diagnostics are the obligations: the run evaluated the load, and the load
+    was refuted.
+    """
+    out = oc.compute_verify_outcome(_MODULE_NOT_FOUND_RESULT, requested_isolate=None)
+    ev = out["evidence"]
+    assert ev["kind"] == "diagnostics"
+    assert ev["evaluated"] == 1
+    assert ev["refuted"] == 1
+    assert ev["discharged"] == 0
+    assert ev["subjects"] == ["bgp_connection.ivy"]
+
+
+def test_an_aborted_run_carrying_no_diagnostics_stays_incomplete():
+    """run_aborted keeps the case it was written for.
+
+    A run that died saying nothing about the model is genuinely INCOMPLETE:
+    nothing in the payload points anywhere, so retry_with_budget is the only
+    honest action. The discriminator is whether the run made a claim.
+    """
+    result = {
+        "success": False,
+        "diagnostics": [],
+        "diagnostic_count": 0,
+        "error_summary": "",
+        "check_results": {
+            "total": 0,
+            "passed": 0,
+            "failed": 0,
+            "isolate_summary": [],
+            "failed_checks": [],
+        },
+        "raw_output": "",
+    }
+    out = oc.compute_verify_outcome(result, requested_isolate="this")
+    assert out["status"] == oc.INCOMPLETE
+    assert out["reason"] == "aborted"
+    assert oc.next_action(out["status"]) == "retry_with_budget"
+    oc.validate(out)
+
+
+def test_a_warning_only_run_is_not_a_load_failure():
+    """Severity is the test, not presence. A warning refutes nothing."""
+    result = {
+        "success": False,
+        "diagnostics": [
+            {
+                "file": "bgp_connection.ivy",
+                "line": 27,
+                "severity": "warning",
+                "message": "unused parameter",
+                "source": "ivy_check",
+            }
+        ],
+        "check_results": {"isolate_summary": []},
+    }
+    assert oc.load_failed(result) is False
+    assert oc.compute_verify_outcome(result, None)["status"] == oc.INCOMPLETE
+
+
+def test_a_run_that_reached_its_checks_is_judged_on_them():
+    """Diagnostics do not override a run that actually evaluated something.
+
+    Once a check ran, the check counts are the better evidence, so the branch
+    stays narrow: no evaluated checks *and* an error diagnostic.
+    """
+    result = {
+        "success": False,
+        "diagnostics": [
+            {"file": "m.ivy", "line": 3, "severity": "error", "message": "boom"}
+        ],
+        "check_results": {
+            "isolate_summary": [{"name": "this", "passed": 4, "failed": 2}]
+        },
+    }
+    assert oc.load_failed(result) is False
+    out = oc.compute_verify_outcome(result, requested_isolate="this")
+    assert out["status"] == oc.FAIL
+    assert out["reason"] == "check_failed"
+
+
 def test_no_obligations_at_all_is_vacuous():
     result = {"success": True, "check_results": {"isolate_summary": []}}
     out = oc.compute_verify_outcome(result, requested_isolate=None)

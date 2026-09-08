@@ -41,7 +41,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "586185c920f8acd600ffb4bdfb534392161e21ec9182239b5df1a0820fd8320f"
+    "6f901bd2a1131f7971076b2c1c101c9bea90d4ced1acb2a0c468f7a0c6e4de9b"
 )
 
 PASS = "PASS"
@@ -156,7 +156,10 @@ def evidence(
     """Build the evidence block.
 
     Args:
-        kind: One of "checks", "requirements", "files", "artifacts", "none".
+        kind: One of "checks", "requirements", "files", "artifacts",
+            "diagnostics", "none". "diagnostics" is what a run that never
+            reached its checks evaluated: the load itself, one obligation per
+            error the loader raised.
         evaluated: How many obligations actually ran. Zero forbids PASS.
         discharged: How many were proved.
         refuted: How many were disproved.
@@ -367,12 +370,60 @@ def check_evaluated(entry: dict) -> bool:
     return entry.get("passed", 0) > 0 or entry.get("failed", 0) > 0
 
 
+def error_diagnostics(result: dict) -> list[dict]:
+    """The run's error-severity diagnostics, in parse order.
+
+    ``parse_ivy_output`` deduplicates on (file, line, message), so each entry
+    is a distinct complaint rather than a repeated line.
+
+    Args:
+        result: The dict ``run_ivy_check`` returns before formatting.
+
+    Returns:
+        Every diagnostic whose severity is ``error``.
+    """
+    return [
+        d for d in (result.get("diagnostics") or []) if d.get("severity") == "error"
+    ]
+
+
+def load_failed(result: dict) -> bool:
+    """Whether the run refuted the model before evaluating a single check.
+
+    This is the discriminator against :func:`run_aborted`: did the run say
+    anything about the model? A module-not-found run reports ``success:
+    False``, an *empty* ``isolate_summary`` and an error diagnostic, so
+    ``run_aborted``'s "no isolate failed" test answers True and calls it
+    aborted -- INCOMPLETE, whose action is retry_with_budget. Retrying a
+    missing module helps nobody; a bad ``include`` is a defect in the model.
+
+    Deliberately not gated on ``success is False`` the way ``run_aborted`` is:
+    ``run_ivy_check`` clears ``success`` whenever an error diagnostic exists,
+    so the two can never disagree, and requiring it would silently drop a
+    shape that carries diagnostics without the key.
+
+    Args:
+        result: The dict ``run_ivy_check`` returns before formatting.
+
+    Returns:
+        True when nothing was checked and at least one error says why.
+    """
+    if any(check_evaluated(e) for e in isolate_summary(result)):
+        return False
+    return bool(error_diagnostics(result))
+
+
 def run_aborted(result: dict) -> bool:
     """Whether the run died without timing out instead of finishing its checks.
 
     A completed run with failing checks also reports ``success: False``; a
     non-zero ``failed`` count is what tells the two apart. A result with no
     ``success`` key (an older or partial shape) counts as completed.
+
+    Only reached once :func:`load_failed` has answered False, so what remains
+    is a run that died carrying no explanation at all. That is the case this
+    predicate was written for, and INCOMPLETE is right for it: nothing in the
+    payload says why, so nothing points at the model.
 
     Args:
         result: The dict ``run_ivy_check`` returns before formatting.
@@ -397,6 +448,8 @@ def compute_verify_outcome(result: dict, requested_isolate: str | None) -> dict:
     """
     if result.get("timed_out"):
         return _partial_verify(result, "timeout", requested_isolate)
+    if load_failed(result):
+        return _diagnostic_failure(result, requested_isolate)
     if run_aborted(result):
         return _partial_verify(result, "aborted", requested_isolate)
 
@@ -457,6 +510,40 @@ def compute_verify_outcome(result: dict, requested_isolate: str | None) -> dict:
             )
         )
     return _validated(make("ivy_verify", PASS, evidence_=ev))
+
+
+def _diagnostic_failure(result: dict, requested_isolate: str | None) -> dict:
+    """An outcome for a run the model refuted before a check could run.
+
+    The diagnostics *are* the obligations here. The run did evaluate
+    something -- the load -- and the load was refuted, so FAIL's definition
+    ("at least one obligation evaluated, at least one refuted") stays
+    literally true. Recording ``evaluated: 0`` instead would have been a FAIL
+    the contract's own definition denies, and invisible to ``validate()``,
+    which constrains only PASS -- so ``evaluated`` would have quietly meant
+    two different things and the vacuity rule rests on that one field.
+    """
+    diags = error_diagnostics(result)
+    subjects: list[str] = []
+    for diag in diags:
+        named = diag.get("file")
+        if named and named not in subjects:
+            subjects.append(named)
+    return _validated(
+        make(
+            "ivy_verify",
+            FAIL,
+            reason="diagnostic_error",
+            detail=str(result.get("error_summary") or "the model failed to load"),
+            evidence_=evidence(
+                "diagnostics",
+                evaluated=len(diags),
+                refuted=len(diags),
+                subjects=subjects,
+            ),
+            subject=requested_isolate,
+        )
+    )
 
 
 def _partial_verify(result: dict, reason: str, requested_isolate: str | None) -> dict:

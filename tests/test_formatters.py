@@ -149,22 +149,21 @@ class TestTimeoutIsNotAFailure:
     timeouts, whose own payload carries the warning "nothing verified (timed
     out, no isolate requested)" while the heading said FAIL.
 
-    `verify_journal.verify_result_events` already wrote NOT_RUN for exactly these
-    runs, so the journal event and the rendered heading disagreed about the same
-    run until 2026-09-08.
-
-    The heading keys on `timed_out` alone, NOT on that function's
-    `timed_out or aborted` rule -- see
-    `test_a_run_that_failed_to_load_is_still_fail_not_not_run` for why the two
-    are deliberately asymmetric.
+    Every payload here is routed through `_with_verify_outcome` exactly as the
+    handler does, so the assertions exercise `compute_verify_outcome`. Calling
+    `_format_result` directly instead reaches the formatter's legacy branch --
+    which answers FAIL for any non-timeout `success: False` -- and that branch
+    is unreachable in production, so such a test cannot fail for the reason it
+    claims to be testing.
     """
 
     def _route(self, data):
         from ivy_lsp.mcp.tools import _format_result
+        from ivy_lsp.mcp.tools.verification import _with_verify_outcome
 
-        return _format_result("ivy_verify", data)
+        return _format_result("ivy_verify", _with_verify_outcome(dict(data), None))
 
-    def test_timeout_renders_not_run(self):
+    def test_timeout_renders_incomplete(self):
         out = self._route(
             {
                 "success": False,
@@ -180,16 +179,16 @@ class TestTimeoutIsNotAFailure:
                 },
             }
         )
-        assert "## Verification: NOT_RUN" in out
+        assert "## Verification: INCOMPLETE" in out
         assert "FAIL" not in out.splitlines()[0]
 
-    def test_timeout_with_partial_failed_checks_is_still_not_run(self):
+    def test_timeout_with_partial_failed_checks_is_still_incomplete(self):
         """Partial output from a timed-out run is never trusted.
 
         verify_journal's docstring is explicit: a PASS derived from a partial
-        summary would close an open counterexample falsely, so the whole run is
-        NOT_RUN regardless of what it collected. The heading follows that rule
-        rather than inventing a softer one.
+        summary would close an open counterexample falsely, so the whole run
+        reaches no verdict regardless of what it collected. The heading follows
+        that rule rather than inventing a softer one.
         """
         out = self._route(
             {
@@ -205,7 +204,7 @@ class TestTimeoutIsNotAFailure:
                 },
             }
         )
-        assert "## Verification: NOT_RUN" in out
+        assert "## Verification: INCOMPLETE" in out
 
     def test_a_completed_failure_is_still_fail(self):
         """A run that evaluated checks and saw one fail is a real FAIL."""
@@ -225,21 +224,21 @@ class TestTimeoutIsNotAFailure:
         )
         assert "## Verification: FAIL" in out
 
-    def test_a_run_that_failed_to_load_is_still_fail_not_not_run(self):
-        """The heading keys on `timed_out` only, NOT on verify_journal's rule.
+    def test_a_run_that_failed_to_load_renders_fail(self):
+        """A missing module is a defect in the model, so the heading says FAIL.
 
-        `verify_journal.verify_result_events` uses `timed_out or aborted`,
-        because it answers "which isolate verdict may be recorded" and a PASS
-        from an aborted run's partial summary would close a counterexample
-        falsely. The heading answers a different question -- "did this run reach
-        a verdict" -- and `_aborted` is too blunt for it: it keys on "no failed
-        isolate in the summary", which is also true of a result carrying a
-        counterexample or diagnostics, and those are evidence that checking
-        happened.
+        The payload is the shape `run_ivy_check` really returns here: `success`
+        cleared by the error diagnostic, and `check_results` present but empty
+        because no isolate header was ever printed. That empty summary is what
+        made `run_aborted` answer True and label the run INCOMPLETE, whose
+        action is retry_with_budget -- and retrying a missing module helps
+        nobody.
 
-        So the two are deliberately asymmetric. Widening the heading to match
-        the journal would relabel this case and the counterexample case, and
-        that needs real payloads rather than a wish for symmetry.
+        The earlier version of this test omitted `check_results`, a shape
+        `run_ivy_check` cannot produce. Without it the handler attaches no
+        outcome, the formatter falls to its legacy branch, and that branch says
+        FAIL for any non-timeout `success: False`. The test passed before the
+        defect existed and after it was introduced, so it could not fail.
         """
         out = self._route(
             {
@@ -252,8 +251,17 @@ class TestTimeoutIsNotAFailure:
                         "line": 27,
                         "severity": "error",
                         "message": "module not found",
+                        "source": "ivy_check",
                     }
                 ],
+                "diagnostic_count": 1,
+                "check_results": {
+                    "total": 0,
+                    "passed": 0,
+                    "failed": 0,
+                    "isolate_summary": [],
+                    "failed_checks": [],
+                },
             }
         )
         assert "## Verification: FAIL" in out
