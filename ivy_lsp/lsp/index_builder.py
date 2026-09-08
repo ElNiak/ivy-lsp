@@ -68,6 +68,26 @@ COMPLETENESS_PARTIAL = "partial"
 COMPLETENESS_MISSING = "missing"
 
 
+def default_workers() -> int:
+    """Worker processes to use when a caller expresses no preference.
+
+    Indexing is a batch parse of every file in a protocol, so the useful
+    default is parallel. It was 1, which made apt's 330-file full parse exceed
+    every timeout it runs under and read as an unfixable hang rather than as a
+    missing flag -- the same build finishes in ~5 min at 8 workers.
+
+    Two cores are left free so an interactive machine stays usable, and the
+    result is capped because the win flattens well before core count. A process
+    pool that cannot start (the sandbox refuses one) falls back to sequential
+    in ``_extract_parallel``, so this default is safe where it cannot be
+    honoured.
+
+    Returns:
+        A worker count of at least 1.
+    """
+    return max(1, min(8, (os.cpu_count() or 2) - 2))
+
+
 def _sha256_from_bytes(data: bytes) -> str:
     """Compute SHA-256 hex digest from in-memory bytes."""
     return hashlib.sha256(data).hexdigest()
@@ -1125,8 +1145,11 @@ def cli_index(args: list) -> int:
         "--workers",
         "-j",
         type=int,
-        default=1,
-        help="Number of parallel worker processes for file extraction (default: 1).",
+        default=default_workers(),
+        help=(
+            "Number of parallel worker processes for file extraction "
+            f"(default: {default_workers()} on this machine; 1 is sequential)."
+        ),
     )
 
     parsed = parser.parse_args(args)

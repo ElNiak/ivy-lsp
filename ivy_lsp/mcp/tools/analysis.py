@@ -480,7 +480,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
 
         try:
             from ivy_lsp.core.workspace.detection import detect_ivy_workspace
-            from ivy_lsp.lsp.index_builder import IndexBuilder
+            from ivy_lsp.lsp.index_builder import IndexBuilder, default_workers
         except ImportError as exc:
             return _tc.finish(
                 error_response(
@@ -506,7 +506,17 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                 proto_dir = os.path.join(ctx.root, "protocol-testing", protocol)
                 return _tc.finish(builder.check_status(proto_dir))
 
-        builder = IndexBuilder(ctx.root, ws_config, fast=fast, force=force)
+        # Parallel by default. This tool runs under a fixed call timeout, and a
+        # sequential full parse of a large protocol cannot finish inside it --
+        # which is what pushed callers onto fast=True, the one option that
+        # silently downgrades the index it was meant to refresh.
+        builder = IndexBuilder(
+            ctx.root,
+            ws_config,
+            fast=fast,
+            force=force,
+            workers=default_workers(),
+        )
         loop = asyncio.get_running_loop()
 
         if protocol == "all":

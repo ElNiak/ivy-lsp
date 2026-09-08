@@ -123,6 +123,39 @@ class TestDowngradeIsRefusedThroughTheBuilder:
         assert _tier_on_disk(proto_dir) == "ast"
 
 
+class TestDefaultWorkers:
+    """Refusing `fast` only helps if the full build can actually finish.
+
+    Indexing defaulted to one worker, so a large protocol's full parse could not
+    complete inside any timeout it runs under -- which is what pushed callers
+    onto `fast` in the first place. A pool that cannot start falls back to
+    sequential, so a parallel default is safe where it cannot be honoured.
+    """
+
+    def test_is_parallel_where_cores_allow(self):
+        from ivy_lsp.lsp.index_builder import default_workers
+
+        assert default_workers() >= 1
+        if (os.cpu_count() or 1) >= 4:
+            assert default_workers() > 1, "a batch indexer should not default to serial"
+
+    def test_leaves_headroom_and_is_capped(self):
+        from ivy_lsp.lsp.index_builder import default_workers
+
+        cpus = os.cpu_count() or 2
+        assert default_workers() <= max(1, cpus - 2)
+        assert default_workers() <= 8
+
+    def test_the_mcp_index_tool_requests_them(self):
+        """The tool builds under a call timeout, so it must not run serial."""
+        import inspect
+
+        from ivy_lsp.mcp.tools import analysis
+
+        src = inspect.getsource(analysis)
+        assert "workers=default_workers()" in src
+
+
 class TestBuilderWiring:
     def test_guard_is_on_by_default(self):
         b = IndexBuilder(workspace_root=os.sep, workspace_config=None, fast=True)
