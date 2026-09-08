@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any
 import anyio
 from mcp.types import CallToolResult, TextContent  # type: ignore[import-not-found]
 
+from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tool_budgets import DEFAULT_TIMEOUT, TOOL_TIMEOUTS
 
 logger = logging.getLogger(__name__)
@@ -674,6 +675,13 @@ def safe_tool(_fn=None, *, ctx=None):
                 # Return CallToolResult with both formatted content AND
                 # structuredContent so Claude Code can display the output.
                 if raw_dict is not None and isinstance(result, str):
+                    # One insertion point covers every tool that returns a
+                    # dict, including the ones with no dedicated formatter. A
+                    # handler that already computed a richer outcome keeps it.
+                    if "outcome" not in raw_dict:
+                        raw_dict["outcome"] = _outcome.default_outcome(
+                            tool_name, raw_dict
+                        )
                     return CallToolResult(
                         content=[TextContent(type="text", text=result)],
                         structuredContent=raw_dict,
@@ -819,6 +827,7 @@ def safe_tool(_fn=None, *, ctx=None):
             "json": json,
             "CallToolResult": CallToolResult,
             "TextContent": TextContent,
+            "_outcome": _outcome,
         }
         patched_globals = {**fn.__globals__, **_injected_names}
 

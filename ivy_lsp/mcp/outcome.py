@@ -41,7 +41,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "a34403ad5274ea040dbbd4d9c619653a80c03f33d8a8855ab7a594317364b353"
+    "28bbc7a64b1c32e233d223065c94748522f0fcb36ebf3e47ab6d9c8d97746186"
 )
 
 PASS = "PASS"
@@ -248,3 +248,43 @@ def self_hash() -> str:
 def _hash_source(source: str) -> str:
     elided = _HASH_STATEMENT.sub("OUTCOME_CONTRACT_SHA256", source, count=1)
     return hashlib.sha256(elided.encode("utf-8")).hexdigest()
+
+
+def default_outcome(tool: str, result: dict) -> dict:
+    """Derive an outcome from a bare result dict, with no tool-specific knowledge.
+
+    This is the floor every tool gets from ``safe_tool``. Per-tool handlers
+    replace it with a richer one. The important asymmetry: a falsy ``success``
+    is ERROR, not FAIL. FAIL is a claim about the model, and a tool that
+    merely broke has not refuted anything.
+
+    Args:
+        tool: Bare tool name.
+        result: The raw result dict, before formatting.
+
+    Returns:
+        A validated outcome envelope.
+    """
+    if result.get("timed_out"):
+        out = make(
+            tool,
+            INCOMPLETE,
+            reason="timeout",
+            detail=str(result.get("error_summary") or "run timed out"),
+            partial=True,
+        )
+    elif result.get("cancelled"):
+        out = make(tool, INCOMPLETE, reason="cancelled", detail="cancelled by user")
+    elif result.get("success"):
+        # An opaque success still asserts one thing: the call did its job.
+        out = make(tool, PASS, evidence_=evidence("none", evaluated=1, discharged=1))
+    else:
+        detail = str(
+            result.get("message")
+            or result.get("error")
+            or result.get("error_summary")
+            or "unknown error"
+        )
+        out = make(tool, ERROR, reason="internal_error", detail=detail)
+    validate(out)
+    return out
