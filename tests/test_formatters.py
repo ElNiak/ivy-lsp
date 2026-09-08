@@ -79,6 +79,80 @@ class TestFormatError:
         assert "Unknown error" in format_error({"success": False})
 
 
+class TestFailureRouting:
+    """A domain failure must reach its own formatter, not the error one.
+
+    ``success: False`` conflates an error envelope ("File not found") with a
+    domain failure (a verification that ran and found errors). Routing both to
+    ``format_error`` made ``_format_ivy_verify``'s entire failure path dead
+    code -- ``## Verification: FAIL``, Diagnostics, Failed Checks and
+    Counterexample only ever appear on a failure, and no failure reached it.
+    """
+
+    def _route(self, tool_name, data):
+        from ivy_lsp.mcp.tools import _format_result
+
+        return _format_result(tool_name, data)
+
+    def test_verification_failure_renders_its_full_report(self):
+        out = self._route(
+            "ivy_verify",
+            {
+                "success": False,
+                "duration_seconds": 1.5,
+                "error_summary": "conn.ivy:45: invariant failed",
+                "diagnostics": [
+                    {
+                        "file": "conn.ivy",
+                        "line": 45,
+                        "severity": "error",
+                        "message": "invariant conn_established failed",
+                    }
+                ],
+            },
+        )
+        assert "## Verification: FAIL" in out
+        assert "conn.ivy" in out
+        assert "Unknown error" not in out
+
+    def test_error_envelope_still_goes_to_format_error(self):
+        """A `message` means there is no per-tool shape to render."""
+        out = self._route(
+            "ivy_verify",
+            {"success": False, "message": "Docker setup failed (exit 1)"},
+        )
+        assert "**Error**" in out
+        assert "Docker setup failed (exit 1)" in out
+        assert "## Verification" not in out
+
+    def test_failure_without_a_per_tool_formatter_goes_to_format_error(self):
+        out = self._route("some_unregistered_tool", {"success": False, "detail": "x"})
+        assert "**Error**" in out
+
+    def test_success_is_unaffected(self):
+        out = self._route("ivy_verify", {"success": True, "duration_seconds": 0.5})
+        assert "## Verification: PASS" in out
+
+
+class TestHasFormatter:
+    def test_registered_tool(self):
+        from ivy_lsp.mcp.tools.formatters import has_formatter
+
+        assert has_formatter("ivy_verify", {}) is True
+
+    def test_unregistered_tool(self):
+        from ivy_lsp.mcp.tools.formatters import has_formatter
+
+        assert has_formatter("nope", {}) is False
+
+    def test_multi_mode_tool_resolves_by_mode(self):
+        """ivy_diagnostics registers per-mode formatters, not one callable."""
+        from ivy_lsp.mcp.tools.formatters import has_formatter
+
+        assert has_formatter("ivy_diagnostics", {"mode": "structural"}) is True
+        assert has_formatter("ivy_diagnostics", {"mode": "not-a-mode"}) is False
+
+
 # ---------------------------------------------------------------------------
 # format_tool_result dispatch
 # ---------------------------------------------------------------------------

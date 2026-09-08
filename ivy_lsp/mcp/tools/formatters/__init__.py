@@ -144,6 +144,33 @@ _FORMATTERS: dict[str, Callable | dict[str, Callable]] = {
 }
 
 
+def has_formatter(tool_name: str, data: dict) -> bool:
+    """Whether a real per-tool formatter would handle ``data``.
+
+    Mirrors :func:`format_tool_result`'s dispatch, including its mode lookup for
+    the multi-mode tools, and reports False where that dispatch would fall
+    through to :func:`_format_generic`.
+
+    Exists so the caller can tell a *domain* failure -- a verification that ran
+    and found errors, which the per-tool formatter renders in full -- from an
+    *error envelope*, which has no per-tool shape to render.
+
+    Args:
+        tool_name: The MCP tool that produced ``data``.
+        data: The result dict, needed for the mode lookup.
+
+    Returns:
+        True when a tool-specific formatter is registered and reachable.
+    """
+    entry = _FORMATTERS.get(tool_name)
+    if entry is None:
+        return False
+    if isinstance(entry, dict):
+        mode = data.get("mode") or data.get("view") or data.get("action", "")
+        return entry.get(mode) is not None
+    return True
+
+
 def format_tool_result(tool_name: str, data: dict) -> str:
     """Dispatch to a per-tool formatter, falling back to generic."""
     if not isinstance(data, dict):
@@ -165,4 +192,4 @@ def format_tool_result(tool_name: str, data: dict) -> str:
     return (banner + "\n" + body) if banner else body
 
 
-__all__ = ["format_error", "format_tool_result", "_format_generic"]
+__all__ = ["format_error", "format_tool_result", "has_formatter", "_format_generic"]

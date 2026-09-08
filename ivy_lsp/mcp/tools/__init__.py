@@ -307,7 +307,7 @@ async def _cleanup_sidecar(client: Any) -> None:
         logger.warning("[SIDECAR-CLEANUP] Cleanup failed (non-fatal): %s", exc)
 
 
-from ivy_lsp.mcp.tools.formatters import format_error, format_tool_result
+from ivy_lsp.mcp.tools.formatters import format_error, format_tool_result, has_formatter
 
 
 def _truncate_if_needed(result_str: str) -> str:
@@ -369,15 +369,54 @@ def _format_result(tool_name: str, result: object) -> str | object:
         except (json.JSONDecodeError, TypeError):
             return _truncate_if_needed(result)
         if isinstance(parsed, dict):
-            if not parsed.get("success", True):
+            if _is_error_envelope(tool_name, parsed):
                 return format_error(parsed)
             return _truncate_if_needed(format_tool_result(tool_name, parsed))
         return _truncate_if_needed(result)
     if isinstance(result, dict):
-        if not result.get("success", True):
+        if _is_error_envelope(tool_name, result):
             return format_error(result)
         return _truncate_if_needed(format_tool_result(tool_name, result))
     return result
+
+
+def _is_error_envelope(tool_name: str, data: dict) -> bool:
+    """Whether ``data`` is an error to report rather than a result to render.
+
+    ``success: False`` alone conflates two different things, and routing both to
+    ``format_error`` made the second one unreachable:
+
+    - an **error envelope** -- "File not found", "Docker setup failed (exit 1)" --
+      which carries a human ``message``/``error`` and has no per-tool shape; and
+    - a **domain failure** -- a verification that ran to completion and found
+      errors -- which carries the tool's full result shape.
+
+    ``_format_ivy_verify`` is written for the second case: it renders
+    ``## Verification: FAIL`` and sections for Diagnostics, Error Summary, Failed
+    Checks and Counterexample, none of which appear on a pass. All of it was dead
+    code, because every failing verify was short-circuited to ``format_error``
+    before that formatter ran, and the reader got one line naming no file.
+
+    The discriminator is the payload, not the tool. ``core/verification.py``
+    builds a verify result from ``success``/``diagnostics``/``error_summary``/
+    ``check_results``/``raw_output`` and sets no ``message``; the error paths set
+    one. So a falsy ``success`` with a ``message`` or ``error`` is an envelope,
+    and anything else with a real per-tool formatter is a result worth rendering.
+
+    Args:
+        tool_name: The MCP tool that produced ``data``.
+        data: The result dict.
+
+    Returns:
+        True when ``format_error`` is the right renderer.
+    """
+    if data.get("success", True):
+        return False
+    if data.get("message") or data.get("error"):
+        return True
+    # No per-tool formatter means nothing richer to fall back on; keep the
+    # pre-existing behaviour rather than dropping the failure into _format_generic.
+    return not has_formatter(tool_name, data)
 
 
 def _summarize_for_log(value: Any, max_len: int = 240) -> Any:
