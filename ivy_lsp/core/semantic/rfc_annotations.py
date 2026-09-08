@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, cast
 
 from ivy_lsp.core.semantic.nodes import ManifestMetadata, RfcAnnotation, RfcRequirement
+from ivy_lsp.infra.utils.source_masking import mask_non_code
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,14 @@ _BRACKET_RE = re.compile(
 # e.g. "# Description text [rfc4271:8]".
 _COMMENT_TAG_RE = re.compile(r"\[([\w:.,\s]+)\]\s*$")
 _BARE_NUMERIC_RE = re.compile(r"^\d+$")  # e.g. "4", "12" — no dots, no prefix
+
+# A comment whose body opens with a bracket tag: "# [rfc4271:6.8.1] close-one:
+# speakers MUST ...". This is the annotation-above-the-code shape, and it is
+# what separates an annotation from a citation: a tag reached part-way through
+# a sentence ("# connections\" [rfc4271:6.8.3] is exercisable ...") is prose
+# about a requirement, not a claim to implement it. See
+# parse_file_rfc_annotations().
+_TAG_LEADS_COMMENT_RE = re.compile(r"^\s*#+\s*\[")
 
 # Matches a genuinely RFC-shaped tag group ANYWHERE on the line — not
 # anchored to end-of-line like _BRACKET_RE/_COMMENT_TAG_RE — plus any
@@ -295,21 +304,48 @@ def parse_rfc_tags(line_text: str) -> List[str]:
 def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation]:
     """Scan all lines for bracket tags and return RfcAnnotation nodes.
 
-    Uses ``_is_rfc_annotation()`` to filter out bare numeric tags on code
-    lines (e.g. array indices like ``payload : frame.arr # [8]``).
+    An annotation has to annotate something. Two shapes qualify::
+
+        require header_length > 0; # [rfc4271:4.1:length]   -- tag on a code line
+        # [rfc4271:6.8.1] close-one: speakers MUST close ... -- tag leads its comment
+
+    A tag cited part-way through prose does not::
+
+        # connections" [rfc4271:6.8.3] is exercisable non-trivially with N=2
+
+    Crediting that third shape meant *documenting* a requirement counted as
+    *covering* it. On quic the two requirements reported covered were precisely
+    the two a comment recorded as untestable, and a comment-only commit moved
+    coverage from 0/111 to 2/111. Under this rule quic and apt both hold zero
+    RFC annotations, which matches the hand audit.
+
+    The leading-tag shape is kept deliberately: requiring the tag to sit on the
+    code line drops 13 bgp requirements whose annotation is written on the line
+    above the check it describes, which understates real coverage.
+
+    Bare numeric tags (array indices like ``payload : frame.arr # [8]``) are
+    filtered separately by ``_is_rfc_annotation()``.
     """
     annotations: List[RfcAnnotation] = []
-    for i, line in enumerate(source.split("\n")):
+    lines = source.split("\n")
+    # Comments and native blocks blanked, offsets preserved, so a line carries
+    # code exactly when something survives the mask on it.
+    masked_lines = mask_non_code(source).split("\n")
+    for i, line in enumerate(lines):
         tags = parse_rfc_tags(line)
-        if tags and _is_rfc_annotation(line, tags):
-            annotations.append(
-                RfcAnnotation(
-                    id=f"{filepath}:{i}:0",
-                    file=filepath,
-                    line=i,
-                    tags=tags,
-                )
+        if not tags or not _is_rfc_annotation(line, tags):
+            continue
+        on_code_line = i < len(masked_lines) and bool(masked_lines[i].strip())
+        if not on_code_line and not _TAG_LEADS_COMMENT_RE.match(line):
+            continue
+        annotations.append(
+            RfcAnnotation(
+                id=f"{filepath}:{i}:0",
+                file=filepath,
+                line=i,
+                tags=tags,
             )
+        )
     return annotations
 
 

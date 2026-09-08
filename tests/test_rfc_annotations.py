@@ -313,7 +313,9 @@ class TestMergeDoesNotResurrectAmbiguousBareNumerics:
 
         # End-to-end: the annotation that actually reaches compute_coverage
         # carries only the real tag, so "8" cannot prefix-expand downstream.
-        anns = parse_file_rfc_annotations(line, "test.ivy")
+        # Written tag-first so the line is an annotation at all -- the same
+        # tags trailing a description are a citation and reach nothing.
+        anns = parse_file_rfc_annotations("# [rfc4271:5] desc more [8]", "test.ivy")
         assert len(anns) == 1
         assert anns[0].tags == ["rfc4271:5"]
 
@@ -379,20 +381,24 @@ class TestParseFileRfcAnnotations:
         assert anns[0].tags == ["a"]
         assert anns[1].tags == ["b", "c"]
 
-    def test_descriptive_comment_annotations(self):
-        """Descriptive comment annotations are parsed into RfcAnnotation nodes."""
+    def test_annotation_shapes_that_attach_to_code(self):
+        """A tag counts when it opens its comment or sits on a code line.
+
+        A tag reached part-way through a descriptive sentence is a citation:
+        crediting those meant documenting a requirement covered it. See
+        tests/test_rfc_annotation_attachment.py for the full rule.
+        """
         source = (
             "# BGP Connection FSM [rfc4271:8]\n"
-            "# Per-speaker state [rfc4271:8.2.1]\n"
+            "# [rfc4271:8.2.1] per-speaker state\n"
             "action connect = {\n"
             "    require connected # [rfc4271:4.2]\n"
             "}\n"
         )
         anns = parse_file_rfc_annotations(source, "bgp.ivy")
-        assert len(anns) == 3
-        assert anns[0].tags == ["rfc4271:8"]
-        assert anns[1].tags == ["rfc4271:8.2.1"]
-        assert anns[2].tags == ["rfc4271:4.2"]
+        assert [a.tags for a in anns] == [["rfc4271:8.2.1"], ["rfc4271:4.2"]]
+        # Line 0's tag trails a description, so it annotates nothing.
+        assert all(a.line != 0 for a in anns)
 
     def test_no_annotations(self):
         source = "require x > 0;\nrequire y > 0;"
@@ -625,6 +631,29 @@ class TestNormalizeTagToManifestIds:
 # meaningful signal rather than the same blind spot reproducing itself.
 _NAIVE_RFC_TAG_SCAN_RE = re.compile(r"\[rfc\d+:")
 
+
+def _naive_is_annotation(line: str) -> bool:
+    """Dumb, independent restatement of the attachment rule.
+
+    A tag annotates code when it shares the line with code, or when it opens
+    its own comment. A tag reached part-way through a sentence is a citation.
+
+    Written with string operations only -- no shared regex, no ``mask_non_code``
+    -- so that it stays a genuinely separate implementation from the parser and
+    the two disagreeing remains meaningful signal.
+    """
+    if not _NAIVE_RFC_TAG_SCAN_RE.search(line):
+        return False
+    stripped = line.lstrip()
+    # '//' as well as '#': bgp_ser_update.ivy carries RFC tags in C++ comments
+    # inside `<<< ... >>>` native blocks, and those are no more code than an
+    # Ivy comment is. This guard caught the omission the first time round.
+    for marker in ("#", "//"):
+        if stripped.startswith(marker):
+            return stripped[len(marker) :].lstrip("#/").lstrip().startswith("[")
+    return True  # something precedes any comment: a code line
+
+
 # Lines that are genuinely commented-out illustrative code, not real
 # annotations: bgp_stack/bgp_path_attribute.ivy:515-518 (1-indexed), a
 # `#`-commented-out require block ("#   - require as_values.end > 0   #
@@ -635,24 +664,15 @@ _NAIVE_RFC_TAG_SCAN_RE = re.compile(r"\[rfc\d+:")
 # lines as a unit test). Keyed by 0-indexed line number to match
 # RfcAnnotation.line's convention directly, so this list needs no
 # off-by-one translation against what the parser reports.
-_KNOWN_EXCLUDED_LINES = {
-    (
-        "bgp_stack/bgp_path_attribute.ivy",
-        514,
-    ),  # 1-indexed 515: "as_values.end > 0" commented-out require
-    (
-        "bgp_stack/bgp_path_attribute.ivy",
-        515,
-    ),  # 1-indexed 516: "transitive" commented-out require
-    (
-        "bgp_stack/bgp_path_attribute.ivy",
-        516,
-    ),  # 1-indexed 517: "~optional" commented-out require
-    (
-        "bgp_stack/bgp_path_attribute.ivy",
-        517,
-    ),  # 1-indexed 518: "~partial" commented-out require
-}
+# Empty by design since the attachment rule landed. The four entries that used
+# to live here were the commented-out `require` block at
+# bgp_stack/bgp_path_attribute.ivy:515-518, which the naive scan flagged
+# because it looked only for the bracket. `_naive_is_annotation` now rejects
+# them for the same reason the parser does -- the tag does not open its comment
+# -- so listing them would trip this test's own staleness assertion. Keep the
+# mechanism: the next genuine parser-only exclusion belongs here, with a
+# comment saying why it is not a real annotation.
+_KNOWN_EXCLUDED_LINES: set[tuple[str, int]] = set()
 
 
 class TestRfcAnnotationParserParity:
@@ -684,9 +704,7 @@ class TestRfcAnnotationParserParity:
                 lines = source.split("\n")
 
                 naive_hit_lines = {
-                    i
-                    for i, line in enumerate(lines)
-                    if _NAIVE_RFC_TAG_SCAN_RE.search(line)
+                    i for i, line in enumerate(lines) if _naive_is_annotation(line)
                 }
                 if not naive_hit_lines:
                     continue
