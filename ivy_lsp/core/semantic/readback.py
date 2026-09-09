@@ -26,7 +26,7 @@ import os
 import re
 import tempfile
 from dataclasses import asdict, dataclass, field
-from typing import Dict, List
+from typing import Dict, List, Set
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +90,29 @@ def load_readbacks(index_dir: str) -> Dict[str, ReadbackRecord]:
         except TypeError:
             logger.warning("readbacks.json: skipping malformed entry %s", key)
     return out
+
+
+def judged_req_ids(records: Dict[str, ReadbackRecord]) -> Set[str]:
+    """Requirement ids that carry at least one stored rendering.
+
+    "Judged" is reported on two surfaces -- ``ivy_readback(report)`` over the
+    manifests and ``ivy_coverage(stats)`` over the tag-covered ids. They
+    differ in denominator on purpose, but a reviewer reads the two figures
+    side by side, so the *predicate* behind them is derived here once rather
+    than spelled out at each call site where the two could drift apart.
+
+    A record with no ``req_ids`` contributes nothing: it pairs with no
+    requirement, so it can judge none. `report_readbacks` surfaces such a
+    record under ``unpaired`` instead of losing it.
+
+    Args:
+        records: Mapping from witness hash to its `ReadbackRecord`, as
+            returned by `load_readbacks`.
+
+    Returns:
+        The union of every record's ``req_ids``.
+    """
+    return {req_id for record in records.values() for req_id in record.req_ids}
 
 
 def save_readbacks(index_dir: str, records: Dict[str, ReadbackRecord]) -> None:

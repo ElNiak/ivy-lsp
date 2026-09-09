@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from ivy_lsp.core.semantic.readback import (
     ReadbackRecord,
+    judged_req_ids,
     load_readbacks,
     save_readbacks,
     witness_hash,
@@ -136,8 +137,12 @@ def report_readbacks(index_dir: str, root: str, protocol: str | None) -> dict[st
     requirements = {
         req.id: req for req in load_requirements_from_manifests(root, protocol=protocol)
     }
+    # One definition of "judged", shared with ivy_coverage(stats) so the two
+    # figures a reviewer reads side by side cannot drift apart. Intersecting
+    # with the manifests is what makes it a *requirement* count: an id no
+    # manifest defines judges nothing, and is reported under ``unpaired``.
+    judged_ids = judged_req_ids(records) & set(requirements)
     pairs = []
-    judged_ids: set[str] = set()
     unpaired: list[dict[str, Any]] = []
     for record in records.values():
         if not record.req_ids:
@@ -164,7 +169,6 @@ def report_readbacks(index_dir: str, root: str, protocol: str | None) -> dict[st
                 )
                 unknown.append(req_id)
                 continue
-            judged_ids.add(req_id)
             pairs.append(
                 {
                     "req_id": req_id,

@@ -50,6 +50,61 @@ def _extraction_tiers(graph: Any) -> list[str] | None:
     return sorted({r.extraction_tier for r in graph.requirements.values()})
 
 
+def judged_counts(covered_ids: set[str], readback_req_ids: set[str]) -> dict[str, int]:
+    """How many tag-covered requirements carry an auditor rendering.
+
+    Judged coverage is reported *beside* tag coverage, never instead of it:
+    a rendering means a human can now compare, not that the comparison
+    succeeded. Nothing here may move ``covered`` or ``coverage_percent``.
+
+    The denominator is ``covered_ids`` alone. A rendering recorded against a
+    requirement no tag credits is not counted -- it would otherwise inflate
+    ``judged`` past the coverage it is meant to qualify.
+
+    Args:
+        covered_ids: Requirement ids credited by the existing tag rules.
+        readback_req_ids: Requirement ids that have a stored read-back.
+
+    Returns:
+        ``{"judged": int, "unjudged": int}`` over ``covered_ids`` only.
+    """
+    judged = covered_ids & readback_req_ids
+    return {"judged": len(judged), "unjudged": len(covered_ids - judged)}
+
+
+def _stored_readback_req_ids(ctx: Any, protocol: str | None) -> set[str]:
+    """Requirement ids with a stored read-back, or none when no index resolves.
+
+    Reuses ``ivy_readback``'s own resolver rather than rebuilding
+    ``protocol-testing/<p>/.ivy-index``, so both tools read the same file.
+
+    An unresolvable protocol degrades to the empty set instead of
+    propagating ``_resolve_index_dir``'s ``error_response``. Judged coverage
+    is additive: returning that error would replace a caller's tag-coverage
+    numbers with a failure, and "no index loaded" already means the same
+    thing to this figure as the absent ``readbacks.json`` that
+    `load_readbacks` answers with ``{}``.
+
+    Args:
+        ctx: MCP ToolContext carrying the loaded workspace context.
+        protocol: Protocol whose index stores the read-backs. Pass the
+            already-resolved protocol: ``_resolve_index_dir`` infers with no
+            path to go on, so handing it the raw argument could send it to a
+            different protocol than the coverage numbers were computed for.
+
+    Returns:
+        The union of every stored record's ``req_ids``.
+    """
+    from ivy_lsp.core.semantic.readback import judged_req_ids, load_readbacks
+    from ivy_lsp.mcp.tools.readback import _resolve_index_dir
+
+    resolved = _resolve_index_dir(ctx, protocol)
+    if isinstance(resolved, dict):
+        return set()
+    index_dir, _ = resolved
+    return judged_req_ids(load_readbacks(index_dir))
+
+
 #: path -> (mtime, raw lines, comment-masked lines). One read per annotated
 #: file per edit, which is what keeps the witness affordable on a workspace
 #: whose annotations span a few hundred sources.
@@ -379,6 +434,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "uncovered_ids": [],
                 "_uncovered_ids_full": [],
                 "_covered_ids": [],
+                # An empty scope credits nothing, so nothing is judged. The
+                # keys still ship: a caller must not have to tell "no
+                # renderings" from "this result omits the figure".
+                "judged": 0,
+                "unjudged": 0,
                 "counting_method": "manifest_annotations",
                 "scope": relative_path,
                 "extraction_tiers": extraction_tiers,
@@ -474,6 +534,16 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         covered_ids = sorted(r.id for r in requirements if r.id in covered_tags)
 
+        # Judged coverage sits beside the tag figures and never replaces
+        # them. A read-back says a human *can* now compare this requirement
+        # against what its witness literally asserts -- not that the
+        # comparison succeeded -- so `covered` and `coverage_percent` above
+        # stay exactly as the tag rules computed them.
+        judged = judged_counts(
+            covered_ids=set(covered_ids),
+            readback_req_ids=_stored_readback_req_ids(ctx, effective_protocol),
+        )
+
         result: dict[str, Any] = {
             "total": total,
             "covered": covered,
@@ -484,6 +554,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "uncovered_ids": uncovered_ids[:50],
             "_uncovered_ids_full": uncovered_ids,
             "_covered_ids": covered_ids,
+            **judged,
             "counting_method": "manifest_annotations",
             "extraction_tiers": extraction_tiers,
             "covered_raw": covered_raw,
