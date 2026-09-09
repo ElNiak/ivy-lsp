@@ -27,7 +27,10 @@ def build_blind_input(source: str, line: int, context_lines: int = 12) -> str:
             on each side, so the auditor can resolve identifiers.
 
     Returns:
-        Comment-free Ivy source, or "" when *line* is out of range.
+        Comment-free Ivy source. Returns "" in two distinct cases: *line* is
+        out of range, or the annotated line has no attributable code -- e.g.
+        a standalone section-header comment followed by a blank line, with
+        no code line beneath it to describe.
     """
     raw = source.split("\n")
     masked = mask_non_code(source).split("\n")
