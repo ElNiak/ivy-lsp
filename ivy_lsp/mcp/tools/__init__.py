@@ -120,6 +120,17 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
         "rendering": "raw",
         "tier": "fast",
     },
+    # needs_model is False: ivy_readback reads source, requirement manifests
+    # and readbacks.json, never the semantic model. Marking it True would make
+    # _check_model_readiness return INCOMPLETE while the model builds, for a
+    # tool that would have succeeded.
+    "ivy_readback": {
+        "cost": "medium",
+        "category": "traceability",
+        "needs_model": False,
+        "rendering": "raw",
+        "tier": "fast",
+    },
     "ivy_visualize": {
         "cost": "medium",
         "category": "visualization",
@@ -932,6 +943,7 @@ from ivy_lsp.mcp.tools.iut_testing import register_iut_testing_tools
 from ivy_lsp.mcp.tools.patterns import register_pattern_tools
 from ivy_lsp.mcp.tools.propagation import register_propagation_tools
 from ivy_lsp.mcp.tools.quality import register_quality_tools
+from ivy_lsp.mcp.tools.readback import register_readback_tools
 from ivy_lsp.mcp.tools.rfc_tools import register_rfc_tools
 from ivy_lsp.mcp.tools.traceability import register_traceability_tools
 from ivy_lsp.mcp.tools.verification import register_verification_tools
@@ -948,6 +960,7 @@ def register_all_tools(mcp: Any, ctx: ToolContext) -> None:
     register_verification_tools(mcp, ctx)
     register_analysis_tools(mcp, ctx)
     register_traceability_tools(mcp, ctx)
+    register_readback_tools(mcp, ctx)
     register_visualization_tools(mcp, ctx)
     register_pattern_tools(mcp, ctx)
     register_quality_tools(mcp, ctx)

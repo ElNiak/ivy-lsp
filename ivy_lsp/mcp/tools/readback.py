@@ -1,0 +1,259 @@
+"""ivy_readback: prepare blind auditor input, record renderings, report pairs.
+
+The tool never judges. ``prepare`` builds the restricted input, ``record``
+stores what an auditor returned, and ``report`` pairs each rendering with the
+RFC sentence its witness is tagged with so a human can compare them.
+
+``prepare`` deliberately returns the blind input as a *string* rather than a
+path. The auditor's blindness rests on the dispatch carrying no file path: it
+holds a ``Read`` grant, so a path would let it open the unmasked source and
+read the very RFC tag the masking removed. Nothing in this module may add a
+path to a ``prepare`` result.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from ivy_lsp.core.semantic.readback import (
+    ReadbackRecord,
+    load_readbacks,
+    save_readbacks,
+    witness_hash,
+)
+from ivy_lsp.core.semantic.readback_input import build_blind_input
+from ivy_lsp.mcp.tools import error_response, safe_tool
+from ivy_lsp.mcp.tools._helpers import (
+    load_requirements_from_manifests,
+    resolve_effective_protocol,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def prepare_readback(
+    abs_path: str, line: int, formula_text: str, kind: str
+) -> dict[str, Any]:
+    """Blind input plus the witness key for one annotated predicate.
+
+    Args:
+        abs_path: Absolute path to the ``.ivy`` file.
+        line: 0-based line of the annotation.
+        formula_text: The predicate alone, without the keyword.
+        kind: The statement keyword, e.g. ``"require"``.
+
+    Returns:
+        ``{"blind_input": str, "witness_hash": str}``. ``blind_input`` is
+        empty when *line* is out of range or the annotated line has no
+        attributable code -- never because the file could not be read.
+
+    Raises:
+        OSError: If *abs_path* cannot be read. An unreadable file is not the
+            same as a line with nothing to describe, and `build_blind_input`
+            already returns ``""`` for the latter; collapsing the two would
+            send an auditor an empty witness and call it a read-back.
+    """
+    source = Path(abs_path).read_text(encoding="utf-8", errors="replace")
+    return {
+        "blind_input": build_blind_input(source, line),
+        "witness_hash": witness_hash(formula_text, kind),
+    }
+
+
+def record_readback(
+    index_dir: str,
+    witness_hash: str,
+    rendering: str,
+    model: str,
+    req_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Persist one auditor rendering under *index_dir*.
+
+    Args:
+        index_dir: The protocol's ``.ivy-index/`` directory.
+        witness_hash: Key from a prior ``prepare`` call.
+        rendering: The auditor's prose, verbatim.
+        model: Model that produced the rendering.
+        req_ids: RFC requirement ids the witness is tagged with. Without
+            these the ``report`` mode has nothing to pair the rendering
+            against, so a record with none is stored but never compared.
+
+    Returns:
+        ``{"recorded": str, "total": int}``.
+
+    Raises:
+        OSError: If the record cannot be written. A rendering costs a model
+            call, so a failed write is never reported as a success.
+    """
+    records = load_readbacks(index_dir)
+    records[witness_hash] = ReadbackRecord(
+        witness_hash=witness_hash,
+        rendering=rendering,
+        model=model,
+        created_at=datetime.now(timezone.utc).isoformat(),
+        req_ids=list(req_ids or []),
+    )
+    save_readbacks(index_dir, records)
+    return {"recorded": witness_hash, "total": len(records)}
+
+
+def report_readbacks(index_dir: str, root: str, protocol: str | None) -> dict[str, Any]:
+    """Pair every stored rendering with the RFC sentence its witness is tagged with.
+
+    This is the comparison surface. It renders nothing and judges nothing --
+    it puts the requirement text and the auditor's literal rendering side by
+    side so a human can decide whether they match.
+
+    Args:
+        index_dir: The protocol's ``.ivy-index/`` directory.
+        root: Workspace root to load requirement manifests from.
+        protocol: Protocol to scope the manifests to, or None for all.
+
+    Returns:
+        ``{"pairs": [{"req_id", "rfc_text", "rendering", "model",
+        "witness_hash"}], "judged": int, "unjudged": int}``. ``judged``
+        counts requirements with at least one rendering; ``unjudged`` counts
+        those in the manifests with none.
+    """
+    records = load_readbacks(index_dir)
+    requirements = {
+        req.id: req for req in load_requirements_from_manifests(root, protocol=protocol)
+    }
+    pairs = []
+    judged_ids: set[str] = set()
+    for record in records.values():
+        for req_id in record.req_ids:
+            req = requirements.get(req_id)
+            if req is None:
+                logger.warning(
+                    "readback %s is tagged with %s, which no manifest defines",
+                    record.witness_hash[:12],
+                    req_id,
+                )
+                continue
+            judged_ids.add(req_id)
+            pairs.append(
+                {
+                    "req_id": req_id,
+                    "rfc_text": req.text,
+                    "rendering": record.rendering,
+                    "model": record.model,
+                    "witness_hash": record.witness_hash,
+                }
+            )
+    return {
+        "pairs": pairs,
+        "judged": len(judged_ids),
+        "unjudged": len(set(requirements) - judged_ids),
+    }
+
+
+def _resolve_index_dir(ctx: Any, protocol: str | None) -> tuple[str, str] | dict:
+    """Resolve the ``.ivy-index/`` directory holding a protocol's read-backs.
+
+    Reads ``ProtocolIndex.index_dir`` off the loaded workspace context rather
+    than reconstructing ``protocol-testing/<p>/.ivy-index`` -- that layout is
+    already owned by `WorkspaceContext.load_indexes`, and a second copy of it
+    here would drift.
+
+    Args:
+        ctx: MCP ToolContext.
+        protocol: Explicit protocol name, or None to infer one.
+
+    Returns:
+        ``(index_dir, effective_protocol)`` on success, or an
+        ``error_response`` dict naming why no index directory was resolved.
+    """
+    workspace_ctx = getattr(ctx, "workspace_context", None)
+    effective = resolve_effective_protocol(protocol, None, workspace_ctx)
+    if not effective:
+        return error_response(
+            "No protocol resolved; pass protocol= explicitly "
+            "(more than one protocol is indexed, or none is)."
+        )
+    index = getattr(workspace_ctx, "protocol_indexes", {}).get(effective)
+    if index is None:
+        return error_response(
+            f"No loaded index for protocol '{effective}'; run ivy_index first."
+        )
+    return index.index_dir, effective
+
+
+def register_readback_tools(mcp: Any, ctx: Any) -> None:
+    """Register the ivy_readback MCP tool."""
+
+    @mcp.tool()
+    @safe_tool(ctx=ctx)
+    async def ivy_readback(
+        mode: Literal["prepare", "record", "report"] = "report",
+        relative_path: str | None = None,
+        line: int = -1,
+        formula_text: str = "",
+        kind: str = "require",
+        rendering: str = "",
+        model: str = "",
+        req_ids: list[str] | None = None,
+        protocol: str | None = None,
+    ) -> dict:
+        """Blind read-back of what Ivy predicates literally assert.
+
+        A read-back is a rendering, never a verdict. The auditor that produces
+        one must not see the RFC requirement; a human compares the two
+        afterwards.
+
+        Modes:
+        - prepare: comment-masked auditor input + witness hash for one predicate -> {blind_input, witness_hash}
+        - record: persist an auditor's rendering against a witness hash -> {recorded, total}
+        - report: pair every stored rendering with the RFC sentence its witness is tagged with -> {pairs[], judged, unjudged}
+
+        IMPORTANT: dispatch the auditor with the blind_input string inlined. Never send it a file path -- it holds a Read grant, and the unmasked source carries the RFC tag that masking removed.
+
+        Args:
+            mode: Operation to perform ("prepare", "record", or "report").
+            relative_path: Workspace-relative ``.ivy`` file (prepare).
+            line: 0-based annotation line (prepare).
+            formula_text: The predicate alone, without the keyword
+                (prepare and record; it derives the witness hash).
+            kind: Statement keyword, e.g. "require" (prepare and record).
+            rendering: The auditor's prose, verbatim (record).
+            model: Model that produced the rendering (record).
+            req_ids: RFC requirement ids the predicate is tagged with
+                (record). A record without them is never paired by "report".
+            protocol: Protocol whose index stores the read-backs
+                (record and report). Inferred when exactly one is indexed.
+        """
+        if mode == "prepare":
+            if not relative_path:
+                return error_response("prepare requires relative_path.")
+            try:
+                abs_path = ctx.validate_path(relative_path)
+            except ValueError as exc:
+                return error_response(str(exc))
+            try:
+                return prepare_readback(abs_path, line, formula_text, kind)
+            except OSError as exc:
+                return error_response(f"Cannot read {relative_path}: {exc}")
+
+        resolved = _resolve_index_dir(ctx, protocol)
+        if isinstance(resolved, dict):
+            return resolved
+        index_dir, effective_protocol = resolved
+
+        if mode == "record":
+            if not rendering:
+                return error_response("record requires a non-empty rendering.")
+            try:
+                return record_readback(
+                    index_dir,
+                    witness_hash=witness_hash(formula_text, kind),
+                    rendering=rendering,
+                    model=model,
+                    req_ids=req_ids,
+                )
+            except OSError as exc:
+                return error_response(f"Cannot write read-back: {exc}")
+
+        return report_readbacks(index_dir, ctx.root, effective_protocol)

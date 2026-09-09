@@ -21,6 +21,7 @@ TOOL_TIMEOUTS: dict[str, float] = {
     "ivy_coverage": 120.0,
     "ivy_extract_requirements": 30.0,
     "ivy_manifest": 60.0,
+    "ivy_readback": 30.0,
     "ivy_visualize": 60.0,
     "ivy_patterns": 60.0,
     "ivy_quality": 60.0,
