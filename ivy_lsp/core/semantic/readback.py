@@ -1,0 +1,96 @@
+"""Blind read-back records: what an Ivy predicate literally asserts.
+
+A read-back is a *rendering*, never a verdict. It is produced by an auditor
+that has not seen the RFC requirement the predicate is tagged with, so that
+the human comparing the two is not reading a rationalisation.
+
+Records are keyed by the content of the witness rather than by file and line,
+so a read-back survives reindexing and unrelated edits, and is invalidated
+exactly when the predicate it describes changes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+from dataclasses import asdict, dataclass, field
+from typing import Dict, List
+
+logger = logging.getLogger(__name__)
+
+READBACK_FILENAME = "readbacks.json"
+
+_WS = re.compile(r"\s+")
+
+
+def witness_hash(formula_text: str, kind: str) -> str:
+    """A stable key for one asserted predicate.
+
+    Whitespace is collapsed and a trailing semicolon dropped so that
+    reformatting does not invalidate a read-back, while any change to the
+    predicate's tokens does.
+
+    Args:
+        formula_text: The predicate alone, without the keyword.
+        kind: The statement keyword, e.g. ``"require"``.
+
+    Returns:
+        A hex digest identifying this (kind, predicate) pair.
+    """
+    normalized = _WS.sub(" ", formula_text.strip().rstrip(";").strip())
+    return hashlib.sha256(f"{kind}:{normalized}".encode("utf-8")).hexdigest()
+
+
+@dataclass
+class ReadbackRecord:
+    """One auditor rendering of what a predicate literally asserts."""
+
+    witness_hash: str
+    rendering: str
+    model: str
+    created_at: str
+    req_ids: List[str] = field(default_factory=list)
+
+
+def load_readbacks(index_dir: str) -> Dict[str, ReadbackRecord]:
+    """Read stored read-backs, or an empty mapping when there are none.
+
+    Args:
+        index_dir: Directory containing ``readbacks.json``.
+
+    Returns:
+        A mapping from witness hash to its `ReadbackRecord`. Empty when the
+        file is absent, unreadable, or not valid JSON.
+    """
+    path = os.path.join(index_dir, READBACK_FILENAME)
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    out: Dict[str, ReadbackRecord] = {}
+    for key, value in raw.items():
+        try:
+            out[key] = ReadbackRecord(**value)
+        except TypeError:
+            logger.warning("readbacks.json: skipping malformed entry %s", key)
+    return out
+
+
+def save_readbacks(index_dir: str, records: Dict[str, ReadbackRecord]) -> None:
+    """Write read-backs to *index_dir*, creating it if needed.
+
+    Args:
+        index_dir: Directory to write ``readbacks.json`` into.
+        records: Mapping from witness hash to its `ReadbackRecord`.
+    """
+    os.makedirs(index_dir, exist_ok=True)
+    path = os.path.join(index_dir, READBACK_FILENAME)
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({k: asdict(v) for k, v in records.items()}, handle, indent=2)
+    except OSError:
+        logger.warning("Failed to write %s", path, exc_info=True)
