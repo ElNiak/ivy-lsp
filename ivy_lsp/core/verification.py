@@ -164,12 +164,21 @@ def _find_workspace_root(filepath: str) -> str | None:
 
 
 def _get_ivy_include_dir() -> str | None:
-    """Find the Ivy include/1.7 directory from the installed package."""
-    try:
-        import ivy as _ivy
+    """Find the Ivy include/1.7 directory from the installed package.
 
-        return os.path.join(os.path.dirname(_ivy.__file__), "include", "1.7")
-    except ImportError:
+    Returns:
+        Absolute path to Ivy's stdlib include directory, or None if Ivy is not
+        importable or does not report one.
+    """
+    # Ask Ivy, rather than deriving the path from `ivy.__file__`: under an
+    # editable install `ivy` resolves as a PEP 420 namespace package whose
+    # `__file__` is None and whose `__path__` holds only generated parser
+    # tables, so deriving the path yields TypeError and finds no stdlib.
+    try:
+        import ivy.ivy_utils as iu
+
+        return iu.get_std_include_dir()
+    except Exception:
         return None
 
 

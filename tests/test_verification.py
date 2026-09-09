@@ -1,10 +1,12 @@
 """Tests for shared verification functions."""
 
+import os
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from ivy_lsp.core.verification import (
+    _get_ivy_include_dir,
     detect_isolates_for_file,
     resolve_staging_path,
     run_ivy_check,
@@ -551,3 +553,31 @@ async def test_run_ivy_check_error_summary_uses_check_results():
         )
         assert "1/2 checks failed" in result["error_summary"]
         assert "guarantee" in result["error_summary"]
+
+
+def test_get_ivy_include_dir_resolves_real_stdlib():
+    """The include dir must be a real directory holding Ivy's stdlib.
+
+    Returning None here does not fail any compile test -- run_ivy_compile just
+    skips workspace staging -- so without this assertion the feature can switch
+    off silently while the suite stays green.
+    """
+    include_dir = _get_ivy_include_dir()
+
+    assert include_dir is not None
+    assert os.path.isdir(include_dir)
+    assert os.path.isfile(os.path.join(include_dir, "network_implementation.ivy"))
+
+
+def test_get_ivy_include_dir_survives_non_import_errors():
+    """A failure other than ImportError must yield None, not propagate.
+
+    Deriving the path from `ivy.__file__` raised TypeError under an editable
+    install, which the original `except ImportError` did not catch.
+    """
+    import ivy.ivy_utils as iu
+
+    with patch.object(
+        iu, "get_std_include_dir", side_effect=TypeError("namespace package")
+    ):
+        assert _get_ivy_include_dir() is None
