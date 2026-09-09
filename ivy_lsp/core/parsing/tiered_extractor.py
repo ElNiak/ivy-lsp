@@ -142,15 +142,21 @@ class TieredExtractor:
         resolve_callback: Optional[Callable[[str, str], Optional[str]]] = None,
         parser_timeout: float = 5.0,
         skip_tier1: bool = False,
+        stdlib_resolve_callback: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
-        """Initialize with optional resolve callback and parser timeout.
+        """Initialize with optional resolve callbacks and parser timeout.
 
         Args:
             resolve_callback: Resolve include names to file paths.
             parser_timeout: Seconds to wait for the parser lock (Tier 1).
             skip_tier1: If ``True``, disable Tier 1 (AST parser) entirely.
+            stdlib_resolve_callback: Resolve a stdlib include name to a path,
+                typically ``IncludeResolver.resolve_stdlib``. Without it the
+                parser's fallback reads the installed ivy package's stdlib,
+                which can differ from the workspace's.
         """
         self._resolve_callback = resolve_callback
+        self._stdlib_resolve_callback = stdlib_resolve_callback
         self._parser_timeout = parser_timeout
         # Cached import-availability flags (None = not checked yet)
         self._parser_available: Optional[bool] = False if skip_tier1 else None
@@ -361,7 +367,10 @@ class TieredExtractor:
         )
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 
-        wrapper = IvyParserWrapper(resolve_callback=self._resolve_callback)
+        wrapper = IvyParserWrapper(
+            resolve_callback=self._resolve_callback,
+            stdlib_resolve_callback=self._stdlib_resolve_callback,
+        )
         result = wrapper.parse(source, filename=filepath, timeout=self._parser_timeout)
 
         if not result.success or result.ast is None:

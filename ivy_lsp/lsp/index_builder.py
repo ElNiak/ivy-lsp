@@ -217,6 +217,7 @@ def _extract_one_file(
         resolve_callback=resolver.resolve,
         parser_timeout=0.0 if fast else parser_timeout,
         skip_tier1=fast,
+        stdlib_resolve_callback=resolver.resolve_stdlib,
     )
 
     try:

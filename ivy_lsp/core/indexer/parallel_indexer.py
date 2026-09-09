@@ -68,13 +68,18 @@ def worker_parse_file(
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 
         resolve_callback = None
+        stdlib_resolve_callback = None
         if resolver_config:
             from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 
             resolver = IncludeResolver.from_config(resolver_config)
             resolve_callback = resolver.resolve
+            stdlib_resolve_callback = resolver.resolve_stdlib
 
-        parser = IvyParserWrapper(resolve_callback=resolve_callback)
+        parser = IvyParserWrapper(
+            resolve_callback=resolve_callback,
+            stdlib_resolve_callback=stdlib_resolve_callback,
+        )
         result = parser.parse(source, filepath)
         if result.success and result.ast is not None:
             syms = ast_to_symbols(result.ast, filepath, source)

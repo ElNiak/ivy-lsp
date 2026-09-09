@@ -136,14 +136,48 @@ class IvyParserWrapper:
             When set, the parser delegates ``include`` resolution to this
             callback before falling back to the built-in same-dir / stdlib
             search.  Typically wired to :meth:`IncludeResolver.resolve`.
+        stdlib_resolve_callback: Optional ``(include_name: str) ->
+            Optional[str]``, typically :meth:`IncludeResolver.resolve_stdlib`.
+            Used for the stdlib half of the built-in fallback. Without it
+            that half reaches the *installed* ivy package, which can be an
+            older copy of the standard library than the workspace's.
     """
 
     def __init__(
         self,
         resolve_callback: Optional[Callable[[str, str], Optional[str]]] = None,
+        stdlib_resolve_callback: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
-        """Store the optional include-resolution callback."""
+        """Store the optional include-resolution callbacks."""
         self._resolve_callback = resolve_callback
+        self._stdlib_resolve_callback = stdlib_resolve_callback
+
+    def _stdlib_path(self, name: str) -> Optional[str]:
+        """Resolve *name* against the standard library.
+
+        Args:
+            name: The bare module name from ``include X``, without ``.ivy``.
+
+        Returns:
+            An existing absolute path, or None when the module is not in the
+            standard library this parser should be reading.
+
+        A supplied resolver's answer is final: it resolves against the same
+        stdlib the workspace stages from, so falling back to the installed
+        package afterwards would reintroduce precisely the mismatch the
+        resolver exists to prevent -- two copies of one module, silently
+        differing in arity.
+        """
+        if self._stdlib_resolve_callback is not None:
+            return self._stdlib_resolve_callback(name)
+        try:
+            import ivy.ivy_utils as iu
+
+            std_dir = iu.get_std_include_dir()
+        except Exception:
+            return None
+        candidate = os.path.join(std_dir, name + ".ivy")
+        return candidate if os.path.isfile(candidate) else None
 
     def parse(
         self,
@@ -209,11 +243,7 @@ class IvyParserWrapper:
                     from_dir = os.path.dirname(os.path.abspath(current_file))
                     candidate = os.path.join(from_dir, fname)
                     if not os.path.isfile(candidate):
-                        try:
-                            std_dir = iu.get_std_include_dir()
-                            candidate = os.path.join(std_dir, fname)
-                        except Exception:
-                            candidate = None
+                        candidate = self._stdlib_path(name)
 
                 if candidate is None or not os.path.isfile(candidate):
                     raise iu.IvyError(

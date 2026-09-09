@@ -168,9 +168,14 @@ class TestResolverParity:
         captured = {}
         real_init = parser_session.IvyParserWrapper.__init__
 
-        def _record_init(self, resolve_callback=None):
+        def _record_init(self, resolve_callback=None, stdlib_resolve_callback=None):
             captured["resolve_callback"] = resolve_callback
-            real_init(self, resolve_callback=resolve_callback)
+            captured["stdlib_resolve_callback"] = stdlib_resolve_callback
+            real_init(
+                self,
+                resolve_callback=resolve_callback,
+                stdlib_resolve_callback=stdlib_resolve_callback,
+            )
 
         monkeypatch.setattr(parser_session.IvyParserWrapper, "__init__", _record_init)
 
@@ -197,9 +202,14 @@ class TestResolverParity:
         captured = {}
         real_init = parser_session.IvyParserWrapper.__init__
 
-        def _record_init(self, resolve_callback=None):
+        def _record_init(self, resolve_callback=None, stdlib_resolve_callback=None):
             captured["resolve_callback"] = resolve_callback
-            real_init(self, resolve_callback=resolve_callback)
+            captured["stdlib_resolve_callback"] = stdlib_resolve_callback
+            real_init(
+                self,
+                resolve_callback=resolve_callback,
+                stdlib_resolve_callback=stdlib_resolve_callback,
+            )
 
         monkeypatch.setattr(parser_session.IvyParserWrapper, "__init__", _record_init)
 

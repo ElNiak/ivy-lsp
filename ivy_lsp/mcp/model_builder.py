@@ -398,7 +398,8 @@ def build_requirement_graph(
                     getattr(resolver, "resolve", None)
                     if resolver is not None
                     else resolve_callback
-                )
+                ),
+                stdlib_resolve_callback=getattr(resolver, "resolve_stdlib", None),
             )
 
         discovered = (

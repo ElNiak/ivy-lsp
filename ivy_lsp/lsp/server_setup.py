@@ -382,7 +382,10 @@ class ServerSetupMixin(_SetupBase):
 
             from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 
-            self._parser = IvyParserWrapper(resolve_callback=resolver.resolve)
+            self._parser = IvyParserWrapper(
+                resolve_callback=resolver.resolve,
+                stdlib_resolve_callback=resolver.resolve_stdlib,
+            )
             self._full_mode = True
             slog.info(
                 "Full parser available (z3 found)",

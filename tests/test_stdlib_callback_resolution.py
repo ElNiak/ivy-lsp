@@ -156,8 +156,9 @@ class TestBothBuildersResolveIncludesIdentically:
         captured: dict[str, Any] = {}
 
         class _SpyWrapper:
-            def __init__(self, resolve_callback=None):
+            def __init__(self, resolve_callback=None, stdlib_resolve_callback=None):
                 captured["callback"] = resolve_callback
+                captured["stdlib"] = stdlib_resolve_callback
 
         monkeypatch.setattr(model_builder, "IvyParserWrapper", _SpyWrapper)
         monkeypatch.setattr(model_builder, "tier1_available", lambda: True)
@@ -184,8 +185,9 @@ class TestBothBuildersResolveIncludesIdentically:
         captured: dict[str, Any] = {}
 
         class _SpyWrapper:
-            def __init__(self, resolve_callback=None):
+            def __init__(self, resolve_callback=None, stdlib_resolve_callback=None):
                 captured["callback"] = resolve_callback
+                captured["stdlib"] = stdlib_resolve_callback
 
         monkeypatch.setattr(model_builder, "IvyParserWrapper", _SpyWrapper)
         monkeypatch.setattr(model_builder, "tier1_available", lambda: True)
