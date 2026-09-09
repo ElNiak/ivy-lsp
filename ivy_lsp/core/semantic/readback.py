@@ -7,6 +7,13 @@ the human comparing the two is not reading a rationalisation.
 Records are keyed by the content of the witness rather than by file and line,
 so a read-back survives reindexing and unrelated edits, and is invalidated
 exactly when the predicate it describes changes.
+
+Reading and writing are deliberately asymmetric, and that asymmetry is not a
+bug to "harmonize": an absent or corrupt ``readbacks.json`` legitimately
+means no read-back has been recorded yet, so `load_readbacks` is
+best-effort and never raises. A `ReadbackRecord.rendering` is an
+LLM-generated audit artifact, not derived data, so `save_readbacks` must
+never silently drop one — it raises on failure instead.
 """
 
 from __future__ import annotations
@@ -71,6 +78,9 @@ def load_readbacks(index_dir: str) -> Dict[str, ReadbackRecord]:
             raw = json.load(handle)
     except (OSError, ValueError):
         return {}
+    if not isinstance(raw, dict):
+        logger.warning("readbacks.json: expected an object, got %s", type(raw).__name__)
+        return {}
     out: Dict[str, ReadbackRecord] = {}
     for key, value in raw.items():
         try:
@@ -83,14 +93,20 @@ def load_readbacks(index_dir: str) -> Dict[str, ReadbackRecord]:
 def save_readbacks(index_dir: str, records: Dict[str, ReadbackRecord]) -> None:
     """Write read-backs to *index_dir*, creating it if needed.
 
+    Unlike `load_readbacks`, this never swallows a failure: a
+    `ReadbackRecord.rendering` is an LLM-generated audit artifact, so a
+    caller must be able to tell "recorded" from "silently dropped" rather
+    than lose one to an unreported disk error.
+
     Args:
         index_dir: Directory to write ``readbacks.json`` into.
         records: Mapping from witness hash to its `ReadbackRecord`.
+
+    Raises:
+        OSError: If *index_dir* cannot be created, or ``readbacks.json``
+            cannot be written.
     """
     os.makedirs(index_dir, exist_ok=True)
     path = os.path.join(index_dir, READBACK_FILENAME)
-    try:
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump({k: asdict(v) for k, v in records.items()}, handle, indent=2)
-    except OSError:
-        logger.warning("Failed to write %s", path, exc_info=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({k: asdict(v) for k, v in records.items()}, handle, indent=2)
