@@ -360,9 +360,12 @@ class TestOfflineRouteEndToEnd:
     def test_acceptable_manifest_returns_cached_graph_without_reading_files(
         self, tmp_path, monkeypatch
     ):
-        """(f) An acceptable cached graph is returned verbatim; no file I/O.
+        """(f) An acceptable cached graph is served without touching a file.
 
-        "Verbatim" now means the same object, remapped in place.
+        The offline route merges every protocol into a fresh container, so
+        the result is no longer the cached object itself. The ``_fail_open``
+        guard below is what enforces the claim that matters here: an
+        acceptable cache costs no file I/O.
         """
         from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
         from ivy_lsp.mcp import model_builder
@@ -394,7 +397,9 @@ class TestOfflineRouteEndToEnd:
             workspace_context=ctx,
         )
 
-        assert graph is sentinel
+        assert graph is not None
+        assert isinstance(graph, ScopedRequirementModel)
+        assert graph.requirements == sentinel.requirements
 
     def test_accepted_offline_graph_is_remapped_to_absolute_paths(
         self, tmp_path, monkeypatch
@@ -444,7 +449,8 @@ class TestOfflineRouteEndToEnd:
             workspace_context=ctx,
         )
 
-        assert result is graph
+        # Not `result is graph`: the route merges into a fresh container, so
+        # this also pins that the remap survives the merge.
         abs_path = os.path.join(str(proto_dir), "reqtest.ivy")
         found = result.get_all_requirements_in_file(abs_path)
         assert len(found) == 1

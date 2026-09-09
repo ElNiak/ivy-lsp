@@ -450,6 +450,40 @@ class RequirementGraph:
             self._incoming[target_id].append((edge_type, source_id))
             self._version += 1
 
+    def merge_from(self, other: "RequirementGraph") -> None:
+        """Merge all nodes and edges from *other* into this graph.
+
+        Combines the per-protocol graphs held in offline indexes into one
+        workspace-wide graph. Without it the offline route can only hand back
+        a single protocol's graph, which silently hides every other
+        protocol's requirements.
+
+        Node ids are ``filepath:line`` and protocol directories do not
+        overlap, so cross-protocol collisions are not expected; where one
+        occurs the last merge wins, matching ``add_*`` replace semantics.
+        Edges are deduplicated, so merging the same graph twice is safe.
+
+        Args:
+            other: Graph to merge in. Its lock is deliberately NOT acquired --
+                the caller must ensure it is not being mutated concurrently,
+                which holds for a deserialized offline graph.
+        """
+        with self._lock:
+            self.requirements.update(other.requirements)
+            self.state_vars.update(other.state_vars)
+            self.actions.update(other.actions)
+            self.properties.update(other.properties)
+            self.rfc_requirements.update(other.rfc_requirements)
+            for edge in other.edges:
+                if edge in self._edge_set:
+                    continue
+                source_id, edge_type, target_id = edge
+                self._edge_set.add(edge)
+                self.edges.append(edge)
+                self._outgoing[source_id].append((edge_type, target_id))
+                self._incoming[target_id].append((edge_type, source_id))
+            self._version += 1
+
     def remove_file(self, target_filepath: str) -> None:
         """Remove all nodes and edges originating from *target_filepath*."""
         with self._lock:

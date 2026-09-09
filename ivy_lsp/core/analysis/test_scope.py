@@ -216,6 +216,29 @@ class ScopedRequirementModel(RequirementGraph):
         """Iterate over (test_file, scope) pairs sorted by filename."""
         return sorted(self._test_scopes.items())
 
+    def merge_from(self, other: "RequirementGraph") -> None:
+        """Merge *other*, carrying its test-scope layer across too.
+
+        The base implementation knows nothing about scopes, so merging with
+        it alone would silently drop every test scope outside the first
+        protocol -- the same class of loss this merge exists to prevent.
+
+        Args:
+            other: Graph to merge in. A plain ``RequirementGraph`` simply
+                contributes no scopes.
+        """
+        super().merge_from(other)
+        with self._lock:
+            scopes = getattr(other, "_test_scopes", None)
+            if scopes:
+                self._test_scopes.update(scopes)
+            for test_file, files in getattr(other, "_file_to_tests", {}).items():
+                self._file_to_tests[test_file].update(files)
+            results = getattr(other, "_compilation_results", None)
+            if results:
+                self._compilation_results.update(results)
+            self._scope_cache.clear()
+
     def get_compilation_result(self, test_file: str) -> Any:
         """Get the compilation result for a test file, or None."""
         return self._compilation_results.get(test_file)

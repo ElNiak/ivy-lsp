@@ -221,20 +221,52 @@ def build_requirement_graph(
     # Try offline index before doing the expensive build
     try:
         if workspace_context is not None and workspace_context.has_index():
-            for _proto, idx in workspace_context.protocol_indexes.items():
-                if idx.requirement_graph is not None and _offline_graph_is_acceptable(
+            from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+
+            # Merge every protocol, never just the first. Returning one
+            # protocol's graph as the workspace's made the other six
+            # invisible: their requirements answered "absent" exactly as a
+            # genuinely missing requirement does.
+            merged = ScopedRequirementModel()
+            used: list[str] = []
+            skipped: list[str] = []
+            for proto, idx in workspace_context.protocol_indexes.items():
+                if idx.requirement_graph is None:
+                    skipped.append(f"{proto}(no graph)")
+                    continue
+                if not _offline_graph_is_acceptable(
                     idx.manifest, tier1_here, idx.staleness.status
                 ):
-                    # index_builder.py:224-225 stores relative file/id on
-                    # every node; the live route below always builds with
-                    # abs_path. Mirror offline_index_loader.py:107 so
-                    # file-scoped queries (remove_file,
-                    # get_all_requirements_in_file, ...) work identically
-                    # whether the graph came from this route or that one.
-                    # Idempotent, so safe even if already remapped.
-                    idx.requirement_graph.remap_paths(os.path.dirname(idx.index_dir))
-                    logger.info("Loaded requirement graph from offline index")
-                    return idx.requirement_graph
+                    skipped.append(f"{proto}({idx.staleness.status})")
+                    continue
+                # index_builder.py:224-225 stores relative file/id on
+                # every node; the live route below always builds with
+                # abs_path. Mirror offline_index_loader.py:107 so
+                # file-scoped queries (remove_file,
+                # get_all_requirements_in_file, ...) work identically
+                # whether the graph came from this route or that one.
+                # Idempotent, so safe even if already remapped.
+                idx.requirement_graph.remap_paths(os.path.dirname(idx.index_dir))
+                merged.merge_from(idx.requirement_graph)
+                used.append(proto)
+
+            # All protocols or none. A graph missing whole protocols cannot be
+            # told apart from one whose requirements genuinely do not exist,
+            # so a silent partial is worse than the slower rebuild below.
+            if used and not skipped:
+                logger.info(
+                    "Loaded requirement graph from offline index: "
+                    "%d requirements from %s",
+                    len(merged.requirements),
+                    ", ".join(used),
+                )
+                return merged
+            if skipped:
+                logger.info(
+                    "Offline requirement graphs incomplete, falling back to "
+                    "full build (skipped: %s)",
+                    ", ".join(skipped),
+                )
     except Exception:
         logger.debug(
             "Offline index lookup failed for requirement graph",
