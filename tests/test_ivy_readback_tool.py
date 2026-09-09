@@ -2,6 +2,7 @@
 
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -14,6 +15,7 @@ from ivy_lsp.mcp.tools.readback import (
     _resolve_index_dir,
     prepare_readback,
     record_readback,
+    register_readback_tools,
     report_readbacks,
 )
 
@@ -45,6 +47,11 @@ def test_prepare_returns_blind_input_without_the_tag(tmp_path):
         str(path), line=3, formula_text="h = 0 | h >= 3", kind="require"
     )
     assert "rfc4271" not in out["blind_input"]
+    # An empty blind_input would satisfy the assertion above vacuously, so the
+    # test that certifies this feature's one invariant could not fail on the
+    # empty path. Pin that the predicate actually survived the masking.
+    assert "h = 0 | h >= 3" in out["blind_input"]
+    assert "Hold Time MUST" not in out["blind_input"]
     assert out["witness_hash"] == witness_hash("h = 0 | h >= 3", "require")
 
 
@@ -131,8 +138,15 @@ class _StubWorkspaceContext:
 
 
 class _StubCtx:
-    def __init__(self, protocol_indexes):
+    def __init__(self, protocol_indexes, root="/w"):
         self.workspace_context = _StubWorkspaceContext(protocol_indexes)
+        self.root = root
+
+    def build_context_metadata(self):
+        return {}
+
+    def validate_path(self, relative_path):
+        return str(Path(self.root) / relative_path)
 
 
 @pytest.mark.mcp
@@ -184,3 +198,69 @@ def test_ambiguous_protocol_is_an_error():
 
     assert result["success"] is False
     assert "pass protocol=" in result["message"]
+
+
+def _register_and_capture(ctx):
+    """Register the readback tool on a mock MCP and return the tool function."""
+    mcp = MagicMock()
+    tool_fn = None
+
+    def capture_tool():
+        def decorator(fn):
+            nonlocal tool_fn
+            tool_fn = fn
+            return fn
+
+        return decorator
+
+    mcp.tool = capture_tool
+    register_readback_tools(mcp, ctx)
+    assert tool_fn is not None, "ivy_readback tool was not registered"
+    return tool_fn
+
+
+@pytest.mark.mcp
+async def test_record_refuses_an_empty_formula_text(tmp_path):
+    """An empty formula_text hashes to one shared key and overwrites silently.
+
+    ``witness_hash("", "require")`` is a perfectly valid digest, so without
+    this guard every call that forgot formula_text would land on the same
+    witness and clobber the previous rendering -- the exact loss
+    ``save_readbacks`` refuses to allow one layer down.
+    """
+    ctx = _StubCtx({"bgp": _StubIndex(str(tmp_path))}, root=str(tmp_path))
+    tool_fn = _register_and_capture(ctx)
+
+    result = await tool_fn(
+        mode="record", rendering="Asserts something.", model="claude-opus-5"
+    )
+
+    assert result["success"] is False
+    assert "formula_text" in result["message"]
+    assert load_readbacks(str(tmp_path)) == {}
+
+
+@pytest.mark.mcp
+async def test_report_does_not_require_formula_text(tmp_path):
+    """The report mode derives no witness hash, so the guard exempts it."""
+    ctx = _StubCtx({"bgp": _StubIndex(str(tmp_path))}, root=str(tmp_path))
+    tool_fn = _register_and_capture(ctx)
+
+    result = await tool_fn(mode="report")
+
+    assert result["pairs"] == []
+    assert result["judged"] == 0
+
+
+@pytest.mark.mcp
+async def test_prepare_refuses_a_negative_line(tmp_path):
+    """The -1 default is a sentinel, not a line; it must not reach masking."""
+    ctx = _StubCtx({"bgp": _StubIndex(str(tmp_path))}, root=str(tmp_path))
+    tool_fn = _register_and_capture(ctx)
+
+    result = await tool_fn(
+        mode="prepare", relative_path="bgp.ivy", formula_text="h = 0"
+    )
+
+    assert result["success"] is False
+    assert "line" in result["message"]

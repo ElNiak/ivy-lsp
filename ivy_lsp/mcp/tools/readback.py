@@ -225,9 +225,21 @@ def register_readback_tools(mcp: Any, ctx: Any) -> None:
             protocol: Protocol whose index stores the read-backs
                 (record and report). Inferred when exactly one is indexed.
         """
+        # An empty formula_text hashes to a real key, so every call that omits
+        # it would write to the SAME witness and silently overwrite the last
+        # rendering -- the loss save_readbacks refuses to allow one layer down.
+        # "report" derives no hash, so it is exempt.
+        if mode in ("prepare", "record") and not formula_text.strip():
+            return error_response(
+                f"{mode} requires a non-empty formula_text; it derives the "
+                "witness hash, and an empty one collides across predicates."
+            )
+
         if mode == "prepare":
             if not relative_path:
                 return error_response("prepare requires relative_path.")
+            if line < 0:
+                return error_response("prepare requires a 0-based line >= 0.")
             try:
                 abs_path = ctx.validate_path(relative_path)
             except ValueError as exc:
