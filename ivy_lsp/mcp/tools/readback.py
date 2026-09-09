@@ -25,7 +25,7 @@ from ivy_lsp.core.semantic.readback import (
     witness_hash,
 )
 from ivy_lsp.core.semantic.readback_input import build_blind_input
-from ivy_lsp.mcp.tools import error_response, safe_tool
+from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
     load_requirements_from_manifests,
     resolve_effective_protocol,
@@ -41,7 +41,10 @@ def prepare_readback(
 
     Args:
         abs_path: Absolute path to the ``.ivy`` file.
-        line: 0-based line of the annotation.
+        line: 0-based line index. Either the comment line carrying the RFC
+            tag or the code line it annotates works -- `_annotated_code`
+            accepts both shapes and resolves a tag comment to the code
+            beneath it.
         formula_text: The predicate alone, without the keyword.
         kind: The statement keyword, e.g. ``"require"``.
 
@@ -107,6 +110,13 @@ def report_readbacks(index_dir: str, root: str, protocol: str | None) -> dict[st
     it puts the requirement text and the auditor's literal rendering side by
     side so a human can decide whether they match.
 
+    A rendering that pairs with nothing is reported in ``unpaired`` rather
+    than dropped. ``unjudged`` cannot carry it: that counts *requirements*
+    with no rendering, so it is structurally incapable of surfacing a
+    *rendering* with no requirement. A rendering costs a model call, and the
+    same reasoning that makes `save_readbacks` raise rather than lose one on
+    write forbids losing one silently on read.
+
     Args:
         index_dir: The protocol's ``.ivy-index/`` directory.
         root: Workspace root to load requirement manifests from.
@@ -114,9 +124,13 @@ def report_readbacks(index_dir: str, root: str, protocol: str | None) -> dict[st
 
     Returns:
         ``{"pairs": [{"req_id", "rfc_text", "rendering", "model",
-        "witness_hash"}], "judged": int, "unjudged": int}``. ``judged``
-        counts requirements with at least one rendering; ``unjudged`` counts
-        those in the manifests with none.
+        "witness_hash"}], "judged": int, "unjudged": int,
+        "unpaired": [{"witness_hash", "req_ids", "reason"}]}``.
+        ``judged`` counts requirements with at least one rendering;
+        ``unjudged`` counts those in the manifests with none; ``unpaired``
+        lists renderings that reached no requirement, with *reason*
+        ``"no_req_ids"`` or ``"unknown_req_ids"`` (the latter carrying only
+        the ids that missed, so a partly-paired record still appears).
     """
     records = load_readbacks(index_dir)
     requirements = {
@@ -124,7 +138,22 @@ def report_readbacks(index_dir: str, root: str, protocol: str | None) -> dict[st
     }
     pairs = []
     judged_ids: set[str] = set()
+    unpaired: list[dict[str, Any]] = []
     for record in records.values():
+        if not record.req_ids:
+            logger.warning(
+                "readback %s carries no req_ids, so nothing can pair with it",
+                record.witness_hash[:12],
+            )
+            unpaired.append(
+                {
+                    "witness_hash": record.witness_hash,
+                    "req_ids": [],
+                    "reason": "no_req_ids",
+                }
+            )
+            continue
+        unknown: list[str] = []
         for req_id in record.req_ids:
             req = requirements.get(req_id)
             if req is None:
@@ -133,6 +162,7 @@ def report_readbacks(index_dir: str, root: str, protocol: str | None) -> dict[st
                     record.witness_hash[:12],
                     req_id,
                 )
+                unknown.append(req_id)
                 continue
             judged_ids.add(req_id)
             pairs.append(
@@ -144,10 +174,19 @@ def report_readbacks(index_dir: str, root: str, protocol: str | None) -> dict[st
                     "witness_hash": record.witness_hash,
                 }
             )
+        if unknown:
+            unpaired.append(
+                {
+                    "witness_hash": record.witness_hash,
+                    "req_ids": unknown,
+                    "reason": "unknown_req_ids",
+                }
+            )
     return {
         "pairs": pairs,
         "judged": len(judged_ids),
         "unjudged": len(set(requirements) - judged_ids),
+        "unpaired": unpaired,
     }
 
 
@@ -207,7 +246,7 @@ def register_readback_tools(mcp: Any, ctx: Any) -> None:
         Modes:
         - prepare: comment-masked auditor input + witness hash for one predicate -> {blind_input, witness_hash}
         - record: persist an auditor's rendering against a witness hash -> {recorded, total}
-        - report: pair every stored rendering with the RFC sentence its witness is tagged with -> {pairs[], judged, unjudged}
+        - report: pair every stored rendering with the RFC sentence its witness is tagged with -> {pairs[], judged, unjudged, unpaired[]}
 
         IMPORTANT: dispatch the auditor with the blind_input string inlined. Never send it a file path -- it holds a Read grant, and the unmasked source carries the RFC tag that masking removed.
 
@@ -221,51 +260,59 @@ def register_readback_tools(mcp: Any, ctx: Any) -> None:
             rendering: The auditor's prose, verbatim (record).
             model: Model that produced the rendering (record).
             req_ids: RFC requirement ids the predicate is tagged with
-                (record). A record without them is never paired by "report".
+                (record). A record without them cannot be paired, and
+                "report" lists it under unpaired rather than dropping it.
             protocol: Protocol whose index stores the read-backs
                 (record and report). Inferred when exactly one is indexed.
         """
-        # An empty formula_text hashes to a real key, so every call that omits
-        # it would write to the SAME witness and silently overwrite the last
-        # rendering -- the loss save_readbacks refuses to allow one layer down.
-        # "report" derives no hash, so it is exempt.
-        if mode in ("prepare", "record") and not formula_text.strip():
-            return error_response(
-                f"{mode} requires a non-empty formula_text; it derives the "
-                "witness hash, and an empty one collides across predicates."
-            )
 
-        if mode == "prepare":
-            if not relative_path:
-                return error_response("prepare requires relative_path.")
-            if line < 0:
-                return error_response("prepare requires a 0-based line >= 0.")
-            try:
-                abs_path = ctx.validate_path(relative_path)
-            except ValueError as exc:
-                return error_response(str(exc))
-            try:
-                return prepare_readback(abs_path, line, formula_text, kind)
-            except OSError as exc:
-                return error_response(f"Cannot read {relative_path}: {exc}")
-
-        resolved = _resolve_index_dir(ctx, protocol)
-        if isinstance(resolved, dict):
-            return resolved
-        index_dir, effective_protocol = resolved
-
-        if mode == "record":
-            if not rendering:
-                return error_response("record requires a non-empty rendering.")
-            try:
-                return record_readback(
-                    index_dir,
-                    witness_hash=witness_hash(formula_text, kind),
-                    rendering=rendering,
-                    model=model,
-                    req_ids=req_ids,
+        def _dispatch() -> dict:
+            # An empty formula_text hashes to a real key, so every call that
+            # omits it would write to the SAME witness and silently overwrite
+            # the last rendering -- the loss save_readbacks refuses to allow
+            # one layer down. "report" derives no hash, so it is exempt.
+            if mode in ("prepare", "record") and not formula_text.strip():
+                return error_response(
+                    f"{mode} requires a non-empty formula_text; it derives the "
+                    "witness hash, and an empty one collides across predicates."
                 )
-            except OSError as exc:
-                return error_response(f"Cannot write read-back: {exc}")
 
-        return report_readbacks(index_dir, ctx.root, effective_protocol)
+            if mode == "prepare":
+                if not relative_path:
+                    return error_response("prepare requires relative_path.")
+                if line < 0:
+                    return error_response("prepare requires a 0-based line >= 0.")
+                try:
+                    abs_path = ctx.validate_path(relative_path)
+                except ValueError as exc:
+                    return error_response(str(exc))
+                try:
+                    return prepare_readback(abs_path, line, formula_text, kind)
+                except OSError as exc:
+                    return error_response(f"Cannot read {relative_path}: {exc}")
+
+            resolved = _resolve_index_dir(ctx, protocol)
+            if isinstance(resolved, dict):
+                return resolved
+            index_dir, effective_protocol = resolved
+
+            if mode == "record":
+                if not rendering:
+                    return error_response("record requires a non-empty rendering.")
+                try:
+                    return record_readback(
+                        index_dir,
+                        witness_hash=witness_hash(formula_text, kind),
+                        rendering=rendering,
+                        model=model,
+                        req_ids=req_ids,
+                    )
+                except OSError as exc:
+                    return error_response(f"Cannot write read-back: {exc}")
+
+            return report_readbacks(index_dir, ctx.root, effective_protocol)
+
+        # Single exit so no branch can ship unstamped: the formatter registry
+        # routes on result["mode"], so an unstamped return silently loses its
+        # mode-specific rendering the moment a formatter is registered.
+        return inject_dispatch_key(_dispatch(), mode)

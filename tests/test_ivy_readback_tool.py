@@ -1,5 +1,7 @@
 """ivy_readback prepares blind input, records renderings, and reports pairs."""
 
+import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -105,16 +107,23 @@ def test_report_pairs_each_rendering_with_its_requirement_text(tmp_path):
 
 
 @pytest.mark.mcp
-def test_report_ignores_a_rendering_tagged_with_an_unknown_requirement(tmp_path):
-    """A req_id with no manifest entry pairs with nothing rather than crashing."""
+def test_report_surfaces_a_rendering_tagged_with_an_unknown_requirement(tmp_path):
+    """An unpairable rendering is reported, not silently dropped.
+
+    ``unjudged`` counts *requirements* with no rendering, so it structurally
+    cannot surface a *rendering* with no requirement. A rendering costs a
+    model call; losing one to a mistyped req_id would be the same class of
+    loss that makes ``save_readbacks`` raise on write.
+    """
     protocol_dir = tmp_path / "protocol-testing" / "bgp"
     index_dir = protocol_dir / ".ivy-index"
     protocol_dir.mkdir(parents=True)
     (protocol_dir / "bgp_requirements.yaml").write_text(MANIFEST)
 
+    key = witness_hash("x > 0", "require")
     record_readback(
         str(index_dir),
-        witness_hash=witness_hash("x > 0", "require"),
+        witness_hash=key,
         rendering="Asserts x is positive.",
         model="claude-opus-5",
         req_ids=["rfc4271:9.9.9"],
@@ -125,6 +134,66 @@ def test_report_ignores_a_rendering_tagged_with_an_unknown_requirement(tmp_path)
     assert out["pairs"] == []
     assert out["judged"] == 0
     assert out["unjudged"] == 2
+    assert out["unpaired"] == [
+        {
+            "witness_hash": key,
+            "req_ids": ["rfc4271:9.9.9"],
+            "reason": "unknown_req_ids",
+        }
+    ]
+
+
+@pytest.mark.mcp
+def test_report_surfaces_a_rendering_with_no_req_ids_at_all(tmp_path):
+    """The empty-req_ids shape never enters the pairing loop, so pin it too."""
+    protocol_dir = tmp_path / "protocol-testing" / "bgp"
+    index_dir = protocol_dir / ".ivy-index"
+    protocol_dir.mkdir(parents=True)
+    (protocol_dir / "bgp_requirements.yaml").write_text(MANIFEST)
+
+    key = witness_hash("y > 0", "require")
+    record_readback(
+        str(index_dir),
+        witness_hash=key,
+        rendering="Asserts y is positive.",
+        model="claude-opus-5",
+    )
+
+    out = report_readbacks(str(index_dir), str(tmp_path), "bgp")
+
+    assert out["unpaired"] == [
+        {"witness_hash": key, "req_ids": [], "reason": "no_req_ids"}
+    ]
+
+
+@pytest.mark.mcp
+def test_a_partly_paired_record_reports_only_the_ids_that_missed(tmp_path):
+    """One good id must not hide a second, broken one on the same record."""
+    protocol_dir = tmp_path / "protocol-testing" / "bgp"
+    index_dir = protocol_dir / ".ivy-index"
+    protocol_dir.mkdir(parents=True)
+    (protocol_dir / "bgp_requirements.yaml").write_text(MANIFEST)
+
+    key = witness_hash("h = 0 | h >= 3", "require")
+    record_readback(
+        str(index_dir),
+        witness_hash=key,
+        rendering="Asserts h is zero or at least three.",
+        model="claude-opus-5",
+        req_ids=["rfc4271:4.2.2", "rfc4271:9.9.9"],
+    )
+
+    out = report_readbacks(str(index_dir), str(tmp_path), "bgp")
+
+    assert len(out["pairs"]) == 1
+    assert out["pairs"][0]["req_id"] == "rfc4271:4.2.2"
+    assert out["unpaired"] == [
+        {
+            "witness_hash": key,
+            "req_ids": ["rfc4271:9.9.9"],
+            "reason": "unknown_req_ids",
+        }
+    ]
 
 
 class _StubIndex:
@@ -143,7 +212,14 @@ class _StubCtx:
         self.root = root
 
     def build_context_metadata(self):
-        return {}
+        """Non-empty on purpose.
+
+        ``safe_tool`` only writes ``result["_context"]`` when this is
+        truthy, so an empty dict would skip the very injection path the
+        no-path test needs to cover. These are the shapes the real
+        ``ToolContext.build_context_metadata`` emits: names, never paths.
+        """
+        return {"workspace": "bgp", "layers": ["bgp_stack"], "set_by": "explicit"}
 
     def validate_path(self, relative_path):
         return str(Path(self.root) / relative_path)
@@ -264,3 +340,138 @@ async def test_prepare_refuses_a_negative_line(tmp_path):
 
     assert result["success"] is False
     assert "line" in result["message"]
+
+
+@pytest.mark.mcp
+async def test_a_recorded_rendering_comes_back_as_a_pair_through_the_tool(tmp_path):
+    """The success path both invariants live on, driven through ``tool_fn``.
+
+    Every other tool-level test asserts a *rejection*. Without this one,
+    deleting ``req_ids=req_ids`` from the record branch -- reinstating the
+    brief's worst defect, a report that returns no pairs forever -- leaves
+    the suite green. Hashing ``rendering`` instead of ``formula_text`` would
+    also pass unnoticed.
+    """
+    protocol_dir = tmp_path / "protocol-testing" / "bgp"
+    index_dir = protocol_dir / ".ivy-index"
+    protocol_dir.mkdir(parents=True)
+    (protocol_dir / "bgp_requirements.yaml").write_text(MANIFEST)
+
+    ctx = _StubCtx({"bgp": _StubIndex(str(index_dir))}, root=str(tmp_path))
+    tool_fn = _register_and_capture(ctx)
+
+    recorded = await tool_fn(
+        mode="record",
+        formula_text="h = 0 | h >= 3",
+        kind="require",
+        rendering="Asserts h is zero or at least three.",
+        model="claude-opus-5",
+        req_ids=["rfc4271:4.2.2"],
+    )
+    assert recorded["recorded"] == witness_hash("h = 0 | h >= 3", "require")
+    assert recorded["total"] == 1
+
+    reported = await tool_fn(mode="report")
+
+    assert reported["unpaired"] == []
+    assert len(reported["pairs"]) == 1
+    pair = reported["pairs"][0]
+    assert pair["req_id"] == "rfc4271:4.2.2"
+    assert pair["rfc_text"].startswith("Hold Time MUST be zero")
+    assert pair["rendering"].startswith("Asserts h is zero")
+    assert reported["judged"] == 1
+
+
+@pytest.mark.mcp
+async def test_a_prepare_result_carries_no_file_path(tmp_path):
+    """The auditor's blindness rests on the dispatch carrying no path.
+
+    The auditor holds a ``Read`` grant, so any path in this payload lets it
+    open the unmasked source and recover the RFC tag masking removed. The
+    guarantee spans two modules -- this tool's return *and* whatever
+    ``safe_tool`` injects from ``ctx.build_context_metadata()`` -- so assert
+    on the whole serialized result, not just the keys this module sets.
+    """
+    source_path = tmp_path / "bgp.ivy"
+    source_path.write_text(SOURCE)
+
+    ctx = _StubCtx({"bgp": _StubIndex(str(tmp_path))}, root=str(tmp_path))
+    tool_fn = _register_and_capture(ctx)
+
+    result = await tool_fn(
+        mode="prepare",
+        relative_path="bgp.ivy",
+        line=3,
+        formula_text="h = 0 | h >= 3",
+        kind="require",
+    )
+
+    assert result["blind_input"], "guard against a vacuously path-free empty result"
+    serialized = json.dumps(result)
+    assert str(tmp_path) not in serialized
+    assert "bgp.ivy" not in serialized
+    assert os.sep not in serialized
+    assert "rfc4271" not in serialized
+
+
+class _StubCtxWithBuildingModel(_StubCtx):
+    """A ctx whose semantic model is mid-build.
+
+    ``_check_model_readiness`` returns early at its ``hasattr(ctx,
+    "semantic_model")`` check, so a ctx without that attribute cannot
+    distinguish ``needs_model`` True from False -- flipping the metadata
+    entry back to True would leave every other test green while the tool
+    refused to run during every model build.
+    """
+
+    semantic_model = None
+
+    def get_model_status(self):
+        return {"state": "building"}
+
+
+@pytest.mark.mcp
+async def test_readback_runs_while_the_semantic_model_is_building(tmp_path):
+    """Pins needs_model=False: ivy_readback never reads the semantic model."""
+    protocol_dir = tmp_path / "protocol-testing" / "bgp"
+    index_dir = protocol_dir / ".ivy-index"
+    protocol_dir.mkdir(parents=True)
+    (protocol_dir / "bgp_requirements.yaml").write_text(MANIFEST)
+
+    ctx = _StubCtxWithBuildingModel(
+        {"bgp": _StubIndex(str(index_dir))}, root=str(tmp_path)
+    )
+    tool_fn = _register_and_capture(ctx)
+
+    result = await tool_fn(mode="report")
+
+    assert "pairs" in result, f"tool refused to run while model built: {result}"
+    assert result["judged"] == 0
+
+
+@pytest.mark.mcp
+async def test_every_mode_stamps_its_dispatch_key(tmp_path):
+    """The formatter registry routes on result["mode"]; an unstamped branch loses it."""
+    protocol_dir = tmp_path / "protocol-testing" / "bgp"
+    index_dir = protocol_dir / ".ivy-index"
+    protocol_dir.mkdir(parents=True)
+    (protocol_dir / "bgp_requirements.yaml").write_text(MANIFEST)
+    (tmp_path / "bgp.ivy").write_text(SOURCE)
+
+    ctx = _StubCtx({"bgp": _StubIndex(str(index_dir))}, root=str(tmp_path))
+    tool_fn = _register_and_capture(ctx)
+
+    prepared = await tool_fn(
+        mode="prepare", relative_path="bgp.ivy", line=3, formula_text="h = 0 | h >= 3"
+    )
+    recorded = await tool_fn(
+        mode="record", formula_text="h = 0 | h >= 3", rendering="Asserts.", model="m"
+    )
+    reported = await tool_fn(mode="report")
+    rejected = await tool_fn(mode="record", formula_text="", rendering="Asserts.")
+
+    assert prepared["mode"] == "prepare"
+    assert recorded["mode"] == "record"
+    assert reported["mode"] == "report"
+    # Error branches are stamped too -- they route through the same formatter.
+    assert rejected["mode"] == "record"

@@ -18,11 +18,13 @@ never silently drop one — it raises on failure instead.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import re
+import tempfile
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List
 
@@ -98,15 +100,38 @@ def save_readbacks(index_dir: str, records: Dict[str, ReadbackRecord]) -> None:
     caller must be able to tell "recorded" from "silently dropped" rather
     than lose one to an unreported disk error.
 
+    The write goes to a temp file in *index_dir* and is then `os.replace`-d
+    into place, so a reader never observes a half-written file. A plain
+    ``open(path, "w")`` truncates first, and `load_readbacks` answers a
+    truncated file with ``{}`` -- so a crash mid-write, or two of the up-to-4
+    concurrent tool calls (or the sidecar, a second process) racing, would
+    silently discard every rendering recorded so far. That is the same loss
+    this function's raise-on-failure contract exists to prevent, arriving by
+    a different route.
+
     Args:
         index_dir: Directory to write ``readbacks.json`` into.
         records: Mapping from witness hash to its `ReadbackRecord`.
 
     Raises:
         OSError: If *index_dir* cannot be created, or ``readbacks.json``
-            cannot be written.
+            cannot be written. The existing file is left intact in that case.
     """
     os.makedirs(index_dir, exist_ok=True)
     path = os.path.join(index_dir, READBACK_FILENAME)
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump({k: asdict(v) for k, v in records.items()}, handle, indent=2)
+    # Serialize before opening anything: a serialization failure must not
+    # cost the caller the file that is already on disk.
+    payload = json.dumps({k: asdict(v) for k, v in records.items()}, indent=2)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=index_dir, prefix=f".{READBACK_FILENAME}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise

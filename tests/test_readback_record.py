@@ -80,3 +80,63 @@ def test_save_raises_when_the_target_cannot_be_created(tmp_path):
     blocked.write_text("occupied")
     with pytest.raises(OSError):
         save_readbacks(str(blocked), {})
+
+
+def test_a_failed_save_leaves_the_previous_records_intact(tmp_path, monkeypatch):
+    """A failed write must not cost the renderings already on disk.
+
+    The original ``open(path, "w")`` truncated before writing, and
+    `load_readbacks` answers a truncated file with ``{}`` -- so a crash
+    mid-write, or two of the up-to-4 concurrent tool calls racing, silently
+    discarded every rendering recorded so far. Writing to a temp file and
+    ``os.replace``-ing it into place makes the swap atomic.
+    """
+    first = ReadbackRecord(
+        witness_hash="abc123",
+        rendering="Asserts h is zero or at least three.",
+        model="claude-opus-5",
+        created_at="2026-09-09T00:00:00+00:00",
+        req_ids=["rfc4271:4.2.2"],
+    )
+    save_readbacks(str(tmp_path), {first.witness_hash: first})
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("ivy_lsp.core.semantic.readback.os.replace", _boom)
+    second = ReadbackRecord(
+        witness_hash="def456",
+        rendering="Asserts something else.",
+        model="claude-opus-5",
+        created_at="2026-09-09T00:00:01+00:00",
+    )
+    with pytest.raises(OSError):
+        save_readbacks(str(tmp_path), {second.witness_hash: second})
+
+    survivors = load_readbacks(str(tmp_path))
+    assert list(survivors) == ["abc123"]
+    assert survivors["abc123"].rendering.startswith("Asserts h is zero")
+
+
+def test_a_failed_save_leaves_no_temp_file_behind(tmp_path, monkeypatch):
+    """Residue would accumulate in .ivy-index/ on every failed write."""
+    monkeypatch.setattr(
+        "ivy_lsp.core.semantic.readback.os.replace",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    with pytest.raises(OSError):
+        save_readbacks(str(tmp_path), {})
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_successful_save_leaves_no_temp_file_behind(tmp_path):
+    record = ReadbackRecord(
+        witness_hash="abc123",
+        rendering="Asserts h is zero.",
+        model="claude-opus-5",
+        created_at="2026-09-09T00:00:00+00:00",
+    )
+    save_readbacks(str(tmp_path), {record.witness_hash: record})
+
+    assert [p.name for p in tmp_path.iterdir()] == [READBACK_FILENAME]
