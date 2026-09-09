@@ -301,6 +301,76 @@ def parse_rfc_tags(line_text: str) -> List[str]:
     return _merge_tags(line_text, rfc_tags, legacy_tags)
 
 
+#: Anchored after ``true`` so the pattern matches whole statements only. The
+#: optional trailing semicolon is load-bearing: real sites are written
+#: ``require true; # [rfc4271:X]``, and the tag lives in the masked-out comment.
+#:
+#: Deliberately duplicated in ``ivy_lsp/mcp/outcome.py``. Do not collapse the
+#: two: that module is byte-vendored into panther-ivy-plugin, whose hooks run
+#: where ivy_lsp is not importable, so it must stay stdlib-only and its bytes
+#: are pinned by OUTCOME_CONTRACT_SHA256. Change both together.
+_TRIVIAL_ASSERTION_RE = re.compile(r"^\s*(require|assert|ensure)\s+true\s*;?\s*$")
+
+#: ``assume`` is deliberately absent: it constrains generation rather than
+#: claiming a check, so a trivial one is not a false coverage credit.
+_ASSERTING_KINDS = frozenset({"require", "assert", "ensure"})
+
+
+def is_trivial_assertion(line: str) -> bool:
+    """Whether a tagged source line asserts nothing.
+
+    Args:
+        line: The annotated line with comments already masked out. Callers
+            holding raw source must blank the comment first, since the tag
+            that selected the line lives in that comment.
+
+    Returns:
+        True for ``require true``, ``assert true``, ``ensure true``, with or
+        without a terminating semicolon. The test is lexical, so a
+        semantically vacuous predicate such as ``require x = x`` is not
+        caught.
+    """
+    return bool(_TRIVIAL_ASSERTION_RE.match(line))
+
+
+def is_trivial_formula(kind: str, formula_text: str) -> bool:
+    """Whether an extracted requirement node asserts nothing.
+
+    The graph pipeline carries ``kind`` and the predicate separately, so this
+    decides structurally rather than re-matching a source line.
+
+    Args:
+        kind: The statement keyword, e.g. ``"require"``.
+        formula_text: The predicate alone, without the keyword.
+
+    Returns:
+        True when an asserting statement's predicate is the literal ``true``.
+    """
+    if kind not in _ASSERTING_KINDS:
+        return False
+    return formula_text.strip().rstrip(";").strip() == "true"
+
+
+def _annotated_code(raw: List[str], masked: List[str], i: int) -> str:
+    """The code an annotation on line *i* attaches to, comments masked out.
+
+    A tag either sits on the code line or opens a comment on the line above
+    the code it describes; in the second shape the tagged line holds no code,
+    so this looks ahead to the first line that does. A blank line ends that
+    search -- past it the comment is a section header, not an annotation.
+    """
+    if i < 0 or i >= len(masked):
+        return ""
+    if masked[i].strip():
+        return masked[i]
+    j = i + 1
+    while j < len(masked) and not masked[j].strip():
+        if not raw[j].strip():
+            return ""
+        j += 1
+    return masked[j] if j < len(masked) else ""
+
+
 def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation]:
     """Scan all lines for bracket tags and return RfcAnnotation nodes.
 
@@ -344,6 +414,7 @@ def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation
                 file=filepath,
                 line=i,
                 tags=tags,
+                trivial=is_trivial_assertion(_annotated_code(lines, masked_lines, i)),
             )
         )
     return annotations
@@ -725,22 +796,34 @@ def compute_coverage(
     tag resolve to anything at all".
     """
     manifest_keys = set(requirements.keys())
-    covered_ids: set[str] = set()
     warnings: List[str] = []
     prefix_only_ids: set[str] = set()
+    # A requirement with one real check and one `require true` stays covered:
+    # the real check discharges it and the trivial one is noise. Only a
+    # requirement whose every exact witness is trivial loses its credit.
+    real_ids: set[str] = set()
+    trivial_ids: set[str] = set()
 
     for ann in annotations:
         for tag in ann.tags:
             exact_id = exact_manifest_id(tag, manifest_keys)
             if exact_id is not None:
-                covered_ids.add(exact_id)
+                (trivial_ids if ann.trivial else real_ids).add(exact_id)
                 continue
 
             expanded = normalize_tag_to_manifest_ids(tag, manifest_keys)
             prefix_only_ids.update(expanded)
             warnings.append(coarse_or_unresolvable_warning(tag, expanded))
 
-    covered_ids &= manifest_keys
+    vacuous_ids = (trivial_ids - real_ids) & manifest_keys
+    if vacuous_ids:
+        logger.info(
+            "compute_coverage: %d requirement(s) demoted -- every exact "
+            "witness asserts nothing: %s",
+            len(vacuous_ids),
+            sorted(vacuous_ids),
+        )
+    covered_ids = real_ids & manifest_keys
     prefix_only_ids -= covered_ids
     total = len(requirements)
     covered = len(covered_ids)

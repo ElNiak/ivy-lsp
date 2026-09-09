@@ -151,7 +151,7 @@ class TestRequirementGraphRfcCoverage:
         req = RequirementNode(
             id="/test/file.ivy:1",
             kind="require",
-            formula_text="true",
+            formula_text="c ~= c",
             line=1,
             col=0,
             file="/test/file.ivy",
@@ -174,7 +174,7 @@ class TestRequirementGraphRfcCoverage:
         req = RequirementNode(
             id="/test/file.ivy:8",
             kind="require",
-            formula_text="true",
+            formula_text="c ~= c",
             line=8,
             col=0,
             file="/test/file.ivy",
@@ -219,7 +219,7 @@ class TestRequirementGraphRfcCoverage:
         req = RequirementNode(
             id="/test/file.ivy:8",
             kind="require",
-            formula_text="true",
+            formula_text="c ~= c",
             line=8,
             col=0,
             file="/test/file.ivy",
@@ -266,7 +266,7 @@ class TestRequirementGraphRfcCoverage:
         req = RequirementNode(
             id="/test/file.ivy:8",
             kind="require",
-            formula_text="true",
+            formula_text="c ~= c",
             line=8,
             col=0,
             file="/test/file.ivy",
@@ -303,7 +303,7 @@ class TestRequirementGraphRfcCoverage:
         req = RequirementNode(
             id="/test/file.ivy:8",
             kind="require",
-            formula_text="true",
+            formula_text="c ~= c",
             line=8,
             col=0,
             file="/test/file.ivy",

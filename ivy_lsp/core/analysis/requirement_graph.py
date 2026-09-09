@@ -22,6 +22,46 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _covered_exact_ids(requirements: Any, rfc_keys: Set[str]) -> Set[str]:
+    """Manifest ids exactly tagged by at least one non-vacuous requirement.
+
+    A requirement carrying one real check and one ``require true`` stays
+    covered: the real check discharges it and the trivial one is noise. Only
+    an id whose every exact witness asserts nothing loses its credit. That
+    rule is shared with ``compute_coverage()`` in ``rfc_annotations.py`` and
+    with ``ivy_coverage``'s witness report, so the surfaces agree on numbers.
+
+    Args:
+        requirements: ``RequirementNode`` values to scan.
+        rfc_keys: Manifest requirement ids, for exact tag resolution.
+
+    Returns:
+        The subset of *rfc_keys* holding at least one real witness.
+    """
+    from ivy_lsp.core.semantic.rfc_annotations import (
+        exact_manifest_id,
+        is_trivial_formula,
+    )
+
+    real: Set[str] = set()
+    trivial: Set[str] = set()
+    for req in requirements:
+        bucket = trivial if is_trivial_formula(req.kind, req.formula_text) else real
+        for tag in req.bracket_tags:
+            exact_id = exact_manifest_id(tag, rfc_keys)
+            if exact_id is not None:
+                bucket.add(exact_id)
+    vacuous = (trivial - real) & rfc_keys
+    if vacuous:
+        logger.info(
+            "coverage: %d requirement(s) demoted -- every exact witness "
+            "asserts nothing: %s",
+            len(vacuous),
+            sorted(vacuous),
+        )
+    return real & rfc_keys
+
+
 # ---------------------------------------------------------------------------
 # Snapshot (thread-safe frozen copy for read-only use)
 # ---------------------------------------------------------------------------
@@ -83,16 +123,8 @@ class GraphSnapshot:
 
     def get_uncovered_requirements(self) -> List["RfcRequirement"]:
         """Return RFC requirements not exactly identified by any bracket tag."""
-        from ivy_lsp.core.semantic.rfc_annotations import exact_manifest_id
-
         rfc_keys = set(self.rfc_requirements.keys())
-        covered_ids: Set[str] = set()
-        for req in self.requirements.values():
-            for tag in req.bracket_tags:
-                exact_id = exact_manifest_id(tag, rfc_keys)
-                if exact_id is not None:
-                    covered_ids.add(exact_id)
-        covered_ids &= rfc_keys
+        covered_ids = _covered_exact_ids(self.requirements.values(), rfc_keys)
         return [
             r for r_id, r in self.rfc_requirements.items() if r_id not in covered_ids
         ]
@@ -103,19 +135,13 @@ class GraphSnapshot:
         Counts exact tag matches only (see ``exact_manifest_id``) -- a tag
         that only resolves via prefix/section expansion (e.g. a bracket
         tag ``[rfc4271:6]`` matching every ``rfc4271:6.*`` entry) does not
-        count as covering any of them. This mirrors ``compute_coverage()``
-        in ``rfc_annotations.py`` so the two surfaces agree on numbers.
+        count as covering any of them, and a requirement whose every exact
+        witness asserts nothing (``require true``) is demoted. This mirrors
+        ``compute_coverage()`` in ``rfc_annotations.py`` so the two surfaces
+        agree on numbers.
         """
-        from ivy_lsp.core.semantic.rfc_annotations import exact_manifest_id
-
         rfc_keys = set(self.rfc_requirements.keys())
-        covered_ids: Set[str] = set()
-        for req in self.requirements.values():
-            for tag in req.bracket_tags:
-                exact_id = exact_manifest_id(tag, rfc_keys)
-                if exact_id is not None:
-                    covered_ids.add(exact_id)
-        covered_ids &= rfc_keys
+        covered_ids = _covered_exact_ids(self.requirements.values(), rfc_keys)
         return {
             "total": len(self.rfc_requirements),
             "covered": len(covered_ids),
@@ -661,22 +687,15 @@ class RequirementGraph:
 
         Counts exact tag matches only (see ``exact_manifest_id``) -- a tag
         that only resolves via prefix/section expansion does not count as
-        covering any of the requirements it expands to. This mirrors
+        covering any of the requirements it expands to, and a requirement
+        whose every exact witness asserts nothing is demoted. This mirrors
         ``compute_coverage()`` in ``rfc_annotations.py`` and
         ``GraphSnapshot.get_coverage_stats()`` above so all three surfaces
         agree on numbers.
         """
-        from ivy_lsp.core.semantic.rfc_annotations import exact_manifest_id
-
         with self._lock:
             rfc_keys = set(self.rfc_requirements.keys())
-            covered_ids: Set[str] = set()
-            for req in self.requirements.values():
-                for tag in req.bracket_tags:
-                    exact_id = exact_manifest_id(tag, rfc_keys)
-                    if exact_id is not None:
-                        covered_ids.add(exact_id)
-            covered_ids &= rfc_keys
+            covered_ids = _covered_exact_ids(self.requirements.values(), rfc_keys)
             return {
                 "total": len(self.rfc_requirements),
                 "covered": len(covered_ids),
@@ -691,17 +710,9 @@ class RequirementGraph:
         directly from ``bracket_tags``, independent of
         ``wire_coverage_edges()``.
         """
-        from ivy_lsp.core.semantic.rfc_annotations import exact_manifest_id
-
         with self._lock:
             rfc_keys = set(self.rfc_requirements.keys())
-            covered_ids: Set[str] = set()
-            for req in self.requirements.values():
-                for tag in req.bracket_tags:
-                    exact_id = exact_manifest_id(tag, rfc_keys)
-                    if exact_id is not None:
-                        covered_ids.add(exact_id)
-            covered_ids &= rfc_keys
+            covered_ids = _covered_exact_ids(self.requirements.values(), rfc_keys)
             return [
                 r
                 for r_id, r in self.rfc_requirements.items()

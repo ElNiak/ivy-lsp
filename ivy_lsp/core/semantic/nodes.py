@@ -120,3 +120,8 @@ class RfcAnnotation:
     line: int
     tags: List[str] = field(default_factory=list)  # e.g. ["rfc9000:4.1", "rfc9000:8.1"]
     node_id: Optional[str] = None  # linked semantic node id
+    # Whether the annotated statement asserts nothing (``require true``).
+    # Decided at parse time, where the masked code line is already in hand;
+    # every RfcAnnotation is built in parse_file_rfc_annotations, so no
+    # deserialization path can silently leave this False.
+    trivial: bool = False
