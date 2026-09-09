@@ -39,6 +39,68 @@ _MISSING_MODULE_RE = re.compile(r"module ([A-Za-z0-9_.-]+)\.ivy not found")
 _ACCEPTABLE_STALENESS = ("fresh", "stale_minor")
 
 
+def _protocol_files(all_files: list[str], root: str, protocol_dir: str) -> list[str]:
+    """The subset of *all_files* inside *protocol_dir*, relative to it.
+
+    Filters a list the caller already has rather than asking for a fresh
+    one. ``find_ivy_files_cached`` ignores the search root it is handed
+    once its cache is warm and returns the workspace-wide list, so asking
+    it for a single protocol's files would hand back every file in the
+    workspace -- rebuilding everything while appearing to rebuild one
+    protocol, which is precisely what this path exists to avoid.
+
+    Args:
+        all_files: Paths relative to *root*.
+        root: Workspace root the paths are relative to.
+        protocol_dir: Absolute path of the protocol directory.
+
+    Returns:
+        Paths relative to *protocol_dir*.
+    """
+    prefix = os.path.relpath(protocol_dir, root)
+    if prefix in (".", ""):
+        return list(all_files)
+    prefix += os.sep
+    return [
+        os.path.relpath(os.path.join(root, f), protocol_dir)
+        for f in all_files
+        if f.startswith(prefix)
+    ]
+
+
+def _rebuild_protocol_model(
+    protocol_dir: str,
+    files: list[str],
+    resolver: Any,
+    resolve_callback: Any,
+    stdlib_modules: frozenset[str],
+) -> Any:
+    """Rebuild one protocol's semantic model from source.
+
+    ``build_semantic_model`` scopes manifest discovery to the root it is
+    given, so pointing it at a protocol directory yields that protocol's
+    model and nothing else.
+
+    Args:
+        protocol_dir: Absolute path of the protocol directory.
+        files: That protocol's .ivy files, relative to *protocol_dir*.
+        resolver: Include resolver instance, or None.
+        resolve_callback: Fallback resolve callable when *resolver* is None.
+        stdlib_modules: Known stdlib module names.
+
+    Returns:
+        A SemanticModel, or None when the build failed.
+    """
+    from ivy_lsp.core.semantic.model_builder import build_semantic_model
+
+    return build_semantic_model(
+        root=protocol_dir,
+        find_files_fn=lambda _root: files,
+        include_resolver=(resolver.resolve if resolver else resolve_callback),
+        stdlib_modules=stdlib_modules,
+    )
+
+
 def build_mcp_model(
     workspace_context: Any,
     root: str,
@@ -84,33 +146,71 @@ def build_mcp_model(
             merged = SemanticModel()
             used_protos: list[str] = []
             skipped_protos: list[str] = []
+            stale: list[tuple[str, str]] = []  # (protocol, protocol_dir)
             for proto, idx in workspace_context.protocol_indexes.items():
                 # Version fingerprint: reject index built by different ivy-lsp
                 manifest_version = idx.manifest.get("builder_version")
+                reason = None
                 if manifest_version and manifest_version != __version__:
-                    skipped_protos.append(f"{proto}(version mismatch)")
-                    continue
-                if idx.semantic_model is None:
-                    skipped_protos.append(f"{proto}(no model)")
-                    continue
-                if idx.staleness.status not in _ACCEPTABLE_STALENESS:
-                    skipped_protos.append(f"{proto}({idx.staleness.status})")
+                    reason = "version mismatch"
+                elif idx.semantic_model is None:
+                    reason = "no model"
+                elif idx.staleness.status not in _ACCEPTABLE_STALENESS:
+                    reason = idx.staleness.status
+                if reason is not None:
+                    skipped_protos.append(f"{proto}({reason})")
+                    # Every reason means "the cache is unusable", never "the
+                    # source is unusable", so each one is rebuildable.
+                    stale.append((proto, os.path.dirname(idx.index_dir)))
                     continue
                 merged.merge_from(idx.semantic_model)
                 used_protos.append(proto)
 
-            if used_protos and merged.node_count() > 0 and not skipped_protos:
+            # Rebuild only what the cache could not supply, rather than
+            # discarding a valid merge because one protocol of seven went
+            # stale. Requires something worth keeping: with nothing usable
+            # this is just a full rebuild spelled the long way.
+            rebuilt: list[str] = []
+            failed: list[str] = []
+            if stale and used_protos:
+                all_files = find_ivy_files_fn(root)
+                for proto, proto_dir in stale:
+                    files = _protocol_files(all_files, root, proto_dir)
+                    if not files:
+                        # A protocol with no sources contributes nothing; it
+                        # is not a failure (`patterns` is permanently empty).
+                        continue
+                    sub_model = _rebuild_protocol_model(
+                        proto_dir,
+                        files,
+                        resolver,
+                        resolve_callback,
+                        stdlib_modules,
+                    )
+                    if sub_model is None:
+                        failed.append(proto)
+                        continue
+                    merged.merge_from(sub_model)
+                    rebuilt.append(proto)
+
+            if used_protos and merged.node_count() > 0 and not failed:
                 logger.info(
-                    "Loaded semantic model from offline index: " "%d nodes from %s",
+                    "Loaded semantic model from offline index: %d nodes " "from %s%s",
                     merged.node_count(),
                     ", ".join(used_protos),
+                    f" (rebuilt {', '.join(rebuilt)})" if rebuilt else "",
                 )
+                # Persist so the rebuilt protocols load from cache next
+                # time; write_model_to_index splits per protocol already.
+                if rebuilt and write_model_fn is not None:
+                    write_model_fn(merged)
                 return merged
-            elif skipped_protos:
+            if skipped_protos:
                 logger.info(
                     "Offline index incomplete, falling back to full build "
-                    "(skipped: %s)",
+                    "(skipped: %s%s)",
                     ", ".join(skipped_protos),
+                    f"; rebuild failed for {', '.join(failed)}" if failed else "",
                 )
     except Exception:
         logger.debug(
