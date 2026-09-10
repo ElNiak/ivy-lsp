@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import shutil
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
+from ivy_lsp.core.verification import detect_isolates_for_file
 from ivy_lsp.core.verification import run_ivy_check as shared_ivy_check
 from ivy_lsp.core.verification import run_ivy_compile as shared_ivy_compile
 from ivy_lsp.core.verification import run_ivy_show as shared_ivy_show
@@ -20,6 +23,7 @@ from ivy_lsp.mcp.tools import error_response, inject_scope_metadata, safe_tool
 from ivy_lsp.mcp.tools._helpers import resolve_scope, validated_path_or_error
 from ivy_lsp.mcp.tools.verification_cache import (
     CacheEntry,
+    IncludeClosure,
     cache_is_fresh,
     cache_per_isolate_results,
     content_sha_for,
@@ -27,10 +31,23 @@ from ivy_lsp.mcp.tools.verification_cache import (
     evict_oldest,
     get_cache_summary,
     get_file_mtime,
-    get_include_mtimes,
+    resolve_include_closure,
 )
 
 logger = logging.getLogger(__name__)
+
+#: Fold order for a fan-out's per-isolate outcomes, most severe first. A
+#: refutation outranks an unfinished neighbour: FAIL is a fact about the model
+#: that no amount of unfinished work elsewhere can undo, and collapsing it into
+#: the timeout would send the caller to ``retry_with_budget`` for a defect a
+#: longer budget cannot fix. The timed-out isolate is not lost either -- it is
+#: named in ``evidence.unevaluated``, the field built for exactly this.
+_STATUS_RANK = {
+    _outcome.FAIL: 0,
+    _outcome.INCOMPLETE: 1,
+    _outcome.VACUOUS: 2,
+    _outcome.PASS: 3,
+}
 
 
 def _with_verify_outcome(result: dict, isolate: str | None) -> dict:
@@ -51,6 +68,13 @@ def _with_verify_outcome(result: dict, isolate: str | None) -> dict:
     the default outcome instead reported a failing isolate as ERROR --
     ``fix_environment`` when the model is what is wrong.
 
+    A fan-out result is skipped for a third reason: its outcome is folded from
+    the per-isolate outcomes by `_fold_fan_out_outcome`, and recomputing one
+    from the merged ``check_results`` would read the merged dict as a single
+    run. ``compute_verify_outcome`` tests ``timed_out`` before it reads a
+    single check, so one stalled isolate would erase a refutation another
+    isolate proved.
+
     Args:
         result: The dict the handler is about to return.
         isolate: The run's ``isolate=`` argument, if any.
@@ -58,9 +82,301 @@ def _with_verify_outcome(result: dict, isolate: str | None) -> dict:
     Returns:
         The same dict, for use in a return expression.
     """
+    if result.get("fan_out"):
+        return result
     if "check_results" in result:
         result["outcome"] = _outcome.compute_verify_outcome(result, isolate)
     return result
+
+
+def _enrich_counterexample(result: dict) -> None:
+    """Attach a parsed counterexample to a failing run, in place.
+
+    Args:
+        result: One ``run_ivy_check`` result. Left untouched when the run
+            succeeded or its output carries no counterexample.
+    """
+    if result.get("success", True):
+        return
+    from ivy_lsp.infra.utils.counterexample_parser import parse_counterexample
+
+    cex = parse_counterexample(result.get("raw_output", ""))
+    if cex is None:
+        return
+    from ivy_lsp.infra.utils.counterexample_formatter import format_counterexample
+
+    result["counterexample"] = cex
+    result["counterexample_trace"] = format_counterexample(cex)
+
+
+async def _detect_isolates(
+    ctx: Any, abs_path: str, closure: IncludeClosure
+) -> list[str]:
+    """Name the isolates declared by a file and everything it includes.
+
+    Ivy's declared ``isolate`` boundary is the model's own unit of independent
+    attack, which is what makes it the unit to fan out over. The closure is
+    searched too, not just the entry file: an entry point typically declares
+    none of its own and includes the stack that does.
+
+    Args:
+        ctx: The MCP ToolContext, for its semantic model.
+        abs_path: Absolute path of the entry file.
+        closure: The entry file's include closure.
+
+    Returns:
+        Isolate and extract names in discovery order, deduplicated. Empty when
+        the model is not available or declares none -- both of which leave the
+        caller to run the whole file, never to verify nothing.
+    """
+    try:
+        model = ctx.get_model()
+        if inspect.isawaitable(model):
+            model = await model
+    except Exception:  # a model miss must not fail the verification
+        logger.debug("[ivy_verify] no semantic model for isolate detection")
+        return []
+    if model is None or not hasattr(model, "get_nodes_in_file"):
+        return []
+
+    paths: list[str] = []
+    for path in [abs_path, *sorted(closure.mtimes)]:
+        for candidate in (path, os.path.realpath(path)):
+            if candidate not in paths:
+                paths.append(candidate)
+
+    names: list[str] = []
+    for path in paths:
+        try:
+            nodes = model.get_nodes_in_file(path)
+        except Exception:
+            continue
+        symbols = [
+            {"name": getattr(n, "name", None), "kind": getattr(n, "kind", None)}
+            for n in nodes
+        ]
+        for name in detect_isolates_for_file(symbols):
+            if name and name not in names:
+                names.append(name)
+    return names
+
+
+async def _run_isolates(
+    run_one: Callable[[str, float], Awaitable[dict]],
+    isolates: list[str],
+    total_budget: float,
+) -> tuple[list[tuple[str, float, dict]], list[str]]:
+    """Run each isolate under its fair share of one total budget.
+
+    The share is ``remaining / isolates_left``, recomputed before each run, and
+    the whole fan-out is bounded by *total_budget*. Two properties follow, and
+    both are the point. A stalling isolate cannot spend the budget of the ones
+    after it -- which is the 600-second wall this exists to break up -- and the
+    fan-out never outlives the single whole-file run it replaced, so the
+    ``safe_tool`` decorator (``max(900, timeout + 30)``) never fires and kills
+    the partial results before they can be merged.
+
+    Runs are sequential. Ivy spawns a solver per run, and the verdicts are
+    worth more than the overlap: an ordered, bounded sequence is what lets the
+    budget be re-divided from what the previous isolate actually spent.
+
+    Args:
+        run_one: Coroutine function taking ``(isolate, budget_seconds)``.
+        isolates: The isolates to verify, in order.
+        total_budget: Seconds the whole fan-out may spend.
+
+    Returns:
+        ``(runs, skipped)`` -- ``runs`` holds ``(isolate, budget, result)`` for
+        each isolate that ran, in order; ``skipped`` names the tail the budget
+        never reached.
+    """
+    runs: list[tuple[str, float, dict]] = []
+    deadline = time.monotonic() + total_budget
+    for index, isolate in enumerate(isolates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return runs, list(isolates[index:])
+        budget = remaining / (len(isolates) - index)
+        runs.append((isolate, budget, await run_one(isolate, budget)))
+    return runs, []
+
+
+def _unevaluated_entry(isolate: str) -> dict:
+    """A check-results summary entry for an isolate that evaluated nothing.
+
+    Shaped like ``parse_check_results`` output, including the ``by_type`` map
+    ``extract_error_summary`` indexes into. Zero passed and zero failed is how
+    the rest of the stack already spells "listed but never evaluated": it is
+    what ``check_evaluated`` tests, so the journal writes no verdict for it and
+    ``unevaluated_isolates`` names it.
+
+    Args:
+        isolate: The isolate that produced no verdict.
+
+    Returns:
+        One summary entry.
+    """
+    return {"name": isolate, "passed": 0, "failed": 0, "by_type": {}}
+
+
+def _fold_fan_out_outcome(
+    per_isolate: list[tuple[str, dict]], skipped: list[str]
+) -> dict:
+    """Fold N per-isolate outcomes into the one outcome ivy_verify returns.
+
+    Severity follows `_STATUS_RANK`: FAIL, then INCOMPLETE, then VACUOUS, then
+    PASS. Every isolate that reached no verdict of its own -- timed out,
+    aborted, or never started because the budget ran out -- is named in
+    ``evidence.unevaluated``, so a PASS or a FAIL can never be read as a
+    statement about isolates nobody checked.
+
+    Args:
+        per_isolate: ``(isolate, outcome)`` for each isolate that ran.
+        skipped: Isolates the budget never reached.
+
+    Returns:
+        A validated outcome envelope carrying ``mode: "fan_out"``.
+
+    Raises:
+        ContractViolation: If the fold produced an outcome that cannot be
+            true. Raised by ``outcome.validate``, never caught here: a
+            composed verdict nobody can justify must not reach a caller.
+    """
+    evaluated = discharged = refuted = checks_skipped = 0
+    subjects: list[str] = []
+    unevaluated: list[str] = []
+    details: list[str] = []
+    status = _outcome.PASS
+    reason: str | None = None
+
+    for _name, out in per_isolate:
+        ev = out.get("evidence") or {}
+        evaluated += ev.get("evaluated", 0)
+        discharged += ev.get("discharged", 0)
+        refuted += ev.get("refuted", 0)
+        checks_skipped += ev.get("skipped", 0)
+        for subject in ev.get("subjects") or []:
+            if subject not in subjects:
+                subjects.append(subject)
+        for name in ev.get("unevaluated") or []:
+            if name not in unevaluated:
+                unevaluated.append(name)
+        sub_status = out.get("status")
+        if _STATUS_RANK.get(sub_status, 0) < _STATUS_RANK.get(status, 3):
+            status, reason = sub_status, out.get("reason")
+        if sub_status != _outcome.PASS:
+            details.append(f"{_name}: {out.get('reason')}")
+
+    # Second pass: an isolate whose own run named it nowhere evaluated nothing.
+    # Done after the first so a later isolate's subjects still count.
+    for name, _out in per_isolate:
+        if name not in subjects and name not in unevaluated:
+            unevaluated.append(name)
+    for name in skipped:
+        if name not in unevaluated:
+            unevaluated.append(name)
+    if skipped:
+        details.append(f"{len(skipped)} isolate(s) skipped: budget exhausted")
+
+    if not per_isolate:
+        # The budget was gone before the first isolate started. Nothing was
+        # evaluated, so PASS is not available and INCOMPLETE is the truth.
+        status, reason = _outcome.INCOMPLETE, "timeout"
+
+    out = _outcome.make(
+        "ivy_verify",
+        status,
+        reason=reason,
+        detail="; ".join(details),
+        evidence_=_outcome.evidence(
+            "checks",
+            evaluated=evaluated,
+            discharged=discharged,
+            refuted=refuted,
+            skipped=checks_skipped,
+            subjects=subjects,
+            unevaluated=unevaluated,
+        ),
+        mode="fan_out",
+    )
+    out["partial"] = _outcome.is_partial(reason)
+    _outcome.validate(out)
+    return out
+
+
+def _merge_fan_out(runs: list[tuple[str, float, dict]], skipped: list[str]) -> dict:
+    """Compose one ``ivy_verify`` result from N per-isolate runs.
+
+    An interrupted run contributes a zero-count summary entry and none of its
+    check totals. Its partial output is deliberately not mined: a PASS derived
+    from half a run would close an open counterexample falsely, which is the
+    same rule ``_partial_verify`` and ``verify_result_events`` already apply to
+    a whole-file run that died.
+
+    Args:
+        runs: ``(isolate, budget, result)`` for each isolate that ran.
+        skipped: Isolates the budget never reached.
+
+    Returns:
+        A ``run_ivy_check``-shaped dict with the fan-out's own fields added:
+        ``fan_out``, ``isolates``, ``isolates_skipped``, ``isolate_budgets``
+        and the folded ``outcome``.
+    """
+    per_isolate: list[tuple[str, dict]] = []
+    diagnostics: list[dict] = []
+    summary: list[dict] = []
+    failed_checks: list[dict] = []
+    raw_parts: list[str] = []
+    error_bits: list[str] = []
+    budgets: dict[str, float] = {}
+    total = passed = failed = 0
+    duration = 0.0
+
+    for isolate, budget, sub in runs:
+        budgets[isolate] = round(budget, 2)
+        out = _outcome.compute_verify_outcome(sub, isolate)
+        per_isolate.append((isolate, out))
+        duration += sub.get("duration_seconds") or 0.0
+        diagnostics.extend(sub.get("diagnostics") or [])
+        raw = sub.get("raw_output") or ""
+        if raw:
+            raw_parts.append(f"=== isolate {isolate} ===\n{raw}")
+        if out["status"] != _outcome.PASS:
+            error_bits.append(f"{isolate}: {out.get('detail') or out['status']}")
+        if out["status"] == _outcome.INCOMPLETE:
+            summary.append(_unevaluated_entry(isolate))
+            continue
+        checks = sub.get("check_results") or {}
+        total += checks.get("total", 0)
+        passed += checks.get("passed", 0)
+        failed += checks.get("failed", 0)
+        summary.extend(checks.get("isolate_summary") or [])
+        failed_checks.extend(checks.get("failed_checks") or [])
+
+    for isolate in skipped:
+        summary.append(_unevaluated_entry(isolate))
+
+    outcome = _fold_fan_out_outcome(per_isolate, skipped)
+    return {
+        "success": outcome["status"] == _outcome.PASS,
+        "diagnostics": diagnostics,
+        "diagnostic_count": len(diagnostics),
+        "error_summary": "; ".join(error_bits),
+        "check_results": {
+            "total": total,
+            "passed": passed,
+            "failed": failed,
+            "isolate_summary": summary,
+            "failed_checks": failed_checks,
+        },
+        "raw_output": "\n".join(raw_parts),
+        "duration_seconds": round(duration, 2),
+        "fan_out": True,
+        "isolates": [isolate for isolate, _b, _r in runs] + list(skipped),
+        "isolates_skipped": list(skipped),
+        "isolate_budgets": budgets,
+        "outcome": outcome,
+    }
 
 
 def register_verification_tools(mcp: Any, ctx: Any) -> None:
@@ -76,6 +392,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
         compact: bool = True,
         scope: str = "",
         timeout: float = 120.0,
+        fan_out: bool = False,
     ) -> dict:
         """Runs ivy_check on an Ivy file to verify formal properties.
 
@@ -97,6 +414,16 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 the result summary.  Empty string (default) = no scoping.
             timeout: Maximum seconds to wait for ivy_check (default 120).
                 Complex models with many isolates may need longer timeouts.
+                Under fan_out this is the budget for the whole fan-out, shared
+                out between the isolates, not a per-isolate figure.
+            fan_out: When True and no isolate was named, verify each declared
+                isolate in its own ivy_check run instead of the whole file in
+                one. Each isolate gets a fair share of timeout, so one stalled
+                isolate no longer costs the others their verdicts, and the
+                result names every isolate that reached none. Off by default:
+                a whole-file run is one solver invocation and stays cheaper
+                whenever it completes. Ignored when isolate= is given, and it
+                falls back to the whole-file run when no isolate is declared.
         """
         if not shutil.which("ivy_check"):
             return error_response(
@@ -124,6 +451,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 "isolate": isolate,
                 "use_cache": use_cache,
                 "scope": scope,
+                "fan_out": fan_out,
             },
         ) as _tt:
             abs_path, err = validated_path_or_error(ctx, relative_path)
@@ -197,55 +525,98 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # and nothing downstream could detect that. Taken here, such an
             # edit shows up as a mismatch and forces a re-verification.
             content_sha = content_sha_for(abs_path)
+            # Sampled before the run for the same reason as the digest above,
+            # and now also because fan-out needs the closure to find the
+            # isolates. An include edited mid-run then shows up as a mismatch
+            # and forces a re-verification instead of being recorded as the
+            # state the verdict was proved against.
+            closure = resolve_include_closure(abs_path, ctx.include_resolver)
 
-            # Phase 2: Run subprocess WITHOUT holding lock
-            try:
-                result = await shared_ivy_check(
-                    filepath=abs_path,
-                    workspace_root=ctx.root,
-                    isolate=isolate,
-                    staging_dir=ctx.staging_dir,
-                    resolver=ctx.include_resolver,
-                    timeout=timeout,
-                )
-
-                if not result.get("success", True):
-                    from ivy_lsp.infra.utils.counterexample_parser import (
-                        parse_counterexample,
+            fan_out_isolates: list[str] = []
+            fan_out_skipped_reason: str | None = None
+            if fan_out:
+                if isolate is not None:
+                    fan_out_skipped_reason = (
+                        "isolate= names one isolate already; fan-out divides a "
+                        "whole-file run"
                     )
-
-                    raw = result.get("raw_output", "")
-                    cex = parse_counterexample(raw)
-                    if cex is not None:
-                        result["counterexample"] = cex
-                        from ivy_lsp.infra.utils.counterexample_formatter import (
-                            format_counterexample,
+                else:
+                    fan_out_isolates = await _detect_isolates(ctx, abs_path, closure)
+                    if not fan_out_isolates:
+                        fan_out_skipped_reason = (
+                            "no isolate is declared by this file or its includes"
                         )
 
-                        result["counterexample_trace"] = format_counterexample(cex)
+            def _store(key_isolate: str | None, payload: dict) -> None:
+                """Cache one result. Caller must hold ``_verify_cache_lock``."""
+                _verify_cache[(abs_path, key_isolate)] = CacheEntry(
+                    result=dict(payload),
+                    file_mtime=get_file_mtime(abs_path),
+                    include_mtimes=dict(closure.mtimes),
+                    content_sha=content_sha,
+                    closure_complete=closure.complete,
+                )
+                evict_oldest(_verify_cache)
+
+            # Phase 2: Run subprocess WITHOUT holding lock
+            runs: list[tuple[str, float, dict]] = []
+            try:
+                if fan_out_isolates:
+
+                    async def _run_one(iso: str, budget: float) -> dict:
+                        sub = await shared_ivy_check(
+                            filepath=abs_path,
+                            workspace_root=ctx.root,
+                            isolate=iso,
+                            staging_dir=ctx.staging_dir,
+                            resolver=ctx.include_resolver,
+                            timeout=budget,
+                        )
+                        _enrich_counterexample(sub)
+                        return sub
+
+                    runs, skipped = await _run_isolates(
+                        _run_one, fan_out_isolates, timeout
+                    )
+                    result = _merge_fan_out(runs, skipped)
+                else:
+                    result = await shared_ivy_check(
+                        filepath=abs_path,
+                        workspace_root=ctx.root,
+                        isolate=isolate,
+                        staging_dir=ctx.staging_dir,
+                        resolver=ctx.include_resolver,
+                        timeout=timeout,
+                    )
+                    _enrich_counterexample(result)
+                    if fan_out:
+                        result["fan_out"] = False
+                        result["fan_out_skipped_reason"] = fan_out_skipped_reason
 
                 result["cached"] = False
 
                 # Phase 3: Write to cache under lock
-                include_mtimes = get_include_mtimes(abs_path, ctx.include_resolver)
                 async with _verify_cache_lock:
-                    _verify_cache[cache_key] = CacheEntry(
-                        result=dict(result),
-                        file_mtime=get_file_mtime(abs_path),
-                        include_mtimes=include_mtimes,
-                        content_sha=content_sha,
-                    )
-                    evict_oldest(_verify_cache)
+                    # A fan-out sub-run is a real (file, isolate) verification,
+                    # so it is stored the way an explicit isolate= call stores
+                    # one -- with its own check_results, which the synthesised
+                    # entries below never carry.
+                    for iso, _budget, sub in runs:
+                        _store(iso, sub)
+                    _store(isolate, result)
 
                     if isolate is None:
-                        raw_output = result.get("raw_output", "")
+                        # Also mine any `isolate X: PASS` status lines, which
+                        # can name isolates no run was launched for. Entries
+                        # already stored above are left alone.
                         cache_per_isolate_results(
                             _verify_cache,
                             abs_path,
-                            raw_output,
+                            result.get("raw_output", ""),
                             result,
-                            include_mtimes=include_mtimes,
+                            include_mtimes=closure.mtimes,
                             content_sha=content_sha,
+                            closure_complete=closure.complete,
                         )
 
                     _verify_in_flight.discard(cache_key)
@@ -275,11 +646,26 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
 
             inject_scope_metadata(result, scope, _resolved_scope)
 
-            from ivy_lsp.mcp.tools.verify_journal import journal_verify_result
+            from ivy_lsp.mcp.tools import verify_journal
 
-            journal_warnings = journal_verify_result(
-                ctx, relative_path, isolate, result
-            )
+            # Each fan-out sub-run is journalled on its own, never the merged
+            # dict. ``verify_result_events`` reads the merged shape as one run:
+            # a single unfinished isolate makes it INCOMPLETE, and an
+            # INCOMPLETE run with no isolate= requested yields no events at
+            # all -- so journalling the merge would drop every verdict the
+            # other isolates did reach, on the surface the hooks read.
+            journal_warnings: list[str] = []
+            if runs:
+                for iso, _budget, sub in runs:
+                    journal_warnings.extend(
+                        verify_journal.journal_verify_result(
+                            ctx, relative_path, iso, sub
+                        )
+                    )
+            else:
+                journal_warnings = verify_journal.journal_verify_result(
+                    ctx, relative_path, isolate, result
+                )
             if journal_warnings:
                 result.setdefault("warnings", []).extend(journal_warnings)
 

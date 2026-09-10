@@ -42,12 +42,19 @@ class CacheEntry:
     verification was launched. It defaults to ``""`` -- meaning "no hash was
     recorded" -- which `cache_is_fresh` reads as a reason to fall back to
     mtime, never as a reason to call the entry fresh.
+
+    ``closure_complete`` says whether `resolve_include_closure` could name
+    every file this verification depended on. False makes the entry
+    permanently unfresh; see `cache_is_fresh` for why that is the only safe
+    reading. It defaults to True because that is what every construction site
+    predating the field meant -- a closure walk that reported no failure.
     """
 
     result: dict
     file_mtime: float
     include_mtimes: dict[str, float]
     content_sha: str = ""
+    closure_complete: bool = True
 
 
 def create_cache() -> tuple[dict, asyncio.Lock, set]:
@@ -66,10 +73,26 @@ def get_file_mtime(abs_path: str) -> float:
         return 0.0
 
 
-def get_include_mtimes(
+@dataclass(frozen=True)
+class IncludeClosure:
+    """The set of files a verification depended on, and whether it is all of them.
+
+    ``complete`` is the field that matters. A closure walk drops an include it
+    cannot resolve and stops at ``max_files``; both leave files the entry
+    depends on outside ``mtimes``, where no edit to them can ever invalidate
+    the entry. Carrying that fact beside the mapping is what lets `CacheEntry`
+    refuse to claim freshness it cannot demonstrate.
+    """
+
+    mtimes: dict[str, float]
+    complete: bool = True
+    unresolved: tuple[str, ...] = ()
+
+
+def resolve_include_closure(
     abs_path: str, resolver: Any, *, max_files: int = 500
-) -> dict[str, float]:
-    """Get mtimes for the file's transitive include closure.
+) -> IncludeClosure:
+    """Walk a file's transitive include closure, reporting what it could not reach.
 
     Walks includes breadth-first through ``resolver.resolve``, which applies
     the real search order (same directory, staging, workspace root, stdlib).
@@ -78,6 +101,11 @@ def get_include_mtimes(
     non-existent path has mtime 0.0 both when cached and when re-checked, so an
     edited include could never invalidate the entry.
 
+    An include that will not resolve is still reported, not merely logged. It
+    used to be dropped silently, which left an entry watching a closure with a
+    hole in it while `cache_is_fresh` called that entry fresh -- a stale PASS,
+    which this project treats as a construction error rather than a cache miss.
+
     Args:
         abs_path: Absolute path of the entry file.
         resolver: Object exposing ``resolve(include_name, from_file)`` and
@@ -85,12 +113,20 @@ def get_include_mtimes(
         max_files: Upper bound on closure size, guarding a pathological graph.
 
     Returns:
-        Mapping of absolute include path to its mtime.
+        An `IncludeClosure` whose ``mtimes`` maps each reached include to its
+        mtime, whose ``complete`` is False when any include failed to resolve
+        or the walk hit *max_files*, and whose ``unresolved`` names the
+        include directives that could not be resolved, in encounter order.
     """
     mtimes: dict[str, float] = {}
     seen: set[str] = {abs_path}
+    unresolved: list[str] = []
     queue: list[str] = [abs_path]
-    while queue and len(mtimes) < max_files:
+    truncated = False
+    while queue:
+        if len(mtimes) >= max_files:
+            truncated = True
+            break
         current = queue.pop(0)
         try:
             with open(current, encoding="utf-8", errors="replace") as f:
@@ -103,12 +139,20 @@ def get_include_mtimes(
             except Exception:  # a resolver miss must not fail the whole verify
                 logger.debug("include resolution failed for %s", m.group(1))
                 inc_path = None
-            if not inc_path or inc_path in seen:
+            if not inc_path:
+                if m.group(1) not in unresolved:
+                    unresolved.append(m.group(1))
+                continue
+            if inc_path in seen:
                 continue
             seen.add(inc_path)
             mtimes[inc_path] = get_file_mtime(inc_path)
             queue.append(inc_path)
-    return mtimes
+    return IncludeClosure(
+        mtimes=mtimes,
+        complete=not unresolved and not truncated,
+        unresolved=tuple(unresolved),
+    )
 
 
 def content_sha_for(abs_path: str) -> str:
@@ -166,13 +210,27 @@ def cache_is_fresh(entry: CacheEntry, abs_path: str) -> bool:
     includes have since been edited -- the stale verdict this project treats
     as a construction error rather than a cache miss.
 
+    An entry whose closure walk could not name every dependency is never
+    fresh, whatever its own bytes say. Freshness is a claim that nothing the
+    verification depended on has changed, and an entry missing part of its
+    closure has no evidence for the part it cannot see -- an include that
+    would not resolve is exactly the one likely to be created or renamed next.
+    The rule is enforced here rather than only on load, because a restriction
+    that applied only across a restart would today be unreachable: nothing
+    calls `save_cache` yet, so the in-memory cache is the only cache there is.
+    Enforcing it in the freshness check covers both, now and once the
+    persisted cache is wired.
+
     Args:
         entry: The cached entry to judge.
         abs_path: Absolute path of the file the entry was recorded for.
 
     Returns:
-        True when neither the entry file nor any of its includes has changed.
+        True when the closure was fully resolved and neither the entry file
+        nor any of its includes has changed.
     """
+    if not entry.closure_complete:
+        return False
     if not _entry_file_unchanged(entry, abs_path):
         return False
     for inc_path, cached_mtime in entry.include_mtimes.items():
@@ -397,12 +455,17 @@ def cache_per_isolate_results(
     full_result: dict[str, Any],
     include_mtimes: dict[str, float] | None = None,
     content_sha: str = "",
+    closure_complete: bool = True,
 ) -> None:
     """Extract per-isolate status from verification output and cache each.
 
     ``include_mtimes`` is the entry file's include closure, shared with the
     whole-file cache entry. Omitting it leaves per-isolate entries with an
     empty closure, which no include edit can ever invalidate.
+    ``closure_complete`` travels with it for the same reason: an entry that
+    inherits a closure with a hole in it must inherit the fact that it has
+    one, or `cache_is_fresh` would judge the derived entries by evidence the
+    entry they came from was refused.
 
     ``content_sha`` is likewise the whole-file entry's digest, taken before
     the run rather than recomputed here: hashing now would capture any edit
@@ -445,6 +508,7 @@ def cache_per_isolate_results(
                 file_mtime=get_file_mtime(abs_path),
                 include_mtimes=dict(include_mtimes or {}),
                 content_sha=content_sha,
+                closure_complete=closure_complete,
             )
             evict_oldest(cache)
 

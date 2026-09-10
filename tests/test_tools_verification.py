@@ -412,10 +412,10 @@ class TestIncludeClosureInvalidation:
         return _BasenameResolver(tmp_path)
 
     def test_closure_reaches_the_second_hop(self, tmp_path):
-        from ivy_lsp.mcp.tools.verification_cache import get_include_mtimes
+        from ivy_lsp.mcp.tools.verification_cache import resolve_include_closure
 
         resolver = self._chain(tmp_path)
-        mtimes = get_include_mtimes(str(tmp_path / "a.ivy"), resolver)
+        mtimes = resolve_include_closure(str(tmp_path / "a.ivy"), resolver).mtimes
 
         assert str(tmp_path / "b.ivy") in mtimes, "direct include missing"
         assert str(tmp_path / "c.ivy") in mtimes, "transitive include not reached"
@@ -428,7 +428,7 @@ class TestIncludeClosureInvalidation:
             CacheEntry,
             cache_is_fresh,
             get_file_mtime,
-            get_include_mtimes,
+            resolve_include_closure,
         )
 
         resolver = self._chain(tmp_path)
@@ -436,7 +436,7 @@ class TestIncludeClosureInvalidation:
         entry = CacheEntry(
             result={"success": True},
             file_mtime=get_file_mtime(abs_path),
-            include_mtimes=get_include_mtimes(abs_path, resolver),
+            include_mtimes=resolve_include_closure(abs_path, resolver).mtimes,
         )
         assert cache_is_fresh(entry, abs_path)
 
@@ -449,12 +449,12 @@ class TestIncludeClosureInvalidation:
     def test_per_isolate_entries_carry_the_closure(self, tmp_path):
         from ivy_lsp.mcp.tools.verification_cache import (
             cache_per_isolate_results,
-            get_include_mtimes,
+            resolve_include_closure,
         )
 
         resolver = self._chain(tmp_path)
         abs_path = str(tmp_path / "a.ivy")
-        closure = get_include_mtimes(abs_path, resolver)
+        closure = resolve_include_closure(abs_path, resolver).mtimes
         cache = {}
 
         cache_per_isolate_results(
