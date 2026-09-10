@@ -525,42 +525,51 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # and nothing downstream could detect that. Taken here, such an
             # edit shows up as a mismatch and forces a re-verification.
             content_sha = content_sha_for(abs_path)
-            # Sampled before the run for the same reason as the digest above,
-            # and now also because fan-out needs the closure to find the
-            # isolates. An include edited mid-run then shows up as a mismatch
-            # and forces a re-verification instead of being recorded as the
-            # state the verdict was proved against.
-            closure = resolve_include_closure(abs_path, ctx.include_resolver)
 
-            fan_out_isolates: list[str] = []
-            fan_out_skipped_reason: str | None = None
-            if fan_out:
-                if isolate is not None:
-                    fan_out_skipped_reason = (
-                        "isolate= names one isolate already; fan-out divides a "
-                        "whole-file run"
-                    )
-                else:
-                    fan_out_isolates = await _detect_isolates(ctx, abs_path, closure)
-                    if not fan_out_isolates:
-                        fan_out_skipped_reason = (
-                            "no isolate is declared by this file or its includes"
-                        )
-
-            def _store(key_isolate: str | None, payload: dict) -> None:
-                """Cache one result. Caller must hold ``_verify_cache_lock``."""
-                _verify_cache[(abs_path, key_isolate)] = CacheEntry(
-                    result=dict(payload),
-                    file_mtime=get_file_mtime(abs_path),
-                    include_mtimes=dict(closure.mtimes),
-                    content_sha=content_sha,
-                    closure_complete=closure.complete,
-                )
-                evict_oldest(_verify_cache)
-
-            # Phase 2: Run subprocess WITHOUT holding lock
+            # Everything from here to the cache write runs inside the try, so
+            # the in-flight slot claimed above is released on every path. The
+            # closure walk and the isolate detection both touch the filesystem
+            # and the semantic model; a raise from either used to leave the key
+            # claimed, and the next caller for this file would then wait out
+            # the full 60-second dedup poll for a run that had already died.
             runs: list[tuple[str, float, dict]] = []
             try:
+                # Sampled before the run for the same reason as the digest
+                # above, and now also because fan-out needs the closure to find
+                # the isolates. An include edited mid-run then shows up as a
+                # mismatch and forces a re-verification instead of being
+                # recorded as the state the verdict was proved against.
+                closure = resolve_include_closure(abs_path, ctx.include_resolver)
+
+                fan_out_isolates: list[str] = []
+                fan_out_skipped_reason: str | None = None
+                if fan_out:
+                    if isolate is not None:
+                        fan_out_skipped_reason = (
+                            "isolate= names one isolate already; fan-out "
+                            "divides a whole-file run"
+                        )
+                    else:
+                        fan_out_isolates = await _detect_isolates(
+                            ctx, abs_path, closure
+                        )
+                        if not fan_out_isolates:
+                            fan_out_skipped_reason = (
+                                "no isolate is declared by this file or its includes"
+                            )
+
+                def _store(key_isolate: str | None, payload: dict) -> None:
+                    """Cache one result. Caller must hold ``_verify_cache_lock``."""
+                    _verify_cache[(abs_path, key_isolate)] = CacheEntry(
+                        result=dict(payload),
+                        file_mtime=get_file_mtime(abs_path),
+                        include_mtimes=dict(closure.mtimes),
+                        content_sha=content_sha,
+                        closure_complete=closure.complete,
+                    )
+                    evict_oldest(_verify_cache)
+
+                # Phase 2: Run subprocess WITHOUT holding lock
                 if fan_out_isolates:
 
                     async def _run_one(iso: str, budget: float) -> dict:

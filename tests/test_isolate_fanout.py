@@ -481,3 +481,35 @@ async def test_an_incomplete_closure_is_not_served_across_a_verify(tmp_path):
 
     assert stub.await_count == 2, "a stale-risk entry was served from cache"
     assert data["cached"] is False
+
+
+# ---------------------------------------------------------------------------
+# The in-flight slot the closure walk and the detector now run inside
+# ---------------------------------------------------------------------------
+
+
+async def test_a_raise_before_the_run_releases_the_in_flight_slot(tmp_path):
+    """A leaked slot costs the next caller the whole 60-second dedup poll."""
+    import asyncio
+
+    ivy_verify, _ = _register(tmp_path, ["iso_a"])
+    stub = _stub_checks({None: _check_run("this")})
+    with (
+        patch.object(verification, "shared_ivy_check", stub),
+        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+    ):
+        with patch.object(
+            verification,
+            "resolve_include_closure",
+            side_effect=OSError("closure walk exploded"),
+        ):
+            failed = _payload(await ivy_verify(relative_path="entry.ivy"))
+        assert failed["success"] is False
+        # Five seconds is far under the ~60s a leaked slot would cost and far
+        # over what this mocked run needs.
+        data = _payload(
+            await asyncio.wait_for(ivy_verify(relative_path="entry.ivy"), timeout=5)
+        )
+
+    assert data["success"] is True
+    assert stub.await_count == 1
