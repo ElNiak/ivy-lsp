@@ -240,7 +240,7 @@ class TestActionRequirementsSchema:
     async def test_json_shape(self):
         """Top-level keys include: actions, scopeInfo, modelReady."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "requirements"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "requirements"})
         parsed = json.loads(_extract_text(result))
         assert "actions" in parsed
         assert "modelReady" in parsed
@@ -250,7 +250,7 @@ class TestActionRequirementsSchema:
     async def test_action_entry_shape(self):
         """Each action entry has actionName, qualifiedName, file, line."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "requirements"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "requirements"})
         parsed = json.loads(_extract_text(result))
         for action in parsed["actions"]:
             assert "actionName" in action
@@ -263,7 +263,7 @@ class TestActionRequirementsSchema:
         """offset=3, limit=5 on 10 actions -> 5 results."""
         mcp = _get_mcp_app(requirement_graph=_build_large_graph(10))
         result = await mcp.call_tool(
-            "ivy_visualize", {"view": "requirements", "offset": 3, "limit": 5}
+            "ivy_visualize", {"mode": "requirements", "offset": 3, "limit": 5}
         )
         parsed = json.loads(_extract_text(result))
         assert len(parsed["actions"]) == 5
@@ -279,7 +279,7 @@ class TestModelSummarySchema:
     async def test_row_shape(self):
         """Each row has actionName, qualifiedName."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "summary"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "summary"})
         parsed = json.loads(_extract_text(result))
         assert "rows" in parsed
         assert "totals" in parsed
@@ -291,7 +291,7 @@ class TestModelSummarySchema:
     async def test_totals_present(self):
         """Totals dict has expected keys."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "summary"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "summary"})
         parsed = json.loads(_extract_text(result))
         assert "actions" in parsed["totals"]
         assert "requirements" in parsed["totals"]
@@ -327,7 +327,7 @@ class TestCoverageGapsSchema:
 
 
 # ---------------------------------------------------------------------------
-# Schema stability: ivy_visualize (view="dependencies")
+# Schema stability: ivy_visualize (mode="dependencies")
 # ---------------------------------------------------------------------------
 
 
@@ -336,7 +336,7 @@ class TestDependencyGraphSchema:
     async def test_node_shape(self):
         """Each node has id, type, label."""
         mcp = _get_mcp_app(requirement_graph=_build_dependency_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "dependencies"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "dependencies"})
         parsed = json.loads(_extract_text(result))
         assert "nodes" in parsed
         assert "edges" in parsed
@@ -347,7 +347,7 @@ class TestDependencyGraphSchema:
 
 
 # ---------------------------------------------------------------------------
-# Schema stability: ivy_visualize (view="state_machine")
+# Schema stability: ivy_visualize (mode="state_machine")
 # ---------------------------------------------------------------------------
 
 
@@ -356,7 +356,7 @@ class TestStateMachineSchema:
     async def test_transition_shape(self):
         """Transitions have action field."""
         mcp = _get_mcp_app(requirement_graph=_build_dependency_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "state_machine"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "state_machine"})
         parsed = json.loads(_extract_text(result))
         assert "nodes" in parsed
         assert "transitions" in parsed
@@ -439,9 +439,9 @@ class TestErrorResponseConsistency:
 class TestLayeredOverview:
     @pytest.mark.asyncio
     async def test_returns_valid_json(self):
-        """ivy_visualize (view=layers) returns parseable JSON."""
+        """ivy_visualize (mode=layers) returns parseable JSON."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "layers"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "layers"})
         parsed = json.loads(_extract_text(result))
         assert isinstance(parsed, dict)
 
@@ -510,7 +510,7 @@ class TestP1ModelSummarySortLimit:
     async def test_model_summary_limit(self):
         """limit=1 on 2 actions -> 1 row + hasMore=True."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "summary", "limit": 1})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "summary", "limit": 1})
         parsed = json.loads(_extract_text(result))
         assert len(parsed["rows"]) == 1
         assert parsed.get("hasMore") is True
@@ -520,7 +520,7 @@ class TestP1ModelSummarySortLimit:
         """sort_by='name' -> rows sorted alphabetically by actionName."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
         result = await mcp.call_tool(
-            "ivy_visualize", {"view": "summary", "sort_by": "name"}
+            "ivy_visualize", {"mode": "summary", "sort_by": "name"}
         )
         parsed = json.loads(_extract_text(result))
         names = [r["actionName"] for r in parsed["rows"]]

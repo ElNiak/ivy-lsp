@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
-from ivy_lsp.core.parsing.tiered_extractor import INCLUDE_PATTERN
+from ivy_lsp.core.patterns import INCLUDE_RE
 from ivy_lsp.infra.utils.position_utils import offset_to_position
 from ivy_lsp.infra.utils.source_masking import mask_non_code
 
@@ -102,11 +102,13 @@ def check_structural_issues(
         )
 
     # 3. Missing after init — heuristic for uninitialized mutable state
-    # Leading whitespace is allowed: a relation declared inside an object still
-    # holds mutable state and still needs initialising, and anchoring at column
-    # zero hid 13 such declarations across the corpus. Unlike the duplicate-decl
-    # check below, name scope does not matter here — the question is only whether
-    # some `after init` assigns the name.
+    # ivy-pattern-exempt: the anchor is the check. Leading whitespace is allowed
+    # here because a relation declared inside an object still holds mutable state
+    # and still needs initialising, and anchoring at column zero hid 13 such
+    # declarations across the corpus. Unlike the duplicate-decl check below, name
+    # scope does not matter — the question is only whether some `after init`
+    # assigns the name. Canonical RELATION_RE/FUNCTION_RE are separate patterns
+    # with different capture shapes, so neither is a drop-in.
     _MUTABLE_RE = re.compile(r"^[ \t]*(?:relation|function)\s+(\w+)", re.MULTILINE)
     mutable_names: set[str] = set()
     mutable_lines: dict[str, int] = {}
@@ -155,6 +157,10 @@ def check_structural_issues(
         )
 
     # 4. Empty after init blocks
+    # ivy-pattern-exempt: `after init` is a fixed idiom, not a monitor
+    # declaration — there is no action name to capture, and this needs the block
+    # body. Canonical MONITOR_BLOCK_RE captures keyword and name and requires a
+    # name between them, so it cannot match `after init` at all.
     _INIT_BLOCK_RE = re.compile(r"after\s+init\s*\{([^}]*)\}", re.MULTILINE | re.DOTALL)
     for m in _INIT_BLOCK_RE.finditer(source):
         body = m.group(1).strip()
@@ -179,14 +185,17 @@ def check_structural_issues(
             )
 
     # 5. Duplicate top-level declarations (same file)
+    # ivy-pattern-exempt: the column-zero anchor IS the scope test, not an
+    # oversight. `seen_decls` compares bare names, so the check is only sound
+    # where names share one namespace. Allowing leading whitespace takes this
+    # from 4 findings to 111 across 25 files — `type this` declared inside six
+    # sibling objects is idiomatic Ivy, not a redeclaration. Every canonical
+    # declaration constant allows indentation, so importing one would silently
+    # convert this into a 111-finding check. Widen the anchor only together with
+    # scope tracking.
     _TOP_DECL_RE = re.compile(
         r"^(relation|function|type|individual)\s+(\w+)", re.MULTILINE
     )
-    # The column-zero anchor is the scope test, not an oversight: `seen_decls`
-    # compares bare names, so it is only sound where names share one namespace.
-    # Allowing leading whitespace takes this from 4 findings to 111 across 25
-    # files — `type this` declared inside six sibling objects is idiomatic Ivy,
-    # not a redeclaration. Widen the anchor only together with scope tracking.
     seen_decls: dict[str, int] = {}
     for m in _TOP_DECL_RE.finditer(masked):
         line_no = offset_to_position(m.start(), source).line
@@ -213,6 +222,11 @@ def check_structural_issues(
             seen_decls[name] = line_no
 
     # 6. Action without require (unguarded state modification)
+    # ivy-pattern-exempt: this needs the *body*, not the name. Group 1 captures
+    # the indentation, which the brace-matching below uses to find where the
+    # action ends, and the `=\s*\{` tail restricts the match to definitions with
+    # a body — a bare `action foo` declaration has no statements to guard.
+    # Canonical ACTION_RE captures the name and neither of those.
     _ACTION_RE = re.compile(r"^(\s*)action\s+\w+[^=]*=\s*\{", re.MULTILINE)
     for m in _ACTION_RE.finditer(masked):
         action_start = m.end()
@@ -312,7 +326,7 @@ def check_unresolved_includes_raw(
     diags: List[IvyDiagnostic] = []
     parent_dir = os.path.dirname(filepath)
 
-    for match in INCLUDE_PATTERN.finditer(source):
+    for match in INCLUDE_RE.finditer(source):
         inc_name = match.group(1)
         if resolve_callback is not None:
             resolved = resolve_callback(inc_name, filepath)
@@ -321,7 +335,7 @@ def check_unresolved_includes_raw(
             resolved = candidate if os.path.isfile(candidate) else None
 
         if resolved is None:
-            # Span the include name token (group 1 of INCLUDE_PATTERN).
+            # Span the include name token (group 1 of INCLUDE_RE).
             name_start = offset_to_position(match.start(1), source)
             name_end = offset_to_position(match.end(1), source)
             suggestion = (
@@ -380,7 +394,7 @@ def check_duplicate_includes(
     masked = mask_non_code(source)
     first_line: Dict[str, int] = {}
 
-    for match in INCLUDE_PATTERN.finditer(masked):
+    for match in INCLUDE_RE.finditer(masked):
         name = match.group(1)
         start = offset_to_position(match.start(1), source)
         if name not in first_line:
@@ -473,6 +487,11 @@ def check_duplicate_tags(
     return diags
 
 
+# ivy-pattern-exempt: the check is about the parameter list, so a *non-empty*
+# `(...)` is required rather than optional, and the keyword is captured to name
+# it in the diagnostic. Canonical RELATION_RE and FUNCTION_RE make the parameter
+# list optional and drop the keyword, so either would report parameterless
+# declarations as having lowercase parameters.
 _DECL_PARAM_RE = re.compile(
     r"^\s*(relation|function)\s+([\w.]+)\s*\(([^)]+)\)", re.MULTILINE
 )
@@ -619,12 +638,19 @@ def check_commented_out_requires(
 
 
 # `relation R(X:T, Y:T)` -- a binary relation whose two argument sorts are named.
+# ivy-pattern-exempt: arity two is the check. This must capture both argument
+# sorts to decide whether the relation is over the same sort twice; canonical
+# RELATION_RE captures the parameter list as one opaque string, which would make
+# the arity and sort test impossible without re-parsing it here.
 _BINARY_RELATION_DECL_RE = re.compile(
     r"^\s*relation\s+(\w+)\s*\(\s*\w+\s*:\s*(\w+)\s*,\s*\w+\s*:\s*(\w+)\s*\)",
     re.MULTILINE,
 )
 # `type T` with nothing after it -- an uninterpreted sort unless a later
 # `interpret T -> ...` gives it a representation.
+# ivy-pattern-exempt: the trailing `\s*$` is the check. Canonical TYPE_RE
+# deliberately allows an `= {...}` enum body, and matching those here would
+# report every enumerated type as an uninterpreted sort.
 _BARE_TYPE_DECL_RE = re.compile(r"^\s*type\s+(\w+)\s*$", re.MULTILINE)
 _INTERPRET_RE = re.compile(r"^\s*interpret\s+(\w+)\s*->", re.MULTILINE)
 _APPLICATION_RE = re.compile(r"\b(\w+)\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)")

@@ -1,6 +1,6 @@
 """Tests for MCP traceability and coverage tools.
 
-Covers ivy_extract_requirements (output="structured" and "manifest")
+Covers ivy_extract_requirements (mode="structured" and "manifest")
 and coverage computation logic.
 """
 
@@ -85,7 +85,7 @@ class TestIvyExtractRequirements:
 
 
 # ---------------------------------------------------------------------------
-# ivy_extract_requirements (output="manifest")
+# ivy_extract_requirements (mode="manifest")
 # ---------------------------------------------------------------------------
 
 
@@ -97,7 +97,7 @@ class TestIvyGenerateManifest:
         result = await mcp.call_tool(
             "ivy_extract_requirements",
             {
-                "output": "manifest",
+                "mode": "manifest",
                 "rfc_name": "RFC9999",
                 "rfc_text": "The sender MUST send ACK frames. The receiver SHOULD validate.",
                 "protocol": "test_proto",
@@ -116,7 +116,7 @@ class TestIvyGenerateManifest:
         result = await mcp.call_tool(
             "ivy_extract_requirements",
             {
-                "output": "manifest",
+                "mode": "manifest",
                 "rfc_name": "RFC9000",
                 "rfc_text": "The sender MUST open a connection.",
                 "protocol": "quic",

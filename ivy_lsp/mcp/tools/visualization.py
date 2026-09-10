@@ -174,10 +174,10 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
     @mcp.tool()
     @safe_tool(ctx=ctx)
     async def ivy_visualize(
-        view: Literal[
+        mode: Literal[
             "dependencies", "state_machine", "layers", "summary", "requirements"
         ] = "dependencies",
-        test_file: str | None = None,
+        relative_path: str | None = None,
         protocol: str | None = None,
         include_state_vars: bool = False,
         state_var_filter: str | None = None,
@@ -185,13 +185,13 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         max_items: int = 50,
         sort_by: str | None = None,
         action_name: str | None = None,
-        file_path: str | None = None,
+        action_file: str | None = None,
         offset: int = 0,
         limit: int | None = None,
     ) -> dict:
         """Visualizes Ivy model structure: dependency graphs, state machines, layers, and action summaries.
 
-        Views:
+        Modes:
         - dependencies: file/module dependency graph → {nodes: [{id, file, type}], edges: [{source, target}]}
         - state_machine: state transitions per protocol object → {states[], transitions: [{from, to, action, guard?}]}
         - layers: layered architecture overview → {layers: [{name, files[], role}]}
@@ -199,48 +199,71 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         - requirements: requirements organized by action boundaries → {actions: [{name, before[], after[], monitors[]}]}
 
         Run ivy_index first. For RFC coverage stats (not per-action), use ivy_coverage mode=stats instead.
+
+        Args:
+            mode: Visualization to render (see the list above).
+            relative_path: Optional test entry point to scope the view to; its
+                transitive include closure defines the scope.
+            protocol: Protocol name to scope results (e.g. "quic", "bgp").
+            include_state_vars: Add state-variable nodes to the dependency
+                graph. Used by mode="dependencies".
+            state_var_filter: Restrict the state machine to variables matching
+                this name. Used by mode="state_machine".
+            group_by: How to group the layer overview ("file" by default).
+                Used by mode="layers".
+            max_items: Maximum number of items per list in the response
+                (default 50). Set to 0 for unlimited.
+            sort_by: Sort key for the action summary. Used by mode="summary".
+            action_name: Show only this action. Used by mode="requirements".
+            action_file: Show only actions declared in this file. Distinct from
+                relative_path, which scopes by include closure rather than by
+                declaration site. Used by mode="requirements".
+            offset: Index of the first action to return, for paging through
+                mode="requirements".
+            limit: Maximum actions to return; overrides max_items for
+                mode="summary" and mode="requirements".
         """
         _tc = ToolTraceContext(
             "ivy_visualize",
-            {"view": view, "test_file": test_file, "protocol": protocol},
+            {"mode": mode, "relative_path": relative_path, "protocol": protocol},
         )
-        _valid_views = {
+        _valid_modes = {
             "dependencies",
             "state_machine",
             "layers",
             "summary",
             "requirements",
         }
-        if view not in _valid_views:
+        if mode not in _valid_modes:
             return _tc.finish(
                 error_response(
-                    f"Unknown view '{view}'. Valid views: {sorted(_valid_views)}"
+                    f"Unknown mode '{mode}'. Valid modes: {sorted(_valid_modes)}"
                 )
             )
-        if view == "state_machine":
+        if mode == "state_machine":
             result = await _ivy_state_machine_view(
-                test_file, state_var_filter, protocol
+                relative_path, state_var_filter, protocol
             )
             result = _apply_max_items(result, "states", max_items)
             result = _apply_max_items(result, "transitions", max_items)
-        elif view == "layers":
-            result = await _ivy_layered_overview(test_file, group_by, protocol)
+        elif mode == "layers":
+            result = await _ivy_layered_overview(relative_path, group_by, protocol)
             result = _apply_max_items(result, "layers", max_items)
-        elif view in ("summary", "requirements"):
+        elif mode in ("summary", "requirements"):
             result = await _model_summary_impl(
-                detail=view,
-                test_file=test_file,
+                detail=mode,
+                test_file=relative_path,
                 protocol=protocol,
                 sort_by=sort_by,
                 limit=limit,
                 action_name=action_name,
-                file_path=file_path,
+                file_path=action_file,
                 offset=offset,
                 max_items=max_items,
             )
         else:  # default: dependencies
             result = await _ivy_action_dependency_graph(
-                test_file, include_state_vars, protocol
+                relative_path, include_state_vars, protocol
             )
             result = _apply_max_items(result, "nodes", max_items)
-        return _tc.finish(inject_dispatch_key(result, view, key="view"))
+        return _tc.finish(inject_dispatch_key(result, mode))

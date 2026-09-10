@@ -15,6 +15,13 @@ import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from ivy_lsp.core.analysis.requirement_graph import RequirementNode
+from ivy_lsp.core.patterns import (
+    ACTION_BLOCK_RE,
+    EXPORT_RE,
+    IMPLEMENT_BLOCK_RE,
+    IMPORT_RE,
+    MONITOR_BLOCK_RE,
+)
 
 if TYPE_CHECKING:
     from ivy_lsp.core.analysis.test_scope import ExportImportInfo
@@ -50,31 +57,21 @@ _check_lexer()
 # Regex patterns (used by fallback path)
 # ---------------------------------------------------------------------------
 
-MONITOR_RE = re.compile(
-    r"\b(before|after|around|implement)\s+([\w.]+)\s*(?:\([^)]*\))?\s*\{",
-    re.MULTILINE,
-)
+# Block and declaration patterns come from `ivy_lsp.core.patterns` (imported
+# above). Only the two statement-level shapes below stay local: they match
+# statements rather than declarations, which is outside the canonical module's
+# charter.
+#
+# The export/import patterns used to be written here as `(?:action\s+)?export`,
+# putting the optional group BEFORE the keyword. That is not Ivy syntax, and on
+# the normal `export action foo` spelling group 1 captured the literal string
+# "action" instead of the action name. Canonical EXPORT_RE / IMPORT_RE put the
+# optional part after the keyword, where it belongs.
 REQUIRE_RE = re.compile(
     r"^\s*(require|ensure|assume|assert)\s+(.+?);\s*(?:#\s*\[([\w:.,\s]+)\])?\s*$",
     re.MULTILINE,
 )
 ASSIGN_RE = re.compile(r"^\s*([\w.]+(?:\([^)]*\))?)\s*:=", re.MULTILINE)
-
-# Direct action body pattern: "action name(...) = { ... }"
-ACTION_RE = re.compile(
-    r"\baction\s+([\w.]+)\s*(?:\([^)]*\))?\s*(?:returns\s*\([^)]*\))?\s*=\s*\{",
-    re.MULTILINE,
-)
-
-# Export/import declaration patterns (bare and action forms)
-EXPORT_RE = re.compile(
-    r"^\s*(?:action\s+)?export\s+([\w.]+)",
-    re.MULTILINE,
-)
-IMPORT_RE = re.compile(
-    r"^\s*(?:action\s+)?import\s+([\w.]+)",
-    re.MULTILINE,
-)
 
 # ---------------------------------------------------------------------------
 # Public API (dispatch)
@@ -181,11 +178,28 @@ def _extract_requirements_regex(
 def _find_monitor_blocks(
     source: str,
 ) -> List[Dict[str, Any]]:
-    """Find before/after/around monitor blocks using regex + brace depth."""
+    """Find monitor AND implement blocks using regex + brace depth.
+
+    `implement` is not a monitor -- it supplies an implementation body, where a
+    monitor is a specification hook. The two therefore have separate patterns.
+    But this finder must still visit both, because **requirement text lives
+    inside implement blocks**: narrowing the glossary must not narrow the scan,
+    or the requirements in those blocks stop being extracted.
+
+    The two match sets are merged in **source order**. Iterating one pattern to
+    exhaustion and then the other would reorder blocks relative to the file,
+    which downstream requirement ordering depends on.
+    """
     blocks = []
 
-    for m in MONITOR_RE.finditer(source):
-        mixin_kind_raw = m.group(1)  # "before", "after", "around"
+    matches = sorted(
+        list(MONITOR_BLOCK_RE.finditer(source))
+        + list(IMPLEMENT_BLOCK_RE.finditer(source)),
+        key=lambda m: m.start(),
+    )
+
+    for m in matches:
+        mixin_kind_raw = m.group(1)  # "before", "after", "around", "implement"
         monitor_action = m.group(2)  # action name
         open_brace_offset = m.end() - 1  # position of the opening brace
 
@@ -223,7 +237,7 @@ def _find_action_blocks(
     """Find direct action body blocks: 'action name(...) = { ... }'."""
     blocks = []
 
-    for m in ACTION_RE.finditer(source):
+    for m in ACTION_BLOCK_RE.finditer(source):
         action_name = m.group(1)
         open_brace_offset = m.end() - 1
 

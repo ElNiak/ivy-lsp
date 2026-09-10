@@ -146,7 +146,7 @@ def register_pattern_tools(mcp: Any, ctx: Any) -> None:
                     "priority": "medium",
                     "suggestion": (
                         "No requirements manifest found. Use "
-                        "ivy_extract_requirements(output='manifest') to create one from RFC text."
+                        "ivy_extract_requirements(mode='manifest') to create one from RFC text."
                     ),
                 }
             )

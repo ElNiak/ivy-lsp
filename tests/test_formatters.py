@@ -906,7 +906,7 @@ class TestVisualizeFormatter:
         md = format_tool_result(
             "ivy_visualize",
             {
-                "view": "dependencies",
+                "mode": "dependencies",
                 "nodes": [{"name": "send_packet"}, {"name": "recv_packet"}],
                 "edges": [{"from": "send_packet", "to": "recv_packet"}],
             },
@@ -918,7 +918,7 @@ class TestVisualizeFormatter:
         md = format_tool_result(
             "ivy_visualize",
             {
-                "view": "state_machine",
+                "mode": "state_machine",
                 "states": [{"name": "conn_state", "type": "enum"}],
                 "transitions": [
                     {
@@ -936,7 +936,7 @@ class TestVisualizeFormatter:
         md = format_tool_result(
             "ivy_visualize",
             {
-                "view": "layers",
+                "mode": "layers",
                 "layers": [{"name": "quic_types.ivy", "items": ["type1", "type2"]}],
             },
         )
@@ -944,7 +944,7 @@ class TestVisualizeFormatter:
 
 
 # ---------------------------------------------------------------------------
-# ivy_visualize (view="summary")
+# ivy_visualize (mode="summary")
 # ---------------------------------------------------------------------------
 
 
@@ -953,7 +953,7 @@ class TestModelSummaryFormatter:
         md = format_tool_result(
             "ivy_visualize",
             {
-                "view": "summary",
+                "mode": "summary",
                 "rows": [
                     {"actionName": "send", "counts": {"MUST": 3}, "stateVarCount": 2},
                     {"actionName": "recv", "counts": {"SHOULD": 1}, "stateVarCount": 1},

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from typing import Any, Literal
 
+from ivy_lsp.core.patterns import BRACKET_BLOCK_RE, EXPORT_RE, MONITOR_RE
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, safe_tool
 from ivy_lsp.mcp.tools._helpers import build_viz_params
@@ -164,22 +164,20 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
             )
 
             # 5. Behavior/monitor files exist
-            # Note: _monitor_re, _export_re, _tag_re below intentionally use regex
-            # for quality-gate counting — not symbol extraction.
-            # See ivy_lsp.core.parsing.tiered_extractor for the symbol extraction cascade.
+            # Note: the MONITOR_RE / EXPORT_RE / BRACKET_BLOCK_RE counting below
+            # intentionally uses regex for quality-gate counting — not symbol
+            # extraction. See ivy_lsp.core.parsing.tiered_extractor for the symbol
+            # extraction cascade. The patterns themselves come from
+            # ivy_lsp.core.patterns rather than being compiled here.
             behavior_files = [
                 f for f in prot_files if "_behavior" in os.path.basename(f)
             ]
             monitor_count = 0
-            _monitor_re = re.compile(
-                r"^\s*(before|after|around)\s+",
-                re.MULTILINE,
-            )
             for f in prot_files:
                 abs_f = os.path.join(ctx.root, f)
                 try:
                     with open(abs_f, encoding="utf-8", errors="replace") as fh:
-                        monitor_count += len(_monitor_re.findall(fh.read()))
+                        monitor_count += len(MONITOR_RE.findall(fh.read()))
                 except OSError as exc:
                     logger.warning("Skipping unreadable file %s: %s", f, exc)
                     skipped_files.append(f)
@@ -201,15 +199,11 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
 
             # 6. Export actions exist (for test generation)
             export_count = 0
-            _export_re = re.compile(
-                r"^\s*export\s+\w+",
-                re.MULTILINE,
-            )
             for f in prot_files:
                 abs_f = os.path.join(ctx.root, f)
                 try:
                     with open(abs_f, encoding="utf-8", errors="replace") as fh:
-                        export_count += len(_export_re.findall(fh.read()))
+                        export_count += len(EXPORT_RE.findall(fh.read()))
                 except OSError as exc:
                     logger.warning("Skipping unreadable file %s: %s", f, exc)
                     skipped_files.append(f)
@@ -246,13 +240,15 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
             )
 
             # 8. Bracket tag annotations present
-            _tag_re = re.compile(r"#\s*\[[\w:.,\s]+\]\s*$", re.MULTILINE)
+            # Counts via canonical BRACKET_BLOCK_RE, which has no `\]\s*$`
+            # anchor: a tag followed by trailing prose now counts, where the
+            # former local pattern silently skipped it.
             tag_count = 0
             for f in prot_files:
                 abs_f = os.path.join(ctx.root, f)
                 try:
                     with open(abs_f, encoding="utf-8", errors="replace") as fh:
-                        tag_count += len(_tag_re.findall(fh.read()))
+                        tag_count += len(BRACKET_BLOCK_RE.findall(fh.read()))
                 except OSError as exc:
                     logger.warning("Skipping unreadable file %s: %s", f, exc)
                     skipped_files.append(f)
@@ -293,7 +289,7 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
     @safe_tool(ctx=ctx)
     async def ivy_quality(
         mode: Literal["suggestions", "gate"] = "suggestions",
-        file_path: str | None = None,
+        relative_path: str | None = None,
         line: int | None = None,
         context: str | None = None,
         protocol: str | None = None,
@@ -310,8 +306,7 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
 
         Args:
             mode: Quality analysis mode ("suggestions" or "gate").
-            file_path: File to analyze (relative path). Used by
-                mode="suggestions".
+            relative_path: File to analyze. Used by mode="suggestions".
             line: Optional line number for cursor-local suggestions.
                 Used by mode="suggestions".
             context: Optional context hint (e.g., "monitor", "property").
@@ -330,13 +325,14 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
             ctx.root,
             {
                 "mode": mode,
-                "file_path": file_path,
+                "relative_path": relative_path,
                 "protocol": protocol,
                 "gate_level": gate_level,
             },
         )
         _tc = ToolTraceContext(
-            "ivy_quality", {"mode": mode, "file_path": file_path, "protocol": protocol}
+            "ivy_quality",
+            {"mode": mode, "relative_path": relative_path, "protocol": protocol},
         )
         _valid_modes = {"suggestions", "gate"}
         if mode not in _valid_modes:
@@ -354,6 +350,6 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
         else:  # default: suggestions
             return _tc.finish(
                 await _ivy_smart_suggestions(
-                    file_path, line, context, protocol, max_items
+                    relative_path, line, context, protocol, max_items
                 )
             )

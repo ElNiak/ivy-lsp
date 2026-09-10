@@ -42,12 +42,18 @@ async def test_consolidated_tool_injects_mode_into_result(
 
 
 @pytest.mark.asyncio
-async def test_ivy_visualize_injects_view(tmp_path):
-    """ivy_visualize must inject 'view' (not 'mode') into its result dict."""
+async def test_ivy_visualize_injects_mode(tmp_path):
+    """ivy_visualize must inject 'mode' into its result dict.
+
+    It used to inject 'view', the name of its own selector parameter, so the
+    formatter registry had to try 'mode' then 'view' then 'action' on every
+    lookup. The selector is now called 'mode' like every other consolidated
+    tool's, and the registry looks for one key.
+    """
     mcp = get_mcp_app(workspace_root=str(tmp_path))
-    result = await mcp.call_tool("ivy_visualize", {"view": "dependencies"})
+    result = await mcp.call_tool("ivy_visualize", {"mode": "dependencies"})
     data = json.loads(extract_text(result))
-    assert data.get("view") == "dependencies"
+    assert data.get("mode") == "dependencies"
 
 
 @pytest.mark.asyncio

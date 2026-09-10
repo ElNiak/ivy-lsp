@@ -2,7 +2,7 @@
 
 Covers:
 - set workspace at protocol level
-- set workspace with unknown target -> error with available groups
+- set workspace with unknown group -> error with available groups
 - get workspace returns current state
 - list workspaces returns available groups
 - clear workspace resets state
@@ -116,7 +116,7 @@ async def test_set_workspace_protocol(make_workspace_tool):
     }
     tool_fn, ctx = make_workspace_tool(groups)
 
-    result = await tool_fn(action="set", target="quic")
+    result = await tool_fn(action="set", group="quic")
 
     assert result["success"] is True
     assert set(result["active_layers"]) == {"quic_stack", "quic_tests", "tls_stack"}
@@ -128,12 +128,12 @@ async def test_set_workspace_protocol(make_workspace_tool):
 
 
 @pytest.mark.asyncio
-async def test_set_workspace_unknown_target(make_workspace_tool):
-    """Setting an unknown target returns an error listing available groups."""
+async def test_set_workspace_unknown_group(make_workspace_tool):
+    """Setting an unknown group returns an error listing available groups."""
     groups = {"quic": ["quic_stack"], "minip": ["minip_stack"]}
     tool_fn, ctx = make_workspace_tool(groups)
 
-    result = await tool_fn(action="set", target="coap")
+    result = await tool_fn(action="set", group="coap")
 
     assert result["success"] is False
     assert "coap" in result["message"]
@@ -149,7 +149,7 @@ async def test_get_workspace(make_workspace_tool):
     tool_fn, ctx = make_workspace_tool(groups)
 
     # First set a workspace
-    await tool_fn(action="set", target="quic")
+    await tool_fn(action="set", group="quic")
 
     # Then get it
     result = await tool_fn(action="get")
@@ -182,7 +182,7 @@ async def test_list_workspaces(make_workspace_tool):
     tool_fn, ctx = make_workspace_tool(groups)
 
     # Set quic first
-    await tool_fn(action="set", target="quic")
+    await tool_fn(action="set", group="quic")
 
     # List
     result = await tool_fn(action="list")
@@ -201,7 +201,7 @@ async def test_clear_workspace(make_workspace_tool):
     tool_fn, ctx = make_workspace_tool(groups)
 
     # Set then clear
-    await tool_fn(action="set", target="quic")
+    await tool_fn(action="set", group="quic")
     assert ctx.active_workspace is not None
     assert ctx.active_workspace.active_group == "quic"
 
@@ -223,7 +223,7 @@ async def test_set_workspace_persists(make_workspace_tool, tmp_path):
     groups = {"quic": ["quic_stack", "quic_tests"]}
     tool_fn, ctx = make_workspace_tool(groups)
 
-    await tool_fn(action="set", target="quic")
+    await tool_fn(action="set", group="quic")
 
     state_path = tmp_path / STATE_FILENAME
     assert state_path.exists(), "State file was not written"
@@ -240,17 +240,17 @@ async def test_set_workspace_with_roles(make_workspace_tool):
     groups = {"quic": ["quic_stack", "quic_tests", "tls_stack"]}
     tool_fn, ctx = make_workspace_tool(groups)
 
-    result = await tool_fn(action="set", target="quic", roles="client,server")
+    result = await tool_fn(action="set", group="quic", roles="client,server")
 
     assert result["success"] is True
-    # Canonical state lives on ctx; response does not echo input target/roles
+    # Canonical state lives on ctx; response does not echo input group/roles
     assert ctx.active_workspace.active_group == "quic"
     assert ctx.active_workspace.granularity == "role_pair"
 
 
 @pytest.mark.asyncio
 async def test_set_test_file_with_roles_errors_loudly(make_workspace_tool):
-    """`roles` is rejected when target is a .ivy test file (no defined semantics).
+    """`roles` is rejected alongside `relative_path` (no defined semantics).
 
     Regression for the silent-drop contract bug: `from_test_file` ignored the
     `roles` kwarg, so callers expecting role_pair scoping silently received
@@ -262,7 +262,7 @@ async def test_set_test_file_with_roles_errors_loudly(make_workspace_tool):
 
     result = await tool_fn(
         action="set",
-        target="protocol-testing/quic/quic_tests/quic_test_handshake.ivy",
+        relative_path="protocol-testing/quic/quic_tests/quic_test_handshake.ivy",
         roles="client,server",
     )
 
@@ -271,6 +271,40 @@ async def test_set_test_file_with_roles_errors_loudly(make_workspace_tool):
     assert "roles" in msg
     assert ".ivy" in msg
     assert "not supported" in msg
+
+
+@pytest.mark.asyncio
+async def test_set_rejects_group_and_relative_path_together(make_workspace_tool):
+    """The two scope names are mutually exclusive, and saying so is the point.
+
+    They were one `target` parameter routed by a ".ivy" suffix check, so this
+    combination could not be expressed, let alone refused. Now that a caller
+    can name both, naming both has to be an error rather than a silent
+    precedence rule nobody would remember.
+    """
+    groups = {"quic": ["quic_stack", "quic_tests", "tls_stack"]}
+    tool_fn, _ctx = make_workspace_tool(groups)
+
+    result = await tool_fn(
+        action="set",
+        group="quic",
+        relative_path="protocol-testing/quic/quic_tests/quic_test_handshake.ivy",
+    )
+
+    assert result["success"] is False
+    assert "not both" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_set_requires_one_of_group_or_relative_path(make_workspace_tool):
+    """action='set' with neither scope named is an error, not a silent no-op."""
+    tool_fn, _ctx = make_workspace_tool({"quic": ["quic_stack"]})
+
+    result = await tool_fn(action="set")
+
+    assert result["success"] is False
+    assert "group" in result["message"]
+    assert "relative_path" in result["message"]
 
 
 @pytest.mark.asyncio

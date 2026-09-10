@@ -41,7 +41,7 @@ class TestIvyExtractRequirements:
         )
         result = await mcp.call_tool(
             "ivy_extract_requirements",
-            {"rfc_text": rfc_text, "output": "structured"},
+            {"rfc_text": rfc_text, "mode": "structured"},
         )
         text = extract_text(result)
         data = json.loads(text)
@@ -56,7 +56,7 @@ class TestIvyExtractRequirements:
         mcp = get_mcp_app()
         result = await mcp.call_tool(
             "ivy_extract_requirements",
-            {"rfc_text": "MUST do something.", "output": "manifest"},
+            {"rfc_text": "MUST do something.", "mode": "manifest"},
         )
         text = extract_text(result)
         data = json.loads(text)
@@ -72,7 +72,7 @@ class TestIvyExtractRequirements:
             "ivy_extract_requirements",
             {
                 "rfc_text": rfc_text,
-                "output": "manifest",
+                "mode": "manifest",
                 "rfc_name": "RFC9000",
                 "protocol": "quic",
             },
@@ -91,7 +91,7 @@ class TestIvyExtractRequirements:
         rfc_text = "The client SHALL open a connection. The server REQUIRED respond."
         result = await mcp.call_tool(
             "ivy_extract_requirements",
-            {"rfc_text": rfc_text, "output": "structured"},
+            {"rfc_text": rfc_text, "mode": "structured"},
         )
         text = extract_text(result)
         data = json.loads(text)

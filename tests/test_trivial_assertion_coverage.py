@@ -2,8 +2,15 @@
 
 The corpus currently holds no ``require true`` at all -- bgp's nine were
 deleted -- so nothing on disk exercises this. These tests are the only thing
-keeping the coverage surfaces (the requirement graph and ``compute_coverage``
-over annotations) in agreement when one reappears.
+keeping the coverage surfaces in agreement when one reappears.
+
+There are **three** such surfaces, not two: the requirement graph,
+``compute_coverage`` over annotations, and ``ivy_coverage``'s own inline
+crediting in ``mcp/tools/traceability.py``. The third is the one whose numbers
+gate review verdicts, and it is the one a "which counter is canonical" audit
+overlooked -- it does not call ``compute_coverage``, it re-implements the rule.
+Each surface is a superset in a different direction, so none reduces to another
+and all three must be pinned here.
 """
 
 import sys
@@ -19,10 +26,12 @@ from ivy_lsp.core.analysis.requirement_graph import RequirementGraph, Requiremen
 from ivy_lsp.core.semantic.nodes import RfcRequirement
 from ivy_lsp.core.semantic.rfc_annotations import (
     compute_coverage,
+    exact_manifest_id,
     is_trivial_assertion,
     is_trivial_formula,
     parse_file_rfc_annotations,
 )
+from ivy_lsp.mcp.tools.traceability import _trivial_assertion_witness
 
 REQ_ID = "rfc9000:4.1"
 
@@ -149,15 +158,81 @@ def test_compute_coverage_keeps_a_requirement_with_one_real_witness(tmp_path):
     assert stats.uncovered == 0
 
 
-def test_graph_and_annotation_surfaces_agree(tmp_path):
-    """Both surfaces are documented as agreeing on numbers; pin that."""
-    anns = _annotations("#lang ivy1.7\nrequire true; # [rfc9000:4.1]\n", tmp_path)
-    stats = compute_coverage(anns, {REQ_ID: _rfc_requirement()})
+def _mcp_surface_stats(annotations: list, requirements: list) -> dict:
+    """Replicate `ivy_coverage`'s own crediting -- the third surface.
+
+    `ivy_coverage` does not call `compute_coverage`. It credits inline
+    (`mcp/tools/traceability.py`, the `exact_manifest_id` loop) and then
+    subtracts the vacuous ids `_trivial_assertion_witness` returns. That pair
+    *is* the adapter, and it is the surface whose numbers gate review verdicts
+    -- it was also the one the original "which counter is canonical" framing
+    missed entirely, so parity has to be asserted against it as written.
+
+    The two surfaces reach `is_trivial_assertion` by different routes: this one
+    through `mcp/outcome.py`'s byte-vendored copy, `compute_coverage` through
+    `rfc_annotations`. That duplication is deliberate -- `outcome.py` must stay
+    stdlib-only because the plugin's hooks run where `ivy_lsp` is not importable,
+    and its bytes are pinned by `OUTCOME_CONTRACT_SHA256`. Nothing may collapse
+    the two copies, so a test is the only thing that can keep them honest.
+    """
+    req_ids = {r.id for r in requirements}
+    covered_tags: set[str] = set()
+    for ann in annotations:
+        for tag in ann.tags:
+            exact_id = exact_manifest_id(tag, req_ids)
+            if exact_id is not None:
+                covered_tags.add(exact_id)
+    _sites, vacuous_ids = _trivial_assertion_witness(annotations, req_ids)
+    covered_tags -= set(vacuous_ids)
+    return {
+        "total": len(req_ids),
+        "covered": len(covered_tags),
+        "uncovered": len(req_ids) - len(covered_tags),
+    }
+
+
+@pytest.mark.parametrize(
+    "formulas,expected_covered",
+    [
+        (["true"], 0),
+        (["header_length > 0"], 1),
+        # One real check plus one `require true`: the real check discharges the
+        # requirement, so it stays covered on every surface.
+        (["true", "header_length > 0"], 1),
+        (["true", "true"], 0),
+    ],
+)
+def test_all_three_coverage_surfaces_agree(formulas, expected_covered, tmp_path):
+    """Graph, annotation and MCP must credit identically.
+
+    The shared *rule* is `exact_manifest_id` plus the trivial-predicate pair;
+    each surface then layers its own extras on top (`compute_coverage` adds
+    by_level/by_layer, `ivy_coverage` adds trivial_sites with line numbers, the
+    graph carries `kind` and `formula_text` and has no source line at all). A
+    kernel can single-source the rule but cannot guard the three adapters --
+    that is this test's job, and an adapter drifting should fail here rather
+    than surface later as a disagreeing review verdict.
+    """
+    source = "#lang ivy1.7\n" + "".join(
+        f"require {formula}; # [{REQ_ID}]\n" for formula in formulas
+    )
+    anns = _annotations(source, tmp_path)
+    manifest = {REQ_ID: _rfc_requirement()}
+
+    annotation_stats = compute_coverage(anns, manifest)
+    mcp_stats = _mcp_surface_stats(anns, [_rfc_requirement()])
 
     graph = RequirementGraph()
-    graph.add_requirement(_node("true"))
+    for offset, formula in enumerate(formulas):
+        graph.add_requirement(_node(formula, line=8 + offset))
     graph.add_rfc_requirement(_rfc_requirement())
     graph_stats = graph.get_coverage_stats()
 
-    assert stats.covered == graph_stats["covered"]
-    assert stats.uncovered == graph_stats["uncovered"]
+    assert annotation_stats.covered == expected_covered, "annotation surface"
+    assert graph_stats["covered"] == expected_covered, "graph surface"
+    assert mcp_stats["covered"] == expected_covered, "MCP surface"
+
+    assert (
+        annotation_stats.uncovered == graph_stats["uncovered"] == mcp_stats["uncovered"]
+    )
+    assert graph_stats["total"] == mcp_stats["total"] == 1

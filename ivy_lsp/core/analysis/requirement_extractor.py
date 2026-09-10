@@ -23,6 +23,13 @@ logger = logging.getLogger(__name__)
 
 # Pattern to detect mangled mixin action names: "foo[before1]", "bar[after2]",
 # "baz[around1]", "qux[implement0]"
+#
+# ivy-pattern-exempt: out of charter (ticket 02 D12). This parses an *internal
+# key format* this module mints itself, not Ivy source — `before` here is a
+# substring of a generated identifier, never a declaration keyword in a file.
+# Do not "fix" this format to drop `implement`: full-mode extraction reads
+# requirements out of `implement` blocks, and 12 requirement lines live in 5 of
+# them, so narrowing the key would delete the AST path's own extraction.
 _MIXIN_NAME_RE = re.compile(r"^([^[]+)\[(before|after|around|implement)(\d+)\]$")
 
 

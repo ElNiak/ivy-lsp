@@ -18,9 +18,9 @@ from typing import Any, Dict, List, Optional, Tuple
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
+from ivy_lsp.core.patterns import EXPORT_RE as _EXPORT_RE
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.lsp.diagnostics.compute import (
-    _EXPORT_RE,
     check_structural_issues,
     compute_diagnostics,
     run_deep_diagnostics,

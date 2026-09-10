@@ -196,22 +196,36 @@ def _trivial_assertion_witness(
         ``(trivial_sites, vacuous_ids)``. Site ``line`` numbers are 0-based,
         matching the sibling ``assertions`` records in the same payload.
     """
-    from ivy_lsp.core.semantic.rfc_annotations import exact_manifest_id
+    from ivy_lsp.core.semantic.rfc_annotations import (
+        credit_exact_ids,
+        exact_manifest_id,
+    )
 
+    # This surface decides triviality lexically, through the byte-vendored copy
+    # in `mcp/outcome.py` -- pinned by OUTCOME_CONTRACT_SHA256 and never edited.
+    # Reading it here and handing the kernel a bool is exactly what keeps the
+    # pinned bytes out of the refactor.
+    scanned = [
+        (ann, code, _outcome.is_trivial_assertion(code))
+        for ann, code in ((ann, _annotated_code_line(ann)) for ann in annotations)
+    ]
+
+    _covered, vacuous_ids = credit_exact_ids(
+        ((ann.tags, trivial) for ann, _code, trivial in scanned),
+        req_ids,
+        surface="ivy_coverage",
+    )
+
+    # This surface's extra: the witness report. A site is worth showing only
+    # when it is trivial *and* actually credits something -- a trivial line
+    # whose tags resolve to nothing is an unresolvable-tag problem, not a
+    # vacuous-assertion one, and conflating them sends the reader to the wrong
+    # fix. Only trivial annotations need resolving, so the rest are skipped.
     trivial_sites: list[dict] = []
-    trivial_ids: set[str] = set()
-    real_ids: set[str] = set()
-    for ann in annotations:
-        code = _annotated_code_line(ann)
-        trivial = _outcome.is_trivial_assertion(code)
-        matched = False
-        for tag in ann.tags:
-            exact_id = exact_manifest_id(tag, req_ids)
-            if exact_id is None:
-                continue
-            matched = True
-            (trivial_ids if trivial else real_ids).add(exact_id)
-        if trivial and matched:
+    for ann, code, trivial in scanned:
+        if not trivial:
+            continue
+        if any(exact_manifest_id(tag, req_ids) is not None for tag in ann.tags):
             trivial_sites.append(
                 {
                     "file": ann.file,
@@ -220,7 +234,7 @@ def _trivial_assertion_witness(
                     "text": code.strip(),
                 }
             )
-    return trivial_sites, sorted(trivial_ids - real_ids)
+    return trivial_sites, sorted(vacuous_ids)
 
 
 def _index_freshness(ctx: Any, protocol: str | None) -> str:
@@ -253,7 +267,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
     async def _ivy_traceability_matrix(
         relative_path: str | None = None,
-        test_file: str | None = None,
         protocol: str | None = None,
     ) -> dict:
         """RFC requirement-to-annotation traceability matrix."""
@@ -274,7 +287,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         annotations = model.get_nodes_by_type(RfcAnnotation)
 
         effective_protocol = resolve_effective_protocol(
-            protocol, test_file, ctx.workspace_context
+            protocol, relative_path, ctx.workspace_context
         )
 
         # Fallback: if semantic model has no requirements, load from manifests
@@ -290,7 +303,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         filtered = await apply_scope_filter(
             annotations,
-            test_file=test_file,
             relative_path=relative_path,
             ctx=ctx,
         )
@@ -392,7 +404,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
     async def _ivy_requirement_coverage(
         relative_path: str | None = None,
-        test_file: str | None = None,
         protocol: str | None = None,
     ) -> dict:
         """RFC requirement coverage statistics by level and layer."""
@@ -412,7 +423,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         annotations = model.get_nodes_by_type(RfcAnnotation)
 
         effective_protocol = resolve_effective_protocol(
-            protocol, test_file, ctx.workspace_context
+            protocol, relative_path, ctx.workspace_context
         )
 
         # When protocol is known, load only that protocol's manifests
@@ -432,7 +443,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         filtered = await apply_scope_filter(
             annotations,
-            test_file=test_file,
             relative_path=relative_path,
             ctx=ctx,
         )
@@ -475,12 +485,16 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             for tag in ann.tags:
                 # Keep resolving with diagnostics for the ambiguity warning
                 # (a bare numeric tag spanning multiple RFC prefixes) --
-                # that is a genuine, independent diagnostic. Coverage
-                # itself counts only exact tag matches (see
-                # exact_manifest_id), mirroring compute_coverage() and
-                # RequirementGraph.get_coverage_stats() so all coverage
-                # surfaces report the same number. A tag can trigger both
-                # kinds of warning at once; they are not collapsed.
+                # that is a genuine, independent diagnostic. A tag can
+                # trigger both kinds of warning at once; they are not
+                # collapsed.
+                #
+                # This is not a fourth crediting implementation. Both halves
+                # of the rule are shared: resolution is `exact_manifest_id`,
+                # the same function `credit_exact_ids` calls, and demotion
+                # arrives below as the kernel's `vacuous_ids`. What is local
+                # is the per-tag bookkeeping the kernel's ruled signature
+                # cannot return -- the coarse-match count and the warnings.
                 resolution = normalize_tag_with_diagnostics(tag, req_ids)
                 coverage_warnings.extend(resolution.warnings)
 
@@ -611,21 +625,46 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         return result
 
     async def _ivy_coverage_gaps(
-        test_file: str | None = None,
+        relative_path: str | None = None,
         protocol: str | None = None,
     ) -> dict:
-        """Identify coverage gaps: unguarded state vars, uncovered RFC requirements."""
+        """Identify coverage gaps: unguarded state vars, uncovered RFC requirements.
+
+        This is the one mode whose outputs do not all scope the same way, so
+        read the split before trusting a narrowed number:
+
+        * ``unguardedStateVars`` and ``orphanRequirements`` come from the LSP
+          visualization layer, which scopes via ``_resolve_scope``. It receives
+          ``relative_path`` as ``testFile``, so **only an exact test entry point
+          narrows them**; a directory or an ordinary stack file leaves them on
+          whatever scope is already active.
+        * ``uncoveredRfcRequirements`` is overridden below from
+          ``_ivy_requirement_coverage`` (the C4 fix, so gaps and stats agree),
+          which scopes through ``apply_scope_filter`` and therefore honours all
+          three of directory, include closure and exact file.
+
+        The viz layer does offer a ``filePath`` route that derives a test from an
+        arbitrary file, which would even out the split -- but it picks with
+        ``next(iter(...))`` over a frozen set, so a stack file included by twenty
+        tests would scope to an arbitrary one of them. An exact match that
+        sometimes declines to narrow beats a guess that is silently wrong, so the
+        split stays and is documented rather than papered over.
+
+        Before the scope parameters were merged this argument was named
+        ``test_file`` and ``relative_path`` was accepted by the tool and then
+        dropped on the floor for this mode alone.
+        """
         model, err = await get_model_or_error(ctx, "ivy_coverage")
         if err:
             return err
         from ivy_lsp.lsp.viz_coverage import handle_coverage_gaps
 
         effective_protocol = resolve_effective_protocol(
-            protocol, test_file, ctx.workspace_context
+            protocol, relative_path, ctx.workspace_context
         )
 
         params, err = build_viz_params(
-            ctx, test_file=test_file, protocol=effective_protocol
+            ctx, test_file=relative_path, protocol=effective_protocol
         )
         if err:
             return err
@@ -636,7 +675,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         # C4 fix: override RFC uncovered requirements using the same
         # logic as _ivy_requirement_coverage() so stats and gaps agree.
         stats = await _ivy_requirement_coverage(
-            relative_path=None, test_file=test_file, protocol=effective_protocol
+            relative_path=relative_path, protocol=effective_protocol
         )
         model = None
         try:
@@ -724,9 +763,16 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         relative_path: str | None = None,
         protocol: str | None = None,
     ) -> dict:
-        """Compare current coverage against the cached baseline."""
+        """Compare current coverage against the cached baseline.
+
+        The path must be resolved to a protocol exactly as ``stats`` resolves
+        it, because ``scope_key`` is built from the result and ``stats`` is what
+        wrote the baseline. Inferring on one side only would send this lookup to
+        a key nothing ever stored, and the tool would report "no baseline
+        cached" for a baseline sitting one key away.
+        """
         effective_protocol = resolve_effective_protocol(
-            protocol, None, ctx.workspace_context
+            protocol, relative_path, ctx.workspace_context
         )
         scope_key = (
             f"{effective_protocol or '__any__'}::{relative_path or '__global__'}"
@@ -813,7 +859,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
     async def ivy_coverage(
         mode: Literal["matrix", "stats", "gaps", "diff"] = "stats",
         relative_path: str | None = None,
-        test_file: str | None = None,
         protocol: str | None = None,
         compact: bool = True,
         max_items: int = 50,
@@ -829,19 +874,21 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         Run ivy_index first to populate the semantic model. Use ivy_extract_requirements to load manifests before first matrix/stats run.
 
-        IMPORTANT: scope by test_file for NCT-aligned results; test_file takes precedence when both test_file and relative_path are set.
+        IMPORTANT: point relative_path at a test entry point for NCT-aligned results -- a test resolves to its transitive include closure, which is the scope the methodology is defined over. A directory scopes to everything beneath it, and any other file scopes to itself.
 
         Args:
             mode: Analysis mode ("matrix", "stats", "gaps", or "diff").
-            relative_path: Optional file to scope the analysis to
-                (used by "matrix", "stats", and "diff" modes).
-            test_file: Optional test entry point whose transitive include
-                closure defines the scope. Provides endpoint-mirror scoping
-                for NCT-aligned results (used by "matrix", "stats", and
-                "gaps" modes). Takes precedence over relative_path.
+            relative_path: Optional scope for the analysis, resolved in three
+                ways: a directory covers everything beneath it; a test entry
+                point the requirement graph knows covers its transitive include
+                closure (endpoint-mirror scoping, NCT-aligned); anything else
+                covers that one file. Used by every mode, though "gaps" scopes
+                through the visualization layer and narrows only for an exact
+                test entry point.
             protocol: Protocol name to scope results (used by "gaps", "stats",
                 and "diff" modes; "diff" must match the protocol passed to
                 the "stats" call that set the baseline it compares against).
+                Inferred from relative_path when omitted.
             compact: When True (default), strip internal fields
                 (_uncovered_ids_full, _covered_ids) from stats results
                 to reduce context window usage.
@@ -849,25 +896,25 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 Truncates matrix rows and uncovered_ids lists.  Set to 0
                 to disable truncation.
             scope: Optional test scope name from the workspace context.
-                When set and test_file is not provided, the scope's test
-                file is used as the test_file for scoping.  Empty string
-                (default) = no scope-based override.
+                When set and relative_path is not provided, the scope's test
+                file becomes the relative_path.  Empty string (default) = no
+                scope-based override.
         """
-        # Resolve scope -> test_file when scope is provided
+        # Resolve a named scope -> relative_path when one is provided
         _resolved_scope = None
         if (
             scope
-            and not test_file
+            and not relative_path
             and getattr(ctx, "workspace_context", None) is not None
         ):
             _resolved_scope = ctx.workspace_context.get_test_scope(scope)
             if _resolved_scope is not None:
-                # Convert absolute test_file path to relative for the tool
-                test_file = os.path.relpath(_resolved_scope.test_file, ctx.root)
+                # Convert absolute test-file path to relative for the tool
+                relative_path = os.path.relpath(_resolved_scope.test_file, ctx.root)
                 logger.debug(
-                    "[ivy_coverage] Scope '%s' resolved to test_file='%s'",
+                    "[ivy_coverage] Scope '%s' resolved to relative_path='%s'",
                     scope,
-                    test_file,
+                    relative_path,
                 )
             else:
                 logger.warning(
@@ -881,7 +928,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             {
                 "mode": mode,
                 "relative_path": relative_path,
-                "test_file": test_file,
                 "protocol": protocol,
                 "scope": scope,
             },
@@ -891,7 +937,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             {
                 "mode": mode,
                 "relative_path": relative_path,
-                "test_file": test_file,
                 "protocol": protocol,
                 "scope": scope,
             },
@@ -904,9 +949,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 )
             )
         if mode == "matrix":
-            result_dict = await _ivy_traceability_matrix(
-                relative_path, test_file, protocol
-            )
+            result_dict = await _ivy_traceability_matrix(relative_path, protocol)
             if max_items > 0:
                 matrix = result_dict.get("matrix", [])
                 if len(matrix) > max_items:
@@ -916,7 +959,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             inject_scope_metadata(result_dict, scope, _resolved_scope)
             return _tc.finish(result_dict)
         elif mode == "gaps":
-            result_dict = await _ivy_coverage_gaps(test_file, protocol)
+            result_dict = await _ivy_coverage_gaps(relative_path, protocol)
             if max_items > 0:
                 for key, trunc_key, total_key in (
                     (
@@ -963,7 +1006,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return _tc.finish(result_dict)
         else:  # default: stats
             result_dict = await _ivy_requirement_coverage(
-                relative_path, test_file, protocol=protocol
+                relative_path, protocol=protocol
             )
             if compact:
                 result_dict.pop("_uncovered_ids_full", None)

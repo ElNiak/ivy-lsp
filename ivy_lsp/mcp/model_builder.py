@@ -29,6 +29,10 @@ _PARSE_LOCK_TIMEOUT_S = 5.0
 # Pulls the module name out of the parser's "module <name>.ivy not found"
 # error so a build can report which includes went unresolved, rather than
 # only how many files degraded.
+#
+# ivy-pattern-exempt: out of charter (ticket 02 D12) — this matches the parser's
+# *error string*, not a declaration. The word `module` here is the tool's prose,
+# and the pattern would never match a real `module foo(...)` declaration line.
 _MISSING_MODULE_RE = re.compile(r"module ([A-Za-z0-9_.-]+)\.ivy not found")
 
 # Staleness statuses under which a cached offline index (semantic model OR

@@ -21,14 +21,15 @@ from typing import List, Optional
 from lsprotocol.types import SymbolKind
 
 from ivy_lsp.core.parsing.symbols import IvySymbol, SymbolReference
+from ivy_lsp.core.patterns import INSTANCE_RE, MONITOR_RE
 
 # ---------------------------------------------------------------------------
 # Regex patterns for reference extraction
 # ---------------------------------------------------------------------------
 
+# `call` is a statement, not a declaration, so this one stays local by charter
+# (ticket 02 D12) rather than by exemption.
 _CALL_STMT_RE = re.compile(r"(?:call\s+)([\w.]+)\s*(?:\(|;|$)", re.MULTILINE)
-_INSTANCE_RE = re.compile(r"^\s*instance\s+([\w.]+)\s*:\s*([\w.]+)", re.MULTILINE)
-_MONITOR_RE = re.compile(r"^\s*(before|after|around)\s+([\w.]+)", re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------
@@ -98,7 +99,7 @@ def extract_references_regex(
             )
 
     # -- INSTANCES: instance X : Y(...) ------------------------------------
-    for m in _INSTANCE_RE.finditer(source):
+    for m in INSTANCE_RE.finditer(source):
         references.append(
             SymbolReference(
                 source_name=m.group(1),
@@ -110,9 +111,13 @@ def extract_references_regex(
         )
 
     # -- MONITORS: before/after/around X -----------------------------------
-    for m in _MONITOR_RE.finditer(source):
-        mixin_kind = m.group(1)  # "before", "after", "around"
-        action_name = m.group(2)
+    for m in MONITOR_RE.finditer(source):
+        # Canonical MONITOR_RE leaves the keyword non-capturing, so group(1) is
+        # the action name. The keyword is still recoverable exactly: the pattern
+        # is `^\s*(?:before|after|around)\s+name`, so the first whitespace-
+        # delimited token of the match IS the mixin keyword.
+        mixin_kind = m.group(0).split()[0]  # "before", "after", "around"
+        action_name = m.group(1)
         references.append(
             SymbolReference(
                 source_name=f"{mixin_kind} {action_name}",

@@ -15,7 +15,6 @@ Tier 3 (regex): Lightweight regex patterns — always available, least
 from __future__ import annotations
 
 import logging
-import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Tuple
@@ -24,6 +23,15 @@ from lsprotocol.types import SymbolKind
 
 from ivy_lsp.core.parsing.reference_extraction import extract_references_regex
 from ivy_lsp.core.parsing.symbols import IvySymbol, SymbolReference
+from ivy_lsp.core.patterns import (
+    ACTION_SIG_RE,
+    CONTAINER_DECL_RE,
+    FUNCTION_RE,
+    INCLUDE_RE,
+    INDIVIDUAL_RE,
+    RELATION_RE,
+    TYPE_RE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,24 +81,13 @@ class ExtractionResult:
 # Tier 3: Regex patterns (relocated from mcp_server.py)
 # ---------------------------------------------------------------------------
 
-INCLUDE_PATTERN = re.compile(r"^include\s+(\w+)", re.MULTILINE)
-
-_TYPE_DECL_RE = re.compile(r"^\s*type\s+([\w.]+)(?:\s*=\s*\{([^}]+)\})?", re.MULTILINE)
-_ACTION_DECL_RE = re.compile(
-    r"^\s*action\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*returns\s*\(([^)]*)\))?",
-    re.MULTILINE,
-)
-_RELATION_DECL_RE = re.compile(
-    r"^\s*relation\s+([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE
-)
-_FUNCTION_DECL_RE = re.compile(
-    r"^\s*function\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*:\s*(\w+))?",
-    re.MULTILINE,
-)
-_INDIVIDUAL_DECL_RE = re.compile(r"^\s*individual\s+([\w.]+)\s*:\s*(\w+)", re.MULTILINE)
-_OBJECT_DECL_RE = re.compile(
-    r"^\s*(object|module|isolate)\s+([\w.]+)\s*(?:=\s*\{)?", re.MULTILINE
-)
+# Tier 3's declaration patterns come from `ivy_lsp.core.patterns` (imported
+# above). Tier 3 is the only tier needing neither Z3 nor PLY, so it stays -- but
+# its patterns are the canonical ones rather than a private second copy.
+#
+# One behaviour change came with the move: the include pattern used to anchor at
+# column zero, so an indented `include` was invisible to it. Canonical
+# INCLUDE_RE allows leading whitespace.
 
 # ---------------------------------------------------------------------------
 # Capability probe (shared with the MCP side)
@@ -448,7 +445,7 @@ class TieredExtractor:
             return (line_idx, 0, line_idx, line_len)
 
         # Type declarations
-        for m in _TYPE_DECL_RE.finditer(source):
+        for m in TYPE_RE.finditer(source):
             name = m.group(1)
             rng = _line_range(m.start())
             variants_raw = m.group(2)
@@ -468,7 +465,7 @@ class TieredExtractor:
             )
 
         # Action declarations
-        for m in _ACTION_DECL_RE.finditer(source):
+        for m in ACTION_SIG_RE.finditer(source):
             name = m.group(1)
             rng = _line_range(m.start())
             params_raw = m.group(2)
@@ -493,7 +490,7 @@ class TieredExtractor:
             )
 
         # Relation declarations
-        for m in _RELATION_DECL_RE.finditer(source):
+        for m in RELATION_RE.finditer(source):
             name = m.group(1)
             rng = _line_range(m.start())
             params_raw = m.group(2)
@@ -511,7 +508,7 @@ class TieredExtractor:
             )
 
         # Function declarations
-        for m in _FUNCTION_DECL_RE.finditer(source):
+        for m in FUNCTION_RE.finditer(source):
             name = m.group(1)
             rng = _line_range(m.start())
             ret_sort = m.group(3)
@@ -526,10 +523,11 @@ class TieredExtractor:
             )
 
         # Individual declarations
-        for m in _INDIVIDUAL_DECL_RE.finditer(source):
+        for m in INDIVIDUAL_RE.finditer(source):
             name = m.group(1)
             rng = _line_range(m.start())
-            sort_name = m.group(2)
+            # group(2) is the optional parameter list; the sort is group(3).
+            sort_name = m.group(3)
             symbols.append(
                 IvySymbol(
                     name=name,
@@ -546,7 +544,7 @@ class TieredExtractor:
             "module": SymbolKind.Module,
             "isolate": SymbolKind.Namespace,
         }
-        for m in _OBJECT_DECL_RE.finditer(source):
+        for m in CONTAINER_DECL_RE.finditer(source):
             keyword = m.group(1)
             name = m.group(2)
             rng = _line_range(m.start())
@@ -561,7 +559,7 @@ class TieredExtractor:
             )
 
         # Includes
-        includes = INCLUDE_PATTERN.findall(source)
+        includes = INCLUDE_RE.findall(source)
 
         # Extract references using shared regex helper
         references = extract_references_regex(source, filepath, symbols)

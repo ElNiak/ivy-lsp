@@ -16,22 +16,24 @@ from lsprotocol import types as lsp
 
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic, RelatedLocation
+from ivy_lsp.core.patterns import ACTION_RE as _ACTION_RE
 from ivy_lsp.core.patterns import ASSERTION_RE as _ASSERTION_RE
 from ivy_lsp.core.patterns import BRACKET_BLOCK_RE as _BRACKET_BLOCK_RE
 from ivy_lsp.core.patterns import BRACKET_TAG_RE as _TAG_RE
+from ivy_lsp.core.patterns import EXPORT_RE
 from ivy_lsp.core.patterns import INCLUDE_RE as _INCLUDE_RE
+from ivy_lsp.core.patterns import MONITOR_RE
+from ivy_lsp.core.patterns import STATE_VAR_RE as _STATE_VAR_RE
 from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
 from ivy_lsp.infra.utils.position_utils import offset_to_position
 
 logger = logging.getLogger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
-# Pre-compiled regex patterns for hot-path performance (Phase 2.1)
-_ACTION_RE = re.compile(r"^\s*action\s+([\w.]+)", re.MULTILINE)
-_STATE_VAR_RE = re.compile(
-    r"^\s*(?:relation|function|individual|var)\s+([\w.]+)", re.MULTILINE
-)
-_EXPORT_RE = re.compile(r"^\s*export\s", re.MULTILINE)
+# Declaration patterns come from `core/patterns.py` (imported above). They used
+# to be compiled here, which is how this module and the MCP diagnostics tool came
+# to disagree about what counts as an export: this side was permissive, that side
+# required the literal `action` keyword.
 
 
 def _find_tag_span_in_line(
@@ -639,8 +641,11 @@ def compute_diagnostics(
 
         # Check for missing _finalize in test files
         if "test" in basename.lower() and "_finalize" not in source:
-            # Look for export action declarations
-            has_export = bool(re.search(r"^\s*export\s+action", source, re.MULTILINE))
+            # Look for export declarations. Canonical, not the strict
+            # `export action` literal this replaced: a test file whose exports
+            # are all spelled `export foo` -- the commoner form by an order of
+            # magnitude -- was exempt from this warning entirely.
+            has_export = bool(EXPORT_RE.search(source))
             if has_export:
                 # Line-only by design: this is a file-level diagnostic
                 # flagging the *absence* of an _finalize action; there is
@@ -659,56 +664,81 @@ def compute_diagnostics(
                     ).to_lsp()
                 )
 
-        # Check for exported actions without monitors
-        exports = set(
-            re.findall(r"^\s*export\s+action\s+([\w.]+)", source, re.MULTILINE)
-        )
-        monitored = set(
-            re.findall(r"^\s*(?:before|after|around)\s+([\w.]+)", source, re.MULTILINE)
-        )
-        for exp_action in exports:
-            if exp_action not in monitored and exp_action != "_finalize":
-                # Only warn if this file also defines the action
-                action_defined = bool(
-                    re.search(
-                        rf"^\s*action\s+{re.escape(exp_action)}\s*",
-                        source,
-                        re.MULTILINE,
-                    )
-                )
-                if action_defined:
-                    # Capture the action name as group 1 so we can span the
-                    # token precisely instead of pointing at line 0 or the
-                    # full export line.
-                    match = re.search(
-                        rf"^\s*export\s+action\s+({re.escape(exp_action)})",
-                        source,
-                        re.MULTILINE,
-                    )
-                    if match:
-                        name_start = offset_to_position(match.start(1), source)
-                        name_end = offset_to_position(match.end(1), source)
-                        diag_line = name_start.line
-                        diag_char = name_start.character
-                        diag_end_line = name_start.line
-                        diag_end_char = name_end.character
-                    else:
-                        diag_line = 0
-                        diag_char = 0
-                        diag_end_line = None
-                        diag_end_char = None
-                    diags.append(
-                        IvyDiagnostic(
-                            code="ivy.action.noMonitor",
-                            message=f"Exported action '{exp_action}' has no before/after monitor in this file.",
-                            line=diag_line,
-                            character=diag_char,
-                            end_line=diag_end_line,
-                            end_character=diag_end_char,
-                            severity=lsp.DiagnosticSeverity.Hint,
-                            source="ivy-semantic",
-                        ).to_lsp()
-                    )
+        # Check for exported actions without monitors.
+        #
+        # These enumerate declarations, so they use the canonical grammar. The
+        # literals they replaced required `export action` -- the strict spelling
+        # that ticket 02 F1 measured as blind to 1,865 of the corpus's 2,084
+        # exports (89.5%), because `export X` is by far the commoner form. This
+        # is the same defect W2 fixed on the MCP side in `diagnostics_tool.py`;
+        # it survived here because it is a third implementation of the noMonitor
+        # check, in a block the ticket's site list never charted.
+        #
+        # It does NOT follow that this check reports more findings than before.
+        # Measured 2026-09-10 over all 675 corpus files, counting emitted
+        # diagnostics rather than the size of the export set: **zero, before and
+        # after**. Of 2,089 exports, 220 are `_finalize`, 326 carry a monitor,
+        # and the remaining 1,543 name an action declared in an *included* file,
+        # so the same-file guard below drops every one of them. The grammar fix
+        # is real and puts this surface in parity with the MCP tool; the finding
+        # count it unblocks on this corpus is nil. Measure diagnostics, not the
+        # set -- measuring the set is what made a half-migration look complete.
+        # The *match* is kept, not just the captured name. Re-searching for the
+        # name afterwards with a second, stricter literal is exactly how every
+        # `export foo` hint came to be anchored at line 0: the name entered the
+        # set through the permissive pattern and then failed the strict anchor
+        # search, falling through to the `line=0` branch that used to sit here.
+        # One pass, one source of truth for both the name and its span.
+        export_matches: dict[str, re.Match[str]] = {}
+        for m in EXPORT_RE.finditer(source):
+            export_matches.setdefault(m.group(1), m)
+        monitored = set(MONITOR_RE.findall(source))
+        # Canonical ACTION_RE carries the optional `export ` prefix, so this
+        # also sees `export action foo = {`, which declares and exports on one
+        # line. The literal it replaced required a *separate* `action foo`
+        # line, so that single-line spelling was silently exempt from the
+        # monitor check altogether -- no diagnostic at all, rather than a
+        # mis-anchored one (ticket 02 F2).
+        defined = set(_ACTION_RE.findall(source))
+
+        for exp_action, match in export_matches.items():
+            if exp_action in monitored or exp_action == "_finalize":
+                continue
+            # Only warn if this file also defines the action.
+            #
+            # KEPT DELIBERATELY, ruled 2026-09-10 -- and note the stated
+            # rationale is inverted by measurement, so do not remove it on the
+            # strength of the measurement alone. Of the 326 exports that DO
+            # carry a monitor, 324 name an action declared elsewhere and only 2
+            # are defined here; 1,447 of the corpus's 1,607 monitors hook an
+            # action from an included file. Attaching a spec hook to an included
+            # action is the Ivy idiom, not an edge case, so this guard excludes
+            # almost exactly the population that demonstrably gets monitors.
+            #
+            # It stays because dropping it emits 1,543 Hints across 229 files,
+            # and most exports legitimately need no monitor: `export` is how an
+            # action is exposed to the test generator, while a monitor is how an
+            # assertion is attached. What `noMonitor` should mean is a design
+            # question, not a regex fix. `tests/test_compute_pattern_migration.py`
+            # pins this so the guard cannot be dropped silently.
+            if exp_action not in defined:
+                continue
+            # Span the action name (group 1) precisely rather than the full
+            # export line.
+            name_start = offset_to_position(match.start(1), source)
+            name_end = offset_to_position(match.end(1), source)
+            diags.append(
+                IvyDiagnostic(
+                    code="ivy.action.noMonitor",
+                    message=f"Exported action '{exp_action}' has no before/after monitor in this file.",
+                    line=name_start.line,
+                    character=name_start.character,
+                    end_line=name_start.line,
+                    end_character=name_end.character,
+                    severity=lsp.DiagnosticSeverity.Hint,
+                    source="ivy-semantic",
+                ).to_lsp()
+            )
     except ValueError:
         raise
     except (re.error, AttributeError, TypeError) as exc:

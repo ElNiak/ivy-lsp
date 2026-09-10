@@ -22,7 +22,8 @@ def register_workspace_tools(mcp: Any, ctx: Any) -> None:
     @safe_tool(ctx=ctx)
     async def ivy_workspace(
         action: Literal["set", "get", "list", "clear"],
-        target: str | None = None,
+        group: str | None = None,
+        relative_path: str | None = None,
         roles: str | None = None,
     ) -> dict:
         """Controls which protocol layers are in scope for verification, diagnostics, and coverage tools.
@@ -41,13 +42,20 @@ def register_workspace_tools(mcp: Any, ctx: Any) -> None:
 
         Args:
             action: One of "set", "get", "list", or "clear".
-            target: For action="set": workspace group name (e.g. "quic")
-                or a specific .ivy test file path.
+            group: For action="set": workspace group name (e.g. "quic").
+                Mutually exclusive with relative_path.
+            relative_path: For action="set": a specific .ivy test file to scope
+                to. Mutually exclusive with group. These were once one
+                ``target`` parameter whose meaning was decided by sniffing for
+                a ".ivy" suffix, which made a group named with that suffix
+                unreachable and gave a misspelled group name a confusing error.
             roles: For action="set": comma-separated role filter
-                (e.g. "client,server") to narrow scope to a role pair.
+                (e.g. "client,server") to narrow a group to a role pair.
+                Rejected alongside relative_path, which is already a
+                single-file scope.
         """
         if action == "set":
-            return await _handle_set(ctx, target, roles)
+            return await _handle_set(ctx, group, relative_path, roles)
         elif action == "get":
             return _handle_get(ctx)
         elif action == "list":
@@ -60,29 +68,46 @@ def register_workspace_tools(mcp: Any, ctx: Any) -> None:
             )
 
 
-async def _handle_set(ctx: Any, target: str | None, roles: str | None) -> dict:
-    """Handle action='set' for ivy_workspace."""
+async def _handle_set(
+    ctx: Any, group: str | None, relative_path: str | None, roles: str | None
+) -> dict:
+    """Handle action='set' for ivy_workspace.
+
+    The two scopes are named rather than sniffed apart. A single ``target``
+    parameter used to carry both and route on a ".ivy" suffix, so the caller
+    could not say which one they meant: a group name was silently reinterpreted
+    as a file path if it happened to end in ".ivy", and a mistyped file path
+    that lost its suffix came back as "unknown workspace group".
+    """
     from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
 
-    if target is None:
-        return error_response("action='set' requires a 'target' parameter.")
+    if group and relative_path:
+        return error_response(
+            "action='set' takes either 'group' or 'relative_path', not both: "
+            f"a group ({group!r}) is a set of layers and a relative_path "
+            f"({relative_path!r}) is one test file, so there is no scope that "
+            "satisfies both."
+        )
+    if not group and not relative_path:
+        return error_response(
+            "action='set' requires either a 'group' or a 'relative_path' " "parameter."
+        )
 
-    # If target ends with .ivy, use from_test_file
-    if target.endswith(".ivy"):
+    if relative_path:
         # `roles` narrows a workspace group to a role-pair scope; it has no
-        # well-defined semantics when `target` is already a single test file
+        # well-defined semantics when the scope is already a single test file
         # (from_test_file scopes to granularity="test" with active_tests=[
         # test_file]). Reject the combination loudly rather than silently
         # dropping `roles` and returning workspace-wide diagnostics — that
         # silent drop misled callers expecting role-pair scoping.
         if roles:
             return error_response(
-                "ivy_workspace(action='set', target=<.ivy file>, roles=...) "
+                "ivy_workspace(action='set', relative_path=..., roles=...) "
                 "is not supported: 'roles' narrows a workspace group, but a "
-                f"specific test file ({target!r}) is already a single-file "
-                "scope. Either omit 'roles' to scope to the test file's "
-                "owning group, or pass target=<group_name> with 'roles' to "
-                "narrow the group."
+                f"specific test file ({relative_path!r}) is already a "
+                "single-file scope. Either omit 'roles' to scope to the test "
+                "file's owning group, or pass group=<group_name> with 'roles' "
+                "to narrow the group."
             )
 
         file_to_layer = {}
@@ -92,21 +117,21 @@ async def _handle_set(ctx: Any, target: str | None, roles: str | None) -> dict:
             file_to_layer = ctx.include_resolver._file_to_layer
 
         ws = ActiveWorkspace.from_test_file(
-            test_file=target,
+            test_file=relative_path,
             file_to_layer=file_to_layer,
             workspace_groups=ctx.workspace_groups,
         )
     else:
-        # Look up target in workspace_groups
+        # Look up group in workspace_groups
         groups = ctx.workspace_groups
-        if target not in groups:
+        if group not in groups:
             available = sorted(groups.keys()) if groups else []
             return error_response(
-                f"Unknown workspace group '{target}'. "
+                f"Unknown workspace group '{group}'. "
                 f"Available groups: {', '.join(available) if available else '(none)'}."
             )
 
-        layers = set(groups[target])
+        layers = set(groups[group])
         granularity = "protocol"
         active_tests: list[str] = []
 
@@ -120,7 +145,7 @@ async def _handle_set(ctx: Any, target: str | None, roles: str | None) -> dict:
             active_tests = [f"role:{r}" for r in role_list]
 
         ws = ActiveWorkspace(
-            active_group=target,
+            active_group=group,
             active_layers=layers,
             active_tests=active_tests,
             granularity=granularity,

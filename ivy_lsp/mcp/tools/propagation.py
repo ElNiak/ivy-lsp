@@ -60,7 +60,8 @@ def find_variants_impl(
         protocol_dir: Absolute path to the protocol directory to scan.
         _analysis: Pre-computed ``analyze_protocol`` result (avoids re-scan).
     """
-    from ivy_lsp.core.analysis.pattern_library import INSTANCE_RE, PatternKind
+    from ivy_lsp.core.analysis.pattern_library import PatternKind
+    from ivy_lsp.core.patterns import INSTANCE_RE
 
     result = _get_analysis(protocol_dir, _analysis)
 
@@ -127,13 +128,17 @@ def find_variants_impl(
 # ---------------------------------------------------------------------------
 
 # Variant struct body: ``variant this of <parent> = struct { field : type, ... }``
+# ivy-pattern-exempt: captures the struct BODY (group 2), which canonical
+# VARIANT_RE does not -- this is a propagation-specific shape, not a duplicate.
 _VARIANT_STRUCT_RE = re.compile(
-    r"variant\s+this\s+of\s+(\w+)\s*=\s*struct\s*\{([^}]+)\}",
-    re.DOTALL,
+    r"^\s*variant\s+this\s+of\s+(\w+)\s*=\s*struct\s*\{([^}]+)\}",
+    re.DOTALL | re.MULTILINE,
 )
 
 # Nearest enclosing ``object <name> = {`` before a given position.
-_ENCLOSING_OBJECT_RE = re.compile(r"object\s+(\w+)\s*=\s*\{", re.MULTILINE)
+# ivy-pattern-exempt: requires the opening brace so the match locates a block to
+# scan backwards from; canonical OBJECT_RE matches the declaration alone.
+_ENCLOSING_OBJECT_RE = re.compile(r"^\s*object\s+(\w+)\s*=\s*\{", re.MULTILINE)
 
 # Tag dispatch inside C++ open_tag(): ``if (tag == N) { ... frame_type = 0xNN``
 _OPEN_TAG_ENTRY_RE = re.compile(

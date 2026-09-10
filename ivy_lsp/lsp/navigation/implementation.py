@@ -13,11 +13,11 @@ In Ivy, ``before`` and ``after`` monitors are the closest analogue to
 from __future__ import annotations
 
 import logging
-import re
 from typing import List, Optional, Union
 
 from lsprotocol import types as lsp
 
+from ivy_lsp.core.patterns import MONITOR_RE
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import word_at_position
 from ivy_lsp.infra.utils.symbol_resolver import lookup_with_dotted_fallback
@@ -28,8 +28,10 @@ from ivy_lsp.lsp.navigation._handler import (
 
 logger = logging.getLogger(__name__)
 
-# Regex matching before/after declarations (start of line).
-_MONITOR_RE = re.compile(r"^\s*(before|after|around)\s+")
+# Monitor declarations (start of line) come from the canonical grammar. The
+# local pattern this replaced required only whitespace after the keyword, so it
+# also matched a bare `before` with no action name; canonical MONITOR_RE
+# requires the name, which is strictly tighter and not valid Ivy either way.
 
 
 def goto_implementation(
@@ -51,7 +53,7 @@ def goto_implementation(
     on_monitor = False
     if position.line < len(source_lines):
         line_text = source_lines[position.line]
-        if _MONITOR_RE.match(line_text):
+        if MONITOR_RE.match(line_text):
             on_monitor = True
 
     if on_monitor:

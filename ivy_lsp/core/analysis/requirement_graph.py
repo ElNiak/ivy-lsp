@@ -25,41 +25,36 @@ logger = logging.getLogger(__name__)
 def _covered_exact_ids(requirements: Any, rfc_keys: Set[str]) -> Set[str]:
     """Manifest ids exactly tagged by at least one non-vacuous requirement.
 
-    A requirement carrying one real check and one ``require true`` stays
-    covered: the real check discharges it and the trivial one is noise. Only
-    an id whose every exact witness asserts nothing loses its credit. That
-    rule is shared with ``compute_coverage()`` in ``rfc_annotations.py`` and
-    with ``ivy_coverage``'s witness report, so the surfaces agree on numbers.
+    The graph pipeline's adapter over ``credit_exact_ids``. Its one job is to
+    say how *this* pipeline decides a witness is trivial: it holds a parsed
+    predicate, so it asks ``is_trivial_formula(kind, formula_text)``
+    structurally, where the annotation pipelines have only source text and must
+    ask lexically. Both answers are a bool by the time the kernel sees them.
 
     Args:
         requirements: ``RequirementNode`` values to scan.
         rfc_keys: Manifest requirement ids, for exact tag resolution.
 
     Returns:
-        The subset of *rfc_keys* holding at least one real witness.
+        The subset of *rfc_keys* holding at least one real witness. The
+        kernel's vacuous set is dropped here because this caller has no
+        witness report to attach it to -- ``ivy_coverage`` is the surface that
+        surfaces demoted ids to a reader.
     """
     from ivy_lsp.core.semantic.rfc_annotations import (
-        exact_manifest_id,
+        credit_exact_ids,
         is_trivial_formula,
     )
 
-    real: Set[str] = set()
-    trivial: Set[str] = set()
-    for req in requirements:
-        bucket = trivial if is_trivial_formula(req.kind, req.formula_text) else real
-        for tag in req.bracket_tags:
-            exact_id = exact_manifest_id(tag, rfc_keys)
-            if exact_id is not None:
-                bucket.add(exact_id)
-    vacuous = (trivial - real) & rfc_keys
-    if vacuous:
-        logger.info(
-            "coverage: %d requirement(s) demoted -- every exact witness "
-            "asserts nothing: %s",
-            len(vacuous),
-            sorted(vacuous),
-        )
-    return real & rfc_keys
+    covered, _vacuous = credit_exact_ids(
+        (
+            (req.bracket_tags, is_trivial_formula(req.kind, req.formula_text))
+            for req in requirements
+        ),
+        rfc_keys,
+        surface="coverage",
+    )
+    return covered
 
 
 # ---------------------------------------------------------------------------

@@ -240,39 +240,49 @@ def load_requirements_from_manifests(root: str, protocol: str | None = None) -> 
 async def apply_scope_filter(
     items: list,
     *,
-    test_file: str | None = None,
     relative_path: str | None = None,
     ctx: Any,
     file_attr: str = "file",
 ) -> list | dict:
-    """Filter items by test-file scope or relative path.
+    """Filter items to one scope: a directory, a test's include closure, or a file.
 
-    Returns the filtered list on success, or an ``error_response`` dict
-    if path validation fails.
+    One parameter, three behaviours, tried in that order:
+
+    * a **directory** -- everything beneath it;
+    * a **test entry point the requirement graph knows** -- its transitive
+      include closure, which is the NCT-aligned scoping;
+    * anything else -- that exact file.
+
+    This used to be two parameters, ``test_file`` and ``relative_path``, with the
+    former documented as winning when both were set. That precedence was real for
+    only two of the four calling modes: one dropped ``relative_path`` and another
+    dropped ``test_file``, both silently, so the documented rule was false half
+    the time. Merging them removes the precedence question rather than answering
+    it, and loses no behaviour -- each of the three cases above was reachable
+    before, just under two different names.
+
+    Returns the filtered list on success, or an ``error_response`` dict if path
+    validation fails.
     """
-    if test_file:
-        try:
-            abs_test = ctx.validate_path(test_file)
-        except ValueError as exc:
-            return error_response(str(exc))
-        graph = await ctx.get_req_graph()
-        if graph is not None:
-            scope = graph.get_test_scope(abs_test)
-            if scope is not None:
-                scope_files = scope.include_closure
-                return [a for a in items if getattr(a, file_attr) in scope_files]
-            return [a for a in items if getattr(a, file_attr) == abs_test]
-        return [a for a in items if getattr(a, file_attr) == abs_test]
-    if relative_path:
-        try:
-            abs_path = ctx.validate_path(relative_path)
-        except ValueError as exc:
-            return error_response(str(exc))
-        if os.path.isdir(abs_path):
-            prefix = abs_path.rstrip(os.sep) + os.sep
-            return [a for a in items if getattr(a, file_attr).startswith(prefix)]
-        return [a for a in items if getattr(a, file_attr) == abs_path]
-    return items
+    if not relative_path:
+        return items
+
+    try:
+        abs_path = ctx.validate_path(relative_path)
+    except ValueError as exc:
+        return error_response(str(exc))
+
+    if os.path.isdir(abs_path):
+        prefix = abs_path.rstrip(os.sep) + os.sep
+        return [a for a in items if getattr(a, file_attr).startswith(prefix)]
+
+    graph = await ctx.get_req_graph()
+    if graph is not None:
+        scope = graph.get_test_scope(abs_path)
+        if scope is not None:
+            return [a for a in items if getattr(a, file_attr) in scope.include_closure]
+
+    return [a for a in items if getattr(a, file_attr) == abs_path]
 
 
 def resolve_scope(ctx: Any, scope: str, tool_name: str) -> Any | None:

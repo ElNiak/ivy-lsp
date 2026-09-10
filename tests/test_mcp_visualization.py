@@ -1,7 +1,7 @@
 """Tests for MCP visualization tool wrappers.
 
 Tests the consolidated MCP tools: ivy_model_summary (detail="summary"|"requirements"),
-ivy_visualize (view="dependencies"|"state_machine"|"layers"),
+ivy_visualize (mode="dependencies"|"state_machine"|"layers"),
 and ivy_coverage (mode="gaps").
 
 Uses FastMCP.call_tool() for integration-level testing of tool
@@ -180,7 +180,7 @@ class TestIvyActionRequirementsTool:
     async def test_returns_valid_json(self):
         """Tool should return a parseable JSON string."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "requirements"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "requirements"})
         # call_tool returns content blocks; extract text
         text = _extract_text(result)
         parsed = json.loads(text)
@@ -191,7 +191,7 @@ class TestIvyActionRequirementsTool:
     async def test_returns_all_actions_when_no_filter(self):
         """Without filters, all actions should be returned."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "requirements"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "requirements"})
         parsed = json.loads(_extract_text(result))
         names = {a["actionName"] for a in parsed["actions"]}
         assert "send" in names
@@ -202,7 +202,7 @@ class TestIvyActionRequirementsTool:
         """Filtering by action_name should return only matching actions."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
         result = await mcp.call_tool(
-            "ivy_visualize", {"view": "requirements", "action_name": "send"}
+            "ivy_visualize", {"mode": "requirements", "action_name": "send"}
         )
         parsed = json.loads(_extract_text(result))
         assert len(parsed["actions"]) == 1
@@ -212,7 +212,7 @@ class TestIvyActionRequirementsTool:
     async def test_missing_graph_returns_empty(self):
         """When no requirement_graph is provided, modelReady should be False."""
         mcp = _get_mcp_app(requirement_graph=None)
-        result = await mcp.call_tool("ivy_visualize", {"view": "requirements"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "requirements"})
         parsed = json.loads(_extract_text(result))
         assert parsed["modelReady"] is False
         assert parsed["actions"] == []
@@ -228,7 +228,7 @@ class TestIvyModelSummaryTool:
     async def test_returns_valid_json(self):
         """Tool should return a parseable JSON string with rows and totals."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "summary"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "summary"})
         parsed = json.loads(_extract_text(result))
         assert isinstance(parsed["rows"], list)
         assert "totals" in parsed
@@ -237,7 +237,7 @@ class TestIvyModelSummaryTool:
     async def test_row_per_action(self):
         """Each action should produce one row."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "summary"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "summary"})
         parsed = json.loads(_extract_text(result))
         assert len(parsed["rows"]) == 2
 
@@ -245,7 +245,7 @@ class TestIvyModelSummaryTool:
     async def test_totals_correct(self):
         """Totals should reflect the graph contents."""
         mcp = _get_mcp_app(requirement_graph=_build_test_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "summary"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "summary"})
         parsed = json.loads(_extract_text(result))
         assert parsed["totals"]["actions"] == 2
         assert parsed["totals"]["requirements"] == 2
@@ -254,7 +254,7 @@ class TestIvyModelSummaryTool:
     async def test_missing_graph_returns_empty(self):
         """When no requirement_graph is provided, rows should be empty."""
         mcp = _get_mcp_app(requirement_graph=None)
-        result = await mcp.call_tool("ivy_visualize", {"view": "summary"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "summary"})
         parsed = json.loads(_extract_text(result))
         assert parsed["rows"] == []
         assert parsed["totals"]["actions"] == 0
@@ -423,7 +423,7 @@ class TestP2ToolRegistration:
 
 
 # ---------------------------------------------------------------------------
-# Test: ivy_visualize (view="dependencies") — formerly ivy_action_dependency_graph
+# Test: ivy_visualize (mode="dependencies") — formerly ivy_action_dependency_graph
 # ---------------------------------------------------------------------------
 
 
@@ -432,7 +432,7 @@ class TestIvyActionDependencyGraphTool:
     async def test_returns_valid_json(self):
         """Tool should return parseable JSON with nodes and edges."""
         mcp = _get_mcp_app(requirement_graph=_build_dependency_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "dependencies"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "dependencies"})
         parsed = json.loads(_extract_text(result))
         assert isinstance(parsed["nodes"], list)
         assert isinstance(parsed["edges"], list)
@@ -441,7 +441,7 @@ class TestIvyActionDependencyGraphTool:
     async def test_action_nodes_present(self):
         """Both actions should appear as nodes in the dependency graph."""
         mcp = _get_mcp_app(requirement_graph=_build_dependency_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "dependencies"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "dependencies"})
         parsed = json.loads(_extract_text(result))
         node_ids = {n["id"] for n in parsed["nodes"] if n["type"] == "action"}
         assert "send" in node_ids
@@ -451,7 +451,7 @@ class TestIvyActionDependencyGraphTool:
     async def test_shared_state_edge(self):
         """An edge from send to recv via pkt_sent should exist."""
         mcp = _get_mcp_app(requirement_graph=_build_dependency_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "dependencies"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "dependencies"})
         parsed = json.loads(_extract_text(result))
         shared_edges = [e for e in parsed["edges"] if e["type"] == "shared_state"]
         assert len(shared_edges) >= 1
@@ -464,7 +464,7 @@ class TestIvyActionDependencyGraphTool:
         """With include_state_vars=True, state var nodes should appear."""
         mcp = _get_mcp_app(requirement_graph=_build_dependency_graph())
         result = await mcp.call_tool(
-            "ivy_visualize", {"view": "dependencies", "include_state_vars": True}
+            "ivy_visualize", {"mode": "dependencies", "include_state_vars": True}
         )
         parsed = json.loads(_extract_text(result))
         state_var_nodes = [n for n in parsed["nodes"] if n["type"] == "stateVar"]
@@ -476,14 +476,14 @@ class TestIvyActionDependencyGraphTool:
     async def test_missing_graph_returns_empty(self):
         """When no requirement_graph is provided, nodes/edges should be empty."""
         mcp = _get_mcp_app(requirement_graph=None)
-        result = await mcp.call_tool("ivy_visualize", {"view": "dependencies"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "dependencies"})
         parsed = json.loads(_extract_text(result))
         assert parsed["nodes"] == []
         assert parsed["edges"] == []
 
 
 # ---------------------------------------------------------------------------
-# Test: ivy_visualize (view="state_machine") — formerly ivy_state_machine_view
+# Test: ivy_visualize (mode="state_machine") — formerly ivy_state_machine_view
 # ---------------------------------------------------------------------------
 
 
@@ -492,7 +492,7 @@ class TestIvyStateMachineViewTool:
     async def test_returns_valid_json(self):
         """Tool should return parseable JSON with nodes and transitions."""
         mcp = _get_mcp_app(requirement_graph=_build_dependency_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "state_machine"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "state_machine"})
         parsed = json.loads(_extract_text(result))
         assert isinstance(parsed["nodes"], list)
         assert isinstance(parsed["transitions"], list)
@@ -501,7 +501,7 @@ class TestIvyStateMachineViewTool:
     async def test_state_nodes_present(self):
         """Active state variables should appear as state nodes."""
         mcp = _get_mcp_app(requirement_graph=_build_dependency_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "state_machine"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "state_machine"})
         parsed = json.loads(_extract_text(result))
         state_nodes = [n for n in parsed["nodes"] if n["type"] == "state"]
         state_labels = {n["label"] for n in state_nodes}
@@ -513,7 +513,7 @@ class TestIvyStateMachineViewTool:
     async def test_transitions_include_action(self):
         """Transitions should reference the action name."""
         mcp = _get_mcp_app(requirement_graph=_build_dependency_graph())
-        result = await mcp.call_tool("ivy_visualize", {"view": "state_machine"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "state_machine"})
         parsed = json.loads(_extract_text(result))
         action_names = {t["action"] for t in parsed["transitions"]}
         assert "send" in action_names
@@ -523,7 +523,7 @@ class TestIvyStateMachineViewTool:
         """Filtering by state_var_filter should limit state nodes."""
         mcp = _get_mcp_app(requirement_graph=_build_dependency_graph())
         result = await mcp.call_tool(
-            "ivy_visualize", {"view": "state_machine", "state_var_filter": "pkt_sent"}
+            "ivy_visualize", {"mode": "state_machine", "state_var_filter": "pkt_sent"}
         )
         parsed = json.loads(_extract_text(result))
         state_nodes = [n for n in parsed["nodes"] if n["type"] == "state"]
@@ -534,7 +534,7 @@ class TestIvyStateMachineViewTool:
     async def test_missing_graph_returns_empty(self):
         """When no requirement_graph is provided, nodes/transitions should be empty."""
         mcp = _get_mcp_app(requirement_graph=None)
-        result = await mcp.call_tool("ivy_visualize", {"view": "state_machine"})
+        result = await mcp.call_tool("ivy_visualize", {"mode": "state_machine"})
         parsed = json.loads(_extract_text(result))
         assert parsed["nodes"] == []
         assert parsed["transitions"] == []

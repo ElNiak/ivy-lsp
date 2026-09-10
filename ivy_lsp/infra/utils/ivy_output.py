@@ -41,6 +41,11 @@ _PYTHON_EXCEPTION_LINE = re.compile(
 
 # ivy_check structured output: isolate headers, section types, action contexts, check results
 _ISOLATE_HEADER = re.compile(r"^Isolate\s+(.+?)\s*:$")
+# ivy-pattern-exempt: out of charter (ticket 02 D12) — this parses `ivy_check`'s
+# *stdout prose*, not Ivy source. "in action X when called from Y:" is a sentence
+# the tool prints; no canonical declaration pattern could match it, and the two
+# families are structurally incompatible (this one is unanchored English, the
+# canonical ones are line-anchored declarations).
 _ACTION_CONTEXT = re.compile(r"^in action\s+(.+?)\s+when called from\s+(.+?)\s*:$")
 _CHECK_RESULT = re.compile(
     r"^([\w./-]+\.ivy):\s*line\s+(\d+):\s*(.+?)\s+\.\.\.\s*(PASS|FAIL)$"

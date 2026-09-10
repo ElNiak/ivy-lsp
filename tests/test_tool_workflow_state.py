@@ -145,6 +145,63 @@ async def test_set_persists_full_data_to_file(workflow_tool):
 
 
 @pytest.mark.asyncio
+async def test_set_warns_on_a_workflow_name_outside_the_canonical_seven(
+    workflow_tool,
+):
+    """An unrecognised workflow name is written, and warned about.
+
+    This tool is the *production* writer of `.panther-ivy/active-workflow`: the
+    plugin's own `set_active_workflow` has no caller outside its test suite
+    (grepped 2026-09-10), so the identical check added there runs nowhere. The
+    consequence of an unrecognised name is quiet rather than loud --
+    `render-project-md.py` measures it against `VALID_MODES` and rolls
+    PROJECT.md to `mode: idle`, so warm-resume silently stops offering to
+    resume a workflow that is genuinely outstanding.
+
+    Warn, never reject: the name may belong to a workflow being added, and
+    refusing the write would leave the caller with no active workflow at all --
+    failing harder than the drift being guarded against. So the assertions
+    below check BOTH halves: the warning fires, and the state still lands.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="set", workflow="not-a-workflow", phase="scoped", protocol="bgp"
+    )
+
+    assert result["success"] is True
+    warnings = result.get("warnings") or []
+    assert any("not a known workflow" in w for w in warnings), warnings
+    assert any("not-a-workflow" in w for w in warnings), warnings
+
+    # The write still happened -- the warning does not gate it.
+    active = yaml.safe_load(
+        (
+            tmp_path / "protocol-testing" / "bgp" / ".panther-ivy" / "active-workflow"
+        ).read_text()
+    )
+    assert active["workflow"] == "not-a-workflow"
+
+
+@pytest.mark.asyncio
+async def test_set_does_not_warn_for_a_canonical_workflow_name(workflow_tool):
+    """The seven canonical names pass silently.
+
+    Without this, a check that warned on *every* set would look identical to a
+    working one in the test above.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="set", workflow="scaffold", phase="modeling", protocol="bgp"
+    )
+
+    assert result["success"] is True
+    warnings = result.get("warnings") or []
+    assert not any("not a known workflow" in w for w in warnings), warnings
+
+
+@pytest.mark.asyncio
 async def test_set_surfaces_phase_transition_when_phase_changes(workflow_tool):
     """phase_transition is novel info (server derives it); it appears only on change."""
     tool_fn, ctx, tmp_path = workflow_tool

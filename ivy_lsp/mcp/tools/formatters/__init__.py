@@ -166,7 +166,7 @@ def has_formatter(tool_name: str, data: dict) -> bool:
     if entry is None:
         return False
     if isinstance(entry, dict):
-        mode = data.get("mode") or data.get("view") or data.get("action", "")
+        mode = data.get("mode") or data.get("action", "")
         return entry.get(mode) is not None
     return True
 
@@ -177,7 +177,7 @@ def format_tool_result(tool_name: str, data: dict) -> str:
         return _code_block(str(data))
     entry = _FORMATTERS.get(tool_name, _format_generic)
     if isinstance(entry, dict):
-        mode = data.get("mode") or data.get("view") or data.get("action", "")
+        mode = data.get("mode") or data.get("action", "")
         formatter = entry.get(mode, _format_generic)
     else:
         formatter = entry

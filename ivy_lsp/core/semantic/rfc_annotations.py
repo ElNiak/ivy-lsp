@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, cast
 
@@ -745,6 +746,87 @@ def exact_manifest_id(tag: str, manifest_keys: set[str]) -> Optional[str]:
     return None
 
 
+def credit_exact_ids(
+    witnesses: Iterable[tuple[Iterable[str], bool]],
+    manifest_keys: set[str],
+    *,
+    surface: str = "coverage",
+) -> tuple[set[str], set[str]]:
+    """The coverage crediting rule, single-sourced. Returns ``(covered, vacuous)``.
+
+    Two steps, and both matter:
+
+    1. **Exact resolution.** A tag credits a requirement only when it exactly
+       identifies one (:func:`exact_manifest_id`). A coarse tag that reaches
+       several requirements by prefix expansion credits none of them.
+    2. **Vacuous demotion.** An id whose witnesses are *all* trivial loses its
+       credit. One real check plus one ``require true`` stays covered -- the
+       real check discharges the requirement and the trivial one is noise --
+       so this is a property of the id, never of an individual witness. That
+       is why the two sets are accumulated separately and differenced at the
+       end rather than decided per witness.
+
+    The parameter type is the **common denominator of three pipelines**, not
+    any one pipeline's object. The requirement graph holds ``RequirementNode``s
+    with a parsed ``kind``/``formula_text``; ``compute_coverage`` holds
+    ``RfcAnnotation``s carrying a precomputed ``trivial`` flag; ``ivy_coverage``
+    holds annotations plus masked source it must re-read to decide triviality.
+    Each decides "is this witness trivial" its own way -- structurally or
+    lexically, and in ``ivy_coverage``'s case through the SHA-pinned vendored
+    copy in ``mcp/outcome.py`` -- then hands the answer here as a bool. The
+    kernel deliberately does not know which predicate produced it.
+
+    What a caller keeps for itself is its own *extras*, which is why all three
+    call sites stay: ``compute_coverage`` adds ``by_level``/``by_layer`` and the
+    coarse-tag warnings, ``ivy_coverage`` adds ``trivial_sites`` with line
+    numbers, and the graph's adapter serves a pipeline with no source line at
+    all. This single-sources the *rule*; it cannot guard the three adapters --
+    ``tests/test_trivial_assertion_coverage.py`` does that.
+
+    Args:
+        witnesses: ``(tags, is_trivial)`` pairs, one per witness. ``tags`` is
+            that witness's raw bracket tags, unresolved.
+        manifest_keys: Manifest requirement ids, for exact tag resolution.
+        surface: Name used in the demotion log line, so a demotion can be
+            traced back to the pipeline that reported it.
+
+    Returns:
+        ``(covered_ids, vacuous_ids)``, both subsets of *manifest_keys*.
+        ``covered_ids`` holds ids with at least one real exact witness;
+        ``vacuous_ids`` holds ids whose every exact witness asserts nothing.
+        The two are disjoint, and an id absent from both was never tagged.
+
+        **``covered_ids`` is already demoted** -- it is built from the real set,
+        so it never needed the vacuous set subtracted from it. ``vacuous_ids``
+        exists for the two callers that need the *explanation* rather than the
+        count: ``ivy_coverage`` reports demoted ids in its witness report and
+        subtracts them from a raw set it accumulated itself for that report.
+        A caller that only wants the number should ignore the second value; a
+        caller that subtracts it from ``covered_ids`` is doing nothing.
+    """
+    real_ids: set[str] = set()
+    trivial_ids: set[str] = set()
+
+    for tags, is_trivial in witnesses:
+        bucket = trivial_ids if is_trivial else real_ids
+        for tag in tags:
+            exact_id = exact_manifest_id(tag, manifest_keys)
+            if exact_id is not None:
+                bucket.add(exact_id)
+
+    covered_ids = real_ids & manifest_keys
+    vacuous_ids = (trivial_ids - real_ids) & manifest_keys
+    if vacuous_ids:
+        logger.info(
+            "%s: %d requirement(s) demoted -- every exact witness asserts "
+            "nothing: %s",
+            surface,
+            len(vacuous_ids),
+            sorted(vacuous_ids),
+        )
+    return covered_ids, vacuous_ids
+
+
 def coarse_or_unresolvable_warning(tag: str, expanded: set[str]) -> str:
     """Build the coarse-tag / unresolvable-tag warning for a non-exact ``tag``.
 
@@ -796,34 +878,31 @@ def compute_coverage(
     tag resolve to anything at all".
     """
     manifest_keys = set(requirements.keys())
+
+    # Crediting is the shared kernel's; this pipeline's only contribution to it
+    # is `ann.trivial`, the lexical verdict `parse_file_rfc_annotations` already
+    # computed from masked source.
+    covered_ids, _vacuous_ids = credit_exact_ids(
+        ((ann.tags, ann.trivial) for ann in annotations),
+        manifest_keys,
+        surface="compute_coverage",
+    )
+
+    # The extras this surface layers on top, and the reason it is a superset
+    # rather than a duplicate: a second pass over the tags the kernel did *not*
+    # credit, to say why. A tag reaching several requirements by prefix
+    # expansion is a distinct defect from one matching nothing at all, and both
+    # are worth telling the author about even though neither earns coverage.
     warnings: List[str] = []
     prefix_only_ids: set[str] = set()
-    # A requirement with one real check and one `require true` stays covered:
-    # the real check discharges it and the trivial one is noise. Only a
-    # requirement whose every exact witness is trivial loses its credit.
-    real_ids: set[str] = set()
-    trivial_ids: set[str] = set()
-
     for ann in annotations:
         for tag in ann.tags:
-            exact_id = exact_manifest_id(tag, manifest_keys)
-            if exact_id is not None:
-                (trivial_ids if ann.trivial else real_ids).add(exact_id)
+            if exact_manifest_id(tag, manifest_keys) is not None:
                 continue
-
             expanded = normalize_tag_to_manifest_ids(tag, manifest_keys)
             prefix_only_ids.update(expanded)
             warnings.append(coarse_or_unresolvable_warning(tag, expanded))
 
-    vacuous_ids = (trivial_ids - real_ids) & manifest_keys
-    if vacuous_ids:
-        logger.info(
-            "compute_coverage: %d requirement(s) demoted -- every exact "
-            "witness asserts nothing: %s",
-            len(vacuous_ids),
-            sorted(vacuous_ids),
-        )
-    covered_ids = real_ids & manifest_keys
     prefix_only_ids -= covered_ids
     total = len(requirements)
     covered = len(covered_ids)

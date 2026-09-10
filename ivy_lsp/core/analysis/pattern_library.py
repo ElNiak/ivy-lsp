@@ -15,6 +15,18 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
 
 from ivy_lsp.core.analysis.impl_block_parser import analyze_impl_blocks
+from ivy_lsp.core.patterns import (
+    ACTION_RE,
+    EXPORT_RE,
+    FUNCTION_RE,
+    IMPORT_RE,
+    INCLUDE_RE,
+    INSTANCE_RE,
+    MODULE_DECL_RE,
+    MONITOR_BLOCK_RE,
+    OBJECT_RE,
+    RELATION_RE,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,53 +40,33 @@ def _line_of(source: str, match: re.Match) -> int:  # type: ignore[type-arg]
 # Compiled regex patterns
 # ---------------------------------------------------------------------------
 
-# Object declaration: object name = { ... }
-OBJECT_RE = re.compile(r"^\s*object\s+([\w.]+)\s*=\s*\{", re.MULTILINE)
+# Declaration-level patterns (OBJECT_RE, MODULE_DECL_RE, INSTANCE_RE, ACTION_RE,
+# MONITOR_BLOCK_RE, EXPORT_RE, IMPORT_RE, INCLUDE_RE, RELATION_RE, FUNCTION_RE)
+# come from `ivy_lsp.core.patterns` -- imported above. Only the idiom-shaped
+# patterns below stay here: this module detects *design idioms*, not grammar, and
+# those shapes capture things the canonical declaration patterns deliberately do
+# not (a struct body, an enum's values, an attribute's numeric weight).
 
 # Variant declaration: variant this of X = struct { ... }
+# ivy-pattern-exempt: the `this ... = struct {` spelling is the serdes-variant
+# idiom, narrower than the canonical variant declaration on purpose.
 VARIANT_RE = re.compile(
     r"^\s*variant\s+this\s+of\s+([\w.]+)\s*=\s*struct\s*\{", re.MULTILINE
 )
 
 # Type struct: type this = struct { field: type, ... }
+# ivy-pattern-exempt: captures the struct BODY (group 1), which canonical TYPE_RE
+# does not.
 TYPE_STRUCT_RE = re.compile(
     r"^\s*type\s+this\s*=\s*struct\s*\{([^}]+)\}", re.MULTILINE | re.DOTALL
 )
 
-# Module declaration: module name(params) = { ... }
-MODULE_DECL_RE = re.compile(
-    r"^\s*module\s+([\w.]+)\s*\(([^)]*)\)\s*=\s*\{", re.MULTILINE
-)
-
-# Instance declaration: instance name : module_name(args)
-INSTANCE_RE = re.compile(
-    r"^\s*instance\s+([\w.]+)\s*:\s*([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE
-)
-
-# Action declaration
-ACTION_DECL_RE = re.compile(r"^\s*action\s+([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE)
-
-# Before/after/around monitor
-MONITOR_RE = re.compile(
-    r"^\s*(before|after|around|implement)\s+([\w.]+)\s*(?:\([^)]*\))?\s*\{",
-    re.MULTILINE,
-)
-
-# Export/import action
-EXPORT_RE = re.compile(r"^\s*export\s+action\s+([\w.]+)", re.MULTILINE)
-IMPORT_RE = re.compile(r"^\s*import\s+action\s+([\w.]+)", re.MULTILINE)
-
-# Include statement
-INCLUDE_RE = re.compile(r"^\s*include\s+(\w+)", re.MULTILINE)
-
 # Serdes instance: instance X : serdes(msg_type, data_type, ser, deser)
+# ivy-pattern-exempt: matches only instances of the `serdes` module, an idiom;
+# canonical INSTANCE_RE matches any instance.
 SERDES_INSTANCE_RE = re.compile(
     r"^\s*instance\s+([\w.]+)\s*:\s*serdes\s*\(([^)]+)\)", re.MULTILINE
 )
-
-# Relation/function declarations (for shim state tracking)
-RELATION_RE = re.compile(r"^\s*relation\s+([\w.]+)", re.MULTILINE)
-FUNCTION_RE = re.compile(r"^\s*function\s+([\w.]+)", re.MULTILINE)
 
 # _finalize pattern
 FINALIZE_RE = re.compile(r"\b_finalize\b")
@@ -85,6 +77,8 @@ WEIGHT_ATTR_RE = re.compile(
 )
 
 # Type enum: type this = { val1, val2, ... }
+# ivy-pattern-exempt: captures the enum's VALUES (group 1) and matches only the
+# `this` spelling; canonical TYPE_RE matches any type declaration.
 TYPE_ENUM_RE = re.compile(r"^\s*type\s+this\s*=\s*\{([^}]+)\}", re.MULTILINE)
 
 
@@ -292,7 +286,7 @@ def detect_monitors(source: str, filepath: str) -> List[PatternInstance]:
     """
     instances = []
 
-    for m in MONITOR_RE.finditer(source):
+    for m in MONITOR_BLOCK_RE.finditer(source):
         mixin_kind = m.group(1)
         action_name = m.group(2)
         line = _line_of(source, m)
@@ -378,7 +372,7 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
     impl = analyze_impl_blocks(source)
 
     # Check for implement net.recv or similar patterns
-    for m in MONITOR_RE.finditer(source):
+    for m in MONITOR_BLOCK_RE.finditer(source):
         if m.group(1) == "implement" and ".recv" in m.group(2):
             line = _line_of(source, m)
             instances.append(
@@ -493,7 +487,9 @@ def detect_modules(source: str, filepath: str) -> List[PatternInstance]:
 
     for m in MODULE_DECL_RE.finditer(source):
         name = m.group(1)
-        params_raw = m.group(2)
+        # `or ""`: canonical MODULE_DECL_RE makes the parameter list optional, so
+        # a module declared without parentheses yields None here.
+        params_raw = m.group(2) or ""
         params = [p.strip() for p in params_raw.split(",") if p.strip()]
         line = _line_of(source, m)
         instances.append(
@@ -547,7 +543,7 @@ def detect_entities(source: str, filepath: str) -> List[PatternInstance]:
 
     # Check for behavior actions
     behavior_actions = [
-        m for m in ACTION_DECL_RE.finditer(source) if "behavior" in m.group(1)
+        m for m in ACTION_RE.finditer(source) if "behavior" in m.group(1)
     ]
 
     # Determine entity type based on module count

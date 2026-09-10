@@ -27,6 +27,33 @@ _BUILD_STATE_FILE = "build-state.yaml"
 _JOURNAL_FILE = "workflow-journal.yaml"
 _JOURNAL_ARCHIVE_DIR = "journal-archive"
 
+# The canonical workflow names. Mirrors `_KNOWN_WORKFLOWS` in the plugin's
+# `hooks/scripts/lib/workflow_state/context.py`; parity is enforced by the
+# plugin's `tests/test_event_types_parity.py`.
+#
+# This tool is the *production* writer of the active-workflow file -- the
+# plugin's own `set_active_workflow` has no caller outside its test suite -- so
+# a validation that lives only on the plugin side never runs. That is why the
+# check is here as well as there, and why the two must move together: a workflow
+# name outside this set renders PROJECT.md as `mode: idle` (the render script
+# rejects it against `VALID_MODES`), so warm-resume silently stops offering to
+# resume a workflow that is genuinely outstanding.
+#
+# Warn, never reject: the name may belong to a workflow being added, and
+# refusing the write would strand the caller with no active workflow at all --
+# failing louder than the drift it is guarding against.
+_KNOWN_WORKFLOWS = frozenset(
+    {
+        "navigate",
+        "scaffold",
+        "refine",
+        "experiment",
+        "review",
+        "triage",
+        "meta",
+    }
+)
+
 _VALID_EVENT_TYPES = frozenset(
     {
         "session_start",
@@ -376,7 +403,14 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         Args:
             action: One of "set", "get", "clear", "get_build", "set_build",
                 "append_journal", "get_journal".
-            workflow: For action="set": workflow name (e.g. "build", "verify").
+            workflow: For action="set": one of the seven canonical workflow
+                names -- "navigate", "scaffold", "refine", "experiment",
+                "review", "triage", "meta". Anything else is written but
+                warned about. This line used to give "build" and "verify" as
+                its examples; both are retired prefixed names (`workflow-build`,
+                `workflow-verify`) that PROJECT.md now renders as `mode: idle`,
+                so the docstring was recommending the one thing the validator
+                below flags.
             phase: For action="set": current phase within the workflow.
             protocol: Protocol name (e.g. "bgp", "quic"). Falls back to
                 active workspace if omitted.
@@ -452,6 +486,13 @@ def _handle_set(
 
     phase_transition: dict[str, str] | None = None
     warnings: list[str] = []
+    if workflow not in _KNOWN_WORKFLOWS:
+        warnings.append(
+            f"[ivy-workflow] '{workflow}' is not a known workflow "
+            f"({', '.join(sorted(_KNOWN_WORKFLOWS))}); the state was written, but "
+            "PROJECT.md renders mode: idle for an unknown name, so warm-resume "
+            "will not offer to resume it"
+        )
     if previous_phase and previous_phase != phase:
         phase_transition = {"from": previous_phase, "to": phase}
         # One critical section over read-modify-write: the plugin's hook

@@ -5,15 +5,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 from typing import Any, Literal
 
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
+from ivy_lsp.core.patterns import ACTION_RE
 from ivy_lsp.core.patterns import ASSERTION_RE as _ASSERTION_RE
 from ivy_lsp.core.patterns import BRACKET_TAG_RE as _BRACKET_TAG_RE
-from ivy_lsp.core.patterns import EXPORT_ACTION_RE, MONITOR_RE
+from ivy_lsp.core.patterns import EXPORT_RE, MONITOR_RE
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import (
     error_response,
@@ -282,9 +282,7 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
 
                 # Missing _finalize in test files
                 if "test" in basename.lower() and "_finalize" not in source:
-                    has_export = bool(
-                        re.search(r"^\s*export\s+action", source, re.MULTILINE)
-                    )
+                    has_export = bool(EXPORT_RE.search(source))
                     if has_export:
                         all_diags.append(
                             IvyDiagnostic(
@@ -300,27 +298,38 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                             ).to_mcp_dict()
                         )
 
-                # Exported actions without monitors
-                exports = set(EXPORT_ACTION_RE.findall(source))
+                # Exported actions without monitors.
+                #
+                # Uses the permissive EXPORT_RE. This check previously required
+                # the literal `export action` spelling, so it was blind to the
+                # bare `export X` form that most real models use -- which is why
+                # this tool and the LSP's own noMonitor check disagreed by an
+                # order of magnitude.
+                #
+                # It does NOT follow that this reports materially more findings.
+                # Measured 2026-09-10 across all 675 corpus files, counting
+                # emitted diagnostics rather than the size of the export set:
+                # **zero, before and after**. Of 2,089 exports, 220 are
+                # `_finalize`, 326 carry a monitor, and the other 1,543 name an
+                # action declared in an *included* file, which the same-file
+                # guard below drops. The grammar fix is real; the finding count
+                # it unblocks on this corpus is nil. See the guard's own note in
+                # `lsp/diagnostics/compute.py` -- the two surfaces share this
+                # rule and must change together or the divergence re-opens.
+                #
+                # One pass builds name -> line, replacing a per-name re.search
+                # inside the loop. Source order also makes the diagnostic order
+                # deterministic, where iterating a set did not.
+                exports: dict[str, int] = {}
+                for _m in EXPORT_RE.finditer(source):
+                    exports.setdefault(
+                        _m.group(1), source[: _m.start()].count("\n") + 1
+                    )
                 monitored = set(MONITOR_RE.findall(source))
-                for exp_action in exports:
+                defined_actions = set(ACTION_RE.findall(source))
+                for exp_action, line_num in exports.items():
                     if exp_action not in monitored and exp_action != "_finalize":
-                        action_defined = bool(
-                            re.search(
-                                rf"^\s*action\s+{re.escape(exp_action)}\s*",
-                                source,
-                                re.MULTILINE,
-                            )
-                        )
-                        if action_defined:
-                            match = re.search(
-                                rf"^\s*export\s+action\s+{re.escape(exp_action)}",
-                                source,
-                                re.MULTILINE,
-                            )
-                            line_num = (
-                                source[: match.start()].count("\n") + 1 if match else 1
-                            )
+                        if exp_action in defined_actions:
                             all_diags.append(
                                 IvyDiagnostic(
                                     code="ivy.action.noMonitor",

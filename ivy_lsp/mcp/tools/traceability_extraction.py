@@ -180,7 +180,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
     @safe_tool(ctx=ctx)
     async def ivy_extract_requirements(
         rfc_text: str = "",
-        output: str = "structured",
+        mode: Literal["structured", "manifest"] = "structured",
         rfc_name: str = "",
         protocol: str = "",
         base_section: str = "",
@@ -198,18 +198,18 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
         Args:
             rfc_text: Raw RFC text to parse for normative requirements.
                 Can be empty when rfc_source is provided.
-            output: Output format.
+            mode: Output format.
                 - "structured": Extracted requirements as JSON with id,
                   keyword, text, section, level, and by_level counts
                   (default).
                 - "manifest": YAML requirements manifest ready for
                   traceability tools. Requires rfc_name.
             rfc_name: RFC identifier (e.g., "RFC9000"). Required for
-                output="manifest".
+                mode="manifest".
             protocol: Protocol name for layer inference (e.g., "quic").
-                Used by output="manifest" for suggested path.
+                Used by mode="manifest" for suggested path.
             base_section: Default section prefix (e.g., "4"). Used by
-                output="manifest" for requirement IDs.
+                mode="manifest" for requirement IDs.
             rfc_source: RFC source to fetch text from. Accepts:
                 - RFC number: "RFC9000" or "9000"
                 - Internet draft: "draft-ietf-quic-transport-34"
@@ -223,7 +223,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
             "[ivy_extract_requirements] workspace=%s, args=%r",
             ctx.root,
             {
-                "output": output,
+                "mode": mode,
                 "rfc_name": rfc_name,
                 "protocol": protocol,
                 "rfc_source": rfc_source,
@@ -234,7 +234,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
         _tc = ToolTraceContext(
             "ivy_extract_requirements",
             {
-                "output": output,
+                "mode": mode,
                 "rfc_name": rfc_name,
                 "rfc_source": rfc_source,
                 "rfc_text_len": len(rfc_text),
@@ -270,10 +270,10 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                 error_response("Either rfc_text or rfc_source must be provided")
             )
 
-        if output == "manifest":
+        if mode == "manifest":
             if not rfc_name:
                 return _tc.finish(
-                    error_response("rfc_name is required for output='manifest'")
+                    error_response("rfc_name is required for mode='manifest'")
                 )
             result_data = await _ivy_generate_manifest(
                 rfc_name, rfc_text, protocol, base_section

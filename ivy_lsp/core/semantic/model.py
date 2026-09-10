@@ -382,7 +382,33 @@ class SemanticModel:
             ]
 
     def get_coverage_stats(self) -> Dict[str, Any]:
-        """Get RFC coverage statistics from the semantic graph."""
+        """Count requirement nodes carrying a ``COVERS`` edge -- **not RFC coverage**.
+
+        **Never compare these numbers with ``ivy_coverage``'s.** Despite the
+        name, this answers a different question and will disagree, by design,
+        on all three counts:
+
+        * **Different denominator.** ``total_requirements`` counts
+          ``RequirementNode``s found in *source*; every RFC coverage surface
+          counts entries in the requirement *manifest*. The key is deliberately
+          not ``total`` for that reason -- a caller keying on ``total`` gets a
+          ``KeyError`` here rather than a plausible wrong number.
+        * **No exact-match rule.** Any ``COVERS`` edge counts. The coverage
+          surfaces credit only a tag that exactly identifies a manifest id
+          (:func:`~ivy_lsp.core.semantic.rfc_annotations.exact_manifest_id`),
+          so a coarse tag reaching several requirements by prefix expansion
+          credits none of them there and all of them here.
+        * **No vacuous demotion.** A requirement whose every witness is
+          ``require true`` is counted covered here. The coverage surfaces demote
+          it (:func:`~ivy_lsp.core.semantic.rfc_annotations.credit_exact_ids`).
+
+        This method is deliberately kept (ticket 03 D5, over a recommendation to
+        delete it) because the "does the graph link this node to anything"
+        question is worth asking. Two hazards ride with that decision: it has
+        **no production caller**, and its only test covers the **empty** case,
+        so none of the divergent logic above is exercised by the suite. Treat a
+        number from here as untested until that changes.
+        """
         from ivy_lsp.core.analysis.requirement_graph import RequirementNode
 
         with self._lock:

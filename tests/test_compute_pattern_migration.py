@@ -133,3 +133,158 @@ def test_validation_error_propagates_through_pattern_checks(
             filepath=str(f),
             parse_result=_make_parse_result_success(),
         )
+
+
+# ---------------------------------------------------------------------------
+# The emission path, not the enumeration
+# ---------------------------------------------------------------------------
+#
+# Migrating the *enumeration* of exports to canonical `EXPORT_RE` recovered the
+# 89.5% of the corpus that spells an export `export foo` rather than
+# `export action foo`. That is only half of the check: the block that turns an
+# enumerated export into a diagnostic kept two strict `export\s+action` literals
+# of its own, so a recovered export reached the emission path and could not be
+# anchored -- it fell to the `line=0` fallback, putting every recovered hint on
+# the file's first line. A third literal gated the `_finalize` check the same
+# way.
+#
+# These tests assert on the *diagnostic* -- its presence and its span -- rather
+# than on the size of the export set. Measuring the set is what let the
+# half-migration look complete: the set grew by 1,869 and not one of those
+# entries could produce a usable diagnostic.
+
+SOURCE_BARE_EXPORT = "#lang ivy1.7\naction foo = { }\nexport foo\n"
+SOURCE_INLINE_EXPORT_ACTION = "#lang ivy1.7\nexport action foo = {\n    x := 1;\n}\n"
+SOURCE_BARE_EXPORT_MONITORED = (
+    "#lang ivy1.7\naction foo = { }\nexport foo\nafter foo { }\n"
+)
+
+
+def _no_monitor_diags(source: str, filepath: Path):
+    diags = compute_diagnostics(
+        parser=None,
+        source=source,
+        filepath=str(filepath),
+        parse_result=_make_parse_result_success(),
+    )
+    return [d for d in diags if getattr(d, "code", None) == "ivy.action.noMonitor"]
+
+
+class TestNoMonitorAnchorsOnTheExportToken:
+    """The diagnostic must span the exported name, whichever spelling declared it."""
+
+    def test_bare_export_anchors_on_the_name_not_line_zero(self, tmp_path: Path):
+        """`export foo` is the common spelling and must not fall to `line=0`.
+
+        Before the emission path was migrated this produced a hint spanning
+        (0, 0)-(0, 80) -- the whole `#lang ivy1.7` line -- because the anchor
+        search still required the literal `export action`.
+        """
+        f = tmp_path / "model_bare.ivy"
+        f.write_text(SOURCE_BARE_EXPORT)
+
+        diags = _no_monitor_diags(SOURCE_BARE_EXPORT, f)
+
+        assert len(diags) == 1, f"expected one noMonitor hint, got {diags}"
+        rng = diags[0].range
+        assert rng.start.line == 2, (
+            f"anchored at line {rng.start.line}, expected the `export foo` line (2). "
+            "Line 0 means the anchor search failed and fell back."
+        )
+        assert (
+            SOURCE_BARE_EXPORT.splitlines()[2][rng.start.character : rng.end.character]
+            == "foo"
+        ), "span does not cover the exported name"
+
+    def test_inline_export_action_is_reported(self, tmp_path: Path):
+        """`export action foo = { ... }` declares and exports on one line.
+
+        Ticket 02's F2: the definition check looked for a separate
+        `action foo` line, so the single-line form was silently exempt from the
+        monitor check entirely -- no diagnostic at all, not a mis-anchored one.
+        """
+        f = tmp_path / "model_inline.ivy"
+        f.write_text(SOURCE_INLINE_EXPORT_ACTION)
+
+        diags = _no_monitor_diags(SOURCE_INLINE_EXPORT_ACTION, f)
+
+        assert (
+            len(diags) == 1
+        ), f"an inline `export action` with no monitor must be reported; got {diags}"
+        assert diags[0].range.start.line == 1
+
+    def test_strict_spelling_keeps_its_token_span(self, tmp_path: Path):
+        """The spelling that already worked must keep working."""
+        f = tmp_path / "model_strict.ivy"
+        f.write_text(SOURCE_EXPORT_NO_MONITOR_NO_FINALIZE)
+
+        diags = _no_monitor_diags(SOURCE_EXPORT_NO_MONITOR_NO_FINALIZE, f)
+
+        assert len(diags) == 1
+        rng = diags[0].range
+        assert rng.start.line == 2
+        line = SOURCE_EXPORT_NO_MONITOR_NO_FINALIZE.splitlines()[2]
+        assert line[rng.start.character : rng.end.character] == "foo"
+
+    def test_a_monitored_bare_export_stays_silent(self, tmp_path: Path):
+        """The permissive enumeration must not start reporting monitored actions.
+
+        Without this, widening the patterns could be "confirmed" by a rise in
+        findings that is really a rise in false positives.
+        """
+        f = tmp_path / "model_monitored.ivy"
+        f.write_text(SOURCE_BARE_EXPORT_MONITORED)
+
+        assert _no_monitor_diags(SOURCE_BARE_EXPORT_MONITORED, f) == []
+
+    def test_an_export_of_an_action_declared_elsewhere_is_not_reported(
+        self, tmp_path: Path
+    ):
+        """The same-file definition guard is deliberate. Ruled 2026-09-10.
+
+        Read the reasoning before deleting this test, because the guard's own
+        stated rationale is refuted by measurement and removing it looks like
+        the obvious fix.
+
+        Measured across all 675 corpus files: of the 326 exports that DO carry
+        a monitor, **324 name an action declared elsewhere and only 2 are
+        defined in the same file**, and 1,447 of the corpus's 1,607 monitors
+        hook an action from an included file. Attaching a specification hook to
+        an included action is the Ivy idiom. So this guard excludes almost
+        exactly the population that demonstrably receives monitors, and the
+        consequence is that `ivy.action.noMonitor` emits **zero** diagnostics on
+        the entire corpus -- before and after the grammar migration alike.
+
+        It is kept anyway: dropping it emits 1,543 Hints across 229 files, and
+        most exports legitimately need no monitor -- `export` exposes an action
+        to the test generator, a monitor attaches an assertion. Redefining what
+        `noMonitor` means is a design decision, not a regex fix, and it must
+        land on `mcp/tools/diagnostics_tool.py` in the same change or the
+        LSP/MCP divergence that ticket 02 F1 closed re-opens.
+        """
+        source = "#lang ivy1.7\ninclude other_stack\nexport frame.ack.handle\n"
+        f = tmp_path / "model_included.ivy"
+        f.write_text(source)
+
+        assert _no_monitor_diags(source, f) == []
+
+
+def test_missing_finalize_sees_a_bare_export(tmp_path: Path):
+    """The `_finalize` gate carried the same strict literal.
+
+    A test file whose exports are all spelled `export foo` was exempt from the
+    missing-`_finalize` warning, for the same reason and with the same blind
+    spot.
+    """
+    f = tmp_path / "test_bare_export.ivy"
+    f.write_text(SOURCE_BARE_EXPORT)
+
+    diags = compute_diagnostics(
+        parser=None,
+        source=SOURCE_BARE_EXPORT,
+        filepath=str(f),
+        parse_result=_make_parse_result_success(),
+    )
+
+    codes = [getattr(d, "code", None) for d in diags]
+    assert "ivy.action.missingFinalize" in codes, codes
