@@ -119,7 +119,7 @@ def _enrich_counterexample(result: dict) -> None:
 
 async def _detect_isolates(
     ctx: Any, abs_path: str, closure: IncludeClosure
-) -> list[str]:
+) -> list[str] | None:
     """Name the isolates declared by a file and everything it includes.
 
     Ivy's declared ``isolate`` boundary is the model's own unit of independent
@@ -150,20 +150,25 @@ async def _detect_isolates(
         closure: The entry file's include closure.
 
     Returns:
-        Isolate and extract names in discovery order, deduplicated. Empty when
-        the model is not built, is unavailable, or declares none -- all of which
-        leave the caller to run the whole file, never to verify nothing.
+        Isolate and extract names in discovery order, deduplicated; ``[]`` when
+        the model was read and this file's closure declares none; or ``None``
+        when the model could not be read at all, so nothing was asked. Both
+        empty answers leave the caller to run the whole file, never to verify
+        nothing -- but they are different facts and the caller says so
+        differently. Collapsing them told the caller "this file declares no
+        isolate" whenever the model happened to be unbuilt, which is a claim
+        about the file that nothing had checked.
     """
     try:
         if (ctx.get_model_status() or {}).get("state") != "ready":
             logger.debug("[ivy_verify] model not built; skipping isolate detection")
-            return []
+            return None
         model = await ctx.get_model()
     except Exception:  # a model miss must not fail the verification
         logger.debug("[ivy_verify] no semantic model for isolate detection")
-        return []
+        return None
     if model is None or not hasattr(model, "get_nodes_in_file"):
-        return []
+        return None
 
     paths: list[str] = []
     for path in [abs_path, *sorted(closure.mtimes)]:
@@ -609,13 +614,21 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                             "divides a whole-file run"
                         )
                     else:
-                        fan_out_isolates = await _detect_isolates(
-                            ctx, abs_path, closure
-                        )
-                        if not fan_out_isolates:
+                        detected = await _detect_isolates(ctx, abs_path, closure)
+                        if detected is None:
+                            # Never say "this file declares none" on the
+                            # strength of a model nobody read. That is a claim
+                            # about the file, and no one checked it.
+                            fan_out_skipped_reason = (
+                                "the semantic model is not built, so this "
+                                "file's isolates could not be read"
+                            )
+                        elif not detected:
                             fan_out_skipped_reason = (
                                 "no isolate is declared by this file or its includes"
                             )
+                        else:
+                            fan_out_isolates = detected
 
                 def _store(key_isolate: str | None, payload: dict) -> None:
                     """Cache one result. Caller must hold ``_verify_cache_lock``."""

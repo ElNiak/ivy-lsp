@@ -217,7 +217,9 @@ async def test_no_detected_isolates_falls_back_to_whole_file(tmp_path):
     assert stub.await_count == 1
     assert stub.await_args_list[0].kwargs["isolate"] is None
     assert data.get("fan_out") is False
-    assert "no isolate" in data["fan_out_skipped_reason"].lower()
+    reason = data["fan_out_skipped_reason"].lower()
+    assert "no isolate is declared" in reason
+    assert "not built" not in reason, "the model was read; say what it said"
 
 
 async def test_the_detector_returns_the_declared_isolates(tmp_path):
@@ -254,12 +256,16 @@ async def test_an_unbuilt_model_is_never_built_on_the_verify_path(tmp_path):
         ctx, str(tmp_path / "entry.ivy"), closure
     )
 
-    assert names == []
+    assert names is None, "an unread model must not answer 'declares none'"
     assert built == [], "the verify path built a semantic model"
 
 
 async def test_an_unbuilt_model_degrades_the_fan_out_to_whole_file(tmp_path):
-    """The end-to-end consequence of the gate: a run, not an empty verdict."""
+    """The end-to-end consequence of the gate: a run, not an empty verdict.
+
+    The file here declares ``iso_a``, so a reason saying it declares none
+    would be a claim about the file that nothing had checked.
+    """
     ivy_verify, _ = _register(tmp_path, ["iso_a"], model_state="not_built")
     stub = _stub_checks({None: _check_run("this")})
     with (
@@ -271,6 +277,11 @@ async def test_an_unbuilt_model_degrades_the_fan_out_to_whole_file(tmp_path):
     assert stub.await_count == 1
     assert stub.await_args_list[0].kwargs["isolate"] is None
     assert data.get("fan_out") is False
+    reason = data["fan_out_skipped_reason"].lower()
+    assert "not built" in reason
+    assert (
+        "no isolate is declared" not in reason
+    ), "the model was never read, so the file's isolates are unknown"
 
 
 async def test_an_explicit_isolate_wins_over_fan_out(tmp_path):
