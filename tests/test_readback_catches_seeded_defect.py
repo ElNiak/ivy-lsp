@@ -45,7 +45,7 @@ def test_a_boundary_mutation_is_visible_in_the_blind_input():
 
 
 @pytest.mark.unit
-def test_a_boundary_mutation_invalidates_the_stored_readback():
+def test_a_boundary_mutation_changes_the_witness_key():
     assert witness_hash("h = 0 | h >= 3", "require") != witness_hash(
         "h = 0 | h > 1", "require"
     )
