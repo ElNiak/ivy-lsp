@@ -72,8 +72,10 @@ def judged_counts(covered_ids: set[str], readback_req_ids: set[str]) -> dict[str
     return {"judged": len(judged), "unjudged": len(covered_ids - judged)}
 
 
-def _stored_readback_req_ids(ctx: Any, protocol: str | None) -> set[str]:
-    """Requirement ids with a stored read-back, or none when no index resolves.
+def _stored_readback_req_ids(
+    ctx: Any, protocol: str | None
+) -> tuple[set[str], str | None]:
+    """Requirement ids with a stored read-back, and whether the lookup ran.
 
     Reuses ``ivy_readback``'s own resolver rather than rebuilding
     ``protocol-testing/<p>/.ivy-index``, so both tools read the same file.
@@ -81,9 +83,18 @@ def _stored_readback_req_ids(ctx: Any, protocol: str | None) -> set[str]:
     An unresolvable protocol degrades to the empty set instead of
     propagating ``_resolve_index_dir``'s ``error_response``. Judged coverage
     is additive: returning that error would replace a caller's tag-coverage
-    numbers with a failure, and "no index loaded" already means the same
-    thing to this figure as the absent ``readbacks.json`` that
-    `load_readbacks` answers with ``{}``.
+    numbers with a failure.
+
+    But an empty set alone would be a lie by omission, because it is
+    byte-identical to "every covered requirement is genuinely unjudged". The
+    two cases it hides are real: an unscoped call with several protocols
+    indexed pairs the *widest* ``covered_ids`` -- the handler loads every
+    protocol's manifests -- with the emptiest possible lookup; and a protocol
+    whose index simply is not loaded still has real coverage, because
+    coverage comes from manifests on disk rather than from the index. So the
+    reason travels back with the set, for the caller to surface. This is the
+    same distinction `_extraction_tiers` above draws by returning ``None``
+    rather than ``[]``.
 
     Args:
         ctx: MCP ToolContext carrying the loaded workspace context.
@@ -93,16 +104,24 @@ def _stored_readback_req_ids(ctx: Any, protocol: str | None) -> set[str]:
             different protocol than the coverage numbers were computed for.
 
     Returns:
-        The union of every stored record's ``req_ids``.
+        ``(req_ids, warning)``. *req_ids* is the union of every stored
+        record's ``req_ids``. *warning* is ``None`` when the lookup actually
+        ran -- including when it ran and found nothing -- and otherwise says
+        why no read-back index was consulted.
     """
     from ivy_lsp.core.semantic.readback import judged_req_ids, load_readbacks
     from ivy_lsp.mcp.tools.readback import _resolve_index_dir
 
     resolved = _resolve_index_dir(ctx, protocol)
     if isinstance(resolved, dict):
-        return set()
+        return set(), (
+            "Judged coverage was not computed: "
+            f"{resolved.get('message', 'no read-back index resolved')} "
+            "Tag coverage above is unaffected; 'judged' reads 0 because no "
+            "read-back index was consulted, not because nothing is judged."
+        )
     index_dir, _ = resolved
-    return judged_req_ids(load_readbacks(index_dir))
+    return judged_req_ids(load_readbacks(index_dir)), None
 
 
 #: path -> (mtime, raw lines, comment-masked lines). One read per annotated
@@ -539,10 +558,15 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         # against what its witness literally asserts -- not that the
         # comparison succeeded -- so `covered` and `coverage_percent` above
         # stay exactly as the tag rules computed them.
+        readback_req_ids, readback_warning = _stored_readback_req_ids(
+            ctx, effective_protocol
+        )
         judged = judged_counts(
             covered_ids=set(covered_ids),
-            readback_req_ids=_stored_readback_req_ids(ctx, effective_protocol),
+            readback_req_ids=readback_req_ids,
         )
+        if readback_warning:
+            coverage_warnings.append(readback_warning)
 
         result: dict[str, Any] = {
             "total": total,

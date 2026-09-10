@@ -72,7 +72,8 @@ def load_readbacks(index_dir: str) -> Dict[str, ReadbackRecord]:
 
     Returns:
         A mapping from witness hash to its `ReadbackRecord`. Empty when the
-        file is absent, unreadable, or not valid JSON.
+        file is absent, unreadable, or not valid JSON. Every returned record
+        has a list ``req_ids``, so consumers may iterate it without guarding.
     """
     path = os.path.join(index_dir, READBACK_FILENAME)
     try:
@@ -86,9 +87,29 @@ def load_readbacks(index_dir: str) -> Dict[str, ReadbackRecord]:
     out: Dict[str, ReadbackRecord] = {}
     for key, value in raw.items():
         try:
-            out[key] = ReadbackRecord(**value)
+            record = ReadbackRecord(**value)
         except TypeError:
             logger.warning("readbacks.json: skipping malformed entry %s", key)
+            continue
+        # ``"req_ids": null`` survives construction: a ``default_factory``
+        # does not fire for a key that is present and null, and the
+        # ``TypeError`` guard above only catches a bad *signature*. It then
+        # breaks every consumer that iterates it. Normalising here -- the one
+        # boundary where untrusted JSON enters -- is what stops that reaching
+        # `ivy_coverage`, where the exception would surface through
+        # ``@safe_tool`` as an error response and cost the caller its whole
+        # tag-coverage result. The check is by type rather than against None
+        # so a string or a number lands here too, instead of being unioned
+        # character by character.
+        if not isinstance(record.req_ids, list):
+            logger.warning(
+                "readbacks.json: entry %s has req_ids of type %s, not a list; "
+                "reading it as no requirement ids",
+                key,
+                type(record.req_ids).__name__,
+            )
+            record.req_ids = []
+        out[key] = record
     return out
 
 
@@ -107,7 +128,9 @@ def judged_req_ids(records: Dict[str, ReadbackRecord]) -> Set[str]:
 
     Args:
         records: Mapping from witness hash to its `ReadbackRecord`, as
-            returned by `load_readbacks`.
+            returned by `load_readbacks` -- which normalises ``req_ids`` to a
+            list, so this iterates it unguarded. A record built by hand with
+            ``req_ids=None`` violates the declared type and will raise here.
 
     Returns:
         The union of every record's ``req_ids``.

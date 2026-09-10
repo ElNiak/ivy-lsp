@@ -13,6 +13,7 @@ if str(IVY_ROOT) not in sys.path:
 from ivy_lsp.core.semantic.readback import (
     ReadbackRecord,
     judged_req_ids,
+    load_readbacks,
     save_readbacks,
 )
 from ivy_lsp.mcp.tools.readback import report_readbacks
@@ -84,22 +85,93 @@ def test_stored_readback_req_ids_unions_every_records_req_ids(tmp_path):
     )
     ctx = _StubCtx({"bgp": _StubIndex(str(tmp_path))}, root=str(tmp_path))
 
-    assert _stored_readback_req_ids(ctx, "bgp") == {"rfc4271:4.2", "rfc4271:4.3"}
+    req_ids, warning = _stored_readback_req_ids(ctx, "bgp")
+
+    assert req_ids == {"rfc4271:4.2", "rfc4271:4.3"}
+    assert warning is None
 
 
 @pytest.mark.unit
-def test_an_unresolvable_index_leaves_coverage_standing():
+def test_a_lookup_that_ran_and_found_nothing_does_not_warn(tmp_path):
+    """An empty index is an honest zero, and must not be flagged as a failure.
+
+    The warning distinguishes "could not look" from "looked and found none";
+    it is worthless if it also fires on the latter.
+    """
+    ctx = _StubCtx({"bgp": _StubIndex(str(tmp_path))}, root=str(tmp_path))
+
+    assert _stored_readback_req_ids(ctx, "bgp") == (set(), None)
+
+
+@pytest.mark.unit
+def test_an_unresolvable_index_leaves_coverage_standing_and_says_so():
     """Judged coverage is additive, so a missing index must not raise or error.
 
     ``_resolve_index_dir`` answers an unindexed protocol with an
     ``error_response`` dict. Returning that from the coverage path would
     replace the tag-coverage numbers with an error -- the one thing this
-    feature must never do -- so the lookup degrades to "no renderings",
-    which is what an absent ``readbacks.json`` already means.
+    feature must never do -- so the lookup degrades to the empty set.
+
+    But an empty set alone is byte-identical to "nothing is judged", and here
+    it means "nothing was consulted". Coverage for such a protocol is still
+    real, because it comes from the manifests on disk rather than from the
+    index, so a bare ``judged: 0`` beside a real ``covered`` would be
+    fabricated. The reason travels back for the caller to surface.
     """
     ctx = _StubCtx({"bgp": _StubIndex("/w/protocol-testing/bgp/.ivy-index")})
 
-    assert _stored_readback_req_ids(ctx, "coap") == set()
+    req_ids, warning = _stored_readback_req_ids(ctx, "coap")
+
+    assert req_ids == set()
+    assert warning is not None
+    assert "run ivy_index first" in warning
+
+
+@pytest.mark.unit
+def test_a_null_req_ids_on_disk_does_not_take_coverage_down_with_it(tmp_path):
+    """``"req_ids": null`` must not reach the consumers that iterate it.
+
+    A ``default_factory`` does not fire for a key that is present and null,
+    and `load_readbacks` reconstructs with ``ReadbackRecord(**value)``,
+    catching only a construction-time ``TypeError`` -- so a null passes the
+    forgiving filter intact and then raises ``'NoneType' object is not
+    iterable`` in `judged_req_ids`.
+
+    That is not a cosmetic failure. ``ivy_coverage`` runs under
+    ``@safe_tool``, so the exception would come back as an error response and
+    the caller would lose ``covered`` and ``coverage_percent`` entirely --
+    exactly the outcome "beside, never instead of" exists to prevent -- and
+    the ``gaps`` and ``diff`` modes share the handler, so all three would go
+    down together.
+    """
+    (tmp_path / "readbacks.json").write_text(
+        json.dumps(
+            {
+                "w1": {
+                    "witness_hash": "w1",
+                    "rendering": "Asserts something literal.",
+                    "model": "claude-opus-5",
+                    "created_at": "2026-09-09T00:00:00+00:00",
+                    "req_ids": None,
+                },
+                "w2": {
+                    "witness_hash": "w2",
+                    "rendering": "Asserts something else.",
+                    "model": "claude-opus-5",
+                    "created_at": "2026-09-09T00:00:00+00:00",
+                    "req_ids": ["rfc4271:4.3"],
+                },
+            }
+        )
+    )
+
+    records = load_readbacks(str(tmp_path))
+
+    assert records["w1"].req_ids == []
+    # The well-formed sibling still counts: normalising the bad entry must
+    # not cost the good one, which is the whole reason load_readbacks skips
+    # rather than aborts.
+    assert judged_req_ids(records) == {"rfc4271:4.3"}
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +227,14 @@ def test_report_and_judged_counts_agree_on_what_judged_means(tmp_path):
 
 @pytest.fixture
 def tagged_workspace(tmp_path):
-    """One manifest requirement, covered by one exact tag, with no read-back."""
+    """Two manifest requirements, exactly one of them covered by an exact tag.
+
+    The second requirement is uncovered on purpose. With only the covered one
+    present, ``covered_ids`` and the full manifest id set are the same set, so
+    wiring the call site to the manifest ids instead -- the over-crediting
+    this whole feature exists to prevent -- would leave both tool-level tests
+    green. The uncovered requirement is what makes that substitution fail.
+    """
     (tmp_path / "test_requirements.yaml").write_text(
         "rfc: RFC9000\n"
         "requirements:\n"
@@ -163,6 +242,12 @@ def tagged_workspace(tmp_path):
         "    text: Receiver SHOULD validate address.\n"
         "    section: '8.1'\n"
         "    level: SHOULD\n"
+        "    layer: transport\n"
+        "    testable: true\n"
+        "  rfc9000:8.2:\n"
+        "    text: Receiver MUST discard an invalid token.\n"
+        "    section: '8.2'\n"
+        "    level: MUST\n"
         "    layer: transport\n"
         "    testable: true\n"
     )
@@ -195,9 +280,11 @@ async def test_stats_reports_judged_beside_covered_without_disturbing_it(
     result = await mcp.call_tool("ivy_coverage", {"mode": "stats"})
     data = json.loads(extract_text(result))
 
-    assert data["total"] == 1
+    assert data["total"] == 2
     assert data["covered"] == 1
-    assert data["coverage_percent"] == 100.0
+    assert data["coverage_percent"] == 50.0
+    # Over the *covered* id, not over both manifest ids: an uncovered
+    # requirement is not waiting for a rendering, it is waiting for a witness.
     assert data["judged"] == 0
     assert data["unjudged"] == 1
 
@@ -217,7 +304,7 @@ async def test_a_recorded_rendering_moves_judged_and_nothing_else(
     """
     monkeypatch.setattr(
         "ivy_lsp.mcp.tools.traceability._stored_readback_req_ids",
-        lambda ctx, protocol: {"rfc9000:8.1"},
+        lambda ctx, protocol: ({"rfc9000:8.1"}, None),
     )
     mcp = get_mcp_app(workspace_root=str(tagged_workspace))
     result = await mcp.call_tool("ivy_coverage", {"mode": "stats"})
@@ -226,4 +313,24 @@ async def test_a_recorded_rendering_moves_judged_and_nothing_else(
     assert data["judged"] == 1
     assert data["unjudged"] == 0
     assert data["covered"] == 1
-    assert data["coverage_percent"] == 100.0
+    assert data["coverage_percent"] == 50.0
+
+
+@pytest.mark.mcp
+async def test_a_judged_zero_the_lookup_never_produced_is_flagged(tagged_workspace):
+    """The tool says when ``judged: 0`` means "could not look".
+
+    This workspace has no loaded protocol index, so the lookup really does
+    degrade -- no substitution needed. The figure still ships (a caller must
+    not have to tell a missing key from a zero), and ``covered`` is still
+    real, which is precisely why the zero beside it needs saying out loud.
+    """
+    mcp = get_mcp_app(workspace_root=str(tagged_workspace))
+    result = await mcp.call_tool("ivy_coverage", {"mode": "stats"})
+    data = json.loads(extract_text(result))
+
+    assert data["judged"] == 0
+    assert data["covered"] == 1
+    assert any(
+        "Judged coverage was not computed" in w for w in data.get("warnings", [])
+    )
