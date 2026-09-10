@@ -84,7 +84,6 @@ def detect_isolates_for_file(
 
 async def run_ivy_check(
     filepath: str,
-    workspace_root: str,
     isolate: str | None = None,
     staging_dir: str | None = None,
     timeout: float = 120.0,
@@ -174,6 +173,44 @@ def _nearest_marker_dir(start_dir: str) -> str | None:
             break
         current = parent
     return None
+
+
+def _containment_warning(staging_root: str, workspace_root: str) -> str | None:
+    """Warn when the staging root falls outside the caller's workspace root.
+
+    The cross-check ``run_ivy_compile``'s ``workspace_root`` parameter exists for
+    (ticket 12 R5). It was a dead parameter on all three ``run_ivy_*`` functions;
+    the other two lost it, this one earned a job.
+
+    **The two roots are computed independently and agree only by coincidence.**
+    The caller's ``workspace_root`` is detected once at startup from the CLI root
+    or cwd; :func:`_find_staging_root` calls ``detect_ivy_workspace`` per compile
+    from the *file's own* directory. Every protocol marker's
+    ``workspace_root_offset: "../.."`` happens to land on the same root the
+    startup heuristic finds -- but a marker written without an offset, or a
+    compile of a file outside a marked tree, splits them, and staging would then
+    copy from outside the workspace the caller believes it is in.
+
+    Returns a message, never raises and never blocks: refusing to compile on a
+    divergence would be a new failure mode, while a *silent* divergence is the
+    one being closed. ``os.path.commonpath`` raises on an empty path, on mixed
+    absolute/relative input and across drives, so every failure is read as
+    "cannot tell" and stays quiet.
+    """
+    if not staging_root or not workspace_root:
+        return None
+    try:
+        shared = os.path.commonpath(
+            [os.path.abspath(staging_root), os.path.abspath(workspace_root)]
+        )
+    except ValueError:
+        return None
+    if shared == os.path.abspath(workspace_root):
+        return None
+    return (
+        f"staging root {staging_root} is outside the workspace root "
+        f"{workspace_root}; the two were detected independently and have diverged"
+    )
 
 
 def _find_staging_root(filepath: str, warnings: list[str] | None = None) -> str | None:
@@ -346,6 +383,9 @@ async def run_ivy_compile(
                     "no workspace files were staged"
                 )
             else:
+                divergence = _containment_warning(ws_root, workspace_root)
+                if divergence is not None:
+                    staging_warnings.append(divergence)
                 staged_files = _stage_workspace_files(ws_root, include_dir)
                 if not staged_files:
                     staging_warnings.append(f"staged 0 .ivy files from {ws_root}")
@@ -412,7 +452,6 @@ async def run_ivy_compile(
 
 async def run_ivy_show(
     filepath: str,
-    workspace_root: str,
     isolate: str | None = None,
     staging_dir: str | None = None,
     timeout: float = 30.0,

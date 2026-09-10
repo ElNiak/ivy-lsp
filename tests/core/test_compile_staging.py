@@ -3,7 +3,11 @@
 import os
 from pathlib import Path
 
-from ivy_lsp.core.verification import _find_staging_root, _stage_workspace_files
+from ivy_lsp.core.verification import (
+    _containment_warning,
+    _find_staging_root,
+    _stage_workspace_files,
+)
 
 
 class TestFindWorkspaceRoot:
@@ -191,3 +195,63 @@ class TestFindWorkspaceRootDelegatesToCanonicalDetection:
         src.write_text("#lang ivy1.7")
 
         assert _find_staging_root(str(src)) == str(root)
+
+
+class TestStagingRootContainment:
+    """`run_ivy_compile`'s `workspace_root` is a cross-check (ticket 12 R5).
+
+    The parameter was dead on all three `run_ivy_*` functions. It is deleted from
+    `run_ivy_check` and `run_ivy_show` and given a job here, because the two roots
+    come from **two independent `detect_ivy_workspace` calls with different start
+    points**: `ctx.root` is detected once at startup, the staging root per compile
+    from the file's own directory. They agree today only because every protocol
+    marker's ``"../.."`` offset happens to land on the root the startup heuristic
+    finds -- agreement by coincidence. A marker added without an offset, or a
+    compile of a file outside a marked tree, splits them, and staging would then
+    copy from outside the workspace the caller believes it is in.
+
+    Warn, never block: refusing to compile on a divergence would be a new failure
+    mode, and a silent divergence is the one being closed.
+    """
+
+    def test_a_staging_root_outside_the_workspace_is_reported(self, tmp_path):
+        ws = tmp_path / "workspace"
+        ws.mkdir()
+        outside = tmp_path / "elsewhere" / "bgp"
+        outside.mkdir(parents=True)
+
+        warning = _containment_warning(str(outside), str(ws))
+
+        assert warning is not None
+        assert str(outside) in warning and str(ws) in warning
+
+    def test_a_staging_root_inside_the_workspace_is_silent(self, tmp_path):
+        """Without this the check could 'pass' by warning on everything."""
+        ws = tmp_path / "workspace"
+        inside = ws / "protocol-testing" / "bgp"
+        inside.mkdir(parents=True)
+
+        assert _containment_warning(str(inside), str(ws)) is None
+
+    def test_the_workspace_root_itself_is_contained(self, tmp_path):
+        ws = tmp_path / "workspace"
+        ws.mkdir()
+
+        assert _containment_warning(str(ws), str(ws)) is None
+
+    def test_an_unusable_root_never_raises(self, tmp_path):
+        """The cross-check must never be the thing that breaks a compile.
+
+        `os.path.commonpath` raises `ValueError` on an empty sequence element and
+        across drives. Both inputs are `abspath`-ed first, so a *relative* root is
+        not an error case -- it resolves against the cwd and then legitimately
+        diverges, which is a warning rather than a crash. Empty strings are the
+        real hazard and are guarded.
+        """
+        inside = tmp_path / "bgp"
+        inside.mkdir()
+
+        assert _containment_warning(str(inside), "") is None
+        assert _containment_warning("", str(tmp_path)) is None
+        # Relative: resolves against cwd, so it reports rather than raises.
+        assert _containment_warning(str(inside), "relative/path") is not None

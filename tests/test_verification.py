@@ -77,7 +77,6 @@ async def test_run_ivy_check_success():
         mock_run.return_value = mock_result
         result = await run_ivy_check(
             filepath="/tmp/model.ivy",
-            workspace_root="/tmp",
         )
         assert result["success"] is True
         assert isinstance(result["diagnostics"], list)
@@ -108,7 +107,6 @@ async def test_run_ivy_check_with_staging_dir(tmp_path):
         mock_run.return_value = mock_result
         await run_ivy_check(
             filepath=str(src),
-            workspace_root=str(tmp_path),
             staging_dir=str(staging),
         )
         # Should have called with basename (cwd is set to staging dir)
@@ -135,7 +133,6 @@ async def test_run_ivy_check_with_diagnostics():
         mock_run.return_value = mock_result
         result = await run_ivy_check(
             filepath="/tmp/model.ivy",
-            workspace_root="/tmp",
         )
         assert result["success"] is False
         assert result["diagnostic_count"] >= 1
@@ -161,7 +158,6 @@ async def test_run_ivy_check_with_isolate():
         mock_run.return_value = mock_result
         await run_ivy_check(
             filepath="/tmp/model.ivy",
-            workspace_root="/tmp",
             isolate="my_isolate",
         )
         cmd = mock_run.call_args[0][0]
@@ -241,7 +237,6 @@ async def test_run_ivy_show_success():
         mock_run.return_value = mock_result
         result = await run_ivy_show(
             filepath="/tmp/model.ivy",
-            workspace_root="/tmp",
         )
         assert result["success"] is True
         assert result["raw_output"] == "type foo"
@@ -269,7 +264,6 @@ async def test_run_ivy_check_success_false_when_errors_in_output():
         mock_run.return_value = mock_result
         result = await run_ivy_check(
             filepath="/tmp/model.ivy",
-            workspace_root="/tmp",
         )
         # success should be False because diagnostics contain errors
         assert result["success"] is False
@@ -386,7 +380,6 @@ async def test_run_ivy_show_with_error():
         mock_run.return_value = mock_result
         result = await run_ivy_show(
             filepath="/tmp/model.ivy",
-            workspace_root="/tmp",
         )
         assert result["success"] is False
         assert result["diagnostic_count"] == 1
@@ -483,7 +476,6 @@ async def test_run_ivy_check_returns_check_results():
         mock_run.return_value = mock_result
         result = await run_ivy_check(
             filepath="/tmp/model.ivy",
-            workspace_root="/tmp",
         )
         assert "check_results" in result
         cr = result["check_results"]
@@ -518,7 +510,6 @@ async def test_run_ivy_check_success_false_when_checks_fail():
         mock_run.return_value = mock_result
         result = await run_ivy_check(
             filepath="/tmp/model.ivy",
-            workspace_root="/tmp",
         )
         assert result["success"] is False
         assert result["check_results"]["failed"] == 1
@@ -549,7 +540,6 @@ async def test_run_ivy_check_error_summary_uses_check_results():
         mock_run.return_value = mock_result
         result = await run_ivy_check(
             filepath="/tmp/model.ivy",
-            workspace_root="/tmp",
         )
         assert "1/2 checks failed" in result["error_summary"]
         assert "guarantee" in result["error_summary"]

@@ -647,7 +647,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     async def _run_one(iso: str, budget: float) -> dict:
                         sub = await shared_ivy_check(
                             filepath=abs_path,
-                            workspace_root=ctx.root,
                             isolate=iso,
                             staging_dir=ctx.staging_dir,
                             resolver=ctx.include_resolver,
@@ -663,7 +662,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 else:
                     result = await shared_ivy_check(
                         filepath=abs_path,
-                        workspace_root=ctx.root,
                         isolate=isolate,
                         staging_dir=ctx.staging_dir,
                         resolver=ctx.include_resolver,
@@ -741,9 +739,10 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # Each fan-out sub-run is journalled on its own, never the merged
             # dict. ``verify_result_events`` reads the merged shape as one run:
             # a single unfinished isolate makes it INCOMPLETE, and an
-            # INCOMPLETE run with no isolate= requested yields no events at
-            # all -- so journalling the merge would drop every verdict the
-            # other isolates did reach, on the surface the hooks read.
+            # INCOMPLETE run with no isolate= requested yields one event under
+            # ALL_ISOLATES -- so journalling the merge would replace every
+            # verdict the other isolates did reach with one run-level word, on
+            # the surface the hooks read.
             journal_warnings: list[str] = []
             if runs:
                 for iso, _budget, sub in runs:
@@ -996,7 +995,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # module contains isolates and coi is enabled.
             result = await shared_ivy_show(
                 filepath=effective_path,
-                workspace_root=ctx.root,
                 isolate=isolate,
                 staging_dir=ctx.staging_dir,
                 resolver=ctx.include_resolver,
