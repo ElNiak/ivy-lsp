@@ -168,11 +168,15 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
 
         Read count against BOTH counters before concluding anything from a
         zero. corpus_size 0 means the scope matched no predicates. Otherwise
-        described_records 0 means no predicate carries an RFC description at
-        all -- the manifests did not load, so the description half of the
-        search was searching empty strings, and a miss on RFC wording proves
-        nothing. Only when both counters are non-zero is zero hits a real
-        miss. A "note" is present whenever either counter is 0.
+        described_records 0 means nothing in scope carries an RFC description,
+        so the description half of the search matched empty strings and a miss
+        on RFC wording proves nothing. Only when both counters are non-zero is
+        zero hits a real miss.
+
+        A "note" is present whenever either counter is 0, and it distinguishes
+        an untagged scope from a workspace whose manifests never loaded. Do
+        NOT read described_records 0 as a broken server on its own -- the note
+        says which of the two it is.
 
         Args:
             q: Substring to look for, matched against each record's RFC
@@ -253,19 +257,42 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
             "results": matches[:limit],
         }
         if records and not described:
-            logger.warning(
-                "[ivy_search] %d records, none with an RFC description; "
-                "manifests appear not to have loaded",
-                len(records),
+            # described == 0 is a proxy for two different states, and only one
+            # of them is a broken workspace. Naming the wrong one is not a
+            # cosmetic slip: this plugin's triage routes "no RFC annotations"
+            # to a wedged-server restart, so attributing a merely untagged
+            # scope to a manifest failure sends a user to restart healthy
+            # infrastructure. graph.rfc_requirements is the same attribute
+            # that identifies the state, and it is already in scope.
+            blind = (
+                f"None of the {len(records)} records in this scope carries an "
+                "RFC description, so the description half of the search "
+                "matched against empty strings. A miss on RFC wording proves "
+                "nothing here -- only a miss on formula text or file id does. "
             )
-            result["note"] = (
-                f"None of the {len(records)} records carries an RFC "
-                "description, so the description half of this search matched "
-                "against empty strings. RFC requirement manifests appear not "
-                "to have loaded (they are wired separately from the "
-                "requirement graph). A miss on RFC wording proves nothing "
-                "here -- only a miss on formula text or file id does."
-            )
+            if not graph.rfc_requirements:
+                logger.warning(
+                    "[ivy_search] %d records and no RFC requirements loaded at "
+                    "all; manifests appear not to have loaded",
+                    len(records),
+                )
+                result["note"] = blind + (
+                    "The workspace has no RFC requirements loaded at all: the "
+                    "manifests appear not to have loaded (they are wired "
+                    "separately from the requirement graph)."
+                )
+            else:
+                logger.warning(
+                    "[ivy_search] %d records with no RFC description, but %d "
+                    "requirements are loaded; this scope is simply untagged",
+                    len(records),
+                    len(graph.rfc_requirements),
+                )
+                result["note"] = blind + (
+                    f"Manifests did load ({len(graph.rfc_requirements)} RFC "
+                    "requirements are known), so this is not a broken "
+                    "workspace -- nothing in this scope carries an RFC tag yet."
+                )
         if not records:
             scope = f"protocol '{protocol}'" if protocol else "this workspace"
             logger.warning(

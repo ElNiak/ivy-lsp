@@ -112,6 +112,25 @@ def test_the_corpus_joins_each_predicate_to_its_rfc_description():
 
 
 @pytest.mark.unit
+def test_the_bare_protocol_layout_is_scoped_too():
+    """``<protocol>/...`` with no ``protocol-testing/`` prefix must resolve.
+
+    ``infer_protocol_from_path`` falls back to ``parts[0] in
+    _KNOWN_PROTOCOLS``, and ``parts[0]`` of an ABSOLUTE path is always "".
+    So handing it ``node.file`` instead of the relative path silently
+    supports only the ``protocol-testing/<p>/`` layout, and every record in
+    a bare-layout workspace gets ``protocol: ""`` -- unscopeable, with no
+    error to say so.
+    """
+    graph = RequirementGraph()
+    graph.add_requirement(_node("/w/bgp/bgp_stack/bgp_connection.ivy", 7, "h >= 3", []))
+
+    records = build_corpus(graph, ROOT)
+
+    assert [r["protocol"] for r in records] == ["bgp"]
+
+
+@pytest.mark.unit
 def test_record_ids_are_workspace_relative():
     """An absolute path would make the workspace root itself a match.
 
@@ -172,6 +191,13 @@ async def test_an_unreadable_corpus_is_an_error_not_an_empty_result():
     Answering that with ``results: []`` would be byte-identical to a genuine
     no-match, which is the confusion ``_extraction_tiers`` returns ``None``
     rather than ``[]`` to avoid.
+
+    The reason is asserted, not just the message. Left unstamped, the floor
+    types an unstamped falsy payload ERROR/``internal_error`` -- a crash-shaped
+    reason for a graph that is merely unbuilt, and one that reaches hooks via
+    ``structuredContent`` where the prose never does. ``_typed`` writes
+    ``outcome`` into the raw handler dict, so this is visible even under the
+    suite's autouse ``IVY_LSP_RAW_JSON=1``.
     """
     tool_fn = _register_and_capture(_StubCtx(None))
 
@@ -180,6 +206,8 @@ async def test_an_unreadable_corpus_is_an_error_not_an_empty_result():
     assert result["success"] is False
     assert "results" not in result
     assert "corpus" in result["message"]
+    assert result["outcome"]["reason"] == "model_not_ready"
+    assert result["outcome"]["status"] == "ERROR"
 
 
 @pytest.mark.mcp
@@ -196,6 +224,40 @@ async def test_a_scoped_search_reports_the_corpus_it_actually_searched():
     assert empty_scope["count"] == 0
     assert empty_scope["corpus_size"] == 0
     assert "coap" in empty_scope["note"]
+
+    # quic's only predicate is untagged, so described_records is 0 while the
+    # manifests demonstrably loaded. Asserting "note" not in for bgp alone --
+    # which has a tagged record -- is what let a false cause ship here.
+    untagged_scope = await tool_fn(q="zzz", protocol="quic")
+    assert untagged_scope["corpus_size"] == 1
+    assert untagged_scope["described_records"] == 0
+    assert "note" in untagged_scope
+
+
+@pytest.mark.mcp
+async def test_an_untagged_scope_is_not_blamed_on_missing_manifests():
+    """described_records 0 proxies two states; only one is a broken workspace.
+
+    This plugin's triage routes "no RFC annotations" to a wedged-server
+    restart, so telling a user with a healthy server and one untagged
+    protocol that the manifests failed sends them to restart infrastructure
+    for nothing.
+    """
+    loaded = _register_and_capture(_StubCtx(_graph()))
+    absent = _register_and_capture(_StubCtx(_graph_without_manifests()))
+
+    untagged = await loaded(q="zzz", protocol="quic")
+    no_manifests = await absent(q="zzz")
+
+    assert untagged["described_records"] == 0
+    assert no_manifests["described_records"] == 0
+
+    # Same counter, opposite causes, and the notes must not be confusable.
+    assert "not a broken workspace" in untagged["note"]
+    assert "appear not to have loaded" not in untagged["note"]
+
+    assert "appear not to have loaded" in no_manifests["note"]
+    assert "not a broken workspace" not in no_manifests["note"]
 
 
 def _graph_without_manifests():
