@@ -150,9 +150,14 @@ async def run_ivy_check(
     return response
 
 
-def _find_workspace_root(filepath: str) -> str | None:
-    """Walk up from filepath looking for .ivyworkspace marker."""
-    current = os.path.dirname(os.path.abspath(filepath))
+def _nearest_marker_dir(start_dir: str) -> str | None:
+    """Nearest ancestor of *start_dir* holding a ``.ivyworkspace``, or ``None``.
+
+    Presence only -- the contents are not read. This exists solely as the
+    corrupt-marker fallback for :func:`_find_workspace_root`; it is **not** a
+    second workspace resolver, and nothing else should call it.
+    """
+    current = os.path.abspath(start_dir)
     for _ in range(10):
         if os.path.isfile(os.path.join(current, ".ivyworkspace")):
             return current
@@ -161,6 +166,82 @@ def _find_workspace_root(filepath: str) -> str | None:
             break
         current = parent
     return None
+
+
+def _find_workspace_root(filepath: str) -> str | None:
+    """Resolve the directory whose ``.ivy`` files should be staged for *filepath*.
+
+    Delegates to :func:`detect_ivy_workspace`, the canonical resolver, and
+    returns ``workspace_root`` **joined with the ``include_paths`` entry that
+    contains the file** -- never the bare root.
+
+    Ruled 2026-09-10 (harness-consolidation ticket 12). This used to walk up for
+    the nearest ``.ivyworkspace`` independently, which answered a different
+    question from the canonical resolver and had no git-worktree handling.
+    On the live corpus the two disagreed: this returned
+    ``.../protocol-testing/bgp`` while ``detect_ivy_workspace`` returns the repo
+    root plus ``include_paths=['protocol-testing/bgp']`` -- because a protocol
+    marker carries ``workspace_root_offset: "../.."`` and re-roots itself.
+
+    **The join is load-bearing.** The one caller feeds this to
+    :func:`_stage_workspace_files`, which globs ``**/*.ivy`` and flattens by
+    basename into Ivy's *shared* include directory. Measured on the corpus:
+    the scoped path stages 40 files for bgp, the bare workspace root stages 417
+    of which 127 are silently overwritten by same-named files from other
+    protocols.
+
+    Returns:
+        The scoped workspace directory, or ``None`` when no workspace was
+        actually detected. ``None`` is preserved deliberately: the caller skips
+        staging on it, and ``detect_ivy_workspace`` never returns ``None`` --
+        it falls back to *start_dir*, which would stage an arbitrary directory.
+    """
+    from ivy_lsp.core.workspace.detection import detect_ivy_workspace
+
+    start_dir = os.path.dirname(os.path.abspath(filepath))
+    cfg = detect_ivy_workspace(start_dir)
+    if cfg.detected_by == "fallback":
+        # Detection declined. That is usually "no workspace here" -> None. But a
+        # marker that exists and fails to PARSE also lands here, and silently
+        # skipping staging on a corrupt marker is worse than staging from the
+        # directory that declares itself a workspace: the caller's `if ws_root`
+        # guard makes the skip invisible, and the compile then fails later with
+        # missing includes that read like a model defect.
+        marker_dir = _nearest_marker_dir(start_dir)
+        if marker_dir is not None:
+            log.warning(
+                "%s: .ivyworkspace at %s did not parse; staging from it anyway",
+                filepath,
+                marker_dir,
+            )
+            return marker_dir
+        return None
+
+    root = os.path.abspath(cfg.workspace_root)
+
+    def _contains(directory: str) -> bool:
+        return os.path.commonpath([directory, start_dir]) == directory
+
+    # The LAYER is the unit, not the individual include path. A protocol is
+    # frequently declared as several include paths -- quic's layer spans
+    # quic_stack, quic_utils, tls_stack, quic_shims, quic_config and
+    # quic_entities -- so selecting only the path containing the file stages a
+    # PARTIAL protocol and the compile then fails on the siblings. Measured:
+    # picking the single path drops quic from 91 staged files to 16 and apt from
+    # 222 to 23. Take the layer's common ancestor instead, which reproduces the
+    # pre-delegation answer exactly.
+    for layer in cfg.workspace_layers:
+        paths = [os.path.abspath(os.path.join(root, p)) for p in layer.include_paths]
+        if paths and any(_contains(p) for p in paths):
+            return paths[0] if len(paths) == 1 else os.path.commonpath(paths)
+
+    # No layers (a marker may declare bare `include_paths`): fall back to the
+    # single scoped path containing the file, then to the root.
+    for rel in cfg.include_paths:
+        candidate = os.path.abspath(os.path.join(root, rel))
+        if _contains(candidate):
+            return candidate
+    return root
 
 
 def _get_ivy_include_dir() -> str | None:
