@@ -282,6 +282,14 @@ def _fold_fan_out_outcome(
         # The budget was gone before the first isolate started. Nothing was
         # evaluated, so PASS is not available and INCOMPLETE is the truth.
         status, reason = _outcome.INCOMPLETE, "timeout"
+    elif skipped and status == _outcome.PASS:
+        # Isolates nobody checked cannot ride the PASS of the ones that ran.
+        # They are already named in ``unevaluated``, but a status of PASS beside
+        # a populated ``isolates_skipped`` is a contradictory envelope, and it is
+        # the ``success: True`` that a caller branches on. INCOMPLETE says the
+        # true thing -- part of the scope was never reached -- and its action,
+        # retry_with_budget, is exactly the right one here.
+        status, reason = _outcome.INCOMPLETE, "timeout"
 
     out = _outcome.make(
         "ivy_verify",
@@ -671,6 +679,10 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                             ctx, relative_path, iso, sub
                         )
                     )
+                # One cause -- no active workflow, say -- yields the identical
+                # warning once per isolate. Saying it N times tells the caller
+                # nothing the first one did not.
+                journal_warnings = list(dict.fromkeys(journal_warnings))
             else:
                 journal_warnings = verify_journal.journal_verify_result(
                     ctx, relative_path, isolate, result

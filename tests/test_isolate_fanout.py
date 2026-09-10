@@ -365,6 +365,35 @@ async def test_an_exhausted_budget_stops_the_fan_out(tmp_path):
     assert data["isolates_skipped"] == ["iso_b", "iso_c"]
 
 
+async def test_a_skipped_isolate_denies_the_fan_out_a_pass(tmp_path):
+    """Isolates nobody checked cannot ride an earlier isolate's PASS."""
+    ivy_verify, _ = _register(tmp_path, ["iso_a", "iso_b", "iso_c"])
+    clock = _Clock()
+    stub = _stub_checks(
+        {
+            "iso_a": _check_run("iso_a"),
+            "iso_b": _check_run("iso_b"),
+            "iso_c": _check_run("iso_c"),
+        },
+        clock=clock,
+        spend=100.0,
+    )
+    with (
+        patch.object(verification, "shared_ivy_check", stub),
+        patch.object(verification, "time", clock),
+        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+    ):
+        data = _payload(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True, timeout=100.0)
+        )
+
+    assert stub.await_count == 1
+    assert data["outcome"]["status"] == _outcome.INCOMPLETE
+    assert data["outcome"]["reason"] == "timeout"
+    assert data["success"] is False, "a PASS covered two unchecked isolates"
+    assert "iso_a" in data["outcome"]["evidence"]["subjects"]
+
+
 # ---------------------------------------------------------------------------
 # Journalling and caching
 # ---------------------------------------------------------------------------
