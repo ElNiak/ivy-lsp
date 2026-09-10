@@ -15,6 +15,10 @@ import shutil
 from typing import Any
 
 from ivy_lsp.core.environment import detect_z3_dir
+from ivy_lsp.core.workspace.detection import (
+    _IVYWORKSPACE_FILENAME,
+    detect_ivy_workspace,
+)
 from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
 from ivy_lsp.infra.utils.async_subprocess import run_ivy_subprocess
 from ivy_lsp.infra.utils.ivy_output import (
@@ -154,12 +158,16 @@ def _nearest_marker_dir(start_dir: str) -> str | None:
     """Nearest ancestor of *start_dir* holding a ``.ivyworkspace``, or ``None``.
 
     Presence only -- the contents are not read. This exists solely as the
-    corrupt-marker fallback for :func:`_find_workspace_root`; it is **not** a
+    corrupt-marker fallback for :func:`_find_staging_root`; it is **not** a
     second workspace resolver, and nothing else should call it.
+
+    **Capped at 10 ancestors** (ticket 12 R4). Every real marker sits far nearer
+    than that, and an unbounded walk would escape the project on a path with no
+    marker at all.
     """
     current = os.path.abspath(start_dir)
     for _ in range(10):
-        if os.path.isfile(os.path.join(current, ".ivyworkspace")):
+        if os.path.isfile(os.path.join(current, _IVYWORKSPACE_FILENAME)):
             return current
         parent = os.path.dirname(current)
         if parent == current:
@@ -168,20 +176,34 @@ def _nearest_marker_dir(start_dir: str) -> str | None:
     return None
 
 
-def _find_workspace_root(filepath: str) -> str | None:
+def _find_staging_root(filepath: str, warnings: list[str] | None = None) -> str | None:
     """Resolve the directory whose ``.ivy`` files should be staged for *filepath*.
 
-    Delegates to :func:`detect_ivy_workspace`, the canonical resolver, and
-    returns ``workspace_root`` **joined with the ``include_paths`` entry that
-    contains the file** -- never the bare root.
+    **Not a workspace root, and deliberately not named one** (ticket 12 R2). It
+    returns a *protocol subtree* -- the common ancestor of the matching workspace
+    layer. It was called ``_find_workspace_root`` until 2026-09-10, which was the
+    defect the ticket opened on: the name promised a workspace root and the body
+    computed something else, and the rename got more urgent once it began
+    returning a layer ancestor rather than a marker directory.
 
-    Ruled 2026-09-10 (harness-consolidation ticket 12). This used to walk up for
-    the nearest ``.ivyworkspace`` independently, which answered a different
-    question from the canonical resolver and had no git-worktree handling.
-    On the live corpus the two disagreed: this returned
+    Delegates to :func:`detect_ivy_workspace`, the canonical resolver, and
+    returns ``workspace_root`` **joined with the matching layer** -- never the
+    bare root.
+
+    Ruled 2026-09-10 (harness-consolidation ticket 12; hybrid amendment). The old
+    body walked up for the nearest ``.ivyworkspace`` independently, which answered
+    a different question from the canonical resolver and had no git-worktree
+    handling. On the live corpus the two disagreed: it returned
     ``.../protocol-testing/bgp`` while ``detect_ivy_workspace`` returns the repo
     root plus ``include_paths=['protocol-testing/bgp']`` -- because a protocol
     marker carries ``workspace_root_offset: "../.."`` and re-roots itself.
+
+    Args:
+        filepath: The file about to be compiled.
+        warnings: Optional sink. Staging problems are appended here so the caller
+            can surface them on its result -- a ``log.warning`` does not reach the
+            caller or the model, which is the channel this map has repeatedly
+            found insufficient (ticket 12 R6).
 
     **The join is load-bearing.** The one caller feeds this to
     :func:`_stage_workspace_files`, which globs ``**/*.ivy`` and flattens by
@@ -196,8 +218,6 @@ def _find_workspace_root(filepath: str) -> str | None:
         staging on it, and ``detect_ivy_workspace`` never returns ``None`` --
         it falls back to *start_dir*, which would stage an arbitrary directory.
     """
-    from ivy_lsp.core.workspace.detection import detect_ivy_workspace
-
     start_dir = os.path.dirname(os.path.abspath(filepath))
     cfg = detect_ivy_workspace(start_dir)
     if cfg.detected_by == "fallback":
@@ -209,11 +229,13 @@ def _find_workspace_root(filepath: str) -> str | None:
         # missing includes that read like a model defect.
         marker_dir = _nearest_marker_dir(start_dir)
         if marker_dir is not None:
-            log.warning(
-                "%s: .ivyworkspace at %s did not parse; staging from it anyway",
-                filepath,
-                marker_dir,
+            message = (
+                f"{_IVYWORKSPACE_FILENAME} at {marker_dir} did not parse; "
+                "staged from that directory instead of its declared scope"
             )
+            log.warning("%s: %s", filepath, message)
+            if warnings is not None:
+                warnings.append(message)
             return marker_dir
         return None
 
@@ -302,13 +324,31 @@ async def run_ivy_compile(
         cwd = os.path.dirname(resolved)
         os.makedirs(os.path.join(cwd, "build"), exist_ok=True)
 
-        # Stage workspace files into Ivy's include dir for target=test
+        # Stage workspace files into Ivy's include dir for target=test.
+        #
+        # Every way this can go quietly wrong is collected and returned on the
+        # result (ticket 12 R6). Staging *nothing* is the dangerous mode: the
+        # `if ws_root` guard below makes it invisible, and the compile then fails
+        # with missing includes that read like a model defect.
         staged_files: list[str] = []
+        staging_warnings: list[str] = []
         if target == "test":
-            ws_root = _find_workspace_root(filepath)
+            ws_root = _find_staging_root(filepath, warnings=staging_warnings)
             include_dir = _get_ivy_include_dir()
-            if ws_root and include_dir and os.path.isdir(include_dir):
+            if ws_root is None:
+                staging_warnings.append(
+                    f"no {_IVYWORKSPACE_FILENAME} found above {filepath}; "
+                    "no workspace files were staged"
+                )
+            elif not (include_dir and os.path.isdir(include_dir)):
+                staging_warnings.append(
+                    "Ivy's include directory could not be located; "
+                    "no workspace files were staged"
+                )
+            else:
                 staged_files = _stage_workspace_files(ws_root, include_dir)
+                if not staged_files:
+                    staging_warnings.append(f"staged 0 .ivy files from {ws_root}")
 
         # Build Z3DIR-aware environment
         env = None
@@ -342,6 +382,17 @@ async def run_ivy_compile(
         "target": target,
         "duration_seconds": round(result.duration, 2),
     }
+    if staging_warnings:
+        # On the result, not only in the log: a `log.warning` reaches neither the
+        # caller nor the model (ticket 12 R6). Folded into `error_summary` too,
+        # because that is the field a failed compile is read through -- and a
+        # staging problem is usually *why* it failed.
+        response["staging_warnings"] = staging_warnings
+        joined = "; ".join(staging_warnings)
+        existing = response["error_summary"]
+        response["error_summary"] = (
+            f"{existing} (staging: {joined})" if existing else f"staging: {joined}"
+        )
     log_phase(
         log,
         category=LogCategory.DIAGNOSTIC,

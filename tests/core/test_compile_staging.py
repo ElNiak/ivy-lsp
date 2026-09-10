@@ -3,7 +3,7 @@
 import os
 from pathlib import Path
 
-from ivy_lsp.core.verification import _find_workspace_root, _stage_workspace_files
+from ivy_lsp.core.verification import _find_staging_root, _stage_workspace_files
 
 
 class TestFindWorkspaceRoot:
@@ -14,12 +14,12 @@ class TestFindWorkspaceRoot:
         test_file = ws_root / "bgp_tests" / "speaker_tests" / "test.ivy"
         test_file.parent.mkdir(parents=True)
         test_file.write_text("#lang ivy1.7")
-        assert _find_workspace_root(str(test_file)) == str(ws_root)
+        assert _find_staging_root(str(test_file)) == str(ws_root)
 
     def test_returns_none_when_no_workspace(self, tmp_path):
         test_file = tmp_path / "test.ivy"
         test_file.write_text("#lang ivy1.7")
-        assert _find_workspace_root(str(test_file)) is None
+        assert _find_staging_root(str(test_file)) is None
 
 
 class TestStageWorkspaceFiles:
@@ -51,7 +51,7 @@ class TestStageWorkspaceFiles:
 
 
 class TestFindWorkspaceRootDelegatesToCanonicalDetection:
-    """`_find_workspace_root` resolves through `detect_ivy_workspace`.
+    """`_find_staging_root` resolves through `detect_ivy_workspace`.
 
     Ruled 2026-09-10 (harness-consolidation ticket 12). The two resolvers used to
     answer different questions -- this one returned the *nearest* `.ivyworkspace`,
@@ -108,7 +108,7 @@ class TestFindWorkspaceRootDelegatesToCanonicalDetection:
         src.parent.mkdir(parents=True)
         src.write_text("#lang ivy1.7")
 
-        resolved = _find_workspace_root(str(src))
+        resolved = _find_staging_root(str(src))
 
         assert resolved == str(proto)
         assert resolved != str(tmp_path / "panther_ivy"), (
@@ -128,7 +128,7 @@ class TestFindWorkspaceRootDelegatesToCanonicalDetection:
         src.write_text("#lang ivy1.7")
         (root / "protocol-testing" / "bgp").mkdir(parents=True)
 
-        assert _find_workspace_root(str(src)) == str(root / "protocol-testing" / "quic")
+        assert _find_staging_root(str(src)) == str(root / "protocol-testing" / "quic")
 
     def test_a_multi_directory_layer_stages_the_whole_layer(self, tmp_path):
         """Paths within ONE layer are one unit -- stage their common ancestor.
@@ -156,7 +156,30 @@ class TestFindWorkspaceRootDelegatesToCanonicalDetection:
         src.write_text("#lang ivy1.7")
         (root / "protocol-testing" / "quic" / "tls_stack").mkdir(parents=True)
 
-        assert _find_workspace_root(str(src)) == str(root / "protocol-testing" / "quic")
+        assert _find_staging_root(str(src)) == str(root / "protocol-testing" / "quic")
+
+    def test_a_corrupt_marker_stages_anyway_and_reports_to_the_caller(self, tmp_path):
+        """Warn-and-stage beats reject-and-stage-nothing, and it must be visible.
+
+        Ticket 12 R4/R6. A marker that exists but does not parse must not
+        silently disable staging -- the caller's `if ws_root` guard makes that
+        invisible and the compile fails later with missing includes that read
+        like a model defect. And the report has to reach the *caller*: a
+        `log.warning` reaches neither the caller nor the model.
+        """
+        ws = tmp_path / "protocol-testing" / "bgp"
+        ws.mkdir(parents=True)
+        (ws / ".ivyworkspace").write_text("this is not json")
+        src = ws / "stack" / "fsm.ivy"
+        src.parent.mkdir(parents=True)
+        src.write_text("#lang ivy1.7")
+
+        warnings: list[str] = []
+        resolved = _find_staging_root(str(src), warnings=warnings)
+
+        assert resolved == str(ws), "a corrupt marker must still stage its own dir"
+        assert warnings, "the corrupt marker was not reported to the caller"
+        assert ".ivyworkspace" in warnings[0] and str(ws) in warnings[0]
 
     def test_falls_back_to_the_root_when_the_marker_scopes_nothing(self, tmp_path):
         """No `include_paths` is legitimate -- do not index blindly."""
@@ -167,4 +190,4 @@ class TestFindWorkspaceRootDelegatesToCanonicalDetection:
         src.parent.mkdir(parents=True)
         src.write_text("#lang ivy1.7")
 
-        assert _find_workspace_root(str(src)) == str(root)
+        assert _find_staging_root(str(src)) == str(root)
