@@ -198,6 +198,75 @@ async def test_a_scoped_search_reports_the_corpus_it_actually_searched():
     assert "coap" in empty_scope["note"]
 
 
+def _graph_without_manifests():
+    """Tagged predicates, but no RFC requirements ever loaded.
+
+    ``model_builder.py:561-575`` loads manifests in a separate best-effort
+    step and wires COVERS only ``if graph.rfc_requirements``. So this is a
+    real, anticipated state -- not a contrived one.
+    """
+    graph = RequirementGraph()
+    graph.add_requirement(_node(BGP_FILE, 12, "h = 0 | h >= 3", ["rfc4271:4.2.2"]))
+    graph.add_requirement(_node(BGP_FILE, 20, "marker = all_ones", []))
+    graph.wire_coverage_edges()
+    return graph
+
+
+@pytest.mark.mcp
+async def test_a_corpus_with_no_descriptions_says_so_instead_of_reporting_a_miss():
+    """A missing manifest empties the load-bearing field and moves nothing else.
+
+    Every record still matches on formula and id, so corpus_size,
+    total_matches, count and truncated are all identical to a genuine miss.
+    Without described_records the two are indistinguishable, and the tool
+    would be telling the caller "real miss" for a search whose description
+    half was matching against empty strings.
+    """
+    tool_fn = _register_and_capture(_StubCtx(_graph_without_manifests()))
+
+    blind = await tool_fn(q="Hold Time MUST be zero")
+
+    assert blind["corpus_size"] == 2
+    assert blind["described_records"] == 0
+    assert blind["count"] == 0
+    assert "manifests appear not to have loaded" in blind["note"]
+
+    # The same query against a corpus whose manifests DID load finds it, and
+    # reports no such note -- otherwise the assertions above would pass on a
+    # tool that emitted the warning unconditionally.
+    sighted = await _register_and_capture(_StubCtx(_graph()))(
+        q="Hold Time MUST be zero"
+    )
+    assert sighted["described_records"] == 1
+    assert sighted["count"] == 1
+    assert "note" not in sighted
+
+
+@pytest.mark.mcp
+async def test_results_come_back_in_corpus_order():
+    """The defining constraint: no ranking. Nothing else in the suite pins it.
+
+    A drift to ``sorted(matches, key=score)`` in the handler leaves every
+    other test green, because they assert on counts and set membership.
+    """
+    tool_fn = _register_and_capture(_StubCtx(_graph()))
+
+    result = await tool_fn(q=".ivy")
+
+    assert [r["id"] for r in result["results"]] == [
+        "protocol-testing/bgp/bgp_stack/bgp_connection.ivy:12",
+        "protocol-testing/bgp/bgp_stack/bgp_connection.ivy:20",
+        "protocol-testing/quic/quic_stack/quic_frame.ivy:5",
+    ]
+
+
+@pytest.mark.mcp
+async def test_the_protocol_scope_is_case_insensitive():
+    tool_fn = _register_and_capture(_StubCtx(_graph()))
+
+    assert (await tool_fn(q=".ivy", protocol="BGP"))["corpus_size"] == 2
+
+
 @pytest.mark.mcp
 async def test_an_unscoped_search_covers_every_indexed_protocol():
     tool_fn = _register_and_capture(_StubCtx(_graph()))

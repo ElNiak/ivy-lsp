@@ -37,6 +37,7 @@ READ_ONLY_TOOLS_AND_ARGS = [
     ("ivy_status", {"mode": "capabilities"}),
     ("ivy_coverage", {"mode": "stats"}),
     ("ivy_manifest", {}),
+    ("ivy_search", {"q": "x"}),
 ]
 
 

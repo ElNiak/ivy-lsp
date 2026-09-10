@@ -34,8 +34,9 @@ import logging
 import os
 from typing import Any, Dict, List
 
+from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, safe_tool
-from ivy_lsp.mcp.tools._helpers import infer_protocol_from_path
+from ivy_lsp.mcp.tools._helpers import _typed, infer_protocol_from_path
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +128,11 @@ def build_corpus(graph: Any, root: str) -> List[Dict[str, Any]]:
                 "req_ids": sorted(req_ids),
                 "file": rel,
                 "line": node.line,
-                "protocol": infer_protocol_from_path(node.file) or "",
+                # The RELATIVE path: infer_protocol_from_path's fallback tests
+                # parts[0] against the known protocol names, and parts[0] of an
+                # absolute path is always "" -- so passing node.file would
+                # silently support only the protocol-testing/<p>/ layout.
+                "protocol": infer_protocol_from_path(rel) or "",
             }
         )
     return records
@@ -157,19 +162,28 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
         by prefix. They locate related RFC entries; they are NOT a coverage
         claim. Use ivy_coverage for crediting.
 
-        Returns {query, protocol, corpus_size, total_matches, count,
-        truncated, results: [{id, kind, formula_text, description, req_ids,
-        file, line, protocol}]}. Read count against corpus_size: zero hits in
-        a corpus of 800 is a real miss, zero hits in a corpus of 0 means the
-        scope matched no files and nothing was searched.
+        Returns {query, protocol, corpus_size, described_records,
+        total_matches, count, truncated, results: [{id, kind, formula_text,
+        description, req_ids, file, line, protocol}]}.
+
+        Read count against BOTH counters before concluding anything from a
+        zero. corpus_size 0 means the scope matched no predicates. Otherwise
+        described_records 0 means no predicate carries an RFC description at
+        all -- the manifests did not load, so the description half of the
+        search was searching empty strings, and a miss on RFC wording proves
+        nothing. Only when both counters are non-zero is zero hits a real
+        miss. A "note" is present whenever either counter is 0.
 
         Args:
             q: Substring to look for, matched against each record's RFC
                 description, formula text and file:line id. Required; a
                 blank query is refused rather than answered with zero hits,
-                because it searched nothing.
+                because it searched nothing. It defaults to "" only so that
+                omitting it hits that explicit guard rather than a raw
+                schema-validation error.
             protocol: Restrict the corpus to one protocol, e.g. "bgp".
-                Omit to search every protocol the graph covers.
+                Matched case-insensitively. Omit to search every protocol
+                the graph covers.
             limit: Maximum records to return, default 25. Must be at least 1.
                 When more matched, "truncated" is true and "total_matches"
                 gives the full count.
@@ -191,27 +205,67 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
             # a failed build is on cooldown, or when it failed permanently --
             # and "found nothing" would be indistinguishable from "could not
             # look", the distinction _extraction_tiers returns None to keep.
-            return error_response(
-                "The model corpus could not be read: the requirement graph is "
-                "unavailable (still building, on retry cooldown, or failed). "
-                "No search was performed -- this is not an empty result. "
-                "Retry shortly, or run ivy_index if the workspace is unindexed."
+            #
+            # Typed here rather than left to the floor, which stamps an
+            # unstamped falsy payload ERROR/internal_error -- a crash-shaped
+            # reason for a graph that is merely unbuilt. model_not_ready is the
+            # reason the contract defines for this state. The status stays
+            # ERROR: None collapses building, cooldown and permanent failure,
+            # so INCOMPLETE/still_computing would promise that waiting helps,
+            # which is false for a permanent failure. Separating those three
+            # needs a graph-status accessor on ToolContext; LazyAsyncBuilder
+            # already exposes get_status(), so only the wiring is missing.
+            return _typed(
+                error_response(
+                    "The model corpus could not be read: the requirement graph "
+                    "is unavailable (still building, on retry cooldown, or "
+                    "failed). No search was performed -- this is not an empty "
+                    "result. Retry shortly, or run ivy_index if the workspace "
+                    "is unindexed."
+                ),
+                "ivy_search",
+                _outcome.ERROR,
+                "model_not_ready",
             )
 
         records = build_corpus(graph, ctx.root)
         if protocol:
-            records = [rec for rec in records if rec["protocol"] == protocol]
+            wanted = protocol.casefold()
+            records = [rec for rec in records if rec["protocol"].casefold() == wanted]
 
+        # Manifest loading is a separate best-effort step from graph building
+        # (model_builder.py:561-575 wires COVERS only `if
+        # graph.rfc_requirements`), so a fully populated corpus can carry no
+        # descriptions at all. That state is byte-identical to a genuine miss
+        # unless it is counted: every record still matches on formula and id,
+        # so nothing else in this payload moves. Same axis as corpus_size and
+        # truncated -- a zero the caller cannot interpret is a zero that lies.
+        described = sum(1 for rec in records if rec["description"])
         matches = lexical_search(records, q)
         result: dict[str, Any] = {
             "query": q,
             "protocol": protocol,
             "corpus_size": len(records),
+            "described_records": described,
             "total_matches": len(matches),
             "count": len(matches[:limit]),
             "truncated": len(matches) > limit,
             "results": matches[:limit],
         }
+        if records and not described:
+            logger.warning(
+                "[ivy_search] %d records, none with an RFC description; "
+                "manifests appear not to have loaded",
+                len(records),
+            )
+            result["note"] = (
+                f"None of the {len(records)} records carries an RFC "
+                "description, so the description half of this search matched "
+                "against empty strings. RFC requirement manifests appear not "
+                "to have loaded (they are wired separately from the "
+                "requirement graph). A miss on RFC wording proves nothing "
+                "here -- only a miss on formula text or file id does."
+            )
         if not records:
             scope = f"protocol '{protocol}'" if protocol else "this workspace"
             logger.warning(
