@@ -19,11 +19,7 @@ from ivy_lsp.infra.utils.ivy_output import extract_error_summary, parse_ivy_outp
 from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_param
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, inject_scope_metadata, safe_tool
-from ivy_lsp.mcp.tools._helpers import (
-    get_model_if_ready,
-    resolve_scope,
-    validated_path_or_error,
-)
+from ivy_lsp.mcp.tools._helpers import resolve_scope, validated_path_or_error
 from ivy_lsp.mcp.tools.verification_cache import (
     FAN_OUT_CACHE_SLOT,
     CacheEntry,
@@ -131,15 +127,22 @@ async def _detect_isolates(
     searched too, not just the entry file: an entry point typically declares
     none of its own and includes the stack that does.
 
-    The model comes from ``get_model_if_ready``, the shared non-blocking
-    accessor, rather than ``ctx.get_model`` -- which builds one if needed. A
-    verify is the wrong place to pay for a model build: the wait falls inside
-    ``safe_tool``'s budget but is charged neither to the caller's ``timeout``
-    nor to the fan-out deadline, which starts afterwards. The gate is not total
-    -- ``get_model_status`` reports "ready" whenever the analysis pipeline
-    exists even with the model cleared, so a first call after
-    ``invalidate_caches`` can still build -- but it excludes the building and
-    pending states, which is where the long waits are.
+    Detection is skipped unless the model is **already built**, which is what
+    ``state == "ready"`` means: on the MCP wiring ``ctx.get_model`` is
+    ``LazyAsyncBuilder.get``, and that performs the full build in the
+    ``not_built`` state -- including the first call after
+    ``invalidate_caches()``, which clears the value and so reports
+    ``not_built`` again. A verify is the wrong place to pay for that: the wait
+    falls inside ``safe_tool``'s budget but is charged neither to the caller's
+    ``timeout`` nor to the fan-out deadline, which starts afterwards.
+
+    ``"ready"`` only, therefore -- not the ``("ready", "not_built")`` pair
+    ``_helpers.get_model_if_ready`` admits, which would gate out exactly the two
+    states (``building`` and a failed build's cooldown) where the builder
+    already returns immediately, and let through the one state that blocks. The
+    shared helper is left alone deliberately: tightening it would change
+    ``ivy_traceability``'s behaviour too, and it lives in a file another session
+    is currently editing.
 
     Args:
         ctx: The MCP ToolContext, for its semantic model.
@@ -148,11 +151,14 @@ async def _detect_isolates(
 
     Returns:
         Isolate and extract names in discovery order, deduplicated. Empty when
-        the model is not available or declares none -- both of which leave the
-        caller to run the whole file, never to verify nothing.
+        the model is not built, is unavailable, or declares none -- all of which
+        leave the caller to run the whole file, never to verify nothing.
     """
     try:
-        model = await get_model_if_ready(ctx)
+        if (ctx.get_model_status() or {}).get("state") != "ready":
+            logger.debug("[ivy_verify] model not built; skipping isolate detection")
+            return []
+        model = await ctx.get_model()
     except Exception:  # a model miss must not fail the verification
         logger.debug("[ivy_verify] no semantic model for isolate detection")
         return []

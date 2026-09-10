@@ -72,8 +72,14 @@ class _Clock:
         return self.t
 
 
-def _register(tmp_path, isolates, source="#lang ivy1.7\n"):
-    """Register ivy_verify over a workspace whose model declares *isolates*."""
+def _register(tmp_path, isolates, source="#lang ivy1.7\n", model_state="ready"):
+    """Register ivy_verify over a workspace whose model declares *isolates*.
+
+    ``model_state`` is what ``get_model_status`` reports. It has to be set
+    explicitly: a bare ``ToolContext`` defaults to ``not_built``, and
+    ``_detect_isolates`` refuses to build a model on the verify path, so the
+    default would make every fan-out degrade to a whole-file run.
+    """
     entry = tmp_path / "entry.ivy"
     entry.write_text(source)
     abs_path = str(entry)
@@ -86,6 +92,7 @@ def _register(tmp_path, isolates, source="#lang ivy1.7\n"):
         return model
 
     ctx.get_model = _get_model
+    ctx.get_model_status = lambda: {"state": model_state}
     mcp = _FakeMcp()
     verification.register_verification_tools(mcp, ctx)
     return mcp.tools["ivy_verify"], ctx
@@ -211,6 +218,59 @@ async def test_no_detected_isolates_falls_back_to_whole_file(tmp_path):
     assert stub.await_args_list[0].kwargs["isolate"] is None
     assert data.get("fan_out") is False
     assert "no isolate" in data["fan_out_skipped_reason"].lower()
+
+
+async def test_the_detector_returns_the_declared_isolates(tmp_path):
+    """Detection is asserted directly, not only through what fan-out ran."""
+    _ivy_verify, ctx = _register(tmp_path, ["iso_a", "iso_b"])
+    closure = verification.resolve_include_closure(
+        str(tmp_path / "entry.ivy"), ctx.include_resolver
+    )
+
+    names = await verification._detect_isolates(
+        ctx, str(tmp_path / "entry.ivy"), closure
+    )
+
+    assert names == ["iso_a", "iso_b"]
+
+
+async def test_an_unbuilt_model_is_never_built_on_the_verify_path(tmp_path):
+    """A cold build inside a verify is charged to no caller's budget."""
+    built = []
+
+    _ivy_verify, ctx = _register(tmp_path, ["iso_a"], model_state="not_built")
+    real_get_model = ctx.get_model
+
+    async def _tracking_get_model():
+        built.append(True)
+        return await real_get_model()
+
+    ctx.get_model = _tracking_get_model
+    closure = verification.resolve_include_closure(
+        str(tmp_path / "entry.ivy"), ctx.include_resolver
+    )
+
+    names = await verification._detect_isolates(
+        ctx, str(tmp_path / "entry.ivy"), closure
+    )
+
+    assert names == []
+    assert built == [], "the verify path built a semantic model"
+
+
+async def test_an_unbuilt_model_degrades_the_fan_out_to_whole_file(tmp_path):
+    """The end-to-end consequence of the gate: a run, not an empty verdict."""
+    ivy_verify, _ = _register(tmp_path, ["iso_a"], model_state="not_built")
+    stub = _stub_checks({None: _check_run("this")})
+    with (
+        patch.object(verification, "shared_ivy_check", stub),
+        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+    ):
+        data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
+
+    assert stub.await_count == 1
+    assert stub.await_args_list[0].kwargs["isolate"] is None
+    assert data.get("fan_out") is False
 
 
 async def test_an_explicit_isolate_wins_over_fan_out(tmp_path):
