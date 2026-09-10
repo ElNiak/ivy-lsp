@@ -3,18 +3,31 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import logging
 import os
 import re
-from dataclasses import dataclass
+import tempfile
+from dataclasses import asdict, dataclass
 from typing import Any
 
 from ivy_lsp.core.patterns import INCLUDE_RE
+from ivy_lsp.infra.utils.hashing import file_sha256
 from ivy_lsp.mcp import outcome as _outcome
 
 logger = logging.getLogger(__name__)
 
 CACHE_MAX_SIZE = 100
+
+VERIFY_CACHE_FILENAME = "verify_cache.json"
+
+# JSON object keys are strings, so the ``(abs_path, isolate)`` tuple has to be
+# flattened to survive a save. NUL is the one character a POSIX path cannot
+# contain, and ``validate_ivy_param`` confines an isolate name to
+# ``[a-zA-Z0-9_.]`` -- so neither half can smuggle the separator in and split
+# a key at the wrong place.
+_KEY_SEP = "\x00"
 
 ISOLATE_STATUS_RE = re.compile(
     r"^\s*isolate\s+([\w.]+)\s*:\s*(PASS|FAIL|OK)\s*$", re.MULTILINE
@@ -23,11 +36,18 @@ ISOLATE_STATUS_RE = re.compile(
 
 @dataclass
 class CacheEntry:
-    """One cached verification result keyed by (abs_path, isolate)."""
+    """One cached verification result keyed by (abs_path, isolate).
+
+    ``content_sha`` is the SHA-256 of the entry file's bytes at the moment the
+    verification was launched. It defaults to ``""`` -- meaning "no hash was
+    recorded" -- which `cache_is_fresh` reads as a reason to fall back to
+    mtime, never as a reason to call the entry fresh.
+    """
 
     result: dict
     file_mtime: float
     include_mtimes: dict[str, float]
+    content_sha: str = ""
 
 
 def create_cache() -> tuple[dict, asyncio.Lock, set]:
@@ -91,14 +111,222 @@ def get_include_mtimes(
     return mtimes
 
 
+def content_sha_for(abs_path: str) -> str:
+    """SHA-256 of a file's current bytes, or ``""`` if it cannot be read.
+
+    This recomputes from disk through ``infra.utils.hashing.file_sha256`` --
+    the same function, and therefore the same scheme, the index builder uses
+    for the ``sha256`` it stores per file in ``manifest.json``. It
+    deliberately does not *read back* that stored value: the manifest records
+    the bytes as of the last index build, so an edit made since would leave
+    the stored digest unchanged and a freshness check reading it would call a
+    changed file fresh. ``index_cache.py`` makes the same choice for the same
+    reason -- it recomputes with `file_sha256` and compares against the
+    manifest rather than trusting it.
+
+    Args:
+        abs_path: Absolute path of the file to hash.
+
+    Returns:
+        The hex digest, or ``""`` when the file is missing or unreadable.
+    """
+    try:
+        return file_sha256(abs_path)
+    except OSError:
+        return ""
+
+
+def _entry_file_unchanged(entry: CacheEntry, abs_path: str) -> bool:
+    """Whether the entry file itself still holds what was verified.
+
+    Hashing is skipped entirely when the entry recorded no digest, so an
+    entry written before content hashing costs no extra file read.
+    """
+    if entry.content_sha:
+        live_sha = content_sha_for(abs_path)
+        if live_sha:
+            return entry.content_sha == live_sha
+    return get_file_mtime(abs_path) == entry.file_mtime
+
+
 def cache_is_fresh(entry: CacheEntry, abs_path: str) -> bool:
-    """Check if cached result is still fresh (no files changed)."""
-    if get_file_mtime(abs_path) != entry.file_mtime:
+    """Check whether a cached result still describes the files on disk.
+
+    The entry file is judged by content whenever a digest exists on both
+    sides. A rebuild, a checkout, or a copy into the staging directory
+    rewrites identical bytes under a new mtime, and re-running a verification
+    that can take ten minutes for that is the cost this cache exists to
+    avoid. Where either side has no digest the mtime comparison stands: a
+    missing hash is the absence of evidence, not evidence that nothing
+    changed, and mtime is what this check used before hashing existed.
+
+    ``content_sha`` certifies the entry file and nothing else, so the include
+    closure is always re-checked by mtime whatever the hash says. Letting a
+    matching digest skip that would serve the previous PASS for a model whose
+    includes have since been edited -- the stale verdict this project treats
+    as a construction error rather than a cache miss.
+
+    Args:
+        entry: The cached entry to judge.
+        abs_path: Absolute path of the file the entry was recorded for.
+
+    Returns:
+        True when neither the entry file nor any of its includes has changed.
+    """
+    if not _entry_file_unchanged(entry, abs_path):
         return False
     for inc_path, cached_mtime in entry.include_mtimes.items():
         if get_file_mtime(inc_path) != cached_mtime:
             return False
     return True
+
+
+def _encode_key(key: tuple[str, str | None]) -> str:
+    """Flatten an ``(abs_path, isolate)`` cache key into one JSON object key.
+
+    ``isolate=None`` -- the whole-file entry ``ivy_verify`` writes by default
+    -- is encoded as an empty string. That is injective on the legal domain
+    because ``validate_ivy_param`` rejects an empty isolate name, so no real
+    isolate can collide with the whole-file key.
+
+    Args:
+        key: The ``(abs_path, isolate)`` pair.
+
+    Returns:
+        The two halves joined by NUL.
+
+    Raises:
+        ValueError: If *key* is not a pair.
+    """
+    abs_path, isolate = key
+    return f"{abs_path}{_KEY_SEP}{isolate or ''}"
+
+
+def _decode_key(encoded: str) -> tuple[str, str | None] | None:
+    """Split a stored key back into ``(abs_path, isolate)``.
+
+    Args:
+        encoded: One key as written by `_encode_key`.
+
+    Returns:
+        The pair, with an empty isolate restored to ``None``; or ``None`` when
+        the separator is absent and the key cannot be trusted.
+    """
+    abs_path, sep, isolate = encoded.partition(_KEY_SEP)
+    if not sep:
+        return None
+    return abs_path, isolate or None
+
+
+def save_cache(index_dir: str, cache: dict) -> None:
+    """Write the verification cache to ``verify_cache.json`` under *index_dir*.
+
+    Like `save_readbacks`, this never swallows a failure: a cached entry can
+    stand for a ten-minute verification, so a caller must be able to tell
+    "persisted" from "silently dropped".
+
+    The payload is serialised before anything is opened, written to a temp
+    file in *index_dir*, fsynced, and then `os.replace`-d into place, with the
+    directory fsynced afterwards so a crash cannot leave the entry pointing at
+    the unlinked temp inode. A plain ``open(path, "w")`` truncates first, and
+    `load_cache` answers a truncated file with ``{}`` -- so a crash mid-write,
+    or two of the up-to-4 concurrent tool calls (or the sidecar, a second
+    process) racing, would discard every result recorded so far. This combines
+    both in-repo precedents: the serialise-first ordering of `save_readbacks`
+    and the directory fsync of ``workflow_state._dump_yaml_atomic``.
+
+    Args:
+        index_dir: Directory to write ``verify_cache.json`` into, created if
+            needed. Conventionally a protocol's ``.ivy-index/``.
+        cache: Mapping of ``(abs_path, isolate)`` to either a `CacheEntry` or
+            an already-plain dict; a `CacheEntry` is converted with
+            ``asdict``, anything else is stored as given.
+
+    Raises:
+        OSError: If *index_dir* cannot be created or the file cannot be
+            written. The existing file is left intact in that case.
+        TypeError: If a value is neither a `CacheEntry` nor JSON-serialisable.
+    """
+    os.makedirs(index_dir, exist_ok=True)
+    path = os.path.join(index_dir, VERIFY_CACHE_FILENAME)
+    # Serialize before opening anything: a serialization failure must not cost
+    # the caller the file that is already on disk.
+    payload = json.dumps(
+        {
+            _encode_key(key): (
+                asdict(value) if isinstance(value, CacheEntry) else value
+            )
+            for key, value in cache.items()
+        },
+        indent=2,
+    )
+    fd, tmp_path = tempfile.mkstemp(
+        dir=index_dir, prefix=f".{VERIFY_CACHE_FILENAME}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        # The rename lives in the directory entry; without this a crash can
+        # leave it pointing at the unlinked temp inode.
+        dir_fd = os.open(index_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def load_cache(index_dir: str) -> dict[tuple[str, str | None], dict]:
+    """Read a persisted verification cache, or an empty mapping when there is none.
+
+    Best-effort by design, and asymmetric with `save_cache` for the same
+    reason `load_readbacks` is: an absent or damaged ``verify_cache.json``
+    legitimately means nothing has been cached yet, and a verification is
+    always reproducible by re-running it. Losing the file costs time, never
+    correctness, so a read failure must not break `ivy_verify`.
+
+    Values come back exactly as they were stored -- payload dicts, not
+    `CacheEntry` objects. A caller restoring the in-memory cache rebuilds
+    entries with ``CacheEntry(**payload)`` and is free to reject a payload
+    whose shape it does not recognise.
+
+    Args:
+        index_dir: Directory containing ``verify_cache.json``.
+
+    Returns:
+        Mapping of ``(abs_path, isolate)`` to the stored payload. Empty when
+        the file is absent, unreadable, or not valid JSON. Keys that lost
+        their separator are skipped rather than guessed at.
+    """
+    path = os.path.join(index_dir, VERIFY_CACHE_FILENAME)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        logger.warning(
+            "%s: expected an object, got %s",
+            VERIFY_CACHE_FILENAME,
+            type(raw).__name__,
+        )
+        return {}
+    out: dict[tuple[str, str | None], dict] = {}
+    for encoded, value in raw.items():
+        key = _decode_key(encoded)
+        if key is None:
+            logger.warning(
+                "%s: skipping key with no separator: %r", VERIFY_CACHE_FILENAME, encoded
+            )
+            continue
+        out[key] = value
+    return out
 
 
 def evict_oldest(cache: dict, max_size: int = CACHE_MAX_SIZE) -> None:
@@ -168,12 +396,19 @@ def cache_per_isolate_results(
     raw_output: str,
     full_result: dict[str, Any],
     include_mtimes: dict[str, float] | None = None,
+    content_sha: str = "",
 ) -> None:
     """Extract per-isolate status from verification output and cache each.
 
     ``include_mtimes`` is the entry file's include closure, shared with the
     whole-file cache entry. Omitting it leaves per-isolate entries with an
     empty closure, which no include edit can ever invalidate.
+
+    ``content_sha`` is likewise the whole-file entry's digest, taken before
+    the run rather than recomputed here: hashing now would capture any edit
+    made *during* the verification and so certify the new bytes with the old
+    verdict. Omitting it leaves these entries on mtime freshness, which is
+    correct but coarser -- never wrong in the unsafe direction.
 
     Each entry states its own verdict as an outcome. It carries no
     ``check_results``, so both later layers leave that verdict alone --
@@ -209,6 +444,7 @@ def cache_per_isolate_results(
                 },
                 file_mtime=get_file_mtime(abs_path),
                 include_mtimes=dict(include_mtimes or {}),
+                content_sha=content_sha,
             )
             evict_oldest(cache)
 

@@ -22,6 +22,7 @@ from ivy_lsp.mcp.tools.verification_cache import (
     CacheEntry,
     cache_is_fresh,
     cache_per_isolate_results,
+    content_sha_for,
     create_cache,
     evict_oldest,
     get_cache_summary,
@@ -190,6 +191,13 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     async with _verify_cache_lock:
                         _verify_in_flight.add(cache_key)
 
+            # Hash before the run, not after it. ivy_check can take ten
+            # minutes; a file edited while it runs would otherwise be recorded
+            # under the digest of its *new* bytes carrying the *old* verdict,
+            # and nothing downstream could detect that. Taken here, such an
+            # edit shows up as a mismatch and forces a re-verification.
+            content_sha = content_sha_for(abs_path)
+
             # Phase 2: Run subprocess WITHOUT holding lock
             try:
                 result = await shared_ivy_check(
@@ -225,6 +233,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                         result=dict(result),
                         file_mtime=get_file_mtime(abs_path),
                         include_mtimes=include_mtimes,
+                        content_sha=content_sha,
                     )
                     evict_oldest(_verify_cache)
 
@@ -236,6 +245,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                             raw_output,
                             result,
                             include_mtimes=include_mtimes,
+                            content_sha=content_sha,
                         )
 
                     _verify_in_flight.discard(cache_key)
