@@ -1,0 +1,258 @@
+"""Search is a case-insensitive substring match, as in the source design."""
+
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+IVY_ROOT = Path(__file__).resolve().parent.parent
+if str(IVY_ROOT) not in sys.path:
+    sys.path.insert(0, str(IVY_ROOT))
+
+from ivy_lsp.core.analysis.requirement_graph import RequirementGraph, RequirementNode
+from ivy_lsp.core.semantic.nodes import RfcRequirement
+from ivy_lsp.mcp.tools.search import build_corpus, lexical_search, register_search_tools
+
+RECORDS = [
+    {
+        "id": "a",
+        "description": "Guards the hold timer lower bound.",
+        "formula_text": "h >= 3",
+    },
+    {
+        "id": "b",
+        "description": "Checks the marker field is all ones.",
+        "formula_text": "m = ones",
+    },
+]
+
+
+@pytest.mark.unit
+def test_match_is_case_insensitive():
+    assert [r["id"] for r in lexical_search(RECORDS, "HOLD TIMER")] == ["a"]
+
+
+@pytest.mark.unit
+def test_formula_text_is_also_searched():
+    assert [r["id"] for r in lexical_search(RECORDS, "ones")] == ["b"]
+
+
+@pytest.mark.unit
+def test_no_match_is_empty():
+    assert lexical_search(RECORDS, "zzz") == []
+
+
+@pytest.mark.unit
+def test_an_empty_query_returns_nothing():
+    assert lexical_search(RECORDS, "  ") == []
+
+
+# ---------------------------------------------------------------------------
+# Corpus construction: the join that gives each predicate a description
+# ---------------------------------------------------------------------------
+
+ROOT = "/w"
+BGP_FILE = "/w/protocol-testing/bgp/bgp_stack/bgp_connection.ivy"
+QUIC_FILE = "/w/protocol-testing/quic/quic_stack/quic_frame.ivy"
+
+
+def _node(file, line, formula, tags, kind="require"):
+    return RequirementNode(
+        id=f"{file}:{line}",
+        kind=kind,
+        formula_text=formula,
+        line=line,
+        col=0,
+        file=file,
+        monitor_action="open_msg",
+        mixin_kind="before",
+        bracket_tags=list(tags),
+        extraction_tier="ast",
+    )
+
+
+def _graph():
+    """A two-protocol graph with one tagged and one untagged predicate."""
+    graph = RequirementGraph()
+    graph.add_rfc_requirement(
+        RfcRequirement(
+            id="rfc4271:4.2.2",
+            rfc="RFC4271",
+            section="4.2.2",
+            text="Hold Time MUST be zero or at least three seconds.",
+            level="MUST",
+        )
+    )
+    graph.add_requirement(_node(BGP_FILE, 12, "h = 0 | h >= 3", ["rfc4271:4.2.2"]))
+    graph.add_requirement(_node(BGP_FILE, 20, "marker = all_ones", []))
+    graph.add_requirement(_node(QUIC_FILE, 5, "pkt.len > 0", []))
+    graph.wire_coverage_edges()
+    return graph
+
+
+@pytest.mark.unit
+def test_the_corpus_joins_each_predicate_to_its_rfc_description():
+    """The description is the RFC sentence the predicate's tag points at.
+
+    This is the field the source design makes mandatory. If the join broke,
+    every record would still carry a formula and the four brief tests above
+    would stay green, because they never build a corpus.
+    """
+    records = {r["id"]: r for r in build_corpus(_graph(), ROOT)}
+
+    tagged = records["protocol-testing/bgp/bgp_stack/bgp_connection.ivy:12"]
+    assert tagged["description"] == "Hold Time MUST be zero or at least three seconds."
+    assert tagged["req_ids"] == ["rfc4271:4.2.2"]
+    assert tagged["formula_text"] == "h = 0 | h >= 3"
+
+    untagged = records["protocol-testing/bgp/bgp_stack/bgp_connection.ivy:20"]
+    assert untagged["description"] == ""
+    assert untagged["req_ids"] == []
+
+
+@pytest.mark.unit
+def test_record_ids_are_workspace_relative():
+    """An absolute path would make the workspace root itself a match.
+
+    ``id`` is one of the searched fields, so a record keyed by
+    ``/Users/<name>/.../protocol-testing/bgp/...`` would answer a query for
+    the user's own name, or for "Documents", with every record in the
+    corpus.
+    """
+    records = build_corpus(_graph(), ROOT)
+
+    assert all(not r["id"].startswith("/") for r in records)
+    assert lexical_search(records, "/w") == []
+    assert len(lexical_search(records, "bgp_connection")) == 2
+
+
+# ---------------------------------------------------------------------------
+# The tool: scoping, and "found nothing" vs "could not look"
+# ---------------------------------------------------------------------------
+
+
+class _StubCtx:
+    """Minimal ToolContext stand-in exposing only what ivy_search reads."""
+
+    def __init__(self, graph, root=ROOT):
+        self._graph = graph
+        self.root = root
+
+    async def get_req_graph(self):
+        return self._graph
+
+    def build_context_metadata(self):
+        return {}
+
+
+def _register_and_capture(ctx):
+    """Register the search tool on a mock MCP and return the tool function."""
+    mcp = MagicMock()
+    tool_fn = None
+
+    def capture_tool():
+        def decorator(fn):
+            nonlocal tool_fn
+            tool_fn = fn
+            return fn
+
+        return decorator
+
+    mcp.tool = capture_tool
+    register_search_tools(mcp, ctx)
+    assert tool_fn is not None, "ivy_search tool was not registered"
+    return tool_fn
+
+
+@pytest.mark.mcp
+async def test_an_unreadable_corpus_is_an_error_not_an_empty_result():
+    """``get_req_graph()`` returns None while another coroutine builds it.
+
+    Answering that with ``results: []`` would be byte-identical to a genuine
+    no-match, which is the confusion ``_extraction_tiers`` returns ``None``
+    rather than ``[]`` to avoid.
+    """
+    tool_fn = _register_and_capture(_StubCtx(None))
+
+    result = await tool_fn(q="hold timer")
+
+    assert result["success"] is False
+    assert "results" not in result
+    assert "corpus" in result["message"]
+
+
+@pytest.mark.mcp
+async def test_a_scoped_search_reports_the_corpus_it_actually_searched():
+    """corpus_size separates "no match" from "scoped down to nothing"."""
+    tool_fn = _register_and_capture(_StubCtx(_graph()))
+
+    real_miss = await tool_fn(q="zzz", protocol="bgp")
+    assert real_miss["count"] == 0
+    assert real_miss["corpus_size"] == 2
+    assert "note" not in real_miss
+
+    empty_scope = await tool_fn(q="zzz", protocol="coap")
+    assert empty_scope["count"] == 0
+    assert empty_scope["corpus_size"] == 0
+    assert "coap" in empty_scope["note"]
+
+
+@pytest.mark.mcp
+async def test_an_unscoped_search_covers_every_indexed_protocol():
+    tool_fn = _register_and_capture(_StubCtx(_graph()))
+
+    result = await tool_fn(q=".ivy")
+
+    assert result["corpus_size"] == 3
+    assert {r["protocol"] for r in result["results"]} == {"bgp", "quic"}
+
+
+@pytest.mark.mcp
+async def test_a_blank_query_is_refused_rather_than_answered_with_zero():
+    """A blank query searched nothing; reporting 0 hits would imply it did."""
+    tool_fn = _register_and_capture(_StubCtx(_graph()))
+
+    result = await tool_fn(q="   ")
+
+    assert result["success"] is False
+    assert "results" not in result
+
+
+@pytest.mark.mcp
+async def test_truncation_is_visible_in_the_result():
+    """A capped result must not read as the complete set of matches."""
+    tool_fn = _register_and_capture(_StubCtx(_graph()))
+
+    result = await tool_fn(q=".ivy", limit=1)
+
+    assert len(result["results"]) == 1
+    assert result["count"] == 1
+    assert result["total_matches"] == 3
+    assert result["truncated"] is True
+
+
+@pytest.mark.mcp
+async def test_a_non_positive_limit_is_refused():
+    """limit=0 would return nothing while reporting a healthy corpus."""
+    tool_fn = _register_and_capture(_StubCtx(_graph()))
+
+    result = await tool_fn(q="hold", limit=0)
+
+    assert result["success"] is False
+    assert "limit" in result["message"]
+
+
+@pytest.mark.mcp
+async def test_a_query_is_matched_literally_with_no_fuzzy_fallback():
+    """Substring, not similarity. A near-miss must stay a miss.
+
+    "holdtimer" is one edit from a real description and shares every word
+    stem with it; any fuzzy, token-split, or stemmed matcher would return
+    the hold-timer record here.
+    """
+    tool_fn = _register_and_capture(_StubCtx(_graph()))
+
+    assert (await tool_fn(q="holdtimer"))["count"] == 0
+    assert (await tool_fn(q="timer hold"))["count"] == 0
+    assert (await tool_fn(q="hold time"))["count"] == 1

@@ -131,6 +131,20 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
         "rendering": "raw",
         "tier": "fast",
     },
+    # needs_model is False despite ivy_search reading the requirement graph:
+    # _check_model_readiness gates on ctx.semantic_model, a different object.
+    # _build_requirement_graph takes no semantic model -- it *populates* one
+    # via populate_semantic_model_fn, which no-ops while the model is None.
+    # So the corpus is readable before the model is, and marking this True
+    # would return INCOMPLETE for a tool that would have succeeded. The real
+    # guard is the handler's own `graph is None` branch.
+    "ivy_search": {
+        "cost": "low",
+        "category": "analysis",
+        "needs_model": False,
+        "rendering": "raw",
+        "tier": "fast",
+    },
     "ivy_visualize": {
         "cost": "medium",
         "category": "visualization",
@@ -945,6 +959,7 @@ from ivy_lsp.mcp.tools.propagation import register_propagation_tools
 from ivy_lsp.mcp.tools.quality import register_quality_tools
 from ivy_lsp.mcp.tools.readback import register_readback_tools
 from ivy_lsp.mcp.tools.rfc_tools import register_rfc_tools
+from ivy_lsp.mcp.tools.search import register_search_tools
 from ivy_lsp.mcp.tools.traceability import register_traceability_tools
 from ivy_lsp.mcp.tools.verification import register_verification_tools
 from ivy_lsp.mcp.tools.visualization import register_visualization_tools
@@ -961,6 +976,7 @@ def register_all_tools(mcp: Any, ctx: ToolContext) -> None:
     register_analysis_tools(mcp, ctx)
     register_traceability_tools(mcp, ctx)
     register_readback_tools(mcp, ctx)
+    register_search_tools(mcp, ctx)
     register_visualization_tools(mcp, ctx)
     register_pattern_tools(mcp, ctx)
     register_quality_tools(mcp, ctx)

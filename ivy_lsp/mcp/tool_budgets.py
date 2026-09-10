@@ -22,6 +22,10 @@ TOOL_TIMEOUTS: dict[str, float] = {
     "ivy_extract_requirements": 30.0,
     "ivy_manifest": 60.0,
     "ivy_readback": 30.0,
+    # The search itself is milliseconds, but a cold call builds the
+    # requirement graph first, so this matches its graph-backed peers
+    # (ivy_coverage, ivy_diagnostics) rather than its own "fast" tier.
+    "ivy_search": 120.0,
     "ivy_visualize": 60.0,
     "ivy_patterns": 60.0,
     "ivy_quality": 60.0,
