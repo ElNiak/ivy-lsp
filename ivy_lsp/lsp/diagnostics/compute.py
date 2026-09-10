@@ -677,12 +677,27 @@ def compute_diagnostics(
         # It does NOT follow that this check reports more findings than before.
         # Measured 2026-09-10 over all 675 corpus files, counting emitted
         # diagnostics rather than the size of the export set: **zero, before and
-        # after**. Of 2,089 exports, 220 are `_finalize`, 326 carry a monitor,
-        # and the remaining 1,543 name an action declared in an *included* file,
-        # so the same-file guard below drops every one of them. The grammar fix
-        # is real and puts this surface in parity with the MCP tool; the finding
-        # count it unblocks on this corpus is nil. Measure diagnostics, not the
-        # set -- measuring the set is what made a half-migration look complete.
+        # after**. The grammar fix is real and puts this surface in parity with
+        # the MCP tool; the finding count it unblocks on this corpus is nil.
+        # Measure diagnostics, not the set -- measuring the set is what made a
+        # half-migration look complete.
+        #
+        # THAT ZERO IS CORRECT, NOT A DEFECT. Read the next paragraph before
+        # concluding this check is dead and "fixing" it; two passes reached that
+        # wrong conclusion, the second after writing it into a ticket.
+        #
+        # `ivy.action.noMonitor` has FOUR producers, layered on purpose:
+        #   1. `compute_requirement_diagnostics` above -- graph-driven and
+        #      test-scope aware, the real implementation;
+        #   2. `core/coverage_hints.py` -- graph actions whose `.file` is this
+        #      file;
+        #   3. this block -- the coarse regex FALLBACK, for when no graph is
+        #      loaded (note the section header: "cheap regex checks");
+        #   4. `mcp/tools/diagnostics_tool.py` -- the MCP mirror of (3).
+        # `compute_diagnostics` dedupes (1) against (2) **per action rather than
+        # by code**, precisely so a fallback still fires when a graph is present
+        # but unpopulated. Silence here while a graph is loaded is the design
+        # working, not a missed finding.
         # The *match* is kept, not just the captured name. Re-searching for the
         # name afterwards with a second, stricter literal is exactly how every
         # `export foo` hint came to be anchored at line 0: the name entered the
@@ -706,21 +721,32 @@ def compute_diagnostics(
                 continue
             # Only warn if this file also defines the action.
             #
-            # KEPT DELIBERATELY, ruled 2026-09-10 -- and note the stated
-            # rationale is inverted by measurement, so do not remove it on the
-            # strength of the measurement alone. Of the 326 exports that DO
-            # carry a monitor, 324 name an action declared elsewhere and only 2
-            # are defined here; 1,447 of the corpus's 1,607 monitors hook an
-            # action from an included file. Attaching a spec hook to an included
-            # action is the Ivy idiom, not an edge case, so this guard excludes
-            # almost exactly the population that demonstrably gets monitors.
+            # KEPT DELIBERATELY, ruled 2026-09-10. It is not an ad-hoc filter:
+            # it MIRRORS the file scoping of the other three producers listed
+            # above -- `compute_requirement_diagnostics` iterates declarations
+            # in *this* source, and `coverage_hints` skips any graph action
+            # whose `.file` is not this file. The whole family means "an action
+            # you declared here has no monitor here", and this guard is how
+            # that reading is expressed in the fallback.
             #
-            # It stays because dropping it emits 1,543 Hints across 229 files,
-            # and most exports legitimately need no monitor: `export` is how an
-            # action is exposed to the test generator, while a monitor is how an
-            # assertion is attached. What `noMonitor` should mean is a design
-            # question, not a regex fix. `tests/test_compute_pattern_migration.py`
-            # pins this so the guard cannot be dropped silently.
+            # Within that scope the check is CORRECTLY quiet on the corpus:
+            # only 2 of 2,089 exports are declared in the file that exports
+            # them, and both are monitored. There is no missed finding.
+            #
+            # The 1,543 exports it drops are RE-EXPORTS of actions declared in
+            # an included file -- out of scope for all four producers by
+            # design, not by oversight. Whether the family should cover them is
+            # a real question, decided as "no, keep same-file scope" on
+            # 2026-09-10; extending it would emit 1,543 Hints across 229 files
+            # and would have to change all four producers together, or the
+            # LSP/MCP divergence ticket 02's F1 closed re-opens.
+            #
+            # An earlier version of this comment said the guard's "stated
+            # rationale is inverted by measurement", citing that 324 of the 326
+            # monitored exports name an action declared elsewhere. That figure
+            # is right and the inference was wrong: it shows the export set is
+            # dominated by re-exports, which the family excludes on purpose.
+            # `tests/test_compute_pattern_migration.py` pins the scope.
             if exp_action not in defined:
                 continue
             # Span the action name (group 1) precisely rather than the full

@@ -309,13 +309,21 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                 # It does NOT follow that this reports materially more findings.
                 # Measured 2026-09-10 across all 675 corpus files, counting
                 # emitted diagnostics rather than the size of the export set:
-                # **zero, before and after**. Of 2,089 exports, 220 are
-                # `_finalize`, 326 carry a monitor, and the other 1,543 name an
-                # action declared in an *included* file, which the same-file
-                # guard below drops. The grammar fix is real; the finding count
-                # it unblocks on this corpus is nil. See the guard's own note in
-                # `lsp/diagnostics/compute.py` -- the two surfaces share this
-                # rule and must change together or the divergence re-opens.
+                # **zero, before and after** -- and that zero is CORRECT.
+                #
+                # This block is the MCP mirror of the coarse regex FALLBACK in
+                # `lsp/diagnostics/compute.py`, which is the fourth of four
+                # `ivy.action.noMonitor` producers; the other three are
+                # graph-driven and all of them scope to actions declared in the
+                # file being checked. Within that scope the corpus holds only 2
+                # candidates and both are monitored, so there is no missed
+                # finding. The 1,543 exports the same-file guard drops are
+                # RE-EXPORTS of included actions, out of scope for the whole
+                # family by design -- ruled "keep same-file scope" 2026-09-10.
+                #
+                # The two surfaces share this rule and must change together, or
+                # the divergence ticket 02's F1 closed re-opens. Read the full
+                # note at the guard in `compute.py`.
                 #
                 # One pass builds name -> line, replacing a per-name re.search
                 # inside the loop. Source order also makes the diagnostic order

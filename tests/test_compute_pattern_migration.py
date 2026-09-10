@@ -240,27 +240,31 @@ class TestNoMonitorAnchorsOnTheExportToken:
     def test_an_export_of_an_action_declared_elsewhere_is_not_reported(
         self, tmp_path: Path
     ):
-        """The same-file definition guard is deliberate. Ruled 2026-09-10.
+        """The same-file scope is the whole family's, not this block's quirk.
 
-        Read the reasoning before deleting this test, because the guard's own
-        stated rationale is refuted by measurement and removing it looks like
-        the obvious fix.
+        Ruled 2026-09-10: keep it. Read this before deleting the test, because
+        the check emits zero on the entire corpus and that looks like a defect
+        twice over -- two passes concluded it was one, the second after writing
+        the claim into a ticket.
 
-        Measured across all 675 corpus files: of the 326 exports that DO carry
-        a monitor, **324 name an action declared elsewhere and only 2 are
-        defined in the same file**, and 1,447 of the corpus's 1,607 monitors
-        hook an action from an included file. Attaching a specification hook to
-        an included action is the Ivy idiom. So this guard excludes almost
-        exactly the population that demonstrably receives monitors, and the
-        consequence is that `ivy.action.noMonitor` emits **zero** diagnostics on
-        the entire corpus -- before and after the grammar migration alike.
+        `ivy.action.noMonitor` has FOUR producers. Three are graph-driven
+        (`compute_requirement_diagnostics`, `core/coverage_hints.py`, and the
+        MCP mirror), this block is the coarse regex FALLBACK for when no graph
+        is loaded, and `compute_diagnostics` dedupes them **per action rather
+        than by code** so the fallback still fires on an unpopulated graph.
+        **Every one of them scopes to actions declared in the file being
+        checked.** This guard is how that reading is expressed here.
 
-        It is kept anyway: dropping it emits 1,543 Hints across 229 files, and
-        most exports legitimately need no monitor -- `export` exposes an action
-        to the test generator, a monitor attaches an assertion. Redefining what
-        `noMonitor` means is a design decision, not a regex fix, and it must
-        land on `mcp/tools/diagnostics_tool.py` in the same change or the
-        LSP/MCP divergence that ticket 02 F1 closed re-opens.
+        Within that scope the check is correctly quiet: of 2,089 corpus
+        exports only **2** are declared in the file that exports them, and both
+        are monitored. No finding is missed.
+
+        The 1,543 exports it drops are RE-EXPORTS of included actions. Covering
+        them is a real design question, decided as "no" -- it would emit 1,543
+        Hints across 229 files and would have to change all four producers
+        together, or the LSP/MCP divergence ticket 02 F1 closed re-opens. Both
+        narrower variants were measured and collapse: test-file scoping catches
+        all 1,543 anyway, and "only where the file already monitors" saves 56.
         """
         source = "#lang ivy1.7\ninclude other_stack\nexport frame.ack.handle\n"
         f = tmp_path / "model_included.ivy"
