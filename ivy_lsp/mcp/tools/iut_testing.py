@@ -320,6 +320,40 @@ def _verdict_outcome(result: dict[str, Any]) -> dict:
     return out
 
 
+def _resolve_panther_root(workspace_root: str) -> str:
+    """Walk up from *workspace_root* to the PANTHER repository root.
+
+    The MCP server's workspace root is the ``panther_ivy`` tester submodule,
+    which itself lives at ``panther/plugins/services/testers/panther_ivy``.
+    Joining ``panther/plugins/...`` onto it therefore yields
+    ``panther_ivy/panther/plugins/...`` -- a path that can never exist. Plugin
+    lookups and the ``panther run`` working directory both need the repository
+    root above the submodule instead.
+
+    This mirrors what :func:`_resolve_panther_bin` already does for the
+    executable; the two must agree on which directory is "the repo".
+
+    Args:
+        workspace_root: The MCP context root, typically the tester submodule.
+
+    Returns:
+        The absolute path of the nearest ancestor (starting with
+        *workspace_root* itself) that contains a ``panther/plugins``
+        directory, or the resolved *workspace_root* when none is found
+        within 8 levels.
+    """
+    start = os.path.realpath(workspace_root)
+    candidate = start
+    for _ in range(8):
+        if os.path.isdir(os.path.join(candidate, "panther", "plugins")):
+            return candidate
+        parent = os.path.dirname(candidate)
+        if parent == candidate:
+            break
+        candidate = parent
+    return start
+
+
 def _resolve_panther_bin(workspace_root: str) -> str | None:
     """Walk up from *workspace_root* looking for ``.venv/bin/panther``.
 
@@ -385,8 +419,14 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
         run_id = str(uuid.uuid4())[:8]
         using_user_config = config_path is not None
 
+        # ctx.root is the tester submodule, not the repository. Plugin lookups
+        # and the `panther run` cwd below both need the repo root above it.
+        panther_root = _resolve_panther_root(ctx.root)
+
         if not using_user_config:
-            validation_error = _validate_inputs(protocol, test_name, iut_name, ctx.root)
+            validation_error = _validate_inputs(
+                protocol, test_name, iut_name, panther_root
+            )
             if validation_error:
                 return {"success": False, "error": validation_error}
 
@@ -426,7 +466,9 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
                 final_config_path,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                cwd=ctx.root,
+                # Repo root, not ctx.root: the generated config's
+                # `plugin_dir: panther/plugins` is relative to the cwd.
+                cwd=panther_root,
             )
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
                 proc.communicate(), timeout=timeout

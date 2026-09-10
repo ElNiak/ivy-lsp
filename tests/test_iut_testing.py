@@ -17,8 +17,61 @@ from ivy_lsp.mcp.tools.iut_testing import (
     _load_experiment_summary,
     _prepare_user_config,
     _refine_verdict,
+    _resolve_panther_root,
     _validate_inputs,
 )
+
+
+class TestResolvePantherRoot:
+    """Cover the walk from the workspace root up to the repository root.
+
+    The MCP workspace root is the panther_ivy tester submodule, which itself
+    lives at panther/plugins/services/testers/panther_ivy. Plugin lookups and the
+    `panther run` cwd need the repository root ABOVE that, so passing the
+    workspace root straight through builds panther_ivy/panther/plugins/... --
+    a path that can never exist.
+    """
+
+    def _make_repo(self, tmp_path):
+        repo = tmp_path / "repo"
+        (repo / "panther" / "plugins" / "protocols" / "client_server" / "bgp").mkdir(
+            parents=True
+        )
+        (repo / "panther" / "plugins" / "services" / "iut" / "bgp" / "frr_bgp").mkdir(
+            parents=True
+        )
+        return repo
+
+    def test_walks_up_from_tester_submodule(self, tmp_path):
+        repo = self._make_repo(tmp_path)
+        submodule = (
+            repo / "panther" / "plugins" / "services" / "testers" / "panther_ivy"
+        )
+        submodule.mkdir(parents=True)
+        assert _resolve_panther_root(str(submodule)) == str(repo.resolve())
+
+    def test_returns_input_when_already_repo_root(self, tmp_path):
+        repo = self._make_repo(tmp_path)
+        assert _resolve_panther_root(str(repo)) == str(repo.resolve())
+
+    def test_falls_back_to_input_when_no_repo_above(self, tmp_path):
+        orphan = tmp_path / "nowhere"
+        orphan.mkdir()
+        assert _resolve_panther_root(str(orphan)) == str(orphan.resolve())
+
+    def test_resolved_root_satisfies_validate_inputs(self, tmp_path):
+        """The regression: validation must pass when handed the workspace root."""
+        repo = self._make_repo(tmp_path)
+        submodule = (
+            repo / "panther" / "plugins" / "services" / "testers" / "panther_ivy"
+        )
+        submodule.mkdir(parents=True)
+        resolved = _resolve_panther_root(str(submodule))
+        assert _validate_inputs("bgp", "some_test", "frr_bgp", resolved) is None
+        # And the unresolved workspace root is exactly what used to fail.
+        assert (
+            _validate_inputs("bgp", "some_test", "frr_bgp", str(submodule)) is not None
+        )
 
 
 class TestValidateInputs:
