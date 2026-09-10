@@ -35,6 +35,7 @@ from typing import Any, Dict, List, Optional
 import ivy_lsp
 from ivy_lsp.core.workspace.context import empty_manifest_status
 from ivy_lsp.core.workspace.detection import detect_ivy_workspace
+from ivy_lsp.infra.utils.hashing import content_unchanged
 
 logger = logging.getLogger(__name__)
 
@@ -1064,9 +1065,14 @@ class IndexBuilder:
         manifest_path = os.path.join(protocol_dir, ".ivy-index", "manifest.json")
 
         if not os.path.isfile(manifest_path):
+            # No index at all. That is only stale if there is something to
+            # index: http/ (a lone .gitkeep) and system/ (empty scaffold
+            # subdirectories) ship no .ivy files, so a rebuild would write
+            # nothing and they answered stale_major forever. Same rule as the
+            # empty-manifest branch below.
             return {
                 "protocol": protocol,
-                "status": "stale_major",
+                "status": empty_manifest_status(protocol_dir),
                 "changed_files": 0,
                 "total_files": 0,
             }
@@ -1107,7 +1113,14 @@ class IndexBuilder:
                 changed += 1
                 continue
 
-            if abs(actual_mtime - expected_mtime) > 1.0:
+            # mtime is a cheap negative check, never the authority -- see the
+            # matching comment in WorkspaceContext._check_staleness. A file
+            # rewritten with identical content moves its mtime without changing
+            # what the index describes, and counting that as changed made apt
+            # permanently stale_major.
+            if abs(actual_mtime - expected_mtime) > 1.0 and not content_unchanged(
+                abs_path, meta.get("sha256")
+            ):
                 changed += 1
 
         if changed == 0:

@@ -313,8 +313,12 @@ class TestStalenessDetection:
         builder = IndexBuilder(ws_root, config)
         builder.build_protocol(proto_dir)
 
-        # Touch one file with a significantly different mtime
+        # Edit one file, then move its mtime clear of the tolerance. Content is
+        # what decides staleness -- an mtime-only touch of unchanged bytes is
+        # fresh, which is what stopped `apt` being permanently stale_major.
         target = os.path.join(proto_dir, "types.ivy")
+        with open(target, "w") as f:
+            f.write(IVY_TYPES + "\ntype added_by_test\n")
         future_time = time.time() + 200
         os.utime(target, (future_time, future_time))
 
@@ -340,10 +344,13 @@ class TestStalenessDetection:
         builder = IndexBuilder(ws_root, config)
         builder.build_protocol(proto_dir)
 
-        # Touch all 5 files
+        # Edit all 5 files, then move their mtimes clear of the tolerance.
+        # See the note in test_touch_one_file_stale_minor: content decides.
         future_time = time.time() + 200
         for i in range(5):
             target = os.path.join(proto_dir, f"file_{i}.ivy")
+            with open(target, "w") as f:
+                f.write(f"#lang ivy1.7\n\ntype t_{i}\ntype added_by_test_{i}\n")
             os.utime(target, (future_time, future_time))
 
         ctx = WorkspaceContext.load(ws_root)

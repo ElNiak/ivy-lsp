@@ -33,6 +33,7 @@ from ivy_lsp.core.parsing.symbols import IncludeGraph
 from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
 from ivy_lsp.core.workspace.detection import WorkspaceConfig, detect_ivy_workspace
 from ivy_lsp.core.workspace.session_overlay import SessionOverlay, TestScopeView
+from ivy_lsp.infra.utils.hashing import content_unchanged
 
 logger = logging.getLogger(__name__)
 
@@ -408,8 +409,21 @@ class WorkspaceContext:
                 )
                 continue
 
-            # Allow 1-second tolerance for filesystem mtime granularity
-            if abs(actual_mtime - expected_mtime) > 1.0:
+            # mtime is a cheap negative check, never the authority. A PANTHER
+            # experiment run rewrites the mirrored sources under
+            # apt_protocols/ with byte-identical content, so mtime alone
+            # reported 121 of apt's 330 files "changed" immediately after a
+            # successful --force rebuild. That made apt permanently
+            # stale_major, and rebuilding its 330 files takes ~13 minutes
+            # against a 600s model-build budget -- so the build could never
+            # finish and ivy_coverage answered a false 0%.
+            #
+            # Allow 1-second tolerance for filesystem mtime granularity, then
+            # let the recorded digest settle it. Only a file whose mtime
+            # already disagrees is read.
+            if abs(actual_mtime - expected_mtime) > 1.0 and not content_unchanged(
+                abs_path, cached_sha
+            ):
                 changes.append(
                     FileChange(
                         rel_path=rel_path, reason="modified", cached_sha256=cached_sha

@@ -13,7 +13,9 @@ tool timeout, taking ``ivy_coverage`` and ``ivy_diagnostics(mode=full)`` down
 with it.
 """
 
+import hashlib
 import json
+import os
 
 from ivy_lsp.core.workspace.context import WorkspaceContext
 from ivy_lsp.core.workspace.detection import WorkspaceConfig
@@ -95,3 +97,131 @@ def test_destroyed_index_reads_stale_major_on_both_surfaces(tmp_path):
 
     assert context_status == "stale_major"
     assert builder_status == "stale_major"
+
+
+def _make_indexed_protocol(
+    tmp_path, *, recorded_text: str, on_disk_text: str, record_sha: bool = True
+):
+    """Build a protocol whose manifest describes one file with a stale mtime.
+
+    The manifest always records an mtime far enough in the past to exceed the
+    one-second tolerance, so the mtime check alone always says "changed".  What
+    varies is whether the recorded ``sha256`` still matches the bytes on disk.
+
+    Args:
+        tmp_path: The pytest ``tmp_path`` fixture value.
+        recorded_text: Content the manifest's ``sha256`` is computed over.
+        on_disk_text: Content actually written to the file.
+        record_sha: Whether to record a ``sha256`` at all.
+
+    Returns:
+        The protocol directory path.
+    """
+    proto_dir = tmp_path / "protocol-testing" / "apt"
+    proto_dir.mkdir(parents=True)
+    source = proto_dir / "main.ivy"
+    source.write_text(on_disk_text)
+
+    meta = {"mtime": os.path.getmtime(source) - 5000.0, "size": len(on_disk_text)}
+    if record_sha:
+        meta["sha256"] = hashlib.sha256(recorded_text.encode()).hexdigest()
+
+    index_dir = proto_dir / ".ivy-index"
+    index_dir.mkdir()
+    (index_dir / "manifest.json").write_text(
+        json.dumps({"version": 2, "files": {"main.ivy": meta}})
+    )
+    return proto_dir
+
+
+def test_mtime_drift_with_identical_content_reads_fresh(tmp_path):
+    """An untouched file whose mtime moved is fresh, on both surfaces.
+
+    This is the ``apt`` case measured 2026-09-10: a PANTHER run rewrites the
+    mirrored sources under ``apt_protocols/`` with byte-identical content, so
+    121 of 330 files drift in mtime while every ``sha256`` still matches.  The
+    mtime-only check called that ``stale_major``, which forced a rebuild of all
+    330 files on every model load -- roughly 13 minutes against a 600-second
+    budget, so the build could never finish.
+    """
+    proto_dir = _make_indexed_protocol(
+        tmp_path, recorded_text="#lang ivy1.7\n", on_disk_text="#lang ivy1.7\n"
+    )
+
+    context_status, builder_status = _both_surfaces(tmp_path, proto_dir)
+
+    assert context_status == "fresh"
+    assert builder_status == "fresh"
+
+
+def test_genuine_content_change_still_reads_stale(tmp_path):
+    """Real edits must still be caught once mtime stops being the authority.
+
+    The whole point of hashing is to ignore mtime churn, so this guards the
+    other direction: content that actually differs from the recorded digest is
+    stale however the timestamps look.
+    """
+    proto_dir = _make_indexed_protocol(
+        tmp_path,
+        recorded_text="#lang ivy1.7\n",
+        on_disk_text="#lang ivy1.7\nrelation r\n",
+    )
+
+    context_status, builder_status = _both_surfaces(tmp_path, proto_dir)
+
+    assert context_status == "stale_major"
+    assert builder_status == "stale_major"
+
+
+def test_missing_sha256_falls_back_to_the_mtime_verdict(tmp_path):
+    """Without a recorded digest there is nothing to compare, so mtime rules.
+
+    Older manifests may predate the ``sha256`` field.  Treating an absent digest
+    as "unchanged" would serve a stale index silently, so the conservative
+    mtime answer is kept.
+    """
+    proto_dir = _make_indexed_protocol(
+        tmp_path,
+        recorded_text="#lang ivy1.7\n",
+        on_disk_text="#lang ivy1.7\n",
+        record_sha=False,
+    )
+
+    context_status, builder_status = _both_surfaces(tmp_path, proto_dir)
+
+    assert context_status == "stale_major"
+    assert builder_status == "stale_major"
+
+
+def test_absent_manifest_with_no_sources_reads_fresh(tmp_path):
+    """A placeholder protocol with no index and no sources is fresh.
+
+    ``http/`` (a lone ``.gitkeep``) and ``system/`` (empty scaffold
+    subdirectories) have no ``.ivy-index/`` at all.  ``check_status`` answered
+    ``stale_major`` unconditionally when the manifest file was absent, so they
+    could never leave the rebuild set -- a rebuild writes nothing for a protocol
+    with no sources, so the condition was permanent.
+
+    Only the builder surface is exercised: ``_check_staleness`` takes an
+    already-loaded manifest, so "no manifest at all" cannot reach it.
+    """
+    proto_dir = tmp_path / "protocol-testing" / "http"
+    proto_dir.mkdir(parents=True)
+    (proto_dir / ".gitkeep").write_text("")
+
+    config = WorkspaceConfig(workspace_root=str(tmp_path), detected_by="test")
+    builder = IndexBuilder(str(tmp_path), config)
+
+    assert builder.check_status(str(proto_dir))["status"] == "fresh"
+
+
+def test_absent_manifest_with_sources_reads_stale_major(tmp_path):
+    """An unindexed protocol that has sources genuinely needs building."""
+    proto_dir = tmp_path / "protocol-testing" / "newproto"
+    proto_dir.mkdir(parents=True)
+    (proto_dir / "main.ivy").write_text("#lang ivy1.7\n")
+
+    config = WorkspaceConfig(workspace_root=str(tmp_path), detected_by="test")
+    builder = IndexBuilder(str(tmp_path), config)
+
+    assert builder.check_status(str(proto_dir))["status"] == "stale_major"

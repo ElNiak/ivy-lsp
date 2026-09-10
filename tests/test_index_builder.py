@@ -433,9 +433,18 @@ class TestCheckStatus:
         builder = IndexBuilder(ws_root, config)
         builder.build_protocol(proto_dir)
 
-        # Modify the file (change mtime significantly)
+        # Genuinely modify the file, then move its mtime well clear of the
+        # one-second tolerance. Content is what decides: this test used to
+        # change the mtime ALONE via os.utime and still expect stale, which is
+        # the behaviour that made `apt` permanently stale_major -- a PANTHER run
+        # rewrites its mirrored sources with byte-identical content, so 121 of
+        # 330 files drifted in mtime while every sha256 still matched, forcing a
+        # ~13-minute rebuild on every model load against a 600s budget. The
+        # mtime-only case is now covered by
+        # tests/test_staleness_agreement.py::test_mtime_drift_with_identical_content_reads_fresh.
         main_path = os.path.join(proto_dir, "main.ivy")
-        # Set mtime far into the future to ensure difference > 1.0
+        with open(main_path, "w") as f:
+            f.write(SAMPLE_IVY_MAIN + "\nrelation added_by_test\n")
         future_time = time.time() + 100
         os.utime(main_path, (future_time, future_time))
 
