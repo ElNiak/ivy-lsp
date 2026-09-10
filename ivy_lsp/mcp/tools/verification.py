@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import os
 import shutil
@@ -20,8 +19,13 @@ from ivy_lsp.infra.utils.ivy_output import extract_error_summary, parse_ivy_outp
 from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_param
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, inject_scope_metadata, safe_tool
-from ivy_lsp.mcp.tools._helpers import resolve_scope, validated_path_or_error
+from ivy_lsp.mcp.tools._helpers import (
+    get_model_if_ready,
+    resolve_scope,
+    validated_path_or_error,
+)
 from ivy_lsp.mcp.tools.verification_cache import (
+    FAN_OUT_CACHE_SLOT,
     CacheEntry,
     IncludeClosure,
     cache_is_fresh,
@@ -48,6 +52,14 @@ _STATUS_RANK = {
     _outcome.VACUOUS: 2,
     _outcome.PASS: 3,
 }
+
+#: Ivy's name for the top-level scope, the one a whole-file ``ivy_check``
+#: attempts and a fan-out never does. ``detect_isolates_for_file`` reads declared
+#: symbols and ``this`` is not one, so no fan-out can ever have it as a subject.
+#: A fan-out therefore always names it in ``evidence.unevaluated`` -- the field
+#: the contract documents as what makes "56 passed, 0 failed" self-refuting.
+#: Without it a fan-out PASS was silent about a scope it had not attempted.
+_TOP_LEVEL_SCOPE = "this"
 
 
 def _with_verify_outcome(result: dict, isolate: str | None) -> dict:
@@ -119,6 +131,16 @@ async def _detect_isolates(
     searched too, not just the entry file: an entry point typically declares
     none of its own and includes the stack that does.
 
+    The model comes from ``get_model_if_ready``, the shared non-blocking
+    accessor, rather than ``ctx.get_model`` -- which builds one if needed. A
+    verify is the wrong place to pay for a model build: the wait falls inside
+    ``safe_tool``'s budget but is charged neither to the caller's ``timeout``
+    nor to the fan-out deadline, which starts afterwards. The gate is not total
+    -- ``get_model_status`` reports "ready" whenever the analysis pipeline
+    exists even with the model cleared, so a first call after
+    ``invalidate_caches`` can still build -- but it excludes the building and
+    pending states, which is where the long waits are.
+
     Args:
         ctx: The MCP ToolContext, for its semantic model.
         abs_path: Absolute path of the entry file.
@@ -130,9 +152,7 @@ async def _detect_isolates(
         caller to run the whole file, never to verify nothing.
     """
     try:
-        model = ctx.get_model()
-        if inspect.isawaitable(model):
-            model = await model
+        model = await get_model_if_ready(ctx)
     except Exception:  # a model miss must not fail the verification
         logger.debug("[ivy_verify] no semantic model for isolate detection")
         return []
@@ -168,17 +188,24 @@ async def _run_isolates(
 ) -> tuple[list[tuple[str, float, dict]], list[str]]:
     """Run each isolate under its fair share of one total budget.
 
-    The share is ``remaining / isolates_left``, recomputed before each run, and
-    the whole fan-out is bounded by *total_budget*. Two properties follow, and
-    both are the point. A stalling isolate cannot spend the budget of the ones
-    after it -- which is the 600-second wall this exists to break up -- and the
-    fan-out never outlives the single whole-file run it replaced, so the
-    ``safe_tool`` decorator (``max(900, timeout + 30)``) never fires and kills
-    the partial results before they can be merged.
+    The share is ``remaining / isolates_left``, recomputed before each run. The
+    property that buys is the one this exists for: a stalling isolate cannot
+    spend the budget of the isolates after it, which is what the 600-second
+    whole-file wall does.
+
+    It does **not** bound the fan-out's wall time by *total_budget*. The
+    deadline is only tested *between* runs, and a run can overshoot its granted
+    share on its own: ``run_ivy_subprocess`` acquires the global concurrency
+    semaphore before its per-run ``wait_for`` starts, so a sub-run's wall time
+    is semaphore-wait plus its budget. A fan-out makes N such acquisitions where
+    a whole-file run made one, so it is *more* exposed to the ``safe_tool``
+    decorator's own budget (``max(900, timeout + 30)``), not less. What handles
+    the overshoot is the fold, not the schedule: an isolate the deadline never
+    reached is named in ``evidence.unevaluated`` and denies the fan-out a PASS.
 
     Runs are sequential. Ivy spawns a solver per run, and the verdicts are
-    worth more than the overlap: an ordered, bounded sequence is what lets the
-    budget be re-divided from what the previous isolate actually spent.
+    worth more than the overlap: an ordered sequence is what lets the budget be
+    re-divided from what the previous isolate actually spent.
 
     Args:
         run_one: Coroutine function taking ``(isolate, budget_seconds)``.
@@ -277,6 +304,11 @@ def _fold_fan_out_outcome(
             unevaluated.append(name)
     if skipped:
         details.append(f"{len(skipped)} isolate(s) skipped: budget exhausted")
+    # The top-level scope is never a fan-out subject, so a fan-out must say so
+    # rather than let a PASS over the declared isolates read as a verdict on the
+    # whole file. See `_TOP_LEVEL_SCOPE`.
+    if _TOP_LEVEL_SCOPE not in unevaluated and _TOP_LEVEL_SCOPE not in subjects:
+        unevaluated.append(_TOP_LEVEL_SCOPE)
 
     if not per_isolate:
         # The budget was gone before the first isolate started. Nothing was
@@ -478,7 +510,20 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     _tt[0] = error_response(str(exc))
                     return _tt[0]
 
-            cache_key = (abs_path, isolate)
+            # A fan-out and a whole-file run over the same file are different
+            # verifications over different scopes, so they get different keys.
+            # Sharing ``(abs_path, None)`` let a plain request be answered from
+            # cache with a fan-out's PASS -- for the top-level scope, which a
+            # fan-out never attempts. The slot is chosen so no real isolate name
+            # can produce it; see `FAN_OUT_CACHE_SLOT`.
+            #
+            # Keyed on what the caller *asked for*, not on what fan-out turned
+            # out to do: detection happens after the run is claimed. A fan-out
+            # that degrades to a whole-file run therefore stores that result in
+            # the fan-out slot, where a later fan-out request finds a verdict
+            # over a wider scope than it asked for -- never a narrower one.
+            entry_slot = FAN_OUT_CACHE_SLOT if fan_out and isolate is None else isolate
+            cache_key = (abs_path, entry_slot)
 
             # Phase 1: Acquire lock, check cache / in-flight
             async with _verify_cache_lock:
@@ -611,6 +656,15 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                         result["fan_out_skipped_reason"] = fan_out_skipped_reason
 
                 result["cached"] = False
+                if not closure.complete:
+                    # Say why this file will never report ``cached: true``.
+                    # Without this the only trace was a debug log, so a file
+                    # with a chronically unresolvable include -- or any verify
+                    # during the window before the indexer's resolver exists --
+                    # re-ran forever with no observable reason.
+                    result["include_closure_complete"] = False
+                    if closure.unresolved:
+                        result["unresolved_includes"] = list(closure.unresolved)
 
                 # Phase 3: Write to cache under lock
                 async with _verify_cache_lock:
@@ -620,7 +674,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     # entries below never carry.
                     for iso, _budget, sub in runs:
                         _store(iso, sub)
-                    _store(isolate, result)
+                    _store(entry_slot, result)
 
                     if isolate is None:
                         # Also mine any `isolate X: PASS` status lines, which

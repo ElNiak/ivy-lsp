@@ -287,8 +287,43 @@ async def test_every_isolate_timing_out_is_incomplete(tmp_path):
     outcome = data["outcome"]
     assert outcome["status"] == _outcome.INCOMPLETE
     assert outcome["reason"] == "timeout"
-    assert sorted(outcome["evidence"]["unevaluated"]) == ["iso_a", "iso_b"]
+    assert sorted(outcome["evidence"]["unevaluated"]) == ["iso_a", "iso_b", "this"]
     assert outcome["partial"] is True
+
+
+async def test_a_fan_out_pass_says_the_whole_file_scope_was_not_attempted(tmp_path):
+    """A fan-out never runs the top-level scope, so it may not stay silent."""
+    ivy_verify, _ = _register(tmp_path, ["iso_a", "iso_b"])
+    stub = _stub_checks({"iso_a": _check_run("iso_a"), "iso_b": _check_run("iso_b")})
+    with (
+        patch.object(verification, "shared_ivy_check", stub),
+        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+    ):
+        data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
+
+    outcome = data["outcome"]
+    assert outcome["status"] == _outcome.PASS
+    assert (
+        "this" in outcome["evidence"]["unevaluated"]
+    ), "a fan-out PASS claimed a scope it never attempted"
+
+
+async def test_a_ran_timeout_beside_a_pass_is_incomplete(tmp_path):
+    """The sibling of the skipped-isolate case: it ran, and it did not finish."""
+    ivy_verify, _ = _register(tmp_path, ["iso_a", "iso_b"])
+    stub = _stub_checks({"iso_a": _check_run("iso_a"), "iso_b": _timeout_run("iso_b")})
+    with (
+        patch.object(verification, "shared_ivy_check", stub),
+        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+    ):
+        data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
+
+    outcome = data["outcome"]
+    assert outcome["status"] == _outcome.INCOMPLETE
+    assert outcome["reason"] == "timeout"
+    assert data["success"] is False, "a PASS covered an isolate that never finished"
+    assert "iso_a" in outcome["evidence"]["subjects"]
+    assert "iso_b" in outcome["evidence"]["unevaluated"]
 
 
 async def test_an_unevaluated_isolate_is_listed_in_check_results(tmp_path):
@@ -437,8 +472,94 @@ async def test_each_isolate_result_is_cached_under_its_own_key(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# A fan-out result and a whole-file result are different verifications
+# ---------------------------------------------------------------------------
+
+
+async def test_a_fan_out_verdict_is_never_served_to_a_plain_request(tmp_path):
+    """A fan-out never attempts the top-level scope the plain caller asked for."""
+    ivy_verify, _ = _register(tmp_path, ["iso_a", "iso_b"])
+    stub = _stub_checks(
+        {
+            "iso_a": _check_run("iso_a"),
+            "iso_b": _check_run("iso_b"),
+            None: _check_run("this"),
+        }
+    )
+    with (
+        patch.object(verification, "shared_ivy_check", stub),
+        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+    ):
+        await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
+        assert stub.await_count == 2
+        data = _payload(await ivy_verify(relative_path="entry.ivy", use_cache=True))
+
+    assert stub.await_count == 3, "the plain request was answered from the fan-out"
+    assert stub.await_args_list[-1].kwargs["isolate"] is None
+    assert data.get("fan_out") is None
+    assert data["cached"] is False
+
+
+async def test_a_whole_file_verdict_is_never_served_to_a_fan_out_request(tmp_path):
+    """The reverse direction of the same key collision."""
+    ivy_verify, _ = _register(tmp_path, ["iso_a", "iso_b"])
+    stub = _stub_checks(
+        {
+            None: _check_run("this"),
+            "iso_a": _check_run("iso_a"),
+            "iso_b": _check_run("iso_b"),
+        }
+    )
+    with (
+        patch.object(verification, "shared_ivy_check", stub),
+        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+    ):
+        await ivy_verify(relative_path="entry.ivy", use_cache=True)
+        assert stub.await_count == 1
+        data = _payload(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
+        )
+
+    assert stub.await_count == 3, "the fan-out was answered from the whole-file run"
+    assert data["fan_out"] is True
+    assert data["cached"] is False
+
+
+async def test_a_repeated_fan_out_hits_its_own_cache_entry(tmp_path):
+    """Separating the keys must not cost the fan-out its own cache."""
+    ivy_verify, _ = _register(tmp_path, ["iso_a", "iso_b"])
+    stub = _stub_checks({"iso_a": _check_run("iso_a"), "iso_b": _check_run("iso_b")})
+    with (
+        patch.object(verification, "shared_ivy_check", stub),
+        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+    ):
+        await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
+        data = _payload(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
+        )
+
+    assert stub.await_count == 2
+    assert data["cached"] is True
+    assert data["fan_out"] is True
+
+
+# ---------------------------------------------------------------------------
 # An include closure that could not be fully resolved
 # ---------------------------------------------------------------------------
+
+
+async def test_an_unresolvable_include_is_named_in_the_result(tmp_path):
+    """Otherwise a file that can never cache reports no reason why."""
+    ivy_verify, _ = _register(tmp_path, [], source="#lang ivy1.7\ninclude ghost\n")
+    stub = _stub_checks({None: _check_run("this")})
+    with (
+        patch.object(verification, "shared_ivy_check", stub),
+        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+    ):
+        data = _payload(await ivy_verify(relative_path="entry.ivy", use_cache=True))
+
+    assert data["include_closure_complete"] is False
+    assert data["unresolved_includes"] == ["ghost"]
 
 
 def test_an_unresolvable_include_marks_the_closure_incomplete(tmp_path):

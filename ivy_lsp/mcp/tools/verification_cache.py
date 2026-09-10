@@ -29,6 +29,26 @@ VERIFY_CACHE_FILENAME = "verify_cache.json"
 # a key at the wrong place.
 _KEY_SEP = "\x00"
 
+#: The isolate slot a fan-out's merged result is keyed under, so it can never be
+#: served to a caller who asked for the whole file -- or the reverse. The two are
+#: different verifications over different scopes: a fan-out runs each declared
+#: isolate and never attempts the top-level scope (``detect_isolates_for_file``
+#: cannot return ``this``, which is not a declared symbol), while a whole-file
+#: run attempts everything. Sharing ``(abs_path, None)`` between them answered a
+#: plain request with a fan-out's PASS for a scope nobody had checked.
+#:
+#: The leading ``*`` is what makes this safe rather than a convention:
+#: ``validate_ivy_param`` confines an isolate name to ``[a-zA-Z0-9_.]``, so no
+#: real isolate can ever produce this slot -- the same injectivity argument
+#: `_encode_key` makes for the empty string.
+FAN_OUT_CACHE_SLOT = "*fan_out"
+
+# ivy-pattern-exempt: out of charter (ticket 02 D12) — a `PASS`/`FAIL` *result
+# line* from ivy_check's output, not an isolate declaration. This file is the
+# charter's working precedent: it imports INCLUDE_RE from canonical for the
+# source-parsing half above and keeps this one local, because canonical
+# ISOLATE_RE matches `isolate foo` in a `.ivy` file and would happily match a
+# declaration here, silently turning a declaration into a fake verdict.
 ISOLATE_STATUS_RE = re.compile(
     r"^\s*isolate\s+([\w.]+)\s*:\s*(PASS|FAIL|OK)\s*$", re.MULTILINE
 )
