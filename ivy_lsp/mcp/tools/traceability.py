@@ -253,6 +253,31 @@ def _index_freshness(ctx: Any, protocol: str | None) -> str:
     return getattr(getattr(idx, "staleness", None), "status", "unknown")
 
 
+def _model_state(ctx: Any) -> str | None:
+    """The builder state behind the model just handed out, or ``None``.
+
+    Read it immediately after ``get_model_or_error`` succeeds, never at
+    result-assembly time: a concurrent ``invalidate_caches()`` between the two
+    would report a state that does not describe the model the numbers were
+    counted from, and the envelope would turn a good measurement into a
+    spurious ERROR.
+
+    Args:
+        ctx: Workspace context exposing ``get_model_status()``.
+
+    Returns:
+        The state string, or ``None`` when the context cannot report one --
+        absence asserts nothing, and the envelope treats it that way.
+    """
+    getter = getattr(ctx, "get_model_status", None)
+    if getter is None:
+        return None
+    try:
+        return getter().get("state")
+    except Exception:  # pragma: no cover - a status read must never break coverage
+        return None
+
+
 def register_traceability_tools(mcp: Any, ctx: Any) -> None:
     """Register traceability-related MCP tools."""
     # Coverage baseline cache: stores last coverage stats result per scope.
@@ -273,6 +298,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         model, err = await get_model_or_error(ctx, "ivy_coverage")
         if err:
             return err
+        model_state = _model_state(ctx)
 
         extraction_tiers = _extraction_tiers(await ctx.get_req_graph())
 
@@ -391,6 +417,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "trivial_assertions": trivial_sites,
             "vacuous_requirements": vacuous_ids,
             "index_freshness": _index_freshness(ctx, effective_protocol),
+            "model_state": model_state,
             "coarse_matches": sum(
                 1 for recs in covered_tags.values() for r in recs if not r["exact"]
             ),
@@ -410,6 +437,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         model, err = await get_model_or_error(ctx, "ivy_coverage")
         if err:
             return err
+        model_state = _model_state(ctx)
 
         extraction_tiers = _extraction_tiers(await ctx.get_req_graph())
 
@@ -473,6 +501,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "extraction_tiers": extraction_tiers,
                 "empty_scope": True,
                 "index_freshness": _index_freshness(ctx, effective_protocol),
+                "model_state": model_state,
             }
             empty["outcome"] = _outcome.compute_coverage_outcome(empty)
             return empty
@@ -599,6 +628,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "trivial_assertions": trivial_sites,
             "vacuous_requirements": vacuous_ids,
             "index_freshness": _index_freshness(ctx, effective_protocol),
+            "model_state": model_state,
             "coarse_matches": coarse_matches,
         }
         if coverage_warnings:

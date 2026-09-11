@@ -114,3 +114,122 @@ def test_a_coverage_pass_states_the_lexical_scope_limit():
     assert out["status"] == oc.PASS
     assert "lexical" in out["detail"]
     oc.validate(out)
+
+
+# --- Preconditions the envelope may not assert without checking -------------
+#
+# The zero branch used to close with "the model is ready and the index fresh"
+# unconditionally. Neither clause was checked: index_freshness reaches this
+# function as "unknown" whenever the protocol is absent from
+# protocol_indexes, and the model's state was never passed in at all. A
+# VACUOUS is a positive claim about model *content* -- "we looked, nothing
+# asserts anything" -- so a reader acts on it by re-annotating everything,
+# which is exactly backwards. These pin the detail string, not just the
+# status: the detail was the defect.
+
+
+def test_an_unknown_freshness_zero_is_incomplete_not_vacuous():
+    """`unknown` means "no entry for this protocol", not "fresh".
+
+    ``_index_freshness`` returns it for a dict miss and documents that this
+    "says nothing about whether the number is right".
+    """
+    out = oc.compute_coverage_outcome(
+        {"success": True, "covered": 0, "total": 72, "index_freshness": "unknown"}
+    )
+    assert out["status"] == oc.INCOMPLETE
+    assert out["reason"] == "index_unknown"
+    assert "fresh" not in out["detail"]
+    assert oc.next_action(out["status"]) == "retry_with_budget"
+    oc.validate(out)
+
+
+def test_a_stale_minor_zero_is_incomplete_too():
+    """`stale_minor` fell through the same hole as `unknown`.
+
+    The freshness gate diverts only `absent` and `stale_major`, so this
+    reached a detail claiming the index was fresh.
+    """
+    out = oc.compute_coverage_outcome(
+        {"success": True, "covered": 0, "total": 72, "index_freshness": "stale_minor"}
+    )
+    assert out["status"] == oc.INCOMPLETE
+    assert out["reason"] == "index_unknown"
+    assert "fresh" not in out["detail"]
+    oc.validate(out)
+
+
+def test_a_ready_model_and_fresh_index_may_say_so():
+    """Both preconditions positively known: the original sentence is honest."""
+    out = oc.compute_coverage_outcome(
+        {
+            "success": True,
+            "covered": 0,
+            "total": 72,
+            "index_freshness": "fresh",
+            "model_state": "ready",
+        }
+    )
+    assert out["status"] == oc.VACUOUS
+    assert out["reason"] == "no_evidence"
+    assert "the model is ready and the index fresh" in out["detail"]
+    oc.validate(out)
+
+
+def test_an_unreported_model_state_is_not_asserted_as_ready():
+    """Absence asserts nothing -- the rule ``default_outcome`` already states.
+
+    A caller that does not plumb the state gets an honest detail about the
+    index alone, never an inferred claim of readiness.
+    """
+    out = oc.compute_coverage_outcome(
+        {"success": True, "covered": 0, "total": 72, "index_freshness": "fresh"}
+    )
+    assert out["status"] == oc.VACUOUS
+    assert out["reason"] == "no_evidence"
+    assert "the model is ready" not in out["detail"]
+    assert "the index is fresh" in out["detail"]
+    oc.validate(out)
+
+
+def test_a_reported_non_ready_model_is_an_error_whatever_the_count():
+    """The envelope's own defence, independent of the upstream gate.
+
+    ``get_model_or_error`` already refuses a non-ready model, but nothing
+    asserted on the envelope, so a handler that skipped that gate could still
+    publish a content claim. A populated state that is not "ready" is ERROR
+    even when ``success`` is True and a count is present.
+    """
+    out = oc.compute_coverage_outcome(
+        {
+            "success": True,
+            "covered": 56,
+            "total": 72,
+            "index_freshness": "fresh",
+            "model_state": "failed",
+        }
+    )
+    assert out["status"] == oc.ERROR
+    assert out["reason"] == "model_not_ready"
+    assert "failed" in out["detail"]
+    oc.validate(out)
+
+
+def test_both_preconditions_ride_the_envelope_as_data():
+    """Prose is not checkable; fields are.
+
+    A reader of the JSON must be able to verify the detail against the same
+    payload rather than taking it on trust.
+    """
+    out = oc.compute_coverage_outcome(
+        {
+            "success": True,
+            "covered": 56,
+            "total": 72,
+            "index_freshness": "fresh",
+            "model_state": "ready",
+        }
+    )
+    assert out["status"] == oc.PASS
+    assert out["freshness"] == {"index": "fresh", "model": "ready"}
+    oc.validate(out)

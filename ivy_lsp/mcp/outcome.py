@@ -41,7 +41,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "d476e0ba84dcad1e305380e5ccb321275c5cd31773758069fdd43838b3416bcc"
+    "d5a1e0ae13495947d0cf888047fc111c3643e7e4efe8cab94613c3b7da47c160"
 )
 
 PASS = "PASS"
@@ -71,6 +71,11 @@ REASONS_BY_STATUS: dict[str, frozenset[str]] = {
             "memory_exhausted",
             "still_computing",
             "index_stale",
+            # Distinct from index_stale on purpose: "unknown" is a dict miss,
+            # not a measured staleness, and _index_freshness documents that it
+            # "says nothing about whether the number is right". Calling that
+            # stale would assert the very thing we do not know.
+            "index_unknown",
         }
     ),
     ERROR: frozenset(
@@ -596,18 +601,33 @@ def is_trivial_assertion(line: str) -> bool:
 
 
 def compute_coverage_outcome(result: dict) -> dict:
-    """Derive ivy_coverage's outcome, splitting the ambiguous zero three ways.
+    """Derive ivy_coverage's outcome, splitting the ambiguous zero four ways.
 
     A coverage number of zero used to mean three unrelated things at once: a
     wedged server, an index too stale to trust, and an honest absence of
     annotations. The first was repeatedly misdiagnosed as the second and
     chased with reindexes that could not have helped.
 
+    A fourth case was hiding inside the third. VACUOUS is a positive claim
+    about model *content* -- the requirements were looked at and none carries
+    a non-trivial assertion -- so it may be made only when both preconditions
+    are positively known good, and this function used to assert both without
+    checking either. ``index_freshness`` arrives as ``"unknown"`` for a
+    protocol missing from ``protocol_indexes``, and the detail turned that
+    "I do not know" into "the index fresh"; ``stale_minor`` lied the same way.
+    Readiness was worse -- never passed in at all, and inferred from the
+    *absence* of a ``model_not_ready`` flag, which is the inference
+    :func:`default_outcome` above explicitly forbids. An unestablished
+    precondition is now INCOMPLETE, whose next_action is ``retry_with_budget``
+    rather than the reindex that could not have helped.
+
     Args:
         result: The dict the coverage handler returns before formatting.
             ``covered`` is expected to be the *honest* count, with
             requirements whose only exact assertions are trivial already
-            removed.
+            removed. ``model_state`` is the builder state read at the moment
+            the model was obtained; when it is absent no claim about
+            readiness is made, since absence asserts nothing.
 
     Returns:
         A validated outcome envelope.
@@ -628,6 +648,30 @@ def compute_coverage_outcome(result: dict) -> dict:
         )
 
     freshness = result.get("index_freshness", "unknown")
+    model_state = result.get("model_state")
+    # Both preconditions ride the envelope as data, not only as prose: a
+    # reader who distrusts the detail can check it against the same payload.
+    # A null ``model`` is an honest "not reported", never an implied ready.
+    known = {"index": freshness, "model": model_state}
+
+    # The envelope's own defence. ``get_model_or_error`` already refuses a
+    # non-ready model upstream, but nothing asserted on the envelope, so a
+    # handler reaching this function by another path could still publish a
+    # content claim about a model that never loaded. Only a *populated* state
+    # can refute; absence still asserts nothing.
+    if model_state is not None and model_state != "ready":
+        return _validated(
+            make(
+                "ivy_coverage",
+                ERROR,
+                reason="model_not_ready",
+                detail=f"the semantic model state is {model_state}, not ready; "
+                "restart the MCP server rather than reindexing",
+                evidence_=evidence("requirements"),
+                freshness=known,
+            )
+        )
+
     if freshness in {"absent", "stale_major"}:
         return _validated(
             make(
@@ -636,7 +680,7 @@ def compute_coverage_outcome(result: dict) -> dict:
                 reason="index_stale",
                 detail=f"index is {freshness}; coverage would understate reality",
                 evidence_=evidence("requirements"),
-                freshness={"index": freshness},
+                freshness=known,
             )
         )
 
@@ -656,6 +700,8 @@ def compute_coverage_outcome(result: dict) -> dict:
         witness=witness,
     )
     if result.get("empty_scope"):
+        # Freshness is beside the point here: an empty scope has nothing for
+        # a stale index to have missed, so this stays a fact about the scope.
         return _validated(
             make(
                 "ivy_coverage",
@@ -664,19 +710,40 @@ def compute_coverage_outcome(result: dict) -> dict:
                 detail="the requested scope holds no RFC annotations, so this "
                 "is a fact about the scope, not about coverage",
                 evidence_=ev,
-                freshness={"index": freshness},
+                freshness=known,
             )
         )
     if covered == 0:
+        # A zero is the one count that cannot distinguish "looked, found
+        # nothing" from "never looked". Only a confirmed-current index earns
+        # the former reading.
+        if freshness != "fresh":
+            return _validated(
+                make(
+                    "ivy_coverage",
+                    INCOMPLETE,
+                    reason="index_unknown",
+                    detail=f"the index is {freshness}, not confirmed current; "
+                    "a zero here cannot be told apart from a model that never "
+                    "loaded -- check ivy_status before reindexing",
+                    evidence_=ev,
+                    freshness=known,
+                )
+            )
+        # Name only the preconditions actually established. Readiness is
+        # claimed when the state was reported and says so, never inferred.
+        preconditions = "the index is fresh"
+        if model_state == "ready":
+            preconditions = "the model is ready and the index fresh"
         return _validated(
             make(
                 "ivy_coverage",
                 VACUOUS,
                 reason="no_evidence",
-                detail="the model is ready and the index fresh, but no "
-                "requirement has a non-trivial assertion",
+                detail=f"{preconditions}, but no requirement has a "
+                "non-trivial assertion",
                 evidence_=ev,
-                freshness={"index": freshness},
+                freshness=known,
             )
         )
     qualifiers = ["lexical_triviality_only"]
@@ -690,7 +757,7 @@ def compute_coverage_outcome(result: dict) -> dict:
             "assertion witnesses it; triviality is detected lexically, so "
             "`require true` is caught and `require x = x` is not",
             evidence_=ev,
-            freshness={"index": freshness},
+            freshness=known,
             confidence={
                 "level": "genuine",
                 "qualifiers": qualifiers,
