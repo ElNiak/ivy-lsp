@@ -8,6 +8,7 @@ Each sub-module registers a logical group of ``@mcp.tool()`` handlers.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import json
 import logging
@@ -19,6 +20,14 @@ from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 import anyio
+
+# A REAL import, deliberately not under TYPE_CHECKING like this module's other
+# imports. FastMCP finds the context parameter with ``get_type_hints``, and
+# every module here uses ``from __future__ import annotations`` -- so a
+# TYPE_CHECKING-only ``Context`` makes that call raise, the parameter goes
+# unrecognised, and registration then fails at import with
+# ``PydanticUserError: ivy_verifyArguments is not fully defined``.
+from mcp.server.fastmcp import Context  # type: ignore[import-not-found]
 from mcp.types import CallToolResult, TextContent  # type: ignore[import-not-found]
 
 from ivy_lsp.mcp import outcome as _outcome
@@ -582,6 +591,152 @@ def _check_model_readiness(ctx: Any, tool_name: str) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
+# Progress heartbeat
+# ---------------------------------------------------------------------------
+
+#: Seconds between progress beats, and the delay before the first one. A call
+#: that finishes inside this window emits nothing, which is why the heartbeat
+#: needs no per-tool list: fast tools are silent by construction rather than by
+#: configuration, and no table can drift out of step with ``tool_budgets``.
+HEARTBEAT_INTERVAL_S: float = 10.0
+
+#: Per-call holder for the phase a tool body is in.
+#:
+#: A ContextVar holding a **mutable cell**, not the phase string itself, and
+#: this is load-bearing. ``asyncio.create_task`` snapshots the current context,
+#: so the heartbeat task captures whatever the var held at creation time -- a
+#: later ``set()`` by the tool body lands in the *caller's* context and the beat
+#: never sees it. Measured: the beat kept reporting the wrapper's phase while
+#: the body had already set its own. Holding one shared list means both
+#: contexts reference the same object, so mutation crosses the boundary that
+#: rebinding cannot.
+_phase_cell: contextvars.ContextVar[list] = contextvars.ContextVar(
+    "ivy_tool_phase_cell"
+)
+
+
+class _ToolPhase:
+    """What a tool body can tell the progress heartbeat about itself.
+
+    Only reaches the beat when the body runs in **this** process. Under sidecar
+    delegation the body is in another process entirely, so nothing it sets
+    could arrive without a second channel between the two. Today the only
+    writer is ``_run_isolates``, so an isolate counter appears only when
+    ``fan_out=True`` *and* no sidecar is up. That absence is by construction --
+    do not file it as a defect.
+    """
+
+    def begin_call(self) -> None:
+        """Install a fresh cell. Must run before the heartbeat task is created."""
+        _phase_cell.set([None])
+
+    def set(self, value: str | None) -> None:
+        """Name the current phase, e.g. ``isolate 3 of 16``."""
+        try:
+            _phase_cell.get()[0] = value
+        except LookupError:
+            # Called outside a tool call -- nothing is listening.
+            pass
+
+    def get(self) -> str | None:
+        """The phase last set for this call, or None."""
+        try:
+            return _phase_cell.get()[0]
+        except LookupError:
+            return None
+
+
+tool_phase = _ToolPhase()
+
+
+async def _heartbeat(mcp_ctx: Any, tool_name: str, phase: str, started: float) -> None:
+    """Beat ``report_progress`` every `HEARTBEAT_INTERVAL_S` until cancelled.
+
+    **DORMANT BY MEASUREMENT, NOT BROKEN -- do not delete this as dead code.**
+    On Claude Code 2.1.268 these frames reach the client and are never
+    rendered: measured 2026-09-11 against a live ``progressToken``, with every
+    ``report_progress`` returning cleanly and the user seeing nothing on the
+    spinner across a 70 s and a 25 s call. The route this was built for does
+    not exist in that client, and the only alternative (``claude/channel``) is
+    flag-gated and unusable for a ``--plugin-dir`` server. Kept deliberately:
+    it is protocol-correct, costs one task per call, can never fail a tool, and
+    lights up on its own if a future client renders MCP progress. Its silence
+    is the measured state of the client, not a defect here -- see wayfinder
+    ticket 12 before "fixing" it.
+
+    Reports **elapsed time and a phase name, never a percentage.** The only
+    total available here is the tool's time budget, and sending it would render
+    a clock as a completion bar -- on tools whose runs routinely end at 100% of
+    the clock with no verdict. ``total`` is optional, so the spinner simply
+    shows the message.
+
+    An isolate counter *is* allowed in the message, because "isolate 3 of 16"
+    counts work actually done. The banned ratio is elapsed-over-budget, which
+    is a clock wearing a progress costume.
+
+    **Sending a total has already been tried, and it does not help.** A probe
+    set ``total=100.0`` on the theory that the client's ``<message> (NN%)``
+    render format needs a percentage, so ``total=None`` might be why nothing
+    appears. That theory is refuted: ticket 12 measured that this client
+    renders **no MCP progress at all**, and the failure is client-side, so no
+    value of ``total`` changes it. Do not re-try it -- and note it would break
+    ``test_a_total_is_never_sent``, which guards exactly this.
+
+    Args:
+        mcp_ctx: The FastMCP context for this call, or None when the runtime
+            injected none (then this coroutine does nothing).
+        tool_name: Tool being awaited, for the message.
+        phase: What the wrapper is waiting on -- see the call sites.
+        started: ``time.monotonic()`` when the call began.
+    """
+    if mcp_ctx is None:
+        return
+    while True:
+        await asyncio.sleep(HEARTBEAT_INTERVAL_S)
+        elapsed = time.monotonic() - started
+        detail = tool_phase.get() or phase
+        try:
+            await mcp_ctx.report_progress(
+                progress=elapsed,
+                total=None,
+                message=f"{tool_name} — {detail}, {elapsed:.0f}s elapsed",
+            )
+        except Exception:  # noqa: BLE001 - a spinner must never fail a tool
+            logger.debug("[HEARTBEAT] %s: emit failed", tool_name, exc_info=True)
+            return
+
+
+class _Heartbeat:
+    """Run a `_heartbeat` for the duration of a block, then stop it cleanly.
+
+    ``cancel()`` alone is not enough. A beat cancelled but never awaited can be
+    mid-``send_progress_notification`` while the tool's result is written to the
+    same stdio session, interleaving two frames on one pipe. This awaits the
+    cancellation before the caller returns -- the same care
+    `_cancel_safe_wait_for` exists to take for the sidecar call.
+    """
+
+    def __init__(self, mcp_ctx: Any, tool_name: str, phase: str, started: float):
+        self._args = (mcp_ctx, tool_name, phase, started)
+        self._task: asyncio.Task | None = None
+
+    async def __aenter__(self) -> _Heartbeat:
+        if self._args[0] is not None:
+            self._task = asyncio.create_task(_heartbeat(*self._args))
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        if self._task is None:
+            return
+        self._task.cancel()
+        try:
+            await self._task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+        self._task = None
+
+
+# ---------------------------------------------------------------------------
 # safe_tool – the single decorator applied to every MCP tool handler
 # ---------------------------------------------------------------------------
 
@@ -610,6 +765,19 @@ def safe_tool(_fn=None, *, ctx=None):
         @functools.wraps(fn)
         async def _wrapper(*args, **kwargs):
             tool_name = fn.__name__
+            # MANDATORY, not tidiness -- do not remove this as a redundant pop.
+            # The decorator advertises ``mcp_ctx: Context`` on the wrapper's
+            # annotations (see the end of this function), so FastMCP injects it
+            # here as a keyword. The wrapped tool functions do not declare it,
+            # so forwarding it raises ``TypeError: got an unexpected keyword
+            # argument 'mcp_ctx'``. Popping it at the top also keeps it out of
+            # the kwargs dict handed to the sidecar, which would otherwise ship
+            # a junk ``"mcp_ctx": {}`` key over HTTP on every delegated call.
+            mcp_ctx = kwargs.pop("mcp_ctx", None)
+            _hb_started = time.monotonic()
+            # Before any heartbeat task exists: create_task snapshots the
+            # context, so a cell installed later would never reach the beat.
+            tool_phase.begin_call()
             base_timeout = _get_effective_timeout(tool_name)
             # Extend decorator timeout when user supplies a higher timeout param
             user_timeout = kwargs.get("timeout")
@@ -619,7 +787,10 @@ def safe_tool(_fn=None, *, ctx=None):
                 timeout = base_timeout
 
             # --- Sidecar delegation ---
-            sidecar_result = await _try_sidecar_delegation(tool_name, kwargs)
+            async with _Heartbeat(
+                mcp_ctx, tool_name, "delegated to the LSP sidecar", _hb_started
+            ):
+                sidecar_result = await _try_sidecar_delegation(tool_name, kwargs)
             if sidecar_result is not None:
                 return sidecar_result
 
@@ -666,7 +837,16 @@ def safe_tool(_fn=None, *, ctx=None):
 
                 sem_timeout = timeout * 0.5
                 try:
-                    await asyncio.wait_for(sem.acquire(), timeout=sem_timeout)
+                    # The wait nobody can currently see. A call can sit here for
+                    # half its budget -- 450s on ivy_verify -- and to anyone
+                    # watching, a queued call and a working one look identical.
+                    async with _Heartbeat(
+                        mcp_ctx,
+                        tool_name,
+                        "queued for a concurrency slot",
+                        _hb_started,
+                    ):
+                        await asyncio.wait_for(sem.acquire(), timeout=sem_timeout)
                 except asyncio.TimeoutError:
                     metrics.timeout_count += 1
                     metrics.error_count += 1
@@ -686,9 +866,14 @@ def safe_tool(_fn=None, *, ctx=None):
                         reason="queue_timeout",
                     )
                 try:
-                    result = await _cancel_safe_wait_for(
-                        fn(*args, **kwargs), timeout=timeout
-                    )
+                    # The one path where a tool body can name its own phase:
+                    # it runs in this process, so `tool_phase` reaches the beat.
+                    async with _Heartbeat(
+                        mcp_ctx, tool_name, "running locally", _hb_started
+                    ):
+                        result = await _cancel_safe_wait_for(
+                            fn(*args, **kwargs), timeout=timeout
+                        )
                 finally:
                     sem.release()
 
@@ -898,6 +1083,10 @@ def safe_tool(_fn=None, *, ctx=None):
             "get_sidecar_port": get_sidecar_port,
             "_error_result": _error_result,
             "_cancel_safe_wait_for": _cancel_safe_wait_for,
+            # The wrapper is rebuilt with these globals, so a helper it calls
+            # that is missing here is a NameError at call time, not at import.
+            "_Heartbeat": _Heartbeat,
+            "tool_phase": tool_phase,
             "_TOOL_METADATA": _TOOL_METADATA,
             "_model_not_ready_response": _model_not_ready_response,
             "_try_sidecar_delegation": _try_sidecar_delegation,
@@ -917,6 +1106,17 @@ def safe_tool(_fn=None, *, ctx=None):
             _wrapper.__closure__,  # type: ignore[attr-defined]
         )
         functools.update_wrapper(wrapper, fn)
+        # AFTER update_wrapper, which copies fn's __annotations__ over the
+        # wrapper's -- doing this first would silently lose it.
+        #
+        # This is how all 21 tools get a FastMCP Context without any of them
+        # declaring one. FastMCP finds the context parameter by scanning
+        # annotations (`find_context_parameter`), and excludes that name when
+        # it builds the schema (`skip_names=[context_kwarg]`) -- measured:
+        # `context_kwarg = mcp_ctx`, schema properties unchanged, so the model
+        # never sees it and cannot pass it. The matching `kwargs.pop` at the
+        # top of _wrapper is what keeps it from reaching the tool body.
+        wrapper.__annotations__ = {**fn.__annotations__, "mcp_ctx": Context}
         return wrapper
 
     if _fn is not None:

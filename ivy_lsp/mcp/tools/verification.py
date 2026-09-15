@@ -18,12 +18,23 @@ from ivy_lsp.infra.observability import trace_tool
 from ivy_lsp.infra.utils.ivy_output import extract_error_summary, parse_ivy_output
 from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_param
 from ivy_lsp.mcp import outcome as _outcome
-from ivy_lsp.mcp.tools import error_response, inject_scope_metadata, safe_tool
-from ivy_lsp.mcp.tools._helpers import resolve_scope, validated_path_or_error
+from ivy_lsp.mcp.tools import (
+    error_response,
+    inject_scope_metadata,
+    safe_tool,
+    tool_phase,
+)
+from ivy_lsp.mcp.tools._helpers import (
+    resolve_effective_protocol,
+    resolve_scope,
+    validated_path_or_error,
+)
 from ivy_lsp.mcp.tools.verification_cache import (
     FAN_OUT_CACHE_SLOT,
+    INDEX_DIR_NAME,
     CacheEntry,
     IncludeClosure,
+    append_fingerprint,
     cache_is_fresh,
     cache_per_isolate_results,
     content_sha_for,
@@ -33,6 +44,7 @@ from ivy_lsp.mcp.tools.verification_cache import (
     get_file_mtime,
     resolve_include_closure,
 )
+from ivy_lsp.mcp.tools.workflow_state import _resolve_protocol_dir
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +68,73 @@ _STATUS_RANK = {
 #: the contract documents as what makes "56 passed, 0 failed" self-refuting.
 #: Without it a fan-out PASS was silent about a scope it had not attempted.
 _TOP_LEVEL_SCOPE = "this"
+
+
+def _fingerprint_status(result: dict) -> str:
+    """The status to date this result under in the fingerprint ledger.
+
+    Prefers the outcome contract's own word when the envelope is present.
+    Falls back to ``SUCCESS``/``FAILURE``, which describe the *tool call* --
+    never ``PASS``, which would mint a verification verdict for a tool
+    (``ivy_compile``) that evaluated no check. A fingerprint dates a result;
+    it must not upgrade one.
+    """
+    status = (result.get("outcome") or {}).get("status")
+    if isinstance(status, str) and status:
+        return status
+    return "SUCCESS" if result.get("success") else "FAILURE"
+
+
+def _record_fingerprint(
+    ctx: Any,
+    relative_path: str,
+    key: tuple[str, str | None],
+    entry: CacheEntry,
+    *,
+    tool: str,
+    result: dict,
+) -> None:
+    """Persist one result's freshness fingerprint, or log why it could not be.
+
+    The protocol is derived from the file's own path, never from the active
+    workspace: verifying a bgp file while the workspace is set to quic must
+    date bgp's result, not quic's. Uses the same resolver pair the verify
+    journal uses, so a file the journal cannot place is one this cannot
+    either -- one rule, not two.
+
+    Never raises. `append_fingerprint` is deliberate about telling "recorded"
+    from "silently dropped", but a ledger is an observability artefact and a
+    failure to write one must not cost a verification that may have taken ten
+    minutes.
+
+    Args:
+        ctx: The tool context, for ``root`` and ``workspace_context``.
+        relative_path: The path the caller asked about, used to place the
+            protocol.
+        key: The ``(abs_path, isolate)`` pair the result was cached under.
+        entry: The cache entry holding the closure fingerprint.
+        tool: Name of the tool that produced *result*.
+        result: The result being dated, read only for its status.
+    """
+    protocol = resolve_effective_protocol(
+        None, relative_path, getattr(ctx, "workspace_context", None)
+    )
+    protocol_dir = _resolve_protocol_dir(ctx, protocol)
+    if protocol_dir is None:
+        logger.debug(
+            "[fingerprint] no protocol dir for %s; not recorded", relative_path
+        )
+        return
+    try:
+        append_fingerprint(
+            os.path.join(protocol_dir, INDEX_DIR_NAME),
+            key,
+            entry,
+            tool=tool,
+            status=_fingerprint_status(result),
+        )
+    except OSError as exc:
+        logger.warning("[fingerprint] could not record %s: %s", relative_path, exc)
 
 
 def _with_verify_outcome(result: dict, isolate: str | None) -> dict:
@@ -230,13 +309,27 @@ async def _run_isolates(
     """
     runs: list[tuple[str, float, dict]] = []
     deadline = time.monotonic() + total_budget
-    for index, isolate in enumerate(isolates):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return runs, list(isolates[index:])
-        budget = remaining / (len(isolates) - index)
-        runs.append((isolate, budget, await run_one(isolate, budget)))
-    return runs, []
+    # The clear is in a finally because this loop has two exits. Leaving the
+    # phase set on the budget-exhausted return would keep "isolate 4 of 16" on
+    # the spinner for the whole tail of the call -- the merge, the cache write,
+    # the fingerprint -- naming an isolate that finished long before.
+    try:
+        for index, isolate in enumerate(isolates):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return runs, list(isolates[index:])
+            budget = remaining / (len(isolates) - index)
+            # The only place any tool tells the progress heartbeat what it is
+            # actually doing. A count of isolates finished is work done, not
+            # time spent, which is the one kind of ratio that belongs in a
+            # progress reading. It reaches the spinner only when this fan-out
+            # runs in the same process as the beat -- `fan_out=True` and no
+            # sidecar up. Its usual absence is by construction, not a defect.
+            tool_phase.set(f"isolate {index + 1} of {len(isolates)}")
+            runs.append((isolate, budget, await run_one(isolate, budget)))
+        return runs, []
+    finally:
+        tool_phase.set(None)
 
 
 def _unevaluated_entry(isolate: str) -> dict:
@@ -630,16 +723,22 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                         else:
                             fan_out_isolates = detected
 
-                def _store(key_isolate: str | None, payload: dict) -> None:
-                    """Cache one result. Caller must hold ``_verify_cache_lock``."""
-                    _verify_cache[(abs_path, key_isolate)] = CacheEntry(
+                def _store(key_isolate: str | None, payload: dict) -> CacheEntry:
+                    """Cache one result. Caller must hold ``_verify_cache_lock``.
+
+                    Returns the entry it stored, so the caller can persist its
+                    fingerprint without rebuilding one that might differ.
+                    """
+                    entry = CacheEntry(
                         result=dict(payload),
                         file_mtime=get_file_mtime(abs_path),
                         include_mtimes=dict(closure.mtimes),
                         content_sha=content_sha,
                         closure_complete=closure.complete,
                     )
+                    _verify_cache[(abs_path, key_isolate)] = entry
                     evict_oldest(_verify_cache)
+                    return entry
 
                 # Phase 2: Run subprocess WITHOUT holding lock
                 if fan_out_isolates:
@@ -691,7 +790,22 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     # entries below never carry.
                     for iso, _budget, sub in runs:
                         _store(iso, sub)
-                    _store(entry_slot, result)
+                    entry_stored = _store(entry_slot, result)
+
+                    # Date the result the caller is about to receive. One
+                    # record per call, for the entry slot only: a fan-out's
+                    # sub-runs are cached individually, but the caller
+                    # received one result and it is that result a reader asks
+                    # about. Inside the lock, because the fingerprint must be
+                    # the entry that was actually stored.
+                    _record_fingerprint(
+                        ctx,
+                        relative_path,
+                        (abs_path, entry_slot),
+                        entry_stored,
+                        tool="ivy_verify",
+                        result=result,
+                    )
 
                     if isolate is None:
                         # Also mine any `isolate X: PASS` status lines, which
@@ -828,6 +942,36 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 _tt[0] = error_response(str(exc))
                 return _tt[0]
 
+            # Sampled before the run for the reason ivy_verify states at its
+            # own sampling site: a compile can take minutes, and an include
+            # edited while it runs must show up as a mismatch rather than be
+            # recorded as the state the result was produced against.
+            _compile_closure = resolve_include_closure(abs_path, ctx.include_resolver)
+            _compile_sha = content_sha_for(abs_path)
+
+            def _date_compile(payload: dict) -> None:
+                """Fingerprint a finished compile, so a hook can tell if it is stale.
+
+                The iron law is written about "a tool result", not about
+                verification alone -- and ``ivy_compile`` is, in practice, the
+                only tool of the two that completes on a real target, so
+                without this the ledger would be empty wherever it matters.
+                """
+                _record_fingerprint(
+                    ctx,
+                    relative_path,
+                    (abs_path, isolate),
+                    CacheEntry(
+                        result={},
+                        file_mtime=get_file_mtime(abs_path),
+                        include_mtimes=dict(_compile_closure.mtimes),
+                        content_sha=_compile_sha,
+                        closure_complete=_compile_closure.complete,
+                    ),
+                    tool="ivy_compile",
+                    result=payload,
+                )
+
             t0 = time.monotonic()
             _docker_fallback_reason: str | None = None
 
@@ -891,6 +1035,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                         "duration_seconds": round(duration, 2),
                     }
                     inject_scope_metadata(compile_result_dict, scope, _resolved_scope)
+                    _date_compile(compile_result_dict)
                     _tt[0] = compile_result_dict
                     return _tt[0]
                 except ImportError:
@@ -920,6 +1065,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
 
             inject_scope_metadata(result, scope, _resolved_scope)
 
+            _date_compile(result)
             _tt[0] = result
             return _tt[0]
 

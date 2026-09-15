@@ -9,7 +9,8 @@ import logging
 import os
 import re
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from ivy_lsp.core.patterns import INCLUDE_RE
@@ -20,7 +21,19 @@ logger = logging.getLogger(__name__)
 
 CACHE_MAX_SIZE = 100
 
-VERIFY_CACHE_FILENAME = "verify_cache.json"
+#: Per-protocol index directory, and the ledger's home. Spelled as a literal in
+#: `ivy_lsp.core.workspace.context` too; named here because the fingerprint
+#: ledger is written by a caller that has only a protocol directory in hand.
+INDEX_DIR_NAME = ".ivy-index"
+
+#: The durable half of the cache: fingerprints only, never results. See
+#: `append_fingerprint` for why the two are kept apart.
+RESULT_FINGERPRINTS_FILENAME = "result_fingerprints.jsonl"
+
+#: Size past which `_compact_fingerprints` collapses the ledger to one record
+#: per key. Each record carries a whole include closure, so the file grows by a
+#: few KB per verification and is almost entirely superseded records.
+FINGERPRINT_LEDGER_MAX_BYTES = 2 * 1024 * 1024
 
 # JSON object keys are strings, so the ``(abs_path, isolate)`` tuple has to be
 # flattened to survive a save. NUL is the one character a POSIX path cannot
@@ -296,50 +309,109 @@ def _decode_key(encoded: str) -> tuple[str, str | None] | None:
     return abs_path, isolate or None
 
 
-def save_cache(index_dir: str, cache: dict) -> None:
-    """Write the verification cache to ``verify_cache.json`` under *index_dir*.
+def append_fingerprint(
+    index_dir: str,
+    key: tuple[str, str | None],
+    entry: CacheEntry,
+    *,
+    tool: str,
+    status: str,
+    ts: str | None = None,
+) -> None:
+    """Append one result fingerprint to the ledger under *index_dir*.
 
-    Like `save_readbacks`, this never swallows a failure: a cached entry can
-    stand for a ten-minute verification, so a caller must be able to tell
-    "persisted" from "silently dropped".
+    The in-memory cache dies with the process, so the freshness predicate
+    `cache_is_fresh` computes -- the entry file's hash plus every include's
+    mtime -- was recomputed by every caller and readable by none. The ledger
+    is that fingerprint made durable, so a *hook* can answer "is this result
+    stale?" without importing the engine and without a tool call. It is the
+    STALENESS_RULE iron law's only mechanical anchor: the verify journal
+    records ``{status, isolate, reason}`` and names no file at all.
 
-    The payload is serialised before anything is opened, written to a temp
-    file in *index_dir*, fsynced, and then `os.replace`-d into place, with the
-    directory fsynced afterwards so a crash cannot leave the entry pointing at
-    the unlinked temp inode. A plain ``open(path, "w")`` truncates first, and
-    `load_cache` answers a truncated file with ``{}`` -- so a crash mid-write,
-    or two of the up-to-4 concurrent tool calls (or the sidecar, a second
-    process) racing, would discard every result recorded so far. This combines
-    both in-repo precedents: the serialise-first ordering of `save_readbacks`
-    and the directory fsync of ``workflow_state._dump_yaml_atomic``.
+    It is a ledger, not a cache: it carries no ``result``, so it can never
+    serve a verdict, only date one. That is deliberate. A persisted verdict
+    invites a caller to skip a verification on the strength of a file, and
+    `cache_is_fresh` is the only thing standing between that and a stale PASS.
+
+    **Append-only, one JSON object per line.** The predecessor wrote the whole
+    mapping through a temp file and `os.replace` -- atomic per write, but a
+    whole-file *replace*. Two of the up-to-4 concurrent tool calls, or the LSP
+    sidecar (which runs delegated tools in a second process under its own
+    ``safe_tool`` and holds an ``index_dir`` for the same protocol), would each
+    write back only the records they knew about and the loser's would vanish.
+    An ``"a"``-mode write cannot lose a record it did not write, and a torn
+    tail costs the one record being appended.
 
     Args:
-        index_dir: Directory to write ``verify_cache.json`` into, created if
-            needed. Conventionally a protocol's ``.ivy-index/``.
-        cache: Mapping of ``(abs_path, isolate)`` to either a `CacheEntry` or
-            an already-plain dict; a `CacheEntry` is converted with
-            ``asdict``, anything else is stored as given.
+        index_dir: Directory to append into, created if needed. Conventionally
+            a protocol's ``.ivy-index/``.
+        key: The ``(abs_path, isolate)`` pair this result was keyed under.
+        entry: The cache entry whose fingerprint fields are recorded. Its
+            ``result`` is deliberately not stored.
+        tool: The tool that produced the result (``ivy_verify``, ``ivy_compile``).
+        status: The result's status as the caller reads it -- ``outcome.status``
+            when the contract envelope is present, else derived from
+            ``success``. Recorded verbatim: a timeout's ``INCOMPLETE`` is a
+            fingerprint like any other, because freshness and verdict are two
+            axes and only the reader may cross them.
+        ts: ISO-8601 UTC timestamp; defaults to now.
 
     Raises:
-        OSError: If *index_dir* cannot be created or the file cannot be
-            written. The existing file is left intact in that case.
-        TypeError: If a value is neither a `CacheEntry` nor JSON-serialisable.
+        OSError: If *index_dir* cannot be created or the record cannot be
+            appended. Callers on the verification path suppress this -- a
+            ledger that cannot be written must never cost a verification --
+            but it is raised rather than hidden, so a caller that cares can
+            tell "recorded" from "silently dropped".
     """
+    record = {
+        "key": _encode_key(key),
+        "tool": tool,
+        "status": status,
+        "ts": ts or datetime.now(timezone.utc).isoformat(),
+        "file_mtime": entry.file_mtime,
+        "content_sha": entry.content_sha,
+        "include_mtimes": dict(entry.include_mtimes),
+        "closure_complete": entry.closure_complete,
+    }
     os.makedirs(index_dir, exist_ok=True)
-    path = os.path.join(index_dir, VERIFY_CACHE_FILENAME)
-    # Serialize before opening anything: a serialization failure must not cost
-    # the caller the file that is already on disk.
-    payload = json.dumps(
-        {
-            _encode_key(key): (
-                asdict(value) if isinstance(value, CacheEntry) else value
-            )
-            for key, value in cache.items()
-        },
-        indent=2,
+    path = os.path.join(index_dir, RESULT_FINGERPRINTS_FILENAME)
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    # The append is already durable; a compaction failure must not undo it.
+    with contextlib.suppress(OSError):
+        _compact_fingerprints(index_dir)
+
+
+def _compact_fingerprints(index_dir: str) -> None:
+    """Rewrite the ledger to the latest record per key, once it grows past the cap.
+
+    Every append carries the whole include closure, so a protocol verified a
+    few hundred times accumulates records no reader ever consults --
+    `load_fingerprints` keeps only the last per key. Compaction is the one
+    operation that rewrites the file, so it is also the only one that can lose
+    a concurrent append. That is accepted for the same reason
+    `load_fingerprints` is best-effort: a fingerprint is reproducible by
+    re-running the tool, so losing one costs time, never correctness.
+
+    Args:
+        index_dir: Directory holding the ledger.
+
+    Raises:
+        OSError: If the rewrite fails. The existing ledger is left intact.
+    """
+    path = os.path.join(index_dir, RESULT_FINGERPRINTS_FILENAME)
+    if os.path.getsize(path) <= FINGERPRINT_LEDGER_MAX_BYTES:
+        return
+    payload = "".join(
+        json.dumps(record, sort_keys=True) + "\n"
+        for record in load_fingerprints(index_dir).values()
     )
     fd, tmp_path = tempfile.mkstemp(
-        dir=index_dir, prefix=f".{VERIFY_CACHE_FILENAME}.", suffix=".tmp"
+        dir=index_dir,
+        prefix=f".{RESULT_FINGERPRINTS_FILENAME}.",
+        suffix=".tmp",
     )
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -360,50 +432,58 @@ def save_cache(index_dir: str, cache: dict) -> None:
         raise
 
 
-def load_cache(index_dir: str) -> dict[tuple[str, str | None], dict]:
-    """Read a persisted verification cache, or an empty mapping when there is none.
+def load_fingerprints(index_dir: str) -> dict[tuple[str, str | None], dict]:
+    """Read the result-fingerprint ledger, keeping the latest record per key.
 
-    Best-effort by design, and asymmetric with `save_cache` for the same
-    reason `load_readbacks` is: an absent or damaged ``verify_cache.json``
-    legitimately means nothing has been cached yet, and a verification is
-    always reproducible by re-running it. Losing the file costs time, never
-    correctness, so a read failure must not break `ivy_verify`.
+    Best-effort by design, and asymmetric with `append_fingerprint` for the
+    same reason `load_readbacks` is: an absent or damaged ledger legitimately
+    means nothing has been recorded yet, and a verification is always
+    reproducible by re-running it.
 
-    Values come back exactly as they were stored -- payload dicts, not
-    `CacheEntry` objects. A caller restoring the in-memory cache rebuilds
-    entries with ``CacheEntry(**payload)`` and is free to reject a payload
-    whose shape it does not recognise.
+    ``.ivy-index/`` carries a ``.gitignore`` of ``*``, so a ``git clean -fdx``
+    removes the ledger outright. A reader must therefore treat an empty result
+    as "no fingerprint recorded" and never as "the result is fresh" -- absence
+    of evidence is the one thing a staleness check must not read as freshness.
 
     Args:
-        index_dir: Directory containing ``verify_cache.json``.
+        index_dir: Directory containing the ledger.
 
     Returns:
-        Mapping of ``(abs_path, isolate)`` to the stored payload. Empty when
-        the file is absent, unreadable, or not valid JSON. Keys that lost
-        their separator are skipped rather than guessed at.
+        Mapping of ``(abs_path, isolate)`` to the stored record; later lines
+        win. Empty when the file is absent or unreadable. Malformed lines and
+        keys that lost their separator are skipped rather than guessed at.
     """
-    path = os.path.join(index_dir, VERIFY_CACHE_FILENAME)
+    path = os.path.join(index_dir, RESULT_FINGERPRINTS_FILENAME)
+    out: dict[tuple[str, str | None], dict] = {}
     try:
         with open(path, encoding="utf-8") as handle:
-            raw = json.load(handle)
-    except (OSError, ValueError):
+            for lineno, line in enumerate(handle, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    logger.warning(
+                        "%s:%d: skipping malformed record",
+                        RESULT_FINGERPRINTS_FILENAME,
+                        lineno,
+                    )
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                key = _decode_key(record.get("key", ""))
+                if key is None:
+                    logger.warning(
+                        "%s:%d: skipping key with no separator: %r",
+                        RESULT_FINGERPRINTS_FILENAME,
+                        lineno,
+                        record.get("key"),
+                    )
+                    continue
+                out[key] = record
+    except OSError:
         return {}
-    if not isinstance(raw, dict):
-        logger.warning(
-            "%s: expected an object, got %s",
-            VERIFY_CACHE_FILENAME,
-            type(raw).__name__,
-        )
-        return {}
-    out: dict[tuple[str, str | None], dict] = {}
-    for encoded, value in raw.items():
-        key = _decode_key(encoded)
-        if key is None:
-            logger.warning(
-                "%s: skipping key with no separator: %r", VERIFY_CACHE_FILENAME, encoded
-            )
-            continue
-        out[key] = value
     return out
 
 
