@@ -7,7 +7,9 @@ plugin's journaling contract (§3) fixes the payload to ``status`` and
 code producer. Every word it writes is the one
 :func:`ivy_lsp.mcp.outcome.compute_verify_outcome` derived for the same run,
 so the journal and the tool result cannot describe one run differently. An
-isolate is PASS only when at least one of its checks was evaluated.
+isolate is PASS only when at least one of its checks was evaluated. A run
+that reached no per-isolate verdict is journalled once, under the requested
+isolate or under :data:`ALL_ISOLATES` when none was requested.
 """
 
 from __future__ import annotations
@@ -36,26 +38,31 @@ EVENT_TYPE = "verify_result"
 
 _NOT_JOURNALLED = "verify_result not journalled: "
 
-# Why nothing was journalled, when the run reached no per-isolate verdict and
-# no isolate was requested. Keyed on the outcome's reason rather than
-# re-testing `timed_out` / `run_aborted` / `load_failed` here: re-deriving the
-# branch order in a second place is how the journal came to call a load
-# failure NOT_RUN while the tool result called the same run FAIL.
-_NO_VERDICT_WARNINGS = {
-    "timeout": "timed out, no isolate requested",
-    "aborted": "run did not complete, no isolate requested",
-    "diagnostic_error": "the model failed to load, no isolate requested",
-}
+#: The ``isolate`` a run-level word is journalled under when no isolate was
+#: requested. ``ivy_check`` without ``isolate=`` checks every isolate in the
+#: file, so a run that reached no per-isolate verdict -- a timeout, an abort,
+#: a model that failed to load -- has no single isolate to name and used to be
+#: journalled as nothing at all. Measured 2026-09-10 (hook-tool-contract map,
+#: ticket 07): 27 completed un-narrowed ``ivy_verify`` runs, zero
+#: ``verify_result`` events, so every drift card and PROJECT.md ``last_verify``
+#: read NOT_RUN for a protocol that had been verified for hours. The sentinel
+#: keeps ``isolate`` a required field, is never a real isolate name, opens no
+#: counterexample (``render-project-md.py`` opens one only on a FAIL whose
+#: reason is ``check_failed``), and reads as "all isolates" in the journal.
+ALL_ISOLATES = "*"
 
 
 def _has_no_isolate_verdicts(status: str | None, reason: str | None) -> bool:
     """Whether the run's word describes the whole run rather than one isolate.
 
-    ``compute_verify_outcome`` reaches INCOMPLETE, ERROR and the
-    ``diagnostic_error`` FAIL before it reads a single ``isolate_summary``
-    entry, so there is nothing to spread across isolates. ``check_failed`` is
-    the other FAIL -- the one that did read them -- and it is derived per
-    isolate instead.
+    ``compute_verify_outcome`` reaches INCOMPLETE and the ``diagnostic_error``
+    FAIL before it reads a single ``isolate_summary`` entry, so there is
+    nothing to spread across isolates. ``check_failed`` is the other FAIL --
+    the one that did read them -- and it is derived per isolate instead.
+    ERROR is kept in the test defensively: ``compute_verify_outcome`` never
+    produces it (its ``make`` calls are PASS, FAIL and VACUOUS only, checked
+    2026-09-10), so no ``*`` event ever carries a status the PROJECT.md
+    renderer's ``verify_result`` enum does not list.
 
     Args:
         status: The outcome's status.
@@ -86,21 +93,20 @@ def verify_result_events(result: dict, requested_isolate: str | None) -> list[di
     Returns:
         One payload per isolate whose checks were evaluated, in
         ``isolate_summary`` order; a single event carrying the whole run's
-        status for ``requested_isolate`` when the run reached no per-isolate
-        verdict; a trailing ``VACUOUS`` when the requested isolate was never
-        evaluated; an empty list when nothing was verified and no isolate was
-        requested. A run that reached no verdict never has its partial
-        summary mined: a PASS derived from partial output would close an open
-        counterexample falsely. An isolate whose checks never ran (``passed``
-        and ``failed`` both zero) yields no event for the same reason -- see
-        ``unevaluated_isolates``.
+        status when the run reached no per-isolate verdict -- under
+        ``requested_isolate`` when one was named, under :data:`ALL_ISOLATES`
+        when the run was un-narrowed; a trailing ``VACUOUS`` when the
+        requested isolate was never evaluated; an empty list when the run
+        completed but evaluated nothing. A run that reached no verdict never
+        has its partial summary mined: a PASS derived from partial output
+        would close an open counterexample falsely. An isolate whose checks
+        never ran (``passed`` and ``failed`` both zero) yields no event for
+        the same reason -- see ``unevaluated_isolates``.
     """
     outcome = _verify_outcome(result, requested_isolate)
     status, reason = outcome.get("status"), outcome.get("reason")
     if _has_no_isolate_verdicts(status, reason):
-        if requested_isolate:
-            return [_payload(status, requested_isolate, reason)]
-        return []
+        return [_payload(status, requested_isolate or ALL_ISOLATES, reason)]
     events: list[dict] = []
     for entry in _isolate_summary(result):
         name = entry.get("name")
@@ -196,11 +202,9 @@ def _journal(
             + ", ".join(unevaluated)
         )
     if not events:
-        reason = _verify_outcome(result, requested_isolate).get("reason")
-        detail = _NO_VERDICT_WARNINGS.get(reason or "")
-        if detail:
-            warnings.append(f"{_NOT_JOURNALLED}nothing verified ({detail})")
-        elif not _isolate_summary(result):
+        # Only a completed run gets here: a run-level word is always
+        # journalled, under the requested isolate or ALL_ISOLATES.
+        if not _isolate_summary(result):
             warnings.append(f"{_NOT_JOURNALLED}isolate_summary is empty")
         return
 

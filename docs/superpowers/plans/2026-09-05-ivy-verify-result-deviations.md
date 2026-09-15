@@ -36,7 +36,13 @@ place before any task ran.
 10. **Task 3 (plan vs spec §3.1).** Spec lists the warning `verify_result not journalled: isolate_summary is empty` for every
     empty-event case. D2 distinguishes a timed-out run with no requested isolate from an empty summary, so the plan adds
     `verify_result not journalled: nothing verified (timed out, no isolate requested)` for the former. Spec wording refined,
-    decision unchanged.
+    decision unchanged. **Superseded 2026-09-10** (panther-ivy-plugin hook-tool-contract map, ticket 07): a run that reached
+    no per-isolate verdict and had no isolate requested is now journalled once under the sentinel isolate
+    `verify_journal.ALL_ISOLATES` (`*`) — `INCOMPLETE` with `timeout`/`aborted`, or `FAIL` with `diagnostic_error` — and the
+    three "nothing verified (…, no isolate requested)" warnings are gone. Measured cause: 27 completed un-narrowed
+    `ivy_verify` runs had produced zero `verify_result` events, so PROJECT.md's `last_verify` read NOT_RUN for protocols
+    verified for hours and the plugin's drift cards had nothing to anchor on. D2 still holds: a `*` event is never a PASS,
+    and `render-project-md.py` opens a counterexample only on a `check_failed` FAIL.
 11. **Task 1 Step 1 (Info).** Plan: the Task 1 test module imports `pytest`. Code: no test in
     `tests/test_verify_journal.py` uses it, before or after the Task 3 writer tests (Task 1 review ruling R1).
     Done: `import pytest` removed in Task 3.

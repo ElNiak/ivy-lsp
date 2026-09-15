@@ -16,6 +16,7 @@ if str(IVY_ROOT) not in sys.path:
     sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.mcp.tools.verify_journal import (  # noqa: E402
+    ALL_ISOLATES,
     journal_verify_result,
     unevaluated_isolates,
     verify_result_events,
@@ -66,8 +67,11 @@ def test_empty_summary_yields_nothing() -> None:
     assert verify_result_events(_result([]), None) == []
 
 
-def test_missing_check_results_yields_nothing() -> None:
-    assert verify_result_events({"success": False, "error_summary": "boom"}, None) == []
+def test_missing_check_results_is_an_aborted_run_under_all() -> None:
+    """No ``check_results`` at all is a run that died: INCOMPLETE / aborted."""
+    assert verify_result_events({"success": False, "error_summary": "boom"}, None) == [
+        {"status": "INCOMPLETE", "isolate": ALL_ISOLATES, "reason": "aborted"}
+    ]
 
 
 def test_timeout_with_requested_isolate_yields_one_incomplete() -> None:
@@ -78,8 +82,17 @@ def test_timeout_with_requested_isolate_yields_one_incomplete() -> None:
     ]
 
 
-def test_timeout_without_requested_isolate_yields_nothing() -> None:
-    assert verify_result_events(_result([], timed_out=True), None) == []
+def test_timeout_without_requested_isolate_yields_one_incomplete_under_all() -> None:
+    """An un-narrowed run has no isolate to name, so its word goes under ``*``.
+
+    Measured 2026-09-10: 27 completed un-narrowed ``ivy_verify`` runs had
+    produced zero ``verify_result`` events, so PROJECT.md's ``last_verify``
+    read NOT_RUN for protocols verified for hours. ``isolate`` stays required;
+    ``ALL_ISOLATES`` is never a real isolate name and opens no counterexample.
+    """
+    assert verify_result_events(_result([], timed_out=True), None) == [
+        {"status": "INCOMPLETE", "isolate": ALL_ISOLATES, "reason": "timeout"}
+    ]
 
 
 def test_timeout_ignores_partial_summary() -> None:
@@ -88,7 +101,9 @@ def test_timeout_ignores_partial_summary() -> None:
     assert verify_result_events(_result(partial, timed_out=True), "iso_a") == [
         {"status": "INCOMPLETE", "isolate": "iso_a", "reason": "timeout"}
     ]
-    assert verify_result_events(_result(partial, timed_out=True), None) == []
+    assert verify_result_events(_result(partial, timed_out=True), None) == [
+        {"status": "INCOMPLETE", "isolate": ALL_ISOLATES, "reason": "timeout"}
+    ]
 
 
 def test_entry_without_name_is_skipped() -> None:
@@ -261,7 +276,9 @@ def test_writer_empty_summary_warns_without_touching_journal(tmp_path: Path) -> 
     assert _journal_entries(state_path) == []
 
 
-def test_writer_timeout_without_isolate_warns(tmp_path: Path) -> None:
+def test_writer_timeout_without_isolate_writes_incomplete_under_all(
+    tmp_path: Path,
+) -> None:
     state_path = _state_dir(tmp_path)
     _activate(state_path)
     warnings = journal_verify_result(
@@ -270,11 +287,10 @@ def test_writer_timeout_without_isolate_warns(tmp_path: Path) -> None:
         None,
         _result([], timed_out=True),
     )
-    assert warnings == [
-        "verify_result not journalled: nothing verified "
-        "(timed out, no isolate requested)"
+    assert warnings == []
+    assert [e["payload"] for e in _journal_entries(state_path)] == [
+        {"status": "INCOMPLETE", "isolate": ALL_ISOLATES, "reason": "timeout"}
     ]
-    assert _journal_entries(state_path) == []
 
 
 def test_writer_timeout_with_isolate_writes_incomplete(tmp_path: Path) -> None:
@@ -423,11 +439,15 @@ def test_aborted_run_with_requested_isolate_yields_one_incomplete() -> None:
     assert unevaluated_isolates(result) == []
 
 
-def test_aborted_run_without_requested_isolate_yields_nothing() -> None:
+def test_aborted_run_without_requested_isolate_yields_one_incomplete_under_all() -> (
+    None
+):
     result = _aborted_result(
         [{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]
     )
-    assert verify_result_events(result, None) == []
+    assert verify_result_events(result, None) == [
+        {"status": "INCOMPLETE", "isolate": ALL_ISOLATES, "reason": "aborted"}
+    ]
     assert unevaluated_isolates(result) == []
 
 
@@ -476,7 +496,9 @@ def test_writer_skips_unevaluated_isolate_and_warns(tmp_path: Path) -> None:
     ]
 
 
-def test_writer_aborted_run_without_isolate_warns(tmp_path: Path) -> None:
+def test_writer_aborted_run_without_isolate_writes_incomplete_under_all(
+    tmp_path: Path,
+) -> None:
     state_path = _state_dir(tmp_path)
     _activate(state_path)
     warnings = journal_verify_result(
@@ -485,11 +507,10 @@ def test_writer_aborted_run_without_isolate_warns(tmp_path: Path) -> None:
         None,
         _aborted_result([{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]),
     )
-    assert warnings == [
-        "verify_result not journalled: nothing verified "
-        "(run did not complete, no isolate requested)"
+    assert warnings == []
+    assert [e["payload"] for e in _journal_entries(state_path)] == [
+        {"status": "INCOMPLETE", "isolate": ALL_ISOLATES, "reason": "aborted"}
     ]
-    assert not os.path.exists(os.path.join(state_path, "workflow-journal.yaml"))
 
 
 def test_writer_all_unevaluated_warns_once_and_writes_nothing(tmp_path: Path) -> None:
@@ -558,9 +579,15 @@ def test_load_failure_journals_fail_with_the_outcome_reason() -> None:
     ]
 
 
-def test_load_failure_without_a_requested_isolate_journals_nothing() -> None:
-    """There is no isolate to name, and ``isolate`` is a required payload field."""
-    assert verify_result_events(_MODULE_NOT_FOUND_RESULT, None) == []
+def test_load_failure_without_a_requested_isolate_journals_fail_under_all() -> None:
+    """``isolate`` is a required payload field; ``ALL_ISOLATES`` is what fills it.
+
+    A ``diagnostic_error`` FAIL opens no counterexample (``render-project-md.py``
+    reads the reason), so the sentinel can carry it safely.
+    """
+    assert verify_result_events(_MODULE_NOT_FOUND_RESULT, None) == [
+        {"status": "FAIL", "isolate": ALL_ISOLATES, "reason": "diagnostic_error"}
+    ]
 
 
 def test_requested_isolate_never_evaluated_journals_vacuous() -> None:
@@ -589,10 +616,10 @@ def test_the_vacuous_isolate_is_not_also_reported_as_unjournalled() -> None:
     assert unevaluated_isolates(_result(summary)) == ["iso_b"]
 
 
-def test_writer_load_failure_warns_about_the_load_not_about_completion(
+def test_writer_load_failure_without_isolate_writes_fail_under_all(
     tmp_path: Path,
 ) -> None:
-    """A model that never loaded did not merely fail to complete; say which."""
+    """A model that never loaded is journalled as the load failure it was."""
     state_path = _state_dir(tmp_path)
     _activate(state_path)
     warnings = journal_verify_result(
@@ -601,11 +628,10 @@ def test_writer_load_failure_warns_about_the_load_not_about_completion(
         None,
         _MODULE_NOT_FOUND_RESULT,
     )
-    assert warnings == [
-        "verify_result not journalled: nothing verified "
-        "(the model failed to load, no isolate requested)"
+    assert warnings == []
+    assert [e["payload"] for e in _journal_entries(state_path)] == [
+        {"status": "FAIL", "isolate": ALL_ISOLATES, "reason": "diagnostic_error"}
     ]
-    assert _journal_entries(state_path) == []
 
 
 def test_writer_load_failure_with_isolate_writes_fail(tmp_path: Path) -> None:
