@@ -555,34 +555,73 @@ class McpServerState:
                 )
 
             # --- Phase 2: pre-warm model and graph ---
+            #
+            # The bracketed tokens below are READINESS SENTINELS: panther-ivy-plugin's hooks
+            # (mcp/indexing-ready.py, mcp/indexing-wait.py) poll this log for them to decide
+            # whether a semantic model exists. One token asserts ONE outcome -- a token logged
+            # on both success and failure cannot be read, and its consumers end up matching
+            # message prose they do not own. Three levels:
+            #   start   [INDEX-PREWARM]                     a stage/the thread is starting
+            #   stage   [INDEX-{MODEL,GRAPH}-{READY,FAILED}] one per requested stage reached
+            #   thread  [MCP-PREWARM-{SKIPPED,DONE,FAILED}]  exactly one per run, logged last
+            # Keep every token a string LITERAL ending in "]": consumers grep for them and
+            # match by substring, so the bracket is what keeps one token from matching inside
+            # another. Pinned by tests/test_mcp_prewarm_sentinels.py and by the plugin's
+            # parity test.
             if not (_prewarm_model or _prewarm_graph):
-                logger.info("[MCP-PREWARM-DONE] Workspace loaded (prewarm disabled)")
+                logger.info("[MCP-PREWARM-SKIPPED] Workspace loaded (prewarm disabled)")
                 return
 
             loop = _asyncio.new_event_loop()
+            stage = ""
+            failed_stages: list[str] = []
             try:
                 if _prewarm_model:
+                    stage = "model"
                     logger.info("[INDEX-PREWARM] Starting model pre-warm...")
                     model = loop.run_until_complete(self.get_model())
                     if model is not None:
                         logger.info("[INDEX-MODEL-READY] SemanticModel pre-warmed")
                     else:
+                        # The ordinary shape of a build failure: LazyAsyncBuilder.get()
+                        # catches every build exception and returns None.
+                        failed_stages.append(stage)
                         logger.warning(
-                            "[INDEX-MODEL-READY] Model pre-warm returned None"
+                            "[INDEX-MODEL-FAILED] Model pre-warm returned None"
                         )
                 if _prewarm_graph:
+                    stage = "graph"
                     logger.info("[INDEX-PREWARM] Starting graph pre-warm...")
                     graph = loop.run_until_complete(self.get_req_graph())
                     if graph is not None:
                         logger.info("[INDEX-GRAPH-READY] RequirementGraph pre-warmed")
                     else:
+                        failed_stages.append(stage)
                         logger.warning(
-                            "[INDEX-GRAPH-READY] Graph pre-warm returned None"
+                            "[INDEX-GRAPH-FAILED] Graph pre-warm returned None"
                         )
             except Exception:
-                logger.error("[INDEX-PREWARM] Pre-warming failed", exc_info=True)
+                # Attribute the raise to its stage first: without a stage-level token a
+                # reader is left with only [INDEX-PREWARM] and takes it for "still building".
+                if stage == "model":
+                    logger.error("[INDEX-MODEL-FAILED] Model pre-warm raised")
+                elif stage == "graph":
+                    logger.error("[INDEX-GRAPH-FAILED] Graph pre-warm raised")
+                logger.error(
+                    "[MCP-PREWARM-FAILED] Pre-warming raised in the %s stage",
+                    stage or "setup",
+                    exc_info=True,
+                )
             else:
-                logger.info("[MCP-PREWARM-DONE] Background pre-warming complete")
+                # DONE means every REQUESTED stage produced a value -- not merely that
+                # nothing raised, which is also true after a stage returned None.
+                if failed_stages:
+                    logger.warning(
+                        "[MCP-PREWARM-FAILED] Pre-warming finished without: %s",
+                        ", ".join(failed_stages),
+                    )
+                else:
+                    logger.info("[MCP-PREWARM-DONE] Background pre-warming complete")
             finally:
                 loop.close()
 
