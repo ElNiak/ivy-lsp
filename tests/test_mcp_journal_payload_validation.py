@@ -21,6 +21,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
 
 IVY_ROOT = Path(__file__).resolve().parent.parent
 if str(IVY_ROOT) not in sys.path:
@@ -103,6 +104,90 @@ async def test_conforming_payload_writes_with_no_warning(workflow_tool):
         tmp_path / "protocol-testing" / "bgp" / ".panther-ivy" / "workflow-journal.yaml"
     )
     assert journal_file.exists()
+
+
+def _journal_payloads(tmp_path: Path) -> list[dict]:
+    """Read the bgp journal back from disk and return each entry's payload."""
+    journal_file = (
+        tmp_path / "protocol-testing" / "bgp" / ".panther-ivy" / "workflow-journal.yaml"
+    )
+    return [entry["payload"] for entry in yaml.safe_load(journal_file.read_text())]
+
+
+@pytest.mark.asyncio
+async def test_out_of_vocabulary_value_warns_and_still_writes(workflow_tool):
+    """gate_verdict.verdict='SOUND' warns and is written as given.
+
+    Journal map ticket 07 ruling 2: an out-of-vocabulary value gets the
+    missing-required-key treatment -- warned, never dropped. The upper-case
+    SOUND is the real archived drift: eight rows carry it from the
+    orchestrator's fallback path while record/return-shape.py lower-cases,
+    and until this check the engine could not tell the two apart.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="gate_verdict",
+        state=json.dumps({"gate": "g2", "verdict": "SOUND", "vote": "2-of-3"}),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    warnings = result.get("warnings") or []
+    assert any(
+        "gate_verdict.verdict='SOUND'" in w and "closed" in w for w in warnings
+    ), warnings
+    assert _journal_payloads(tmp_path)[-1]["verdict"] == "SOUND"
+
+
+@pytest.mark.asyncio
+async def test_a_member_value_does_not_warn(workflow_tool):
+    """The lower-case verdict the hook writer produces passes silently."""
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="gate_verdict",
+        state=json.dumps({"gate": "g2", "verdict": "sound", "vote": "2-of-3"}),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert "warnings" not in result
+
+
+@pytest.mark.asyncio
+async def test_detail_over_the_cap_is_truncated_with_a_marker(workflow_tool):
+    """workflow_ended.detail past its cap is cut on write, with a visible marker.
+
+    Ticket 07 ruling 3: truncate, never drop. Read back from DISK rather than
+    from the response: the property under test is that _handle_append_journal
+    writes the dict _validate_payload_values returns, not the caller's.
+    """
+    from ivy_lsp.mcp.tools.workflow_state import _FREE_TEXT_LIMITS, _TRUNCATION_MARKER
+
+    tool_fn, ctx, tmp_path = workflow_tool
+    limit = _FREE_TEXT_LIMITS["workflow_ended"]["detail"]
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="workflow_ended",
+        state=json.dumps(
+            {
+                "outcome": "abandoned",
+                "workflow": "refine",
+                "last_phase": "compile",
+                "detail": "x" * (limit + 250),
+            }
+        ),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    written = _journal_payloads(tmp_path)[-1]["detail"]
+    assert len(written) == limit
+    assert written.endswith(_TRUNCATION_MARKER)
 
 
 @pytest.mark.asyncio
