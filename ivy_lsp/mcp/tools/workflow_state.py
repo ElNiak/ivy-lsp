@@ -62,7 +62,6 @@ _VALID_EVENT_TYPES = frozenset(
         "phase_transition",
         "progress",
         "error",
-        "context_switch",
         "gate_dispatched",
         "gate_verdict",
         "plan_approved",
@@ -71,8 +70,12 @@ _VALID_EVENT_TYPES = frozenset(
         "pending_dispatch",
         "verify_result",
         "iut_result",
+        "workflow_ended",
     }
 )
+# `context_switch` was retired 2026-09-21 (journal map ticket 07, ruling 6): no
+# writer since 2026-04-28 on either surface. Its archived rows stay readable;
+# this set is consulted only on the write path.
 
 # Event types whose payload keys are open-ended evidence rather than a
 # closed field list: `progress` was already exempt (contract §3 declares
@@ -130,10 +133,6 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
             "tool_result_excerpt",
         ),
     },
-    "context_switch": {
-        "required": ("detection", "mode"),
-        "optional": (),
-    },
     "gate_dispatched": {
         "required": ("gate", "trigger", "artifact"),
         "optional": (
@@ -176,7 +175,172 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
         "required": ("iut", "verdict"),
         "optional": ("test", "duration_s"),
     },
+    "workflow_ended": {
+        "required": ("outcome", "workflow", "last_phase"),
+        "optional": ("idle_for_s", "detail"),
+    },
 }
+
+
+# Closed vocabularies, per field, for the fields a hook or the engine COMPUTES
+# (journal map ticket 07, ruling 2). Mirrors the plugin's
+# `hooks/scripts/lib/workflow_state/context.py::_EVENT_VALUE_ENUMS`; the
+# plugin's tests/test_event_types_parity.py AST-parses both, so every member
+# is a string literal here too (the verify_result sets are pinned to
+# ivy_lsp.mcp.outcome by a runtime test rather than imported). A value outside
+# the set warns and is still written -- the missing-required-key policy.
+_EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
+    "session_end": {
+        "reason": frozenset({"clean_stop", "stale_workflow"}),
+    },
+    "workflow_ended": {
+        "outcome": frozenset(
+            {"completed", "abandoned", "expired", "superseded", "unspecified"}
+        ),
+    },
+    "verify_result": {
+        "status": frozenset(
+            {"PASS", "FAIL", "VACUOUS", "INCOMPLETE", "ERROR", "NOT_RUN"}
+        ),
+        "reason": frozenset(
+            {
+                "counterexample",
+                "check_failed",
+                "diagnostic_error",
+                "gate_failed",
+                "empty_scope",
+                "no_obligations",
+                "trivial_obligations",
+                "no_evidence",
+                "timeout",
+                "cancelled",
+                "queue_timeout",
+                "aborted",
+                "memory_exhausted",
+                "still_computing",
+                "index_stale",
+                "index_unknown",
+                "model_not_ready",
+                "file_not_found",
+                "compile_error",
+                "environment_missing",
+                "permission_denied",
+                "schema_downgrade",
+                "lock_contended",
+                "internal_error",
+            }
+        ),
+    },
+    "gate_verdict": {
+        "verdict": frozenset({"sound", "unsound", "abstain"}),
+    },
+    "gate_dispatched": {
+        "gate": frozenset(
+            {"g0", "g0b", "g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8"}
+        ),
+    },
+    "iut_result": {
+        "verdict": frozenset(
+            {"NO_VIOLATION_FOUND", "NON_COMPLIANT", "TESTER_CRASH", "IUT_CRASH"}
+        ),
+    },
+}
+
+# Free-text fields and their write-time caps (ticket 07, ruling 3): truncated
+# with a visible marker, never dropped. Mirrors the plugin's `_FREE_TEXT_LIMITS`.
+_FREE_TEXT_LIMITS: dict[str, dict[str, int]] = {
+    "workflow_ended": {"detail": 500},
+}
+_TRUNCATION_MARKER = " …[truncated]"
+
+#: The outcomes a clear may name (ticket 01, ruling 3); `unspecified` is the
+#: warn-and-write fallback, never a choice.
+_WORKFLOW_OUTCOMES = _EVENT_VALUE_ENUMS["workflow_ended"]["outcome"]
+
+
+def _validate_payload_values(
+    event_type: str, payload: dict, warnings: list[str]
+) -> dict:
+    """Warn on out-of-vocabulary values and truncate capped free text.
+
+    Returns the payload to write -- a copy when truncation changed it, so the
+    caller's dict is never rewritten under it. Mirrors the value check and the
+    free-text cap in the plugin's ``append_journal_event``.
+    """
+    for field, members in _EVENT_VALUE_ENUMS.get(event_type, {}).items():
+        if field in payload and payload[field] not in members:
+            warnings.append(
+                f"{event_type}.{field}={payload[field]!r} is not in its closed "
+                f"vocabulary {sorted(members)} (journaling-writers.md §3)"
+            )
+    for field, limit in _FREE_TEXT_LIMITS.get(event_type, {}).items():
+        value = payload.get(field)
+        if isinstance(value, str) and len(value) > limit:
+            payload = dict(payload)
+            payload[field] = (
+                value[: limit - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
+            )
+    return payload
+
+
+def _idle_seconds(active: dict) -> int | None:
+    """Seconds since the flag's last activity, or None when it cannot be read."""
+    raw = active.get("last_activity") or active.get("started")
+    if not raw:
+        return None
+    try:
+        last = datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return None
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return max(0, int((datetime.now(timezone.utc) - last).total_seconds()))
+
+
+def _workflow_ended_entry(
+    active: dict, outcome: str | None, detail: str | None, warnings: list[str]
+) -> dict:
+    """Build the ``workflow_ended`` envelope for ``active`` (ticket 01, ruling 1).
+
+    The journal's one terminal event is written by the clear itself, so no
+    caller can end a workflow without recording why. ``None`` or an unknown
+    outcome is recorded as ``unspecified`` with a warning (ruling 4): refusing
+    the clear would leave the zombie flag the event exists to end.
+    """
+    if outcome is None:
+        warnings.append(
+            "clear called without an outcome; recording workflow_ended"
+            "{outcome: unspecified} -- pass one of "
+            f"{sorted(_WORKFLOW_OUTCOMES - {'unspecified'})}"
+        )
+        outcome = "unspecified"
+    elif outcome not in _WORKFLOW_OUTCOMES:
+        warnings.append(
+            f"unknown workflow outcome {outcome!r}; recording workflow_ended"
+            "{outcome: unspecified} -- expected one of "
+            f"{sorted(_WORKFLOW_OUTCOMES - {'unspecified'})}"
+        )
+        outcome = "unspecified"
+    payload: dict[str, Any] = {
+        "outcome": outcome,
+        "workflow": active.get("workflow"),
+        "last_phase": active.get("phase"),
+    }
+    if outcome == "expired":
+        idle = _idle_seconds(active)
+        if idle is not None:
+            payload["idle_for_s"] = idle
+    if detail:
+        payload["detail"] = detail
+    payload = _validate_payload_values("workflow_ended", payload, warnings)
+    return {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "type": "workflow_ended",
+        "workflow": active.get("workflow"),
+        "phase": active.get("phase"),
+        "payload": payload,
+        "event_id": uuid4().hex[:12],
+    }
 
 
 def _resolve_protocol_dir(ctx: Any, protocol: str | None) -> str | None:
@@ -369,6 +533,8 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         state: str | dict | None = None,
         event_type: str | None = None,
         last_n: int = 20,
+        outcome: str | None = None,
+        detail: str | None = None,
     ) -> dict:
         """Manages workflow state files for multi-session build tracking.
 
@@ -381,7 +547,11 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
           (warnings present when a phase transition found the journal
           unreadable and quarantined it)
         - get: {success, active, workflow, phase, protocol_dir, ...}
-        - clear: {success, protocol_dir}
+        - clear: {success, protocol_dir, ended, warnings?} -- `ended` is
+          whether a workflow_ended event was written (False when no workflow
+          was active); warnings present when no `outcome` was given (the
+          event is written with outcome "unspecified") or the journal was
+          quarantined
         - get_build: {success, has_build, state, protocol_dir}
         - set_build: {success, protocol_dir}
         - append_journal: {success, protocol_dir, ts, journal_size, rotated,
@@ -420,13 +590,23 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
                 (e.g. "decision", "error", "progress").
             last_n: For action="get_journal": number of recent entries
                 to return (default 20).
+            outcome: For action="clear": why the workflow ended -- one of
+                "completed" (an ops-skill's terminal gate), "abandoned" (the
+                user chose to stop), "expired" (a later session cleared a
+                flag silent for more than 2 h), "superseded" (replaced by a
+                different workflow). Omitting it records "unspecified" with
+                a warning; the clear is never refused, because a zombie flag
+                is the worse failure. The clear writes the journal's
+                terminal `workflow_ended` event itself.
+            detail: For action="clear": optional free text beside the
+                closed outcome, truncated at 500 characters, never parsed.
         """
         if action == "set":
             return _handle_set(ctx, protocol, workflow, phase)
         elif action == "get":
             return _handle_get(ctx, protocol)
         elif action == "clear":
-            return _handle_clear(ctx, protocol)
+            return _handle_clear(ctx, protocol, outcome, detail)
         elif action == "get_build":
             return _handle_get_build(ctx, protocol)
         elif action == "set_build":
@@ -464,6 +644,24 @@ def _handle_set(
 
     prev_state = _read_active_state(state_path)
     previous_phase = prev_state.get("phase") if prev_state else None
+    warnings: list[str] = []
+
+    # A set of a DIFFERENT workflow over a live flag ends the old one (journal
+    # map ticket 01, ruling 3: `superseded`), recorded BEFORE the new flag
+    # replaces it. A set naming the same workflow is an update, not an end.
+    if (
+        prev_state
+        and prev_state.get("workflow")
+        and prev_state.get("workflow") != workflow
+    ):
+        ended = _workflow_ended_entry(
+            prev_state,
+            "superseded",
+            f"replaced by {workflow} ({phase})",
+            warnings,
+        )
+        _append_journal_entries(state_path, [ended], warnings)
+        previous_phase = None  # the phase belonged to the workflow just ended
 
     started = datetime.now(timezone.utc).isoformat()
     data: dict[str, Any] = {
@@ -485,7 +683,6 @@ def _handle_set(
         yaml.safe_dump(data, f)
 
     phase_transition: dict[str, str] | None = None
-    warnings: list[str] = []
     if workflow not in _KNOWN_WORKFLOWS:
         warnings.append(
             f"[ivy-workflow] '{workflow}' is not a known workflow "
@@ -562,7 +759,19 @@ def _handle_get(ctx: Any, protocol: str | None) -> dict:
     }
 
 
-def _handle_clear(ctx: Any, protocol: str | None) -> dict:
+def _handle_clear(
+    ctx: Any,
+    protocol: str | None,
+    outcome: str | None = None,
+    detail: str | None = None,
+) -> dict:
+    """End the active workflow: record ``workflow_ended``, then delete the flag.
+
+    Mirrors the plugin's ``clear_active_workflow``. The event is written FIRST:
+    a crash between the two steps leaves a flag with a recorded end -- visible,
+    and the next clear records a second end -- rather than a deleted flag with
+    no record at all. A clear with no active workflow records nothing.
+    """
     protocol_dir = _resolve_protocol_dir(ctx, protocol)
     if protocol_dir is None:
         return error_response(
@@ -570,14 +779,30 @@ def _handle_clear(ctx: Any, protocol: str | None) -> dict:
             "Provide 'protocol' parameter or set an active workspace."
         )
 
-    filepath = os.path.join(_state_dir(protocol_dir), _ACTIVE_WORKFLOW_FILE)
+    state_path = _ensure_state_dir(protocol_dir)
+    warnings: list[str] = []
+    active = _read_active_state(state_path)
+    ended = False
+    if active and active.get("workflow"):
+        entry = _workflow_ended_entry(active, outcome, detail, warnings)
+        _append_journal_entries(state_path, [entry], warnings)
+        ended = True
+
+    filepath = os.path.join(state_path, _ACTIVE_WORKFLOW_FILE)
     try:
         os.unlink(filepath)
     except FileNotFoundError:
         pass
 
-    logger.info("Workflow state cleared in %s", protocol_dir)
-    return {"success": True, "protocol_dir": protocol_dir}
+    logger.info("Workflow state cleared in %s (ended=%s)", protocol_dir, ended)
+    result: dict[str, Any] = {
+        "success": True,
+        "protocol_dir": protocol_dir,
+        "ended": ended,
+    }
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 def _handle_get_build(ctx: Any, protocol: str | None) -> dict:
@@ -720,6 +945,12 @@ def _handle_append_journal(
                 f"{event_type} payload has undocumented {', '.join(extra)} "
                 "(journaling-contract.md §3)"
             )
+
+    # Closed vocabularies and free-text caps (journal map ticket 07): an
+    # out-of-vocabulary value is a drift signal exactly like an undocumented
+    # key and gets the same warn-and-write treatment; capped text is truncated
+    # with a marker, never dropped.
+    payload = _validate_payload_values(event_type, payload, warnings)
 
     protocol_dir = _resolve_protocol_dir(ctx, protocol)
     if protocol_dir is None:

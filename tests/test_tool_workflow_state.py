@@ -315,14 +315,112 @@ async def test_set_build_persists_state_to_file(workflow_tool):
 @pytest.mark.asyncio
 async def test_clear_response_drops_action(workflow_tool):
     tool_fn, ctx, tmp_path = workflow_tool
-    await tool_fn(action="set", workflow="build", phase="scoped", protocol="bgp")
+    await tool_fn(action="set", workflow="refine", phase="scoped", protocol="bgp")
 
-    result = await tool_fn(action="clear", protocol="bgp")
+    result = await tool_fn(action="clear", protocol="bgp", outcome="completed")
 
     assert result == {
         "success": True,
         "protocol_dir": str(tmp_path / "protocol-testing" / "bgp"),
+        "ended": True,
     }
+
+
+# ---------------------------------------------------------------------------
+# clear: the terminal event is written by the clear itself (journal map
+# tickets 01 + 12, 2026-09-21)
+# ---------------------------------------------------------------------------
+
+
+def _journal_events(tmp_path) -> list[dict]:
+    journal = (
+        tmp_path / "protocol-testing" / "bgp" / ".panther-ivy" / "workflow-journal.yaml"
+    )
+    return yaml.safe_load(journal.read_text()) if journal.exists() else []
+
+
+@pytest.mark.asyncio
+async def test_clear_records_workflow_ended_then_unlinks(workflow_tool):
+    tool_fn, ctx, tmp_path = workflow_tool
+    await tool_fn(action="set", workflow="refine", phase="compile", protocol="bgp")
+
+    await tool_fn(
+        action="clear", protocol="bgp", outcome="completed", detail="phase 4 PASS"
+    )
+
+    flag = tmp_path / "protocol-testing" / "bgp" / ".panther-ivy" / "active-workflow"
+    assert not flag.exists()
+    (event,) = [e for e in _journal_events(tmp_path) if e["type"] == "workflow_ended"]
+    assert event["payload"] == {
+        "outcome": "completed",
+        "workflow": "refine",
+        "last_phase": "compile",
+        "detail": "phase 4 PASS",
+    }
+    assert event["workflow"] == "refine" and event["phase"] == "compile"
+    assert len(event["event_id"]) == 12
+
+
+@pytest.mark.asyncio
+async def test_clear_without_an_outcome_records_unspecified_and_warns(workflow_tool):
+    """Ticket 01 ruling 4: warn-and-write, never refuse.
+
+    A refused clear would leave the zombie flag the event exists to end.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+    await tool_fn(action="set", workflow="refine", phase="compile", protocol="bgp")
+
+    result = await tool_fn(action="clear", protocol="bgp")
+
+    assert result["ended"] is True
+    assert any("unspecified" in w for w in result["warnings"])
+    (event,) = [e for e in _journal_events(tmp_path) if e["type"] == "workflow_ended"]
+    assert event["payload"]["outcome"] == "unspecified"
+
+
+@pytest.mark.asyncio
+async def test_clear_with_no_active_workflow_records_nothing(workflow_tool):
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(action="clear", protocol="bgp", outcome="completed")
+
+    assert result["ended"] is False
+    assert "warnings" not in result
+    assert [e for e in _journal_events(tmp_path) if e["type"] == "workflow_ended"] == []
+
+
+@pytest.mark.asyncio
+async def test_set_of_a_different_workflow_records_superseded_first(workflow_tool):
+    tool_fn, ctx, tmp_path = workflow_tool
+    await tool_fn(action="set", workflow="refine", phase="compile", protocol="bgp")
+
+    result = await tool_fn(
+        action="set", workflow="review", phase="coverage", protocol="bgp"
+    )
+
+    assert (
+        result["phase_transition"] is None
+    ), "the phase belonged to the workflow just ended"
+    events = _journal_events(tmp_path)
+    (event,) = [e for e in events if e["type"] == "workflow_ended"]
+    assert event["payload"]["outcome"] == "superseded"
+    assert event["payload"]["workflow"] == "refine"
+    assert event["payload"]["last_phase"] == "compile"
+    assert "review" in event["payload"]["detail"]
+    assert "warnings" not in result
+
+
+@pytest.mark.asyncio
+async def test_set_of_the_same_workflow_is_an_update_not_an_end(workflow_tool):
+    tool_fn, ctx, tmp_path = workflow_tool
+    await tool_fn(action="set", workflow="refine", phase="compile", protocol="bgp")
+
+    result = await tool_fn(
+        action="set", workflow="refine", phase="diagnose", protocol="bgp"
+    )
+
+    assert result["phase_transition"] == {"from": "compile", "to": "diagnose"}
+    assert [e for e in _journal_events(tmp_path) if e["type"] == "workflow_ended"] == []
 
 
 # ---------------------------------------------------------------------------

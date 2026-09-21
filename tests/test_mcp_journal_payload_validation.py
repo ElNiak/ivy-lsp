@@ -256,8 +256,12 @@ _CLOSED_TYPE_PAYLOADS = [
     ("session_start", {"resumed_from": None}, "bogus_extra"),
     ("session_end", {"reason": "clean_stop"}, "bogus_extra"),
     ("phase_transition", {"from": "a", "to": "b"}, "bogus_extra"),
-    ("context_switch", {"detection": "d", "mode": "m"}, "bogus_extra"),
     ("gate_dispatched", {"gate": "g2", "trigger": "t", "artifact": "a"}, "bogus_extra"),
+    (
+        "workflow_ended",
+        {"outcome": "completed", "workflow": "refine", "last_phase": "compile"},
+        "bogus_extra",
+    ),
     (
         "plan_approved",
         {"workflow": "w", "phase_before_plan": "p", "plan_file": "f"},
