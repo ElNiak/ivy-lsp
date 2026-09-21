@@ -93,7 +93,7 @@ async def test_conforming_payload_writes_with_no_warning(workflow_tool):
     result = await tool_fn(
         action="append_journal",
         event_type="pending_dispatch",
-        state=json.dumps({"target_workflow": "refine", "reason": "scoped done"}),
+        state=json.dumps({"target_workflow": "refine", "detail": "scoped done"}),
         protocol="bgp",
     )
 
@@ -194,7 +194,7 @@ async def test_detail_over_the_cap_is_truncated_with_a_marker(workflow_tool):
 async def test_known_type_missing_required_field_warns_and_still_writes(
     workflow_tool,
 ):
-    """pending_dispatch without 'reason' still writes, with a warning naming it."""
+    """pending_dispatch without 'detail' still writes, with a warning naming it."""
     tool_fn, ctx, tmp_path = workflow_tool
 
     result = await tool_fn(
@@ -206,7 +206,7 @@ async def test_known_type_missing_required_field_warns_and_still_writes(
 
     assert result["success"] is True
     assert "warnings" in result
-    assert any("reason" in w for w in result["warnings"])
+    assert any("detail" in w for w in result["warnings"])
     assert result["journal_size"] == 1
 
     journal_file = (
@@ -339,7 +339,7 @@ async def test_pending_dispatch_plan_file_extra_key_warns_and_still_writes(
 # assertion tautological -- it would pass no matter what the registry says.
 _CLOSED_TYPE_PAYLOADS = [
     ("session_start", {"resumed_from": None}, "bogus_extra"),
-    ("session_end", {"reason": "clean_stop"}, "bogus_extra"),
+    ("turn_end", {"reason": "clean_stop"}, "bogus_extra"),
     ("phase_transition", {"from": "a", "to": "b"}, "bogus_extra"),
     ("gate_dispatched", {"gate": "g2", "trigger": "t", "artifact": "a"}, "bogus_extra"),
     (
@@ -364,12 +364,74 @@ _CLOSED_TYPE_PAYLOADS = [
     ("knowledge_captured", {"rule_file": "r", "summary": "s"}, "bogus_extra"),
     (
         "pending_dispatch",
-        {"target_workflow": "refine", "reason": "x"},
+        {"target_workflow": "refine", "detail": "x"},
         "dispatch_shape",
     ),
     ("verify_result", {"status": "PASS", "isolate": "i"}, "bogus_extra"),
     ("iut_result", {"iut": "i", "verdict": "NO_VIOLATION_FOUND"}, "bogus_extra"),
 ]
+
+
+# Journal map ticket 13 (2026-09-21): `session_end` -> `turn_end`,
+# `pending_dispatch.reason` -> `detail`. Rows already on disk are a record and
+# are read back under the current names at the read door (`get_journal`),
+# never rewritten.
+_LEGACY_ROWS = """\
+- ts: '2026-09-03T00:00:00+00:00'
+  type: session_end
+  workflow: refine
+  phase: '1'
+  payload:
+    reason: clean_stop
+    clean: true
+  event_id: aaaaaaaaaaaa
+- ts: '2026-09-03T00:00:01+00:00'
+  type: pending_dispatch
+  workflow: refine
+  phase: '1'
+  payload:
+    target_workflow: review
+    reason: post-G0-SOUND
+  event_id: bbbbbbbbbbbb
+"""
+
+
+@pytest.mark.asyncio
+async def test_session_end_is_no_longer_a_registered_type(workflow_tool):
+    """The retired name is refused on write; the Stop hook writes `turn_end`."""
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="session_end",
+        state=json.dumps({"reason": "clean_stop"}),
+        protocol="bgp",
+    )
+
+    assert result["success"] is False
+    assert "session_end" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_get_journal_reads_legacy_rows_under_their_current_names(workflow_tool):
+    """Old rows come back as `turn_end` / `detail`; the file is untouched."""
+    tool_fn, ctx, tmp_path = workflow_tool
+    journal_file = (
+        tmp_path / "protocol-testing" / "bgp" / ".panther-ivy" / "workflow-journal.yaml"
+    )
+    journal_file.parent.mkdir(parents=True, exist_ok=True)
+    journal_file.write_text(_LEGACY_ROWS)
+
+    result = await tool_fn(action="get_journal", protocol="bgp")
+
+    assert result["success"] is True
+    assert [e["type"] for e in result["entries"]] == ["turn_end", "pending_dispatch"]
+    assert result["entries"][1]["payload"] == {
+        "target_workflow": "review",
+        "detail": "post-G0-SOUND",
+    }
+    assert result["total"] == 2
+    assert journal_file.read_text() == _LEGACY_ROWS
 
 
 @pytest.mark.asyncio

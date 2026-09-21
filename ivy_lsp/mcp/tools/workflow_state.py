@@ -57,7 +57,7 @@ _KNOWN_WORKFLOWS = frozenset(
 _VALID_EVENT_TYPES = frozenset(
     {
         "session_start",
-        "session_end",
+        "turn_end",
         "decision",
         "phase_transition",
         "progress",
@@ -76,6 +76,14 @@ _VALID_EVENT_TYPES = frozenset(
 # `context_switch` was retired 2026-09-21 (journal map ticket 07, ruling 6): no
 # writer since 2026-04-28 on either surface. Its archived rows stay readable;
 # this set is consulted only on the write path.
+#
+# `session_end` became `turn_end` on 2026-09-21 (journal map ticket 13): the
+# plugin's writer is a Stop hook, so the row lands on every turn end while a
+# workflow is active and never meant "the session ended". Old rows are not
+# rewritten; `_alias_legacy_entry` reads them back as `turn_end` in
+# `_handle_get_journal` -- at the read door, never in `_load_entries`, so a
+# rotation re-dumps them as written. Same ticket: `pending_dispatch.reason`
+# became `detail`, and `session_start.stale_cleared` was retired.
 
 # Event types whose payload keys are open-ended evidence rather than a
 # closed field list: `progress` was already exempt (contract §3 declares
@@ -104,9 +112,9 @@ _OPEN_PAYLOAD_TYPES = frozenset(
 _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
     "session_start": {
         "required": ("resumed_from",),
-        "optional": ("stale_cleared",),
+        "optional": (),
     },
-    "session_end": {
+    "turn_end": {
         "required": ("reason",),
         "optional": ("clean", "phase_at_exit"),
     },
@@ -164,7 +172,7 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
         "optional": ("g6_cycle", "kept_count", "dropped_count"),
     },
     "pending_dispatch": {
-        "required": ("target_workflow", "reason"),
+        "required": ("target_workflow", "detail"),
         "optional": ("phase_hint", "source_workflow", "source_phase"),
     },
     "verify_result": {
@@ -190,7 +198,7 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
 # ivy_lsp.mcp.outcome by a runtime test rather than imported). A value outside
 # the set warns and is still written -- the missing-required-key policy.
 _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
-    "session_end": {
+    "turn_end": {
         "reason": frozenset({"clean_stop", "stale_workflow"}),
     },
     "workflow_ended": {
@@ -1062,6 +1070,41 @@ def _rotate_journal(state_path: str, entries: list[dict], warnings: list[str]) -
     return True
 
 
+def _alias_legacy_entry(entry: dict) -> dict:
+    """Read a pre-2026-09-21 journal row under its current field names.
+
+    Journal map ticket 13 renamed the turn-end row (``session_end`` ->
+    ``turn_end``) and ``pending_dispatch``'s free-text field (``reason`` ->
+    ``detail``). The 306 existing rows are a record and are not rewritten;
+    this maps them at the read door instead. Deliberately NOT applied in
+    ``_load_entries``: ``rotate_journal`` reads through that and dumps the
+    kept half back, so an alias there would rewrite history on rotation.
+    Mirrors the plugin's ``schema.py::alias_legacy_entry``.
+
+    Returns:
+        The entry unchanged when nothing applies; otherwise a shallow copy
+        with the current names, so the caller's list is never mutated.
+    """
+    if not isinstance(entry, dict):
+        return entry
+    changed = None
+    if entry.get("type") == "session_end":
+        changed = dict(entry)
+        changed["type"] = "turn_end"
+    if entry.get("type") == "pending_dispatch":
+        payload = entry.get("payload")
+        if (
+            isinstance(payload, dict)
+            and "reason" in payload
+            and "detail" not in payload
+        ):
+            changed = changed or dict(entry)
+            new_payload = dict(payload)
+            new_payload["detail"] = new_payload.pop("reason")
+            changed["payload"] = new_payload
+    return changed if changed is not None else entry
+
+
 def _handle_get_journal(
     ctx: Any,
     protocol: str | None,
@@ -1081,6 +1124,7 @@ def _handle_get_journal(
         # A read must not quarantine: leave the bytes for the next write to
         # preserve, and say so instead of reporting an empty history.
         return error_response(str(exc))
+    entries = [_alias_legacy_entry(e) for e in entries]
     result_entries = entries[-last_n:] if last_n < len(entries) else entries
     return {
         "success": True,

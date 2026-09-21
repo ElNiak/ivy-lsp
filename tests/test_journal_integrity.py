@@ -158,7 +158,7 @@ async def test_append_quarantines_corrupt_journal_instead_of_overwriting(bgp_too
     result = await tool_fn(
         action="append_journal",
         event_type="pending_dispatch",
-        state=json.dumps({"target_workflow": "refine", "reason": "scoped done"}),
+        state=json.dumps({"target_workflow": "refine", "detail": "scoped done"}),
         protocol="bgp",
     )
 
@@ -201,7 +201,7 @@ async def test_append_re_reads_when_a_peer_quarantined_first(bgp_tool, monkeypat
     result = await tool_fn(
         action="append_journal",
         event_type="pending_dispatch",
-        state=json.dumps({"target_workflow": "refine", "reason": "scoped done"}),
+        state=json.dumps({"target_workflow": "refine", "detail": "scoped done"}),
         protocol="bgp",
     )
 
