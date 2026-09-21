@@ -149,6 +149,7 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
             "artifacts",
             "tool_name",
             "plan_approved_ts",
+            "observed_action",
         ),
     },
     "gate_verdict": {
@@ -246,6 +247,7 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
         "gate": frozenset(
             {"g0", "g0b", "g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8"}
         ),
+        "methodology": frozenset({"nct", "nact", "nsct"}),
     },
     "iut_result": {
         "verdict": frozenset(
@@ -258,8 +260,21 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
 # with a visible marker, never dropped. Mirrors the plugin's `_FREE_TEXT_LIMITS`.
 _FREE_TEXT_LIMITS: dict[str, dict[str, int]] = {
     "workflow_ended": {"detail": 500},
+    "gate_dispatched": {"observed_action": 500},
 }
 _TRUNCATION_MARKER = " …[truncated]"
+
+# Path-shaped fields and their length caps (journal map ticket 15, from 04's
+# rulings 1-2): the value is a filesystem path to the one thing the event
+# names -- `gate_dispatched.artifact` is the file the gate judged -- so it is
+# newline-free and short. A value that fails is moved into the warning and the
+# field is written as None: warn-and-write, never a dropped row, and a reader
+# that treats the field as a path never receives a heredoc (five archived G0b
+# rows hold one). Mirrors the plugin's `_FIELD_SHAPES`; parity is pinned by the
+# plugin's tests/test_journal_value_enums.py, so every entry stays a literal.
+_FIELD_SHAPES: dict[str, dict[str, int]] = {
+    "gate_dispatched": {"artifact": 1024},
+}
 
 #: The outcomes a clear may name (ticket 01, ruling 3); `unspecified` is the
 #: warn-and-write fallback, never a choice.
@@ -269,11 +284,12 @@ _WORKFLOW_OUTCOMES = _EVENT_VALUE_ENUMS["workflow_ended"]["outcome"]
 def _validate_payload_values(
     event_type: str, payload: dict, warnings: list[str]
 ) -> dict:
-    """Warn on out-of-vocabulary values and truncate capped free text.
+    """Warn on out-of-vocabulary values, cap free text, null a non-path value.
 
-    Returns the payload to write -- a copy when truncation changed it, so the
-    caller's dict is never rewritten under it. Mirrors the value check and the
-    free-text cap in the plugin's ``append_journal_event``.
+    Returns the payload to write -- a copy when truncation or nulling changed
+    it, so the caller's dict is never rewritten under it. Mirrors the value
+    check, the free-text cap and the shape rule in the plugin's
+    ``append_journal_event``.
     """
     for field, members in _EVENT_VALUE_ENUMS.get(event_type, {}).items():
         if field in payload and payload[field] not in members:
@@ -288,6 +304,24 @@ def _validate_payload_values(
             payload[field] = (
                 value[: limit - len(_TRUNCATION_MARKER)] + _TRUNCATION_MARKER
             )
+    # Path-shaped fields (journal map ticket 15): a newline or an over-limit
+    # value is not a path. It goes into the warning and the field is written
+    # as None, so the row and its gate survive while no reader that treats
+    # the field as a path is handed free text.
+    for field, limit in _FIELD_SHAPES.get(event_type, {}).items():
+        value = payload.get(field)
+        if isinstance(value, str) and ("\n" in value or len(value) > limit):
+            why = (
+                "contains a newline"
+                if "\n" in value
+                else f"{len(value)} characters, over the {limit} cap"
+            )
+            warnings.append(
+                f"{event_type}.{field} is not path-shaped ({why}) -- written "
+                "as null (journaling-writers.md §3)"
+            )
+            payload = dict(payload)
+            payload[field] = None
     return payload
 
 
@@ -582,9 +616,13 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
           required field for a known event_type, or when it carries a key
           outside that type's closed required/optional set -- the latter
           check is skipped for the four open-payload types in
-          _OPEN_PAYLOAD_TYPES; also when an unreadable journal was moved to
-          a sibling ``.corrupt-<stamp>`` file and a fresh one started, or
-          when rotation was skipped because the archive is unreadable)
+          _OPEN_PAYLOAD_TYPES; when a value is outside its closed vocabulary
+          (_EVENT_VALUE_ENUMS, written as given); when a path-shaped field
+          such as gate_dispatched.artifact holds a newline or more than its
+          _FIELD_SHAPES cap (written as null); also when an unreadable
+          journal was moved to a sibling ``.corrupt-<stamp>`` file and a
+          fresh one started, or when rotation was skipped because the
+          archive is unreadable)
         - get_journal: {success, entries, count, total, protocol_dir};
           {success: false, message} when the journal exists but cannot be
           parsed -- the bytes are left in place for the next write to

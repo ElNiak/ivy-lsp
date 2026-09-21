@@ -496,6 +496,142 @@ async def test_open_payload_type_extra_key_is_not_flagged(
     ), f"{event_type} must not warn on ad-hoc evidence key {extra_key!r}"
 
 
+@pytest.mark.asyncio
+async def test_gate_dispatched_heredoc_artifact_is_nulled_with_a_warning(
+    workflow_tool,
+):
+    """Ticket 15 (from 04): a heredoc `artifact` is nulled, with a warning.
+
+    `gate_dispatched.artifact` is a filesystem path to the one thing the gate
+    judged, never free text. A value with a newline fails the shape rule in `_FIELD_SHAPES`: it is
+    moved into a warning and the row is written with `artifact: null` --
+    warn-and-write, like the enums, so the gate is still recorded. Five
+    archived G0b rows hold whole shell heredocs here; this is the door they
+    came in by. Read back from DISK: the property is what was written.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+    heredoc = "cat <<'EOF' > x.py\nprint(1)\nEOF"
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="gate_dispatched",
+        state=json.dumps({"gate": "g0b", "trigger": "t", "artifact": heredoc}),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    warnings = result.get("warnings") or []
+    assert any(
+        "gate_dispatched.artifact is not path-shaped" in w and "null" in w
+        for w in warnings
+    ), warnings
+    written = _journal_payloads(tmp_path)[-1]
+    assert written["artifact"] is None
+    assert written["gate"] == "g0b"
+
+
+@pytest.mark.asyncio
+async def test_gate_dispatched_artifact_length_cap_is_the_edge(workflow_tool):
+    """At the cap the path is written as given; one over, it is nulled."""
+    from ivy_lsp.mcp.tools.workflow_state import _FIELD_SHAPES
+
+    tool_fn, ctx, tmp_path = workflow_tool
+    limit = _FIELD_SHAPES["gate_dispatched"]["artifact"]
+
+    at_cap = await tool_fn(
+        action="append_journal",
+        event_type="gate_dispatched",
+        state=json.dumps({"gate": "g2", "trigger": "t", "artifact": "p" * limit}),
+        protocol="bgp",
+    )
+    assert "warnings" not in at_cap
+    assert _journal_payloads(tmp_path)[-1]["artifact"] == "p" * limit
+
+    over = await tool_fn(
+        action="append_journal",
+        event_type="gate_dispatched",
+        state=json.dumps({"gate": "g2", "trigger": "t", "artifact": "p" * (limit + 1)}),
+        protocol="bgp",
+    )
+    assert any("over the" in w for w in over.get("warnings") or []), over
+    assert _journal_payloads(tmp_path)[-1]["artifact"] is None
+
+
+@pytest.mark.asyncio
+async def test_gate_dispatched_methodology_is_a_closed_vocabulary(workflow_tool):
+    """04's ruling 4: `methodology` stays, closed to {nct, nact, nsct}.
+
+    A member passes silently; anything else warns and is written as given.
+    The hook writers omit the key when they have no value, so `null` is no
+    longer a shape any plugin writer can produce.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    member = await tool_fn(
+        action="append_journal",
+        event_type="gate_dispatched",
+        state=json.dumps(
+            {"gate": "g2", "trigger": "t", "artifact": "a.ivy", "methodology": "nct"}
+        ),
+        protocol="bgp",
+    )
+    assert "warnings" not in member
+
+    stranger = await tool_fn(
+        action="append_journal",
+        event_type="gate_dispatched",
+        state=json.dumps(
+            {
+                "gate": "g2",
+                "trigger": "t",
+                "artifact": "a.ivy",
+                "methodology": "banana",
+            }
+        ),
+        protocol="bgp",
+    )
+    warnings = stranger.get("warnings") or []
+    assert any(
+        "gate_dispatched.methodology='banana'" in w and "closed" in w for w in warnings
+    ), warnings
+    assert _journal_payloads(tmp_path)[-1]["methodology"] == "banana"
+
+
+@pytest.mark.asyncio
+async def test_gate_dispatched_observed_action_is_capped_free_text(workflow_tool):
+    """04's ruling 3: `observed_action` is capped free text beside the artifact.
+
+    A G0b action -- a Bash command or a file path -- is not the artifact; it
+    rides beside it in `observed_action`, free text capped at 500 with the
+    marker, and is a documented key (no extra-key warning).
+    """
+    from ivy_lsp.mcp.tools.workflow_state import _FREE_TEXT_LIMITS, _TRUNCATION_MARKER
+
+    tool_fn, ctx, tmp_path = workflow_tool
+    limit = _FREE_TEXT_LIMITS["gate_dispatched"]["observed_action"]
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="gate_dispatched",
+        state=json.dumps(
+            {
+                "gate": "g0b",
+                "trigger": "t",
+                "artifact": "/plans/p.md",
+                "observed_action": "echo " + "x" * (limit + 100),
+            }
+        ),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert "warnings" not in result
+    written = _journal_payloads(tmp_path)[-1]
+    assert written["artifact"] == "/plans/p.md"
+    assert len(written["observed_action"]) == limit
+    assert written["observed_action"].endswith(_TRUNCATION_MARKER)
+
+
 def test_closed_and_open_types_cover_the_full_registry() -> None:
     """Every _VALID_EVENT_TYPES member is either closed-tested or open-exempt.
 
