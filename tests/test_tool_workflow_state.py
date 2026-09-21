@@ -319,10 +319,14 @@ async def test_clear_response_drops_action(workflow_tool):
 
     result = await tool_fn(action="clear", protocol="bgp", outcome="completed")
 
+    # journal map ticket 14: the clear names the workflow_ended row it wrote so
+    # the plugin's PostToolUse stamp hook can find it.
+    (event,) = [e for e in _journal_events(tmp_path) if e["type"] == "workflow_ended"]
     assert result == {
         "success": True,
         "protocol_dir": str(tmp_path / "protocol-testing" / "bgp"),
         "ended": True,
+        "journal_event_ids": [event["event_id"]],
     }
 
 
@@ -385,6 +389,7 @@ async def test_clear_with_no_active_workflow_records_nothing(workflow_tool):
     result = await tool_fn(action="clear", protocol="bgp", outcome="completed")
 
     assert result["ended"] is False
+    assert result["journal_event_ids"] == []
     assert "warnings" not in result
     assert [e for e in _journal_events(tmp_path) if e["type"] == "workflow_ended"] == []
 
@@ -408,6 +413,10 @@ async def test_set_of_a_different_workflow_records_superseded_first(workflow_too
     assert event["payload"]["last_phase"] == "compile"
     assert "review" in event["payload"]["detail"]
     assert "warnings" not in result
+    # journal map ticket 14: the superseded row ended a workflow that may be a
+    # peer's, so it is NOT named for the stamp hook; it stays session_id null.
+    assert result["journal_event_ids"] == []
+    assert event["session_id"] is None
 
 
 @pytest.mark.asyncio
@@ -421,6 +430,13 @@ async def test_set_of_the_same_workflow_is_an_update_not_an_end(workflow_tool):
 
     assert result["phase_transition"] == {"from": "compile", "to": "diagnose"}
     assert [e for e in _journal_events(tmp_path) if e["type"] == "workflow_ended"] == []
+    # journal map ticket 14: the phase_transition row is this caller's own and
+    # is named for the stamp hook; it is written with session_id null.
+    (transition,) = [
+        e for e in _journal_events(tmp_path) if e["type"] == "phase_transition"
+    ]
+    assert result["journal_event_ids"] == [transition["event_id"]]
+    assert transition["session_id"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -447,6 +463,10 @@ async def test_append_journal_response_shape(workflow_tool):
     # Old "event" echo must not reappear
     assert "event" not in result
     assert "action" not in result
+    # journal map ticket 14: the append names the row it wrote, twice -- the
+    # scalar for a reader, the list for the stamp hook's uniform shape.
+    assert len(result["event_id"]) == 12
+    assert result["journal_event_ids"] == [result["event_id"]]
 
 
 @pytest.mark.asyncio
@@ -475,6 +495,10 @@ async def test_append_journal_persists_entry(workflow_tool):
     event_id = entries[0]["event_id"]
     assert len(event_id) == 12
     assert all(c in "0123456789abcdef" for c in event_id)
+    # journal map ticket 14: the sixth envelope key is present and null -- the
+    # engine never guesses a session; the plugin's hook stamps it afterwards.
+    assert "session_id" in entries[0]
+    assert entries[0]["session_id"] is None
 
 
 @pytest.mark.asyncio

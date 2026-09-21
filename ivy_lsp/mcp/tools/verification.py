@@ -540,7 +540,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict:
         """Runs ivy_check on an Ivy file to verify formal properties.
 
-        Returns: {success: bool, diagnostics: [{file, line, severity, message}], check_results, cached: bool, duration_seconds, warnings: [str] when the run could not be journalled}
+        Returns: {success: bool, diagnostics: [{file, line, severity, message}], check_results, cached: bool, duration_seconds, warnings: [str] when the run could not be journalled, journal_event_ids: [str] and journal_protocol_dir: str when verify_result rows were journalled (absent otherwise) -- the plugin's PostToolUse hook stamps those rows with the calling session's id}
 
         Run ivy_compile first to catch compilation errors. For fast structural lint, use ivy_diagnostics mode=structural.
 
@@ -865,6 +865,14 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                             ctx, relative_path, iso, sub
                         )
                     )
+                    # The writer records what it wrote on the sub-run dict it
+                    # was handed; the merged result is what the caller (and the
+                    # stamping hook) sees, so lift the ids onto it.
+                    if sub.get("journal_event_ids"):
+                        result.setdefault("journal_event_ids", []).extend(
+                            sub["journal_event_ids"]
+                        )
+                        result["journal_protocol_dir"] = sub["journal_protocol_dir"]
                 # One cause -- no active workflow, say -- yields the identical
                 # warning once per isolate. Saying it N times tells the caller
                 # nothing the first one did not.

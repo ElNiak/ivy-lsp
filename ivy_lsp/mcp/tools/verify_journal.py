@@ -237,10 +237,19 @@ def _journal(
             "phase": active.get("phase"),
             "payload": payload,
             "event_id": uuid4().hex[:12],
+            # Written null; the plugin's PostToolUse hook stamps these rows by
+            # the ids handed back on the result below (journal map ticket 02).
+            "session_id": None,
         }
         for payload in events
     ]
     _append_journal_entries(state_path, entries, warnings)
+    # Tell the caller -- and through it the stamping hook -- exactly which rows
+    # were written and where. Absent (not empty) on every path above that
+    # wrote nothing, so a reader can tell "nothing to stamp" from "stamped
+    # zero of a list".
+    result.setdefault("journal_event_ids", []).extend(e["event_id"] for e in entries)
+    result["journal_protocol_dir"] = protocol_dir
     logger.info(
         "verify_result: %d event(s) appended for %s", len(entries), protocol_dir
     )

@@ -348,6 +348,12 @@ def _workflow_ended_entry(
         "phase": active.get("phase"),
         "payload": payload,
         "event_id": uuid4().hex[:12],
+        # session_id: the engine is handed no session identity (journal map
+        # ticket 02); the plugin's PostToolUse hook `record/journal-stamp.py`
+        # stamps the rows whose event_id the tool response names. A
+        # `superseded` row is deliberately NOT named in any response: it ends
+        # a workflow that may be a peer's, so it stays null.
+        "session_id": None,
     }
 
 
@@ -551,19 +557,28 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         go through ``error_response()``.
 
         Modes (return shapes):
-        - set: {success, protocol_dir, started, phase_transition, warnings?}
+        - set: {success, protocol_dir, started, phase_transition,
+          journal_event_ids, warnings?} (journal_event_ids names the
+          phase_transition row when one was written -- never the
+          `superseded` row, which ended a workflow that may be a peer's)
           (warnings present when a phase transition found the journal
           unreadable and quarantined it)
         - get: {success, active, workflow, phase, protocol_dir, ...}
-        - clear: {success, protocol_dir, ended, warnings?} -- `ended` is
+        - clear: {success, protocol_dir, ended, journal_event_ids, warnings?}
+          (journal_event_ids names the workflow_ended row when one was
+          written, for the plugin's stamp hook) -- `ended` is
           whether a workflow_ended event was written (False when no workflow
           was active); warnings present when no `outcome` was given (the
           event is written with outcome "unspecified") or the journal was
           quarantined
         - get_build: {success, has_build, state, protocol_dir}
         - set_build: {success, protocol_dir}
-        - append_journal: {success, protocol_dir, ts, journal_size, rotated,
-          warnings?} (warnings present when the payload is missing a
+        - append_journal: {success, protocol_dir, ts, event_id,
+          journal_event_ids, journal_size, rotated, warnings?} (event_id is
+          the row just written, journal_event_ids the same id as a one-element
+          list -- every journal row is written with session_id null and the
+          plugin's PostToolUse hook record/journal-stamp.py stamps the rows
+          these ids name; warnings present when the payload is missing a
           required field for a known event_type, or when it carries a key
           outside that type's closed required/optional set -- the latter
           check is skipped for the four open-payload types in
@@ -691,6 +706,7 @@ def _handle_set(
         yaml.safe_dump(data, f)
 
     phase_transition: dict[str, str] | None = None
+    journal_event_ids: list[str] = []
     if workflow not in _KNOWN_WORKFLOWS:
         warnings.append(
             f"[ivy-workflow] '{workflow}' is not a known workflow "
@@ -703,20 +719,21 @@ def _handle_set(
         # One critical section over read-modify-write: the plugin's hook
         # processes append to this same file, and flock only serialises
         # writers that both take it.
+        transition_entry = {
+            "ts": started,
+            "type": "phase_transition",
+            "workflow": workflow,
+            "phase": phase,
+            "payload": phase_transition,
+            # event_id: see _handle_append_journal's comment below.
+            "event_id": uuid4().hex[:12],
+            "session_id": None,
+        }
         with journal_lock(_journal_file(state_path)):
             entries = _load_or_quarantine(state_path, warnings)
-            entries.append(
-                {
-                    "ts": started,
-                    "type": "phase_transition",
-                    "workflow": workflow,
-                    "phase": phase,
-                    "payload": phase_transition,
-                    # event_id: see _handle_append_journal's comment below.
-                    "event_id": uuid4().hex[:12],
-                }
-            )
+            entries.append(transition_entry)
             _write_journal(state_path, entries)
+        journal_event_ids.append(transition_entry["event_id"])
 
     logger.info("Workflow state set: %s/%s in %s", workflow, phase, protocol_dir)
     result: dict = {
@@ -724,6 +741,9 @@ def _handle_set(
         "protocol_dir": protocol_dir,
         "started": started,
         "phase_transition": phase_transition,
+        # Only the rows this caller's own workflow produced; the `superseded`
+        # row (if any) ended a workflow that may be a peer's and is not listed.
+        "journal_event_ids": journal_event_ids,
     }
     if warnings:
         result["warnings"] = warnings
@@ -791,10 +811,12 @@ def _handle_clear(
     warnings: list[str] = []
     active = _read_active_state(state_path)
     ended = False
+    journal_event_ids: list[str] = []
     if active and active.get("workflow"):
         entry = _workflow_ended_entry(active, outcome, detail, warnings)
         _append_journal_entries(state_path, [entry], warnings)
         ended = True
+        journal_event_ids.append(entry["event_id"])
 
     filepath = os.path.join(state_path, _ACTIVE_WORKFLOW_FILE)
     try:
@@ -807,6 +829,7 @@ def _handle_clear(
         "success": True,
         "protocol_dir": protocol_dir,
         "ended": ended,
+        "journal_event_ids": journal_event_ids,
     }
     if warnings:
         result["warnings"] = warnings
@@ -985,6 +1008,10 @@ def _handle_append_journal(
         "phase": phase,
         "payload": payload,
         "event_id": uuid4().hex[:12],
+        # Written null: the engine has no session identity. The plugin's
+        # PostToolUse hook `record/journal-stamp.py` stamps this row under
+        # journal_lock, keyed by the event_id returned below (journal map 02).
+        "session_id": None,
     }
     journal_size, rotated = _append_journal_entries(state_path, [entry], warnings)
 
@@ -993,6 +1020,8 @@ def _handle_append_journal(
         "success": True,
         "protocol_dir": protocol_dir,
         "ts": ts,
+        "event_id": entry["event_id"],
+        "journal_event_ids": [entry["event_id"]],
         "journal_size": journal_size,
         "rotated": rotated,
     }

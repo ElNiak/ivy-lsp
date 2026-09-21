@@ -216,17 +216,24 @@ def test_writer_appends_one_event_per_isolate_with_workflow_and_phase(
         lock_calls.append(journal_path)
         return real_lock(journal_path)
 
+    result = _result(_TWO_ISOLATES)
     with patch.object(workflow_state, "journal_lock", counting_lock):
         warnings = journal_verify_result(
             _Ctx(root=str(tmp_path)),
             "protocol-testing/bgp/bgp_tests/x.ivy",
             None,
-            _result(_TWO_ISOLATES),
+            result,
         )
 
     assert warnings == []
     assert len(lock_calls) == 1
     entries = _journal_entries(state_path)
+    # journal map ticket 14: the writer names what it wrote and where, on the
+    # result the tool returns, so the plugin's stamp hook can find the rows; the
+    # rows themselves are written with session_id null.
+    assert result["journal_event_ids"] == [e["event_id"] for e in entries]
+    assert result["journal_protocol_dir"] == str(tmp_path / "protocol-testing" / "bgp")
+    assert all(e["session_id"] is None for e in entries)
     assert [(e["type"], e["workflow"], e["phase"], e["payload"]) for e in entries] == [
         ("verify_result", "refine", "verify", {"status": "PASS", "isolate": "iso_a"}),
         (
@@ -244,15 +251,20 @@ def test_writer_without_active_workflow_writes_nothing_and_warns(
     tmp_path: Path,
 ) -> None:
     state_path = _state_dir(tmp_path)
+    result = _result(_TWO_ISOLATES)
     warnings = journal_verify_result(
         _Ctx(root=str(tmp_path)),
         "protocol-testing/bgp/bgp_tests/x.ivy",
         None,
-        _result(_TWO_ISOLATES),
+        result,
     )
     assert warnings == [
         "verify_result not journalled: no active workflow for protocol bgp"
     ]
+    # Nothing written -> the ids are ABSENT, not an empty list: the stamp hook
+    # must be able to tell "nothing to stamp" from "stamped zero of a list".
+    assert "journal_event_ids" not in result
+    assert "journal_protocol_dir" not in result
     assert _journal_entries(state_path) == []
 
 
