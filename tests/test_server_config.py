@@ -43,7 +43,7 @@ class TestServerConfigFromEnv:
         assert cfg.verify_timeout == 120.0
         assert cfg.tool_compile_timeout == 300.0
         assert cfg.show_model_timeout == 30.0
-        assert cfg.observability_enabled is False
+        assert cfg.observability_enabled is True
         assert cfg.observability_dir is None
 
     def test_bulk_analysis_disabled(self):
@@ -153,7 +153,18 @@ class TestServerConfigFromEnv:
         with pytest.raises(AttributeError):
             cfg.log_level = "DEBUG"  # type: ignore[misc]
 
-    def test_observability_enabled_follows_debug_when_unset(self):
+    def test_observability_enabled_by_default_with_no_environment(self):
+        """Journal map ticket 10, ruling 4: ON on both surfaces, decoupled from debug.
+
+        Until 2026-09-22 the default followed ``IVY_LSP_DEBUG_LOG``, so a spawn
+        with no environment at all (Serena's) ran with observability off.
+        """
+        with patch.dict(os.environ, {}, clear=True):
+            cfg = ServerConfig.from_env()
+        assert cfg.debug_log is False
+        assert cfg.observability_enabled is True
+
+    def test_observability_enabled_does_not_follow_debug(self):
         with patch.dict(os.environ, {"IVY_LSP_DEBUG_LOG": "1"}, clear=True):
             cfg = ServerConfig.from_env()
         assert cfg.debug_log is True

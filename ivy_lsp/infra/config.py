@@ -146,8 +146,12 @@ class ServerConfig:
     def from_env(cls) -> ServerConfig:
         """Read all ``IVY_LSP_*`` environment variables and return a config."""
         debug_log = _bool_env("IVY_LSP_DEBUG_LOG", "0")
-        obs_raw = os.environ.get("IVY_OBSERVABILITY_ENABLED")
-        observability_enabled = debug_log if obs_raw is None else (obs_raw != "0")
+        # Observability defaults ON, decoupled from the debug-log flag (journal
+        # map ticket 10, ruling 4): the plugin's hooks default it on
+        # (lib/log_event.py) and both live configurations run with it on, so a
+        # spawn that carries no environment at all -- Serena's -- used to be the
+        # one server writing no events.jsonl. "0" still disables it.
+        observability_enabled = _bool_env("IVY_OBSERVABILITY_ENABLED", "1")
 
         return cls(
             log_level=os.environ.get("IVY_LSP_LOG_LEVEL", "INFO").upper(),

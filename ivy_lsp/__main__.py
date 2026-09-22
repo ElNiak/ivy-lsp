@@ -80,6 +80,14 @@ def _setup_log_rotation() -> str:
     Writes to the session log directory when available, falling back to
     ``/tmp/ivy-lsp.log``.  Returns the resolved log path.
 
+    The launcher (``start-ivy-server.sh``) normally names the file and hands
+    it over as ``IVY_LSP_LOG_FILE``. A spawn that carries no environment --
+    Serena's ``IvyLanguageServer`` -- reaches the fallback, which names the
+    file as the launcher would, ``ivy-<mode>-<ts>-<pid>.log`` in the resolved
+    session directory, so every session directory reads the same way (journal
+    map ticket 10's landing assumption, landed by 18; it was ``ivy-lsp.log``
+    until 2026-09-22).
+
     Env vars:
       - ``IVY_LSP_LOG_FILE``: log path (overrides session-aware resolution)
       - ``IVY_LSP_LOG_MAX_BYTES``: max bytes per file (default 10 MB)
@@ -97,7 +105,7 @@ def _setup_log_rotation() -> str:
 
             session_dir = resolve_session_log_dir(get_session_id())
             session_dir.mkdir(parents=True, exist_ok=True)
-            log_path = str(session_dir / "ivy-lsp.log")
+            log_path = str(session_dir / _launcher_style_log_name())
         except Exception:
             log_path = "/tmp/ivy-lsp.log"
     try:
@@ -119,6 +127,17 @@ def _setup_log_rotation() -> str:
     )
     logging.getLogger().addHandler(handler)
     return log_path
+
+
+def _launcher_style_log_name() -> str:
+    """The log file name the launcher would have chosen for this process.
+
+    ``ivy-<mode>-<ts>-<pid>.log``: ``mode`` is ``mcp`` under ``--mcp`` and
+    ``lsp`` otherwise, ``ts`` is ``%Y-%m-%dT%H%M%S`` as the launcher formats
+    it, ``pid`` is this process.
+    """
+    mode = "mcp" if "--mcp" in sys.argv else "lsp"
+    return f"ivy-{mode}-{time.strftime('%Y-%m-%dT%H%M%S')}-{os.getpid()}.log"
 
 
 def _find_session_heartbeat() -> str | None:
