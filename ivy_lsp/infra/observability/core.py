@@ -525,12 +525,12 @@ def describe_logging_config() -> dict[str, Any]:
     """Return a summary of all active logging configuration for diagnostics."""
     from ivy_lsp.infra.config import get_config
     from ivy_lsp.infra.observability.session import (
-        get_session_id,
+        get_session_id_with_source,
         resolve_session_log_dir,
     )
 
     cfg = get_config()
-    session_id = get_session_id()
+    session_id, session_id_source = get_session_id_with_source()
     return {
         "log_level": cfg.log_level,
         "activity_level": cfg.activity_level,
@@ -543,5 +543,9 @@ def describe_logging_config() -> dict[str, Any]:
         "trace_all_functions": cfg.trace_all_functions,
         "handlers": [type(h).__name__ for h in logging.getLogger().handlers],
         "session_id": session_id,
-        "session_log_dir": str(resolve_session_log_dir(session_id)),
+        "session_id_source": session_id_source,
+        # None for an unresolved session: it names no directory (ticket 11, ruling 4).
+        "session_log_dir": (
+            None if session_id is None else str(resolve_session_log_dir(session_id))
+        ),
     }

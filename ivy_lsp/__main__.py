@@ -12,6 +12,7 @@ import logging
 import os
 import signal
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -86,7 +87,9 @@ def _setup_log_rotation() -> str:
     file as the launcher would, ``ivy-<mode>-<ts>-<pid>.log`` in the resolved
     session directory, so every session directory reads the same way (journal
     map ticket 10's landing assumption, landed by 18; it was ``ivy-lsp.log``
-    until 2026-09-22).
+    until 2026-09-22). A process whose session is unresolved names no session
+    directory at all (ticket 11, ruling 4) and logs to
+    ``<tempdir>/ivy-lsp-<pid>.log`` instead.
 
     Env vars:
       - ``IVY_LSP_LOG_FILE``: log path (overrides session-aware resolution)
@@ -103,9 +106,15 @@ def _setup_log_rotation() -> str:
                 resolve_session_log_dir,
             )
 
-            session_dir = resolve_session_log_dir(get_session_id())
-            session_dir.mkdir(parents=True, exist_ok=True)
-            log_path = str(session_dir / _launcher_style_log_name())
+            session_id = get_session_id()
+            if session_id is None:
+                log_path = os.path.join(
+                    tempfile.gettempdir(), f"ivy-lsp-{os.getpid()}.log"
+                )
+            else:
+                session_dir = resolve_session_log_dir(session_id)
+                session_dir.mkdir(parents=True, exist_ok=True)
+                log_path = str(session_dir / _launcher_style_log_name())
         except Exception:
             log_path = "/tmp/ivy-lsp.log"
     try:
@@ -211,6 +220,18 @@ def _main_impl(startup_t0: float) -> None:
     # --- Full server setup below (LSP/MCP modes only) ---
     log = logging.getLogger("ivy_lsp")
 
+    # One id per process, pinned before anything names a file after it
+    # (journal map ticket 11, ruling 3; landed by 19). The launcher passes it
+    # down as IVY_SESSION_ID; a spawn with no environment -- Serena's
+    # IvyLanguageServer -- resolves it here, in the one written order.
+    from ivy_lsp.infra.observability.session import (
+        get_session_id_with_source,
+        pin_session_id,
+    )
+
+    session_id, session_source = get_session_id_with_source()
+    pin_session_id(session_id, source=session_source)
+
     # Add rotating file handler to prevent unbounded log growth
     resolved_log_path = _setup_log_rotation()
 
@@ -233,6 +254,18 @@ def _main_impl(startup_t0: float) -> None:
         message="Rotating log configured",
         data={"log_file": resolved_log_path},
         level=logging.INFO,
+    )
+    log_phase(
+        log,
+        category=LogCategory.MILESTONE,
+        phase="startup",
+        message=(
+            f"Session id pinned: {session_id} (source: {session_source})"
+            if session_id is not None
+            else "Session id unresolved; no session directory, no session events"
+        ),
+        data={"session_id": session_id, "source": session_source},
+        level=logging.INFO if session_id is not None else logging.WARNING,
     )
 
     # Add dedup filter to suppress cascading duplicate messages
@@ -268,7 +301,11 @@ def _main_impl(startup_t0: float) -> None:
             phase="startup",
             message="Observability paths ready",
             data={
-                "events_file": str(session_logger.events_file),
+                "events_file": (
+                    None
+                    if session_logger.events_file is None
+                    else str(session_logger.events_file)
+                ),
                 "debug_log_enabled": cfg.debug_log,
                 "debug_log_path": cfg.debug_log_path,
                 "elapsed_ms": round((time.perf_counter() - startup_t0) * 1000, 2),

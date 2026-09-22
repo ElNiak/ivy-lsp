@@ -27,11 +27,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# --- Session file cache (keyed by workspace root) ---
-_session_cache: dict[str, tuple[float, str]] = (
-    {}
-)  # ws_root -> (monotonic_time, session_id)
-_SESSION_CACHE_TTL = 5.0  # seconds
+# --- Session identity (journal map ticket 11, landed by 19 on 2026-09-22) ---
+#
+# One process, one bare id, pinned at startup. Until 2026-09-22 every root
+# log record re-resolved the id through a 5 s file cache, so a session
+# directory could change name mid-process; the engine hashed the session file
+# on ``$IVY_WORKSPACE_ROOT or cwd``, a key the hook never wrote under; a dead
+# ``resolve_session_id`` carried a third, different order; and an unresolved
+# id was the literal string ``"unknown"`` -- a directory name shared by every
+# process that could not say whose it was.
+
+#: The source :func:`get_session_id_with_source` reports when nothing resolved.
+UNRESOLVED = "unresolved"
+
+_pinned_session_id: str | None = None
+_pinned_source: str = UNRESOLVED
+_session_pinned = False
+_warned_unresolved = False
 
 
 def workspace_hash(workspace_root: str) -> str:
@@ -44,82 +56,140 @@ def _read_session_file(
     *,
     session_dir: str = "/tmp",
 ) -> str | None:
-    """Read session ID from the file written by the SessionStart hook.
+    """Read the bare session id the SessionStart hook filed for ``workspace_root``.
 
-    Returns None if the file is missing, empty, or unreadable.
-    Results are cached per workspace root for _SESSION_CACHE_TTL seconds.
+    ``<session_dir>/ivy-session-<hash>.id`` is the bootstrap hint the plugin's
+    ``workspace/detect.py`` writes, keyed on the string its
+    ``resolve_workspace_root()`` returns -- the same string the launcher
+    exports as ``IVY_WORKSPACE_ROOT``. Read fresh on every call: the 5 s
+    cache that used to sit here served a per-event re-resolution that
+    ruling 3 retired.
+
+    Returns:
+        The id, or ``None`` when the file is missing, empty, unreadable or
+        holds the retired ``unknown`` sentinel.
     """
-    now = time.monotonic()
-    cached = _session_cache.get(workspace_root)
-    if cached and (now - cached[0]) < _SESSION_CACHE_TTL:
-        return cached[1]
-
-    ws_hash = workspace_hash(workspace_root)
-    path = Path(session_dir) / f"ivy-session-{ws_hash}.id"
+    path = Path(session_dir) / f"ivy-session-{workspace_hash(workspace_root)}.id"
     try:
         value = path.read_text().strip()
     except OSError:
         return None
-    if value:
-        _session_cache[workspace_root] = (now, value)
+    if value and value != "unknown":
         return value
     return None
 
 
-def reset_session_cache() -> None:
-    """Clear the session file cache (for tests)."""
-    _session_cache.clear()
+def _session_file_root() -> str | None:
+    """The one string the session file is keyed on: the configured workspace root.
 
-
-def get_session_id(*, session_dir: str = "/tmp") -> str:
-    """Return the active session identifier, or ``unknown`` when missing.
-
-    Resolution order:
-      1. ``IVY_SESSION_ID`` environment variable (explicit override)
-      2. ``/tmp/ivy-session-<ws_hash>.id`` file (written by SessionStart hook)
-      3. ``CLAUDE_SESSION_ID`` environment variable (inherited from Claude Code)
-      4. ``"unknown"`` fallback
+    ``ServerConfig.workspace_root`` is ``$IVY_WORKSPACE_ROOT``, what the
+    launcher exports and what the hook hashed. Never the cwd: until
+    2026-09-22 this fell back to ``os.getcwd()``, a second key the hook never
+    wrote under.
     """
-    from_env = os.environ.get("IVY_SESSION_ID", "").strip()
-    if from_env:
-        return from_env
+    from ivy_lsp.infra.config import get_config
 
-    ws_root = os.environ.get("IVY_WORKSPACE_ROOT", "").strip() or os.getcwd()
-    from_file = _read_session_file(ws_root, session_dir=session_dir)
-    if from_file:
-        return from_file
-
-    claude_sid = os.environ.get("CLAUDE_SESSION_ID", "").strip()
-    if claude_sid:
-        return claude_sid
-
-    return "unknown"
+    root = (get_config().workspace_root or "").strip()
+    return root or None
 
 
-def resolve_session_id(
-    hook_payload: dict | None = None,
-    *,
-    session_dir: str = "/tmp",
-) -> str:
-    """Canonical session ID resolution matching detect-ivy-workspace.sh boot order.
+def get_session_id_with_source(*, session_dir: str = "/tmp") -> tuple[str | None, str]:
+    """Resolve this process's session id and say which source supplied it.
 
-    Priority:
-      1. ``hook_payload["session_id"]`` (boot-time primary)
-      2. ``CLAUDE_SESSION_ID``
-      3. ``CLAUDE_CODE_SESSION_ID``
-      4. ``IVY_SESSION_ID`` (already date-prefixed by boot hook)
-      5. ``/tmp/ivy-session-<ws_hash>.id`` file
-      6. ``"unknown"`` fallback
+    The order (journal map ticket 11, ruling 2). The plugin's
+    ``lib.hook_utils.session.resolve_session_id_with_source`` carries the
+    same six lines, and the plugin's ``tests/test_session_id_order_parity.py``
+    pins the two copies equal::
+
+        1. the hook payload's session_id      (explicit; hooks only)
+        2. IVY_SESSION_ID                       (passed down by the launcher that spawned this process)
+        3. CLAUDE_SESSION_ID
+        4. CLAUDE_CODE_SESSION_ID               (Claude Code's own variables, this process's environment)
+        5. /tmp/ivy-session-<hash of the resolved workspace root>.id   (bootstrap hint; last fallback)
+        6. unresolved                           (never the string "unknown" as an id)
+
+    Line 1 has no engine form: a server is handed no hook payload, so it
+    starts at line 2. Explicit before ambient, this process's environment
+    before a shared file: the file says "the most recently started session
+    in this workspace", the right answer only when nothing closer exists.
+    Once :func:`pin_session_id` has run, the pinned value and its recorded
+    source are returned and nothing is consulted again.
+
+    Args:
+        session_dir: Where the session file lives (``/tmp``; tests redirect it).
+
+    Returns:
+        ``(id, source)``: the bare id and the environment variable's name or
+        ``"session file"``; or ``(None, "unresolved")``.
     """
-    if hook_payload:
-        sid = str(hook_payload.get("session_id", "")).strip()
-        if sid:
-            return sid
-    for env_var in ("CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
-        sid = os.environ.get(env_var, "").strip()
-        if sid:
-            return sid
-    return get_session_id(session_dir=session_dir)
+    if _session_pinned:
+        return _pinned_session_id, _pinned_source
+    for var in ("IVY_SESSION_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+        value = os.environ.get(var, "").strip()
+        if value and value != "unknown":
+            return value, var
+    root = _session_file_root()
+    if root:
+        from_file = _read_session_file(root, session_dir=session_dir)
+        if from_file:
+            return from_file, "session file"
+    return None, UNRESOLVED
+
+
+def get_session_id(*, session_dir: str = "/tmp") -> str | None:
+    """The bare session id this process serves, or ``None`` when unresolved.
+
+    :func:`get_session_id_with_source` is the one implementation and carries
+    the written order; this is the id alone.
+
+    Args:
+        session_dir: Where the session file lives (``/tmp``; tests redirect it).
+
+    Returns:
+        The id, or ``None``. Never the string ``"unknown"``.
+    """
+    return get_session_id_with_source(session_dir=session_dir)[0]
+
+
+def pin_session_id(session_id: str | None, *, source: str | None = None) -> str | None:
+    """Fix this process's session id for its lifetime (ruling 3).
+
+    ``__main__`` calls this once at startup with the resolved id; every later
+    :func:`get_session_id` returns it without consulting the environment or
+    the session file again, so a session directory cannot change name
+    mid-process. Pinning ``None`` pins "unresolved": the process runs and
+    writes no session events (:func:`get_session_logger`).
+
+    Args:
+        session_id: The bare id, or ``None``.
+        source: What supplied it, for :func:`get_session_id_with_source` to
+            keep reporting; ``"pinned"`` when not given for a real id.
+
+    Returns:
+        The pinned value.
+    """
+    global _pinned_session_id, _pinned_source, _session_pinned
+    _pinned_session_id = session_id
+    if session_id is None:
+        _pinned_source = UNRESOLVED
+    else:
+        _pinned_source = source or "pinned"
+    _session_pinned = True
+    return session_id
+
+
+def pinned_session_id() -> str | None:
+    """The pinned id, or ``None`` when nothing is pinned or the pin is unresolved."""
+    return _pinned_session_id if _session_pinned else None
+
+
+def reset_session_pin() -> None:
+    """Forget the pin (for tests); the next resolution consults the sources again."""
+    global _pinned_session_id, _pinned_source, _session_pinned, _warned_unresolved
+    _pinned_session_id = None
+    _pinned_source = UNRESOLVED
+    _session_pinned = False
+    _warned_unresolved = False
 
 
 def resolve_session_log_dir(
@@ -220,35 +290,44 @@ def _maybe_rotate(
 
 @dataclass(frozen=True)
 class _LoggerKey:
-    session_id: str
+    session_id: str | None
     enabled: bool
     observability_dir: str | None
     workspace_root: str | None
 
 
 class SessionEventLogger:
-    """Append structured events to ``events.jsonl`` for one session."""
+    """Append structured events to ``events.jsonl`` for one session.
+
+    With no session id the logger is disabled and names no directory
+    (journal map ticket 11, ruling 4): an unresolved process creates no
+    ``sessions/unknown/``.
+    """
 
     def __init__(  # noqa: D107
         self,
         *,
-        session_id: str,
+        session_id: str | None,
         enabled: bool,
         observability_dir: str | None,
         workspace_root: str | None,
     ) -> None:
         self._session_id = session_id
-        self._enabled = enabled
-        self._log_dir = resolve_session_log_dir(
-            session_id,
-            observability_dir=observability_dir,
-            workspace_root=workspace_root,
-        )
+        self._enabled = enabled and session_id is not None
+        self._log_dir: Path | None = None
+        if session_id is not None:
+            self._log_dir = resolve_session_log_dir(
+                session_id,
+                observability_dir=observability_dir,
+                workspace_root=workspace_root,
+            )
         self._drop_count: int = 0
 
     @property
-    def events_file(self) -> Path:
-        """Return the path to the JSONL events file."""
+    def events_file(self) -> Path | None:
+        """The JSONL events file, or ``None`` for an unresolved session."""
+        if self._log_dir is None:
+            return None
         return self._log_dir / "events.jsonl"
 
     def log_event(
@@ -266,12 +345,13 @@ class SessionEventLogger:
 
         Never raises; returns ``None`` on failure or when disabled.
         """
-        if not self._enabled:
+        if not self._enabled or self._log_dir is None:
             return None
 
+        events_file = self._log_dir / "events.jsonl"
         try:
             self._log_dir.mkdir(parents=True, exist_ok=True)
-            _maybe_rotate(self.events_file)
+            _maybe_rotate(events_file)
             event: dict[str, Any] = {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "session_id": self._session_id,
@@ -288,9 +368,9 @@ class SessionEventLogger:
             if payload:
                 event["payload"] = payload
 
-            with open(self.events_file, "a", encoding="utf-8") as handle:
+            with open(events_file, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(event, default=str) + "\n")
-            return self.events_file
+            return events_file
         except (OSError, TypeError, ValueError) as exc:
             self._drop_count += 1
             _report_logging_error(exc, "session JSONL write")
@@ -401,19 +481,25 @@ def reset_session_jsonl_handler() -> None:
 
 
 def get_session_logger(*, session_dir: str = "/tmp") -> SessionEventLogger:
-    """Return a session logger keyed by current config/session state."""
+    """Return a session logger keyed by current config/session state.
+
+    The id is the pinned one once ``__main__`` has pinned it, else resolved
+    in the written order. An unresolved id yields a **disabled** logger and
+    one warning per process (journal map ticket 11, ruling 4): no
+    ``sessions/unknown/`` directory, no events.
+    """
     from ivy_lsp.infra.config import get_config
 
     cfg = get_config()
     session_id = get_session_id(session_dir=session_dir)
     key = _LoggerKey(
         session_id=session_id,
-        enabled=cfg.observability_enabled,
+        enabled=cfg.observability_enabled and session_id is not None,
         observability_dir=cfg.observability_dir,
         workspace_root=cfg.workspace_root or cfg.workspace,
     )
 
-    global _logger, _logger_key
+    global _logger, _logger_key, _warned_unresolved
     if _logger is not None and _logger_key == key:
         return _logger
 
@@ -427,13 +513,25 @@ def get_session_logger(*, session_dir: str = "/tmp") -> SessionEventLogger:
             workspace_root=key.workspace_root,
         )
         _logger_key = key
-        return _logger
+        logger = _logger
+
+    # Outside the lock: the warning is itself a root log record, and the
+    # mirror handler's emit re-enters here (finding the logger just built).
+    if session_id is None and cfg.observability_enabled and not _warned_unresolved:
+        _warned_unresolved = True
+        logging.getLogger(__name__).warning(
+            "session unresolved; observability disabled for this process "
+            "(no IVY_SESSION_ID, CLAUDE_SESSION_ID or CLAUDE_CODE_SESSION_ID, "
+            "and no session file for workspace root %s)",
+            _session_file_root() or "(none configured)",
+        )
+    return logger
 
 
 def reset_session_logger() -> None:
     """Reset singleton logger state (intended for tests)."""
-    global _logger, _logger_key
+    global _logger, _logger_key, _warned_unresolved
     with _logger_lock:
         _logger = None
         _logger_key = None
-        reset_session_cache()
+        _warned_unresolved = False

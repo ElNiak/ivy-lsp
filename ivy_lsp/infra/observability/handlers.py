@@ -301,19 +301,25 @@ def init_tracer(
     global _tracer
 
     if log_path is None:
-        try:
-            from ivy_lsp.infra.observability.session import (
-                get_session_id,
-                resolve_session_log_dir,
-            )
+        from ivy_lsp.infra.observability.session import (
+            get_session_id,
+            resolve_session_log_dir,
+        )
 
-            session_dir = resolve_session_log_dir(
-                get_session_id(),
-                workspace_root=workspace_root,
-            )
-            session_dir.mkdir(parents=True, exist_ok=True)
-            log_path = str(session_dir / "debug-trace.log")
-        except (OSError, TypeError, ValueError):
+        # An unresolved session names no directory (journal map ticket 11,
+        # ruling 4): the trace goes to the workspace-keyed file below.
+        session_id = get_session_id()
+        if session_id is not None:
+            try:
+                session_dir = resolve_session_log_dir(
+                    session_id,
+                    workspace_root=workspace_root,
+                )
+                session_dir.mkdir(parents=True, exist_ok=True)
+                log_path = str(session_dir / "debug-trace.log")
+            except (OSError, TypeError, ValueError):
+                log_path = None
+        if log_path is None:
             # Generate deterministic filename from workspace root
             key = (workspace_root or "default").encode()
             h = hashlib.sha256(key).hexdigest()[:8]

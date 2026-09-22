@@ -11,15 +11,17 @@ so every session directory reads the same way.
 from __future__ import annotations
 
 import logging
+import os
 import re
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from ivy_lsp.__main__ import _launcher_style_log_name, _setup_log_rotation
 from ivy_lsp.infra.config import reset_config
-from ivy_lsp.infra.observability import reset_session_cache, reset_session_logger
+from ivy_lsp.infra.observability import reset_session_logger, reset_session_pin
 
 _NAME = re.compile(r"^ivy-(mcp|lsp)-\d{4}-\d{2}-\d{2}T\d{6}-\d+\.log$")
 
@@ -28,11 +30,11 @@ _NAME = re.compile(r"^ivy-(mcp|lsp)-\d{4}-\d{2}-\d{2}T\d{6}-\d+\.log$")
 def _reset():
     reset_config()
     reset_session_logger()
-    reset_session_cache()
+    reset_session_pin()
     yield
     reset_config()
     reset_session_logger()
-    reset_session_cache()
+    reset_session_pin()
 
 
 def _rotation_handlers() -> list[RotatingFileHandler]:
@@ -84,6 +86,29 @@ def test_an_explicit_log_file_still_wins(monkeypatch, tmp_path):
             logging.getLogger().removeHandler(handler)
             handler.close()
     assert path == str(tmp_path / "given.log")
+
+
+def test_an_unresolved_session_logs_to_the_tempdir_and_names_no_session_dir(
+    monkeypatch, tmp_path
+):
+    """Journal map ticket 11, ruling 4: no ``sessions/unknown/``, ever."""
+    import tempfile
+
+    for var in ("IVY_SESSION_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
+    monkeypatch.delenv("IVY_LSP_LOG_FILE", raising=False)
+    monkeypatch.setenv("IVY_OBSERVABILITY_DIR", str(tmp_path / "obs"))
+    before = set(map(id, _rotation_handlers()))
+    with patch("sys.argv", ["ivy_lsp", "--mcp"]):
+        path = _setup_log_rotation()
+    for handler in _rotation_handlers():
+        if id(handler) not in before:
+            logging.getLogger().removeHandler(handler)
+            handler.close()
+    assert path == str(Path(tempfile.gettempdir()) / f"ivy-lsp-{os.getpid()}.log")
+    assert not (tmp_path / "obs").exists()
+    Path(path).unlink(missing_ok=True)
 
 
 def test_the_name_is_the_launchers_format():

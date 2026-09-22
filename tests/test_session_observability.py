@@ -12,26 +12,43 @@ from ivy_lsp.infra.config import reset_config
 from ivy_lsp.infra.observability import (
     _read_session_file,
     get_session_id,
+    get_session_id_with_source,
     get_session_logger,
     init_tracer,
     install_session_jsonl_handler,
-    reset_session_cache,
+    pin_session_id,
+    pinned_session_id,
     reset_session_jsonl_handler,
     reset_session_logger,
+    reset_session_pin,
     resolve_session_log_dir,
     workspace_hash,
 )
+
+_ID_SOURCES = ("IVY_SESSION_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
 
 
 @pytest.fixture(autouse=True)
 def _reset_observability_state():
     reset_config()
     reset_session_logger()
-    reset_session_cache()
+    reset_session_pin()
     yield
     reset_config()
     reset_session_logger()
-    reset_session_cache()
+    reset_session_pin()
+
+
+def _no_session_source(monkeypatch) -> None:
+    """Close the whole chain: the three variables and the workspace root.
+
+    A suite run from inside a live Claude Code session inherits
+    ``CLAUDE_CODE_SESSION_ID``, the third source, so a test of the
+    unresolved branch has to blank all three, not only the first two.
+    """
+    for var in _ID_SOURCES:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
 
 
 def _read_events(path):
@@ -167,38 +184,27 @@ def test_read_session_file_returns_none_when_missing(tmp_path):
     assert result is None
 
 
-def test_read_session_file_caches_within_ttl(tmp_path):
+def test_read_session_file_reads_fresh_every_call(tmp_path):
+    """No cache (journal map ticket 11, ruling 3): a rewrite is seen at once.
+
+    The 5 s TTL that lived here served a per-event re-resolution; a process
+    now pins its id once at startup, so the cache had nothing left to serve.
+    """
     ws = str(tmp_path / "workspace")
     ws_hash = hashlib.sha256(ws.encode()).hexdigest()[:12]
     session_file = tmp_path / f"ivy-session-{ws_hash}.id"
-    session_file.write_text("2026-03-25T1430-first\n")
+    session_file.write_text("first\n")
+    assert _read_session_file(ws, session_dir=str(tmp_path)) == "first"
 
-    result1 = _read_session_file(ws, session_dir=str(tmp_path))
-    assert result1 == "2026-03-25T1430-first"
-
-    session_file.write_text("2026-03-25T1430-second\n")
-    result2 = _read_session_file(ws, session_dir=str(tmp_path))
-    assert result2 == "2026-03-25T1430-first"  # cached
+    session_file.write_text("second\n")
+    assert _read_session_file(ws, session_dir=str(tmp_path)) == "second"
 
 
-def test_read_session_file_expires_after_ttl(tmp_path):
+def test_read_session_file_never_returns_the_unknown_sentinel(tmp_path):
     ws = str(tmp_path / "workspace")
     ws_hash = hashlib.sha256(ws.encode()).hexdigest()[:12]
-    session_file = tmp_path / f"ivy-session-{ws_hash}.id"
-    session_file.write_text("2026-03-25T1430-old\n")
-
-    _read_session_file(ws, session_dir=str(tmp_path))
-    session_file.write_text("2026-03-25T1431-new\n")
-
-    # Backdate cache entry to simulate TTL expiry
-    import ivy_lsp.infra.observability.session as obs_mod
-
-    cached = obs_mod._session_cache.get(ws)
-    assert cached is not None
-    obs_mod._session_cache[ws] = (cached[0] - 10.0, cached[1])
-
-    result = _read_session_file(ws, session_dir=str(tmp_path))
-    assert result == "2026-03-25T1431-new"
+    (tmp_path / f"ivy-session-{ws_hash}.id").write_text("unknown\n")
+    assert _read_session_file(ws, session_dir=str(tmp_path)) is None
 
 
 def test_read_session_file_per_workspace_isolation(tmp_path):
@@ -213,35 +219,64 @@ def test_read_session_file_per_workspace_isolation(tmp_path):
     assert _read_session_file(ws_b, session_dir=str(tmp_path)) == "session-b"
 
 
+# --- The one written order (journal map ticket 11, ruling 2; landed by 19) ---
+
+
 def test_get_session_id_prefers_env_var(monkeypatch):
     monkeypatch.setenv("IVY_SESSION_ID", "from-env")
     assert get_session_id() == "from-env"
+    assert get_session_id_with_source() == ("from-env", "IVY_SESSION_ID")
 
 
 def test_get_session_id_falls_back_to_file(tmp_path, monkeypatch):
-    monkeypatch.delenv("IVY_SESSION_ID", raising=False)
+    _no_session_source(monkeypatch)
     ws = str(tmp_path / "workspace")
     monkeypatch.setenv("IVY_WORKSPACE_ROOT", ws)
     ws_hash = hashlib.sha256(ws.encode()).hexdigest()[:12]
-    (tmp_path / f"ivy-session-{ws_hash}.id").write_text("2026-03-25T1430-file\n")
+    (tmp_path / f"ivy-session-{ws_hash}.id").write_text("file-session\n")
 
-    assert get_session_id(session_dir=str(tmp_path)) == "2026-03-25T1430-file"
+    assert get_session_id(session_dir=str(tmp_path)) == "file-session"
+    assert get_session_id_with_source(session_dir=str(tmp_path)) == (
+        "file-session",
+        "session file",
+    )
 
 
-def test_get_session_id_returns_unknown_when_no_source(tmp_path, monkeypatch):
-    monkeypatch.delenv("IVY_SESSION_ID", raising=False)
-    monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
-    monkeypatch.delenv("CLAUDE_SESSION_ID", raising=False)
-    assert get_session_id(session_dir=str(tmp_path)) == "unknown"
+def test_get_session_id_returns_none_when_no_source(tmp_path, monkeypatch):
+    """Unresolved is ``None``, never the string ``"unknown"`` (ruling 2, line 6)."""
+    _no_session_source(monkeypatch)
+    assert get_session_id(session_dir=str(tmp_path)) is None
+    assert get_session_id_with_source(session_dir=str(tmp_path)) == (
+        None,
+        "unresolved",
+    )
+
+
+def test_the_literal_unknown_is_never_an_id(tmp_path, monkeypatch):
+    """A launcher that exported ``IVY_SESSION_ID=unknown`` resolved nothing."""
+    _no_session_source(monkeypatch)
+    monkeypatch.setenv("IVY_SESSION_ID", "unknown")
+    assert get_session_id(session_dir=str(tmp_path)) is None
 
 
 def test_get_session_id_falls_back_to_claude_session_id(tmp_path, monkeypatch):
     """CLAUDE_SESSION_ID is used when IVY_SESSION_ID and file are both absent."""
-    monkeypatch.delenv("IVY_SESSION_ID", raising=False)
-    monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
+    _no_session_source(monkeypatch)
     monkeypatch.setenv("CLAUDE_SESSION_ID", "claude-abc123")
-    reset_session_cache()
     assert get_session_id(session_dir=str(tmp_path)) == "claude-abc123"
+
+
+def test_get_session_id_claude_code_session_id_is_the_third_source(
+    tmp_path, monkeypatch
+):
+    _no_session_source(monkeypatch)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "code-xyz")
+    assert get_session_id_with_source(session_dir=str(tmp_path)) == (
+        "code-xyz",
+        "CLAUDE_CODE_SESSION_ID",
+    )
+    monkeypatch.setenv("CLAUDE_SESSION_ID", "claude-first")
+    assert get_session_id(session_dir=str(tmp_path)) == "claude-first"
 
 
 def test_get_session_id_ivy_env_wins_over_claude(monkeypatch):
@@ -251,60 +286,118 @@ def test_get_session_id_ivy_env_wins_over_claude(monkeypatch):
     assert get_session_id() == "from-ivy"
 
 
-def test_get_session_id_file_wins_over_claude(tmp_path, monkeypatch):
-    """Session file takes precedence over CLAUDE_SESSION_ID."""
-    monkeypatch.delenv("IVY_SESSION_ID", raising=False)
+def test_get_session_id_claude_wins_over_file(tmp_path, monkeypatch):
+    """This process's environment before a shared file (ruling 2).
+
+    Inverted on 2026-09-22: until then the file outranked CLAUDE_SESSION_ID,
+    so a process in a workspace another session had started answered with
+    that session's id.
+    """
+    _no_session_source(monkeypatch)
     monkeypatch.setenv("CLAUDE_SESSION_ID", "from-claude")
     ws = str(tmp_path / "workspace")
     monkeypatch.setenv("IVY_WORKSPACE_ROOT", ws)
     ws_hash = hashlib.sha256(ws.encode()).hexdigest()[:12]
     (tmp_path / f"ivy-session-{ws_hash}.id").write_text("from-file\n")
-    reset_session_cache()
-    assert get_session_id(session_dir=str(tmp_path)) == "from-file"
+    assert get_session_id(session_dir=str(tmp_path)) == "from-claude"
+
+
+def test_the_file_is_keyed_on_the_configured_root_never_the_cwd(tmp_path, monkeypatch):
+    """Ruling 6: one key, the resolved workspace root; the cwd is never hashed."""
+    _no_session_source(monkeypatch)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    import os
+
+    cwd_hash = hashlib.sha256(os.getcwd().encode()).hexdigest()[:12]
+    (tmp_path / f"ivy-session-{cwd_hash}.id").write_text("from-cwd\n")
+    assert get_session_id(session_dir=str(tmp_path)) is None
+
+    monkeypatch.setenv("IVY_WORKSPACE_ROOT", str(tmp_path / "root"))
+    assert get_session_id(session_dir=str(tmp_path)) is None
 
 
 def test_get_session_id_race_then_resolve(tmp_path, monkeypatch):
-    """File absent -> unknown; file written -> resolves immediately (no TTL wait)."""
-    monkeypatch.delenv("IVY_SESSION_ID", raising=False)
+    """File absent -> None; file written -> resolves immediately (no TTL wait)."""
+    _no_session_source(monkeypatch)
     ws = str(tmp_path / "workspace")
     monkeypatch.setenv("IVY_WORKSPACE_ROOT", ws)
 
-    assert get_session_id(session_dir=str(tmp_path)) == "unknown"
+    assert get_session_id(session_dir=str(tmp_path)) is None
 
     ws_hash = hashlib.sha256(ws.encode()).hexdigest()[:12]
-    (tmp_path / f"ivy-session-{ws_hash}.id").write_text("2026-03-25T1430-real\n")
+    (tmp_path / f"ivy-session-{ws_hash}.id").write_text("real\n")
 
-    assert get_session_id(session_dir=str(tmp_path)) == "2026-03-25T1430-real"
+    assert get_session_id(session_dir=str(tmp_path)) == "real"
 
 
-def test_session_logger_transitions_on_file_change(tmp_path, monkeypatch):
-    """Logger auto-rebuilds when session ID changes (via _LoggerKey)."""
-    monkeypatch.delenv("IVY_SESSION_ID", raising=False)
-    monkeypatch.setenv("IVY_LSP_DEBUG_LOG", "1")
+# --- The pin (ruling 3) ---
+
+
+def test_a_pinned_id_is_returned_without_resolving_again(monkeypatch):
+    monkeypatch.setenv("IVY_SESSION_ID", "before-pin")
+    assert pinned_session_id() is None
+    assert pin_session_id("pinned-id", source="IVY_SESSION_ID") == "pinned-id"
+    assert pinned_session_id() == "pinned-id"
+
+    monkeypatch.setenv("IVY_SESSION_ID", "changed-after-pin")
+    assert get_session_id() == "pinned-id"
+    assert get_session_id_with_source() == ("pinned-id", "IVY_SESSION_ID")
+
+    reset_session_pin()
+    assert pinned_session_id() is None
+    assert get_session_id() == "changed-after-pin"
+
+
+def test_pinning_unresolved_stays_unresolved(monkeypatch):
+    monkeypatch.setenv("IVY_SESSION_ID", "ambient")
+    pin_session_id(None)
+    assert pinned_session_id() is None
+    assert get_session_id_with_source() == (None, "unresolved")
+
+
+# --- Unresolved: no directory, one warning (ruling 4) ---
+
+
+def test_an_unresolved_session_disables_the_logger_and_names_no_directory(
+    tmp_path, monkeypatch, caplog
+):
+    """Inverted on purpose: this used to assert ``sessions/unknown/events.jsonl``.
+
+    An unresolved process now gets a disabled logger and one warning; the
+    directory a shared ``unknown`` name produced is gone. Once a source
+    appears -- the file, here -- a reset logger is enabled under the real id.
+    """
+    _no_session_source(monkeypatch)
     monkeypatch.setenv("IVY_OBSERVABILITY_ENABLED", "1")
     monkeypatch.setenv("IVY_OBSERVABILITY_DIR", str(tmp_path / "obs"))
-
     ws = str(tmp_path / "workspace")
     monkeypatch.setenv("IVY_WORKSPACE_ROOT", ws)
 
+    with caplog.at_level(logging.WARNING, logger="ivy_lsp.infra.observability.session"):
+        logger1 = get_session_logger(session_dir=str(tmp_path))
+        assert logger1.events_file is None
+        assert (
+            logger1.log_event(channel="mcp", event_type="t", name="t1", status="ok")
+            is None
+        )
+        get_session_logger(session_dir=str(tmp_path))
+        get_session_logger(session_dir=str(tmp_path))
+
+    warnings = [r for r in caplog.records if "session unresolved" in r.getMessage()]
+    assert len(warnings) == 1, [r.getMessage() for r in caplog.records]
+    assert ws in warnings[0].getMessage()
+    assert not (tmp_path / "obs").exists()
+
     ws_hash = hashlib.sha256(ws.encode()).hexdigest()[:12]
-    session_file = tmp_path / f"ivy-session-{ws_hash}.id"
-
-    # Phase 1: no file -> logger gets "unknown"
-    logger1 = get_session_logger(session_dir=str(tmp_path))
-    logger1.log_event(channel="mcp", event_type="test", name="t1", status="ok")
-    assert (tmp_path / "obs" / "sessions" / "unknown" / "events.jsonl").exists()
-
-    # Phase 2: file written -> after reset, logger transitions
-    session_file.write_text("2026-03-25T1430-real\n")
-    reset_session_cache()
+    (tmp_path / f"ivy-session-{ws_hash}.id").write_text("real\n")
     reset_session_logger()
 
     logger2 = get_session_logger(session_dir=str(tmp_path))
     logger2.log_event(channel="mcp", event_type="test", name="t2", status="ok")
-    assert (
-        tmp_path / "obs" / "sessions" / "2026-03-25T1430-real" / "events.jsonl"
-    ).exists()
+    assert (tmp_path / "obs" / "sessions" / "real" / "events.jsonl").exists()
+    assert not (tmp_path / "obs" / "sessions" / "unknown").exists()
 
 
 # --- The python-log mirror's level (journal map ticket 09 ruling 1, landed by 17)
