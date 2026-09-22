@@ -632,6 +632,40 @@ async def test_gate_dispatched_observed_action_is_capped_free_text(workflow_tool
     assert written["observed_action"].endswith(_TRUNCATION_MARKER)
 
 
+@pytest.mark.asyncio
+async def test_gate_dispatched_g6_batch_fields_are_documented(workflow_tool):
+    """Hook-review ticket 33, the user's ruling 1 at landing (2026-09-22).
+
+    The plugin's Stop hook records G6 at the turn end as
+    ``gate_dispatched{g6, candidate_count, since_ts, turn_end_ts}``: the batch
+    size and the bounds that rebuild it. The three are registered optional
+    fields on both surfaces, so a row carrying them draws no extra-key warning.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="gate_dispatched",
+        state=json.dumps(
+            {
+                "gate": "g6",
+                "trigger": "record/turn-end.py",
+                "artifact": None,
+                "candidate_count": 3,
+                "since_ts": "2026-09-22T10:00:00+00:00",
+                "turn_end_ts": "2026-09-22T11:00:00+00:00",
+            }
+        ),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert "warnings" not in result, result.get("warnings")
+    written = _journal_payloads(tmp_path)[-1]
+    assert written["candidate_count"] == 3
+    assert written["turn_end_ts"] == "2026-09-22T11:00:00+00:00"
+
+
 def test_closed_and_open_types_cover_the_full_registry() -> None:
     """Every _VALID_EVENT_TYPES member is either closed-tested or open-exempt.
 

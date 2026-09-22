@@ -150,6 +150,11 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
             "tool_name",
             "plan_approved_ts",
             "observed_action",
+            # G6's batch, written by the plugin's Stop hook at the turn end
+            # (hook-review ticket 33): its size and the bounds that rebuild it.
+            "candidate_count",
+            "since_ts",
+            "turn_end_ts",
         ),
     },
     "gate_verdict": {
