@@ -8,6 +8,7 @@ for state is the YAML files on disk; responses only carry novel info.
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -616,6 +617,31 @@ async def test_a_write_naming_an_unknown_protocol_is_refused(workflow_tool):
     assert result["success"] is False
     assert "names no directory" in result["message"]
     assert not (tmp_path / "protocol-testing" / "nope").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_write_under_a_root_with_no_protocol_testing_names_the_root(
+    workflow_tool,
+):
+    """A missing protocol-testing root is a different refusal from a wrong name.
+
+    The reserved name resolves to the root, so with no root nothing can
+    resolve -- and the first wire run of plugin-home-g0b was told 'plugin'
+    was not the reserved name 'plugin'.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+    shutil.rmtree(tmp_path / "protocol-testing")
+
+    result = await tool_fn(
+        action="set", workflow="meta", phase="init", protocol="plugin"
+    )
+
+    assert result["success"] is False
+    assert (
+        "no protocol-testing/ directory under the workspace root" in result["message"]
+    )
+    assert "not the reserved name" not in result["message"]
+    assert not (tmp_path / "protocol-testing").exists()
 
 
 @pytest.mark.asyncio

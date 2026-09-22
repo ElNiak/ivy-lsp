@@ -445,9 +445,12 @@ def _write_destination(
 ) -> tuple[str | None, dict | None]:
     """The home a write goes to, or the ``error_response`` that refuses it.
 
-    Two refusals, told apart on purpose: no ``protocol`` at all (the caller
+    Three refusals, told apart on purpose: no ``protocol`` at all (the caller
     must name the workflow's home -- the workspace setting is not a
-    destination), and a name that matches no directory.
+    destination); no ``protocol-testing/`` root under the workspace at all,
+    so that no name, the reserved one included, can resolve (the first wire
+    run of ``plugin-home-g0b`` hit this and was told the NAME was wrong); and
+    a name that matches no directory under a root that exists.
     """
     if not protocol:
         return None, error_response(
@@ -458,6 +461,13 @@ def _write_destination(
         )
     protocol_dir = _resolve_protocol_dir(ctx, protocol, for_write=True)
     if protocol_dir is None:
+        root = getattr(ctx, "root", None)
+        if root is None or not os.path.isdir(os.path.join(root, "protocol-testing")):
+            return None, error_response(
+                f"no protocol-testing/ directory under the workspace root "
+                f"({root or 'unresolved'}), so protocol '{protocol}' has no home to "
+                "be filed in."
+            )
         return None, error_response(
             f"protocol '{protocol}' names no directory under protocol-testing/ "
             "(and is not the reserved name 'plugin')."
