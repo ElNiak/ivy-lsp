@@ -128,6 +128,10 @@ class ServerConfig:
     # Session observability
     observability_enabled: bool = False
     observability_dir: str | None = None
+    # The level the python-log mirror into events.jsonl writes at (journal map
+    # ticket 09, ruling 1): DEBUG and INFO stay in ivy-lsp.log, which already
+    # holds them. The structured channels (mcp, analysis) are not affected.
+    observability_log_level: str = "WARNING"
 
     # Per-subsystem log level overrides (e.g. {"parsing": "DEBUG", "mcp": "WARNING"})
     subsystem_levels: dict[str, str] = field(default_factory=dict)
@@ -194,6 +198,9 @@ class ServerConfig:
             force_tier=_int_env("IVY_LSP_FORCE_TIER", 0),
             observability_enabled=observability_enabled,
             observability_dir=os.environ.get("IVY_OBSERVABILITY_DIR"),
+            observability_log_level=os.environ.get(
+                "IVY_OBSERVABILITY_LOG_LEVEL", "WARNING"
+            ).upper(),
             subsystem_levels=_dict_env("IVY_LSP_SUBSYSTEM_LEVELS"),
             rfc_cache_dir=os.environ.get("IVY_LSP_RFC_CACHE_DIR"),
             rfc_cache_ttl=_int_env("IVY_LSP_RFC_CACHE_TTL", 3600),

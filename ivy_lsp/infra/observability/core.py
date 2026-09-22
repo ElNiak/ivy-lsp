@@ -539,6 +539,7 @@ def describe_logging_config() -> dict[str, Any]:
         "debug_log_path": cfg.debug_log_path,
         "observability_enabled": cfg.observability_enabled,
         "observability_dir": cfg.observability_dir,
+        "observability_log_level": cfg.observability_log_level,
         "trace_all_functions": cfg.trace_all_functions,
         "handlers": [type(h).__name__ for h in logging.getLogger().handlers],
         "session_id": session_id,

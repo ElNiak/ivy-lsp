@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 
 import pytest
 
@@ -13,7 +14,9 @@ from ivy_lsp.infra.observability import (
     get_session_id,
     get_session_logger,
     init_tracer,
+    install_session_jsonl_handler,
     reset_session_cache,
+    reset_session_jsonl_handler,
     reset_session_logger,
     resolve_session_log_dir,
     workspace_hash,
@@ -302,3 +305,84 @@ def test_session_logger_transitions_on_file_change(tmp_path, monkeypatch):
     assert (
         tmp_path / "obs" / "sessions" / "2026-03-25T1430-real" / "events.jsonl"
     ).exists()
+
+
+# --- The python-log mirror's level (journal map ticket 09 ruling 1, landed by 17)
+
+
+def _mirror_rows(monkeypatch, tmp_path, *, level_env: str | None) -> list:
+    """Install the mirror, log at four levels plus two structured rows, read back.
+
+    The root logger is opened to DEBUG for the duration so the *handler's*
+    level, not the root's, is what decides which records reach the file.
+    """
+    monkeypatch.setenv("IVY_OBSERVABILITY_ENABLED", "1")
+    monkeypatch.setenv("IVY_OBSERVABILITY_DIR", str(tmp_path / "obs"))
+    monkeypatch.setenv("IVY_SESSION_ID", "session-level")
+    if level_env is None:
+        monkeypatch.delenv("IVY_OBSERVABILITY_LOG_LEVEL", raising=False)
+    else:
+        monkeypatch.setenv("IVY_OBSERVABILITY_LOG_LEVEL", level_env)
+    reset_config()
+    root = logging.getLogger()
+    previous = root.level
+    root.setLevel(logging.DEBUG)
+    try:
+        install_session_jsonl_handler()
+        log = logging.getLogger("ivy_lsp.tests.mirror_level")
+        log.debug("a debug record")
+        log.info("an info record")
+        log.warning("a warning record")
+        log.error("an error record")
+        session = get_session_logger()
+        session.log_event(
+            channel="analysis", event_type="phase", name="index", status="ok"
+        )
+        session.log_event(
+            channel="mcp", event_type="call_start", name="ivy_status", status="started"
+        )
+    finally:
+        reset_session_jsonl_handler()
+        root.setLevel(previous)
+    return _read_events(
+        tmp_path / "obs" / "sessions" / "session-level" / "events.jsonl"
+    )
+
+
+def _mirrored(events: list) -> set[str]:
+    return {e["status"] for e in events if e["channel"] == "python-log"}
+
+
+def test_python_log_mirror_writes_warning_and_above_by_default(monkeypatch, tmp_path):
+    events = _mirror_rows(monkeypatch, tmp_path, level_env=None)
+    assert _mirrored(events) == {"warning", "error"}
+
+
+def test_python_log_mirror_leaves_the_structured_channels_alone(monkeypatch, tmp_path):
+    events = _mirror_rows(monkeypatch, tmp_path, level_env=None)
+    structured = {(e["channel"], e["event_type"]) for e in events}
+    assert ("analysis", "phase") in structured
+    assert ("mcp", "call_start") in structured
+
+
+def test_python_log_mirror_level_is_the_env_knob(monkeypatch, tmp_path):
+    events = _mirror_rows(monkeypatch, tmp_path, level_env="debug")
+    assert _mirrored(events) == {"debug", "info", "warning", "error"}
+
+
+def test_python_log_mirror_falls_back_to_warning_on_an_unknown_level(
+    monkeypatch, tmp_path
+):
+    events = _mirror_rows(monkeypatch, tmp_path, level_env="LOUD")
+    assert _mirrored(events) == {"warning", "error"}
+
+
+def test_describe_logging_config_reports_the_mirror_level(monkeypatch):
+    from ivy_lsp.infra.observability.core import describe_logging_config
+
+    monkeypatch.delenv("IVY_OBSERVABILITY_LOG_LEVEL", raising=False)
+    reset_config()
+    assert describe_logging_config()["observability_log_level"] == "WARNING"
+    monkeypatch.setenv("IVY_OBSERVABILITY_LOG_LEVEL", "info")
+    reset_config()
+    assert describe_logging_config()["observability_log_level"] == "INFO"

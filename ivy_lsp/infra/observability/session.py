@@ -2,6 +2,15 @@
 
 Writes structured JSON events to per-session JSONL files using a path layout
 compatible with panther-ivy-plugin hooks.
+
+Two kinds of row reach ``events.jsonl``: the structured channels a caller
+writes through :meth:`SessionEventLogger.log_event` (``mcp`` ``call_start`` /
+``call_end``, ``analysis`` ``phase``), and the ``python-log`` mirror
+:class:`SessionJsonLogHandler` makes of the root logger's records. The mirror
+writes WARNING and above only (``IVY_OBSERVABILITY_LOG_LEVEL``, journal map
+ticket 09, ruling 1): DEBUG and INFO records stay in ``ivy-lsp.log``, which
+already holds them -- mirrored as JSON they were 79% of a measured stream and
+drowned the 113 real warnings.
 """
 
 from __future__ import annotations
@@ -340,16 +349,55 @@ class SessionJsonLogHandler(logging.Handler):
             self._guard.emitting = False
 
 
+def _observability_log_level() -> int:
+    """The level the python-log mirror writes at, from the config.
+
+    ``IVY_OBSERVABILITY_LOG_LEVEL`` defaults to ``WARNING`` (journal map ticket
+    09, ruling 1). An unknown name falls back to WARNING and is warned about
+    once, here, before any handler is on the root logger.
+    """
+    from ivy_lsp.infra.config import get_config
+
+    name = str(get_config().observability_log_level or "WARNING").upper()
+    level = logging.getLevelName(name)
+    if isinstance(level, int):
+        return level
+    logging.getLogger(__name__).warning(
+        "IVY_OBSERVABILITY_LOG_LEVEL=%r is not a logging level; the python-log "
+        "mirror writes WARNING and above",
+        name,
+    )
+    return logging.WARNING
+
+
 def install_session_jsonl_handler() -> None:
-    """Install a singleton root logging handler for session JSONL mirroring."""
+    """Install a singleton root logging handler for session JSONL mirroring.
+
+    The handler's level is :func:`_observability_log_level`. The structured
+    channels are written by :meth:`SessionEventLogger.log_event` directly and
+    never pass through this handler, so the level cannot touch them.
+    """
     global _jsonl_handler
+    # Resolved before the lock: it may log, and a log record must not meet the
+    # non-reentrant lock a handler's emit would take.
+    level = _observability_log_level()
     root = logging.getLogger()
     with _logger_lock:
         if _jsonl_handler is not None:
             return
-        handler = SessionJsonLogHandler(level=logging.DEBUG)
+        handler = SessionJsonLogHandler(level=level)
         root.addHandler(handler)
         _jsonl_handler = handler
+
+
+def reset_session_jsonl_handler() -> None:
+    """Remove the singleton mirror handler from the root logger (for tests)."""
+    global _jsonl_handler
+    root = logging.getLogger()
+    with _logger_lock:
+        if _jsonl_handler is not None:
+            root.removeHandler(_jsonl_handler)
+            _jsonl_handler = None
 
 
 def get_session_logger(*, session_dir: str = "/tmp") -> SessionEventLogger:
