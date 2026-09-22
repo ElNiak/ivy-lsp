@@ -223,6 +223,7 @@ def test_writer_appends_one_event_per_isolate_with_workflow_and_phase(
             "protocol-testing/bgp/bgp_tests/x.ivy",
             None,
             result,
+            "bgp",
         )
 
     assert warnings == []
@@ -257,6 +258,7 @@ def test_writer_without_active_workflow_writes_nothing_and_warns(
         "protocol-testing/bgp/bgp_tests/x.ivy",
         None,
         result,
+        "bgp",
     )
     assert warnings == [
         "verify_result not journalled: no active workflow for protocol bgp"
@@ -268,21 +270,80 @@ def test_writer_without_active_workflow_writes_nothing_and_warns(
     assert _journal_entries(state_path) == []
 
 
-def test_writer_with_unresolvable_protocol_warns(tmp_path: Path) -> None:
-    (tmp_path / "protocol-testing").mkdir()
+def test_writer_without_a_protocol_warns_and_writes_nothing(tmp_path: Path) -> None:
+    """A writer call that names no protocol journals nothing.
+
+    Journal map ticket 06 ruling 6 (landed by 16): the destination is the
+    caller's workflow, named by ``protocol`` -- never the verified file's own
+    protocol. Nothing is written even when the path would have resolved, and
+    even when that protocol has an active workflow.
+    """
+    state_path = _state_dir(tmp_path)
+    _activate(state_path)
+    result = _result(_TWO_ISOLATES)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)), "scratch/x.ivy", None, _result(_TWO_ISOLATES)
+        _Ctx(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, result
     )
     assert warnings == [
-        "verify_result not journalled: no protocol resolved for scratch/x.ivy"
+        "verify_result not journalled: no protocol named -- pass protocol=<the "
+        "workflow's protocol> to file the verify_result in its home"
     ]
+    assert _journal_entries(state_path) == []
+    assert "journal_event_ids" not in result
+
+
+def test_writer_with_an_unknown_protocol_warns(tmp_path: Path) -> None:
+    (tmp_path / "protocol-testing").mkdir()
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)), "scratch/x.ivy", None, _result(_TWO_ISOLATES), "nope"
+    )
+    assert warnings == [
+        "verify_result not journalled: protocol 'nope' names no directory under "
+        "protocol-testing/"
+    ]
+
+
+def test_writer_files_in_the_named_home_not_the_files_protocol(tmp_path: Path) -> None:
+    """The named home wins over the verified file's own protocol.
+
+    A minip workflow verifying a bgp file files its verify_result in minip,
+    where the G4 gate_dispatched the hook writes for the same call lands too.
+    """
+    bgp = _state_dir(tmp_path, "bgp")
+    minip = _state_dir(tmp_path, "minip")
+    _activate(minip)
+    result = _result(_TWO_ISOLATES)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, result, "minip"
+    )
+    assert warnings == []
+    assert len(_journal_entries(minip)) == 2
+    assert _journal_entries(bgp) == []
+    assert result["journal_protocol_dir"] == str(
+        tmp_path / "protocol-testing" / "minip"
+    )
+
+
+def test_writer_accepts_the_plugin_home(tmp_path: Path) -> None:
+    """``plugin`` names ``protocol-testing/.panther-ivy/`` (06, ruling 5)."""
+    root = tmp_path / "protocol-testing"
+    home = root / ".panther-ivy"
+    home.mkdir(parents=True)
+    _activate(str(home), workflow="meta", phase="init")
+    result = _result(_TWO_ISOLATES)
+    warnings = journal_verify_result(
+        _Ctx(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, result, "plugin"
+    )
+    assert warnings == []
+    assert [e["workflow"] for e in _journal_entries(str(home))] == ["meta", "meta"]
+    assert result["journal_protocol_dir"] == str(root)
 
 
 def test_writer_empty_summary_warns_without_touching_journal(tmp_path: Path) -> None:
     state_path = _state_dir(tmp_path)
     _activate(state_path)
     warnings = journal_verify_result(
-        _Ctx(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, _result([])
+        _Ctx(root=str(tmp_path)), "protocol-testing/bgp/x.ivy", None, _result([]), "bgp"
     )
     assert warnings == ["verify_result not journalled: isolate_summary is empty"]
     assert _journal_entries(state_path) == []
@@ -298,6 +359,7 @@ def test_writer_timeout_without_isolate_writes_incomplete_under_all(
         "protocol-testing/bgp/x.ivy",
         None,
         _result([], timed_out=True),
+        "bgp",
     )
     assert warnings == []
     assert [e["payload"] for e in _journal_entries(state_path)] == [
@@ -313,6 +375,7 @@ def test_writer_timeout_with_isolate_writes_incomplete(tmp_path: Path) -> None:
         "protocol-testing/bgp/x.ivy",
         "iso_a",
         _result([], timed_out=True),
+        "bgp",
     )
     assert warnings == []
     assert [e["payload"] for e in _journal_entries(state_path)] == [
@@ -330,6 +393,7 @@ def test_writer_quarantines_unreadable_journal(tmp_path: Path) -> None:
         "protocol-testing/bgp/x.ivy",
         None,
         _result(_TWO_ISOLATES),
+        "bgp",
     )
     assert any("started a fresh journal" in w for w in warnings), warnings
     assert len(_journal_entries(state_path)) == 2
@@ -349,6 +413,7 @@ def test_writer_does_not_create_state_dir_when_no_workflow(tmp_path: Path) -> No
         "protocol-testing/bgp/x.ivy",
         None,
         _result(_TWO_ISOLATES),
+        "bgp",
     )
     assert warnings == [
         "verify_result not journalled: no active workflow for protocol bgp"
@@ -369,6 +434,7 @@ def test_writer_never_raises(tmp_path: Path) -> None:
             "protocol-testing/bgp/x.ivy",
             None,
             _result(_TWO_ISOLATES),
+            "bgp",
         )
     assert warnings == ["verify_result not journalled: OSError: disk full"]
 
@@ -393,6 +459,7 @@ def test_writer_keeps_warnings_collected_before_a_failing_append(
             "protocol-testing/bgp/x.ivy",
             None,
             _result(_TWO_ISOLATES),
+            "bgp",
         )
     assert warnings == [
         "[ivy-journal] pre-existing",
@@ -499,6 +566,7 @@ def test_writer_skips_unevaluated_isolate_and_warns(tmp_path: Path) -> None:
                 {"name": "iso_b", "passed": 0, "failed": 0, "by_type": {}},
             ]
         ),
+        "bgp",
     )
     assert warnings == [
         "verify_result not journalled: no evaluated checks for isolates iso_b"
@@ -518,6 +586,7 @@ def test_writer_aborted_run_without_isolate_writes_incomplete_under_all(
         "protocol-testing/bgp/x.ivy",
         None,
         _aborted_result([{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]),
+        "bgp",
     )
     assert warnings == []
     assert [e["payload"] for e in _journal_entries(state_path)] == [
@@ -538,6 +607,7 @@ def test_writer_all_unevaluated_warns_once_and_writes_nothing(tmp_path: Path) ->
                 {"name": "iso_b", "passed": 0, "failed": 0, "by_type": {}},
             ]
         ),
+        "bgp",
     )
     assert warnings == [
         "verify_result not journalled: no evaluated checks for isolates iso_a, iso_b"
@@ -639,6 +709,7 @@ def test_writer_load_failure_without_isolate_writes_fail_under_all(
         "protocol-testing/bgp/x.ivy",
         None,
         _MODULE_NOT_FOUND_RESULT,
+        "bgp",
     )
     assert warnings == []
     assert [e["payload"] for e in _journal_entries(state_path)] == [
@@ -654,6 +725,7 @@ def test_writer_load_failure_with_isolate_writes_fail(tmp_path: Path) -> None:
         "protocol-testing/bgp/x.ivy",
         "this",
         _MODULE_NOT_FOUND_RESULT,
+        "bgp",
     )
     assert warnings == []
     assert [e["payload"] for e in _journal_entries(state_path)] == [

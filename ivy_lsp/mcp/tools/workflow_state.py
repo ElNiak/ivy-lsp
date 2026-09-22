@@ -391,8 +391,26 @@ def _workflow_ended_entry(
     }
 
 
-def _resolve_protocol_dir(ctx: Any, protocol: str | None) -> str | None:
-    """Resolve the protocol directory from explicit name or active workspace."""
+#: The reserved protocol name of the plugin home: work that concerns no
+#: protocol -- plugin self-maintenance -- keeps its flag and journal in
+#: ``protocol-testing/.panther-ivy/``, the state directory of the
+#: ``protocol-testing/`` root itself (journal map ticket 06, ruling 5).
+_PLUGIN_HOME = "plugin"
+
+
+def _resolve_protocol_dir(
+    ctx: Any, protocol: str | None, *, for_write: bool = False
+) -> str | None:
+    """Resolve the home a workflow's state lives in.
+
+    An explicit ``protocol`` names ``protocol-testing/<protocol>/``, or the
+    ``protocol-testing/`` root itself for the reserved name ``plugin``. Without
+    one, a READ may fall back to the server's in-memory active workspace as a
+    scope; a WRITE may not (journal map ticket 06, rulings 2 and 6): a journal
+    row is filed in the home of the workflow it belongs to, never by whatever
+    someone last selected, so ``for_write=True`` returns ``None`` and the
+    caller refuses with an error naming the parameter.
+    """
     root = getattr(ctx, "root", None)
     if root is None:
         return None
@@ -401,9 +419,15 @@ def _resolve_protocol_dir(ctx: Any, protocol: str | None) -> str | None:
     if not os.path.isdir(proto_testing):
         return None
 
+    if protocol == _PLUGIN_HOME:
+        return proto_testing
+
     if protocol:
         candidate = os.path.join(proto_testing, protocol)
         return candidate if os.path.isdir(candidate) else None
+
+    if for_write:
+        return None
 
     ws = getattr(ctx, "active_workspace", None)
     if ws is not None:
@@ -414,6 +438,31 @@ def _resolve_protocol_dir(ctx: Any, protocol: str | None) -> str | None:
                 return candidate
 
     return None
+
+
+def _write_destination(
+    ctx: Any, protocol: str | None
+) -> tuple[str | None, dict | None]:
+    """The home a write goes to, or the ``error_response`` that refuses it.
+
+    Two refusals, told apart on purpose: no ``protocol`` at all (the caller
+    must name the workflow's home -- the workspace setting is not a
+    destination), and a name that matches no directory.
+    """
+    if not protocol:
+        return None, error_response(
+            "This write requires 'protocol': a journal row is filed in the home "
+            "of the workflow it belongs to, never by the workspace setting "
+            "(journaling-contract.md section 1). Pass the workflow's protocol, "
+            "or 'plugin' for plugin-maintenance work."
+        )
+    protocol_dir = _resolve_protocol_dir(ctx, protocol, for_write=True)
+    if protocol_dir is None:
+        return None, error_response(
+            f"protocol '{protocol}' names no directory under protocol-testing/ "
+            "(and is not the reserved name 'plugin')."
+        )
+    return protocol_dir, None
 
 
 def _state_dir(protocol_dir: str) -> str:
@@ -643,8 +692,16 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
                 so the docstring was recommending the one thing the validator
                 below flags.
             phase: For action="set": current phase within the workflow.
-            protocol: Protocol name (e.g. "bgp", "quic"). Falls back to
-                active workspace if omitted.
+            protocol: The home the workflow's state lives in: a protocol
+                name (e.g. "bgp", "quic"), or the reserved name "plugin" for
+                plugin-maintenance work, whose flag and journal live in
+                protocol-testing/.panther-ivy/. REQUIRED for every write --
+                set, clear, append_journal, set_build -- which refuse with an
+                error and write nothing when it is omitted: a journal row is
+                filed in the home of the workflow it belongs to, never by the
+                workspace setting (journal map ticket 06). The reads -- get,
+                get_journal, get_build -- fall back to the active workspace as
+                a scope when it is omitted.
             state: For action="set_build": JSON-encoded build state dict.
                 For action="append_journal": JSON-encoded event payload dict.
             event_type: For action="append_journal": event type
@@ -694,12 +751,10 @@ def _handle_set(
     if not phase:
         return error_response("action='set' requires 'phase' parameter.")
 
-    protocol_dir = _resolve_protocol_dir(ctx, protocol)
-    if protocol_dir is None:
-        return error_response(
-            "Cannot resolve protocol directory. "
-            "Provide 'protocol' parameter or set an active workspace."
-        )
+    protocol_dir, refusal = _write_destination(ctx, protocol)
+    if refusal is not None:
+        return refusal
+    assert protocol_dir is not None
 
     state_path = _ensure_state_dir(protocol_dir)
 
@@ -838,12 +893,10 @@ def _handle_clear(
     and the next clear records a second end -- rather than a deleted flag with
     no record at all. A clear with no active workflow records nothing.
     """
-    protocol_dir = _resolve_protocol_dir(ctx, protocol)
-    if protocol_dir is None:
-        return error_response(
-            "Cannot resolve protocol directory. "
-            "Provide 'protocol' parameter or set an active workspace."
-        )
+    protocol_dir, refusal = _write_destination(ctx, protocol)
+    if refusal is not None:
+        return refusal
+    assert protocol_dir is not None
 
     state_path = _ensure_state_dir(protocol_dir)
     warnings: list[str] = []
@@ -925,12 +978,10 @@ def _handle_set_build(
         if not isinstance(state_dict, dict):
             return error_response("'state' must be a JSON object.")
 
-    protocol_dir = _resolve_protocol_dir(ctx, protocol)
-    if protocol_dir is None:
-        return error_response(
-            "Cannot resolve protocol directory. "
-            "Provide 'protocol' parameter or set an active workspace."
-        )
+    protocol_dir, refusal = _write_destination(ctx, protocol)
+    if refusal is not None:
+        return refusal
+    assert protocol_dir is not None
 
     state_path = _ensure_state_dir(protocol_dir)
     filepath = os.path.join(state_path, _BUILD_STATE_FILE)
@@ -1021,12 +1072,10 @@ def _handle_append_journal(
     # with a marker, never dropped.
     payload = _validate_payload_values(event_type, payload, warnings)
 
-    protocol_dir = _resolve_protocol_dir(ctx, protocol)
-    if protocol_dir is None:
-        return error_response(
-            "Cannot resolve protocol directory. "
-            "Provide 'protocol' parameter or set an active workspace."
-        )
+    protocol_dir, refusal = _write_destination(ctx, protocol)
+    if refusal is not None:
+        return refusal
+    assert protocol_dir is not None
 
     state_path = _ensure_state_dir(protocol_dir)
 

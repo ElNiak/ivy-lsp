@@ -555,3 +555,110 @@ async def test_get_journal_response_drops_action(workflow_tool):
     assert result["total"] == 1
     assert len(result["entries"]) == 1
     assert "action" not in result
+
+
+# ---------------------------------------------------------------------------
+# Journal map ticket 06 (landed by 16): a write names its home, or is refused.
+# The workspace setting is the engine's include scope and a READ scope; it is
+# never a destination.
+# ---------------------------------------------------------------------------
+
+
+def _with_workspace(ctx, group: str) -> None:
+    from types import SimpleNamespace
+
+    ctx.active_workspace = SimpleNamespace(
+        active_group=group, active_layers=[group], set_by="test"
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"action": "set", "workflow": "refine", "phase": "compile"},
+        {"action": "clear", "outcome": "completed"},
+        {
+            "action": "append_journal",
+            "event_type": "progress",
+            "state": '{"detail": "x"}',
+        },
+        {"action": "set_build", "state": '{"layers": {}}'},
+    ],
+    ids=["set", "clear", "append_journal", "set_build"],
+)
+@pytest.mark.asyncio
+async def test_a_write_without_protocol_is_refused_and_writes_nothing(
+    workflow_tool, kwargs
+):
+    """Even with a workspace that a read would resolve, a write refuses.
+
+    Until 2026-09-22 the write fell back to the server's in-memory active
+    workspace -- shared mutable state any session's `set` rewrites -- and six
+    archived G0b rows from plugin-maintenance sessions sit in bgp's journal
+    because the workspace said bgp.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+    _with_workspace(ctx, "bgp")
+
+    result = await tool_fn(**kwargs)
+
+    assert result["success"] is False
+    assert "requires 'protocol'" in result["message"]
+    assert not (tmp_path / "protocol-testing" / "bgp" / ".panther-ivy").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_write_naming_an_unknown_protocol_is_refused(workflow_tool):
+    tool_fn, ctx, tmp_path = workflow_tool
+    result = await tool_fn(
+        action="set", workflow="refine", phase="compile", protocol="nope"
+    )
+    assert result["success"] is False
+    assert "names no directory" in result["message"]
+    assert not (tmp_path / "protocol-testing" / "nope").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_read_still_scopes_by_the_active_workspace(workflow_tool):
+    tool_fn, ctx, tmp_path = workflow_tool
+    _with_workspace(ctx, "bgp")
+    await tool_fn(action="set", workflow="refine", phase="compile", protocol="bgp")
+
+    got = await tool_fn(action="get")
+
+    assert got["active"] is True
+    assert got["workflow"] == "refine"
+
+
+@pytest.mark.asyncio
+async def test_plugin_names_the_protocol_testing_root_as_the_home(workflow_tool):
+    """06 ruling 5: `plugin` addresses the plugin home.
+
+    Work that concerns no protocol lives in protocol-testing/.panther-ivy/ --
+    the root's own state directory -- addressed by the reserved name.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+    root = tmp_path / "protocol-testing"
+
+    result = await tool_fn(
+        action="set", workflow="meta", phase="init", protocol="plugin"
+    )
+    assert result["success"] is True
+    assert result["protocol_dir"] == str(root)
+    assert (root / ".panther-ivy" / "active-workflow").exists()
+
+    appended = await tool_fn(
+        action="append_journal",
+        event_type="progress",
+        state='{"detail": "plugin-maintenance"}',
+        protocol="plugin",
+    )
+    assert appended["success"] is True
+    assert appended["protocol_dir"] == str(root)
+    rows = yaml.safe_load((root / ".panther-ivy" / "workflow-journal.yaml").read_text())
+    assert rows[-1]["workflow"] == "meta"
+    assert rows[-1]["payload"] == {"detail": "plugin-maintenance"}
+
+    got = await tool_fn(action="get", protocol="plugin")
+    assert got["active"] is True
+    assert got["workflow"] == "meta"

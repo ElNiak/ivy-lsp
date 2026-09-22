@@ -252,7 +252,10 @@ class TestVerifyJournalsResult:
                     extract_text(
                         await mcp.call_tool(
                             "ivy_verify",
-                            {"relative_path": "protocol-testing/bgp/bgp_tests/t.ivy"},
+                            {
+                                "relative_path": "protocol-testing/bgp/bgp_tests/t.ivy",
+                                "protocol": "bgp",
+                            },
                         )
                     )
                 )
@@ -263,6 +266,7 @@ class TestVerifyJournalsResult:
                             {
                                 "relative_path": "protocol-testing/bgp/bgp_tests/t.ivy",
                                 "use_cache": True,
+                                "protocol": "bgp",
                             },
                         )
                     )
@@ -292,7 +296,10 @@ class TestVerifyJournalsResult:
                     extract_text(
                         await mcp.call_tool(
                             "ivy_verify",
-                            {"relative_path": "protocol-testing/bgp/bgp_tests/t.ivy"},
+                            {
+                                "relative_path": "protocol-testing/bgp/bgp_tests/t.ivy",
+                                "protocol": "bgp",
+                            },
                         )
                     )
                 )
@@ -300,6 +307,39 @@ class TestVerifyJournalsResult:
             "verify_result not journalled: no active workflow for protocol bgp"
         ]
         assert not state.exists()
+        assert not (state / "workflow-journal.yaml").exists()
+
+    @pytest.mark.asyncio
+    async def test_no_protocol_yields_warning_and_no_journal(self, tmp_path):
+        """A verify that names no protocol is not journalled, and says so.
+
+        Journal map ticket 06 ruling 6 (landed by 16): the run's home is the
+        caller's workflow, named by ``protocol`` -- never the verified file's
+        own protocol -- so even with bgp's workflow active nothing is written,
+        and the warning says what to pass.
+        """
+        state = self._workspace(tmp_path, active=True)
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+        summary = [{"name": "iso_a", "passed": 1, "failed": 0, "by_type": {}}]
+        with patch(
+            "ivy_lsp.mcp.tools.verification.shared_ivy_check",
+            new_callable=AsyncMock,
+            return_value=_verify_result(summary),
+        ):
+            with patch("shutil.which", return_value="/usr/bin/ivy_check"):
+                data = json.loads(
+                    extract_text(
+                        await mcp.call_tool(
+                            "ivy_verify",
+                            {"relative_path": "protocol-testing/bgp/bgp_tests/t.ivy"},
+                        )
+                    )
+                )
+        assert data["warnings"] == [
+            "verify_result not journalled: no protocol named -- pass protocol=<the "
+            "workflow's protocol> to file the verify_result in its home"
+        ]
+        assert "journal_event_ids" not in data
         assert not (state / "workflow-journal.yaml").exists()
 
 

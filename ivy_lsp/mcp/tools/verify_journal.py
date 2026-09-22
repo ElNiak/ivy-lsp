@@ -24,7 +24,6 @@ from ivy_lsp.mcp.outcome import ERROR, FAIL, INCOMPLETE, PASS, VACUOUS
 from ivy_lsp.mcp.outcome import check_evaluated as _evaluated
 from ivy_lsp.mcp.outcome import compute_verify_outcome as _verify_outcome
 from ivy_lsp.mcp.outcome import isolate_summary as _isolate_summary
-from ivy_lsp.mcp.tools._helpers import resolve_effective_protocol
 from ivy_lsp.mcp.tools.workflow_state import (
     _append_journal_entries,
     _read_active_state,
@@ -160,7 +159,11 @@ def unevaluated_isolates(
 
 
 def journal_verify_result(
-    ctx: Any, relative_path: str, requested_isolate: str | None, result: dict
+    ctx: Any,
+    relative_path: str,
+    requested_isolate: str | None,
+    result: dict,
+    protocol: str | None = None,
 ) -> list[str]:
     """Append the run's ``verify_result`` events when a workflow is active.
 
@@ -170,6 +173,12 @@ def journal_verify_result(
         relative_path: The verified file, workspace-relative.
         requested_isolate: The run's ``isolate=`` argument, if any.
         result: The dict ``ivy_verify`` is about to return.
+        protocol: The home to file the rows in -- the protocol of the
+            workflow this run belongs to, or ``plugin``. Never derived from
+            ``relative_path`` (journal map ticket 06, ruling 6): a workflow
+            in minip that verifies a bgp file files the result in minip,
+            beside the G4 ``gate_dispatched`` the hook writes there. Without
+            it nothing is journalled and the warning says so.
 
     Returns:
         Warnings explaining why nothing (or less) was journalled; empty when
@@ -178,7 +187,7 @@ def journal_verify_result(
     """
     warnings: list[str] = []
     try:
-        _journal(ctx, relative_path, requested_isolate, result, warnings)
+        _journal(ctx, relative_path, requested_isolate, result, warnings, protocol)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "%s%s: %s", _NOT_JOURNALLED, type(exc).__name__, exc, exc_info=True
@@ -193,6 +202,7 @@ def _journal(
     requested_isolate: str | None,
     result: dict,
     warnings: list[str],
+    protocol: str | None = None,
 ) -> None:
     events = verify_result_events(result, requested_isolate)
     unevaluated = unevaluated_isolates(result, requested_isolate)
@@ -208,14 +218,25 @@ def _journal(
             warnings.append(f"{_NOT_JOURNALLED}isolate_summary is empty")
         return
 
-    # resolve_effective_protocol's third argument is the WorkspaceContext
-    # (it reads .protocol_indexes), not ActiveWorkspace -- see traceability.py:85.
-    protocol = resolve_effective_protocol(
-        None, relative_path, getattr(ctx, "workspace_context", None)
-    )
-    protocol_dir = _resolve_protocol_dir(ctx, protocol)
+    # The destination is the caller's workflow, named by `protocol` -- never
+    # the verified file's own protocol (journal map ticket 06, ruling 6). Until
+    # 2026-09-22 this resolved from the path, so a minip workflow verifying a
+    # bgp file wrote its verify_result into bgp while the paired G4
+    # gate_dispatched, written by a hook that knows only the session, landed
+    # in minip: one gate's pair split across two journals. A call that names
+    # no home is not journalled, and says so.
+    if not protocol:
+        warnings.append(
+            f"{_NOT_JOURNALLED}no protocol named -- pass protocol=<the "
+            "workflow's protocol> to file the verify_result in its home"
+        )
+        return
+    protocol_dir = _resolve_protocol_dir(ctx, protocol, for_write=True)
     if protocol_dir is None:
-        warnings.append(f"{_NOT_JOURNALLED}no protocol resolved for {relative_path}")
+        warnings.append(
+            f"{_NOT_JOURNALLED}protocol '{protocol}' names no directory "
+            "under protocol-testing/"
+        )
         return
 
     # _state_dir, not _ensure_state_dir: an ad-hoc verify outside a workflow

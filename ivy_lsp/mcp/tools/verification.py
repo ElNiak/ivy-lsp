@@ -537,6 +537,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
         scope: str = "",
         timeout: float = 120.0,
         fan_out: bool = False,
+        protocol: str | None = None,
     ) -> dict:
         """Runs ivy_check on an Ivy file to verify formal properties.
 
@@ -558,6 +559,11 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 the result summary.  Empty string (default) = no scoping.
             timeout: Maximum seconds to wait for ivy_check (default 120).
                 Complex models with many isolates may need longer timeouts.
+            protocol: The home to file this run's verify_result rows in --
+                the protocol of the workflow the run belongs to, or "plugin".
+                Never derived from relative_path (journal map ticket 06): a
+                run that names no protocol is not journalled, and its
+                warnings say so.
                 Under fan_out this is the budget for the whole fan-out, shared
                 out between the isolates, not a per-isolate figure.
             fan_out: When True and no isolate was named, verify each declared
@@ -862,7 +868,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 for iso, _budget, sub in runs:
                     journal_warnings.extend(
                         verify_journal.journal_verify_result(
-                            ctx, relative_path, iso, sub
+                            ctx, relative_path, iso, sub, protocol
                         )
                     )
                     # The writer records what it wrote on the sub-run dict it
@@ -879,7 +885,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 journal_warnings = list(dict.fromkeys(journal_warnings))
             else:
                 journal_warnings = verify_journal.journal_verify_result(
-                    ctx, relative_path, isolate, result
+                    ctx, relative_path, isolate, result, protocol
                 )
             if journal_warnings:
                 result.setdefault("warnings", []).extend(journal_warnings)
