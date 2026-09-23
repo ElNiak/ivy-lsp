@@ -53,7 +53,23 @@ _CHECK_RESULT = re.compile(
 _SECTION_TYPES: Dict[str, str] = {
     "The following properties are to be checked:": "property",
     "The following program assertions are treated as guarantees:": "guarantee",
+    # Inductive-invariant checks. The init header has no trailing colon.
+    "Initialization must establish the invariant": "invariant_init",
+    "The following set of external actions must preserve the invariant:": (
+        "invariant_preservation"
+    ),
 }
+# Ivy prints this obligation's verdict on the header line itself, with no
+# file/line location.
+_INITIALIZER_ASSERTION = re.compile(
+    r"^Any assertions in initializers must be checked\s+\.\.\.\s*(PASS|FAIL)$"
+)
+# Under the preservation header, each exported action is printed as
+# ``pretty_lineno(action) + name``: "(internal) " for a synthesised action,
+# "<file>: line N: " when it carries a location. Its checks follow it.
+_PRESERVATION_ACTION = re.compile(
+    r"^(?:\(internal\)\s*|[\w./-]+\.ivy:\s*line\s+\d+:\s*)(\S+)$"
+)
 
 # Unified exclusion set — superset of mcp_server.py and include_resolver.py
 DEFAULT_EXCLUDE_DIRS = frozenset(
@@ -182,9 +198,24 @@ def parse_ivy_output(output: str) -> List[Dict[str, Any]]:
 def parse_check_results(output: str) -> Dict[str, Any]:
     """Parse ivy_check PASS/FAIL verification results into structured data.
 
-    Scans output line by line, tracking the current isolate, section type
-    (property/guarantee), and action context. Emits a check entry for each
-    line ending in ``... PASS`` or ``... FAIL``. Skips ``[assumed]`` lines.
+    Scans output line by line, tracking the current isolate, section type,
+    and action context. Emits a check entry for each line ending in
+    ``... PASS`` or ``... FAIL`` inside a tracked section. Skips
+    ``[assumed]`` lines. Tracked sections and their check types:
+
+    - ``property``: "The following properties are to be checked:"
+    - ``guarantee``: "The following program assertions are treated as
+      guarantees:" (action context from "in action X when called from Y:")
+    - ``invariant_init``: "Initialization must establish the invariant"
+    - ``invariant_preservation``: "The following set of external actions
+      must preserve the invariant:" (action context is the action name
+      line printed above each group of checks, e.g. ``ext:flip``)
+    - ``initializer_assertion``: "Any assertions in initializers must be
+      checked ... PASS|FAIL", a single check with no location (recorded
+      with ``file`` "" and ``line`` 0)
+
+    Any other "The following ..." header ends tracking until the next
+    tracked header.
 
     Args:
         output: Raw ivy_check stdout.
@@ -245,37 +276,55 @@ def parse_check_results(output: str) -> Dict[str, Any]:
             current_action = f"{m.group(1)} when called from {m.group(2)}"
             continue
 
-        # PASS/FAIL check result (only inside a tracked section)
-        if current_isolate is not None and current_type is not None:
+        if current_isolate is None:
+            continue
+
+        # Initializer assertions: header and verdict on one line, no location
+        m = _INITIALIZER_ASSERTION.match(line)
+        if m:
+            current_type = "initializer_assertion"
+            current_action = None
+            file_name, line_no, result_str = "", 0, m.group(1)
+        elif current_type is None:
+            continue
+        else:
+            # PASS/FAIL check result (only inside a tracked section)
             m = _CHECK_RESULT.match(line)
-            if m:
-                result_str = m.group(4)
-                total += 1
+            if not m:
+                # Action name line heading a group of preservation checks
+                if current_type == "invariant_preservation":
+                    m = _PRESERVATION_ACTION.match(line)
+                    if m:
+                        current_action = m.group(1)
+                continue
+            file_name, line_no, result_str = m.group(1), int(m.group(2)), m.group(4)
 
-                iso = isolate_data[current_isolate]
-                if current_type not in iso["by_type"]:
-                    iso["by_type"][current_type] = {"passed": 0, "failed": 0}
+        total += 1
 
-                if result_str == "PASS":
-                    passed += 1
-                    iso["passed"] += 1
-                    iso["by_type"][current_type]["passed"] += 1
-                else:
-                    failed += 1
-                    iso["failed"] += 1
-                    iso["by_type"][current_type]["failed"] += 1
+        iso = isolate_data[current_isolate]
+        if current_type not in iso["by_type"]:
+            iso["by_type"][current_type] = {"passed": 0, "failed": 0}
 
-                    key = (current_isolate, current_action)
-                    if key not in fail_groups:
-                        fail_groups[key] = []
-                    fail_groups[key].append(
-                        {
-                            "file": m.group(1),
-                            "line": int(m.group(2)),
-                            "type": current_type,
-                            "result": "FAIL",
-                        }
-                    )
+        if result_str == "PASS":
+            passed += 1
+            iso["passed"] += 1
+            iso["by_type"][current_type]["passed"] += 1
+        else:
+            failed += 1
+            iso["failed"] += 1
+            iso["by_type"][current_type]["failed"] += 1
+
+            key = (current_isolate, current_action)
+            if key not in fail_groups:
+                fail_groups[key] = []
+            fail_groups[key].append(
+                {
+                    "file": file_name,
+                    "line": line_no,
+                    "type": current_type,
+                    "result": "FAIL",
+                }
+            )
 
     isolate_summary = [{"name": name, **data} for name, data in isolate_data.items()]
     failed_checks = [

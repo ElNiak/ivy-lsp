@@ -600,6 +600,219 @@ Isolate this:
     assert group["checks"][0]["type"] == "property"
 
 
+# --- parse_check_results: inductive-invariant sections ---
+#
+# A harness whose only obligations are inductive invariants printed a final
+# "OK" while ivy_verify reported total 0 and outcome VACUOUS/empty_scope:
+# Ivy prints invariant results under "Initialization must establish the
+# invariant" and "The following set of external actions must preserve the
+# invariant:", neither of which was tracked. The fixtures below are verbatim
+# ivy_check stdout captured from toy Ivy 1.7 models (ivy_check 1.8, ivy-lsp
+# venv), not hand-written. Each ends with Ivy's own verdict, which is the
+# oracle: "OK" means zero failures, "error: failed checks: N" means N.
+
+# Invariant holds at init and is preserved by the one exported action.
+_INVARIANT_PASS_OUTPUT = """\
+starting ivy_check...
+
+Isolate this:
+
+    The inductive invariant consists of the following conjectures:
+        inv_pass.ivy: line 17: r_never
+
+    The following action implementations are present:
+        inv_pass.ivy: line 12: implementation of flip
+
+    The following initializers are present:
+        inv_pass.ivy: line 8: init[after1]
+
+    Initialization must establish the invariant
+        inv_pass.ivy: line 17: r_never ... PASS
+
+    The following set of external actions must preserve the invariant:
+        (internal) ext:flip
+            inv_pass.ivy: line 17: r_never ... PASS
+
+OK
+"""
+
+# Same model, but the action sets r(x) := true, breaking preservation.
+_INVARIANT_FAIL_OUTPUT = """\
+starting ivy_check...
+
+Isolate this:
+
+    The inductive invariant consists of the following conjectures:
+        inv_fail.ivy: line 17: r_never
+
+    The following action implementations are present:
+        inv_fail.ivy: line 12: implementation of flip
+
+    The following initializers are present:
+        inv_fail.ivy: line 8: init[after1]
+
+    Initialization must establish the invariant
+        inv_fail.ivy: line 17: r_never ... PASS
+
+    The following set of external actions must preserve the invariant:
+        (internal) ext:flip
+            inv_fail.ivy: line 17: r_never ... FAIL
+
+error: failed checks: 1
+"""
+
+# Init violates the invariant and its own assert; two exported actions (the
+# second carries a guarantee), two invariants.
+_INVARIANT_INIT_FAIL_OUTPUT = """\
+starting ivy_check...
+
+Isolate this:
+
+    The inductive invariant consists of the following conjectures:
+        init_fail.ivy: line 25: r_never
+        init_fail.ivy: line 26: s_any
+
+    The following action implementations are present:
+        init_fail.ivy: line 14: implementation of flip
+        init_fail.ivy: line 17: implementation of other
+
+    The following initializers are present:
+        init_fail.ivy: line 8: init[after2]
+
+    Initialization must establish the invariant
+        init_fail.ivy: line 25: r_never ... FAIL
+        init_fail.ivy: line 26: s_any ... PASS
+
+    Any assertions in initializers must be checked ... FAIL
+
+    The following set of external actions must preserve the invariant:
+        (internal) ext:flip
+            init_fail.ivy: line 25: r_never ... PASS
+            init_fail.ivy: line 26: s_any ... PASS
+        (internal) ext:other
+            init_fail.ivy: line 25: r_never ... PASS
+            init_fail.ivy: line 26: s_any ... PASS
+
+    The following program assertions are treated as guarantees:
+        in action other when called from the environment:
+            init_fail.ivy: line 19: guarantee ... PASS
+
+error: failed checks: 2
+"""
+
+
+def test_parse_check_results_counts_invariant_only_harness():
+    """An invariant-only harness Ivy reports OK is not an empty run."""
+    result = parse_check_results(_INVARIANT_PASS_OUTPUT)
+    assert result["total"] == 2
+    assert result["passed"] == 2
+    assert result["failed"] == 0
+    assert result["failed_checks"] == []
+    (this,) = result["isolate_summary"]
+    assert this["name"] == "this"
+    assert this["by_type"] == {
+        "invariant_init": {"passed": 1, "failed": 0},
+        "invariant_preservation": {"passed": 1, "failed": 0},
+    }
+
+
+def test_parse_check_results_preservation_fail_names_its_action():
+    """A failed preservation check lands in failed_checks under its action."""
+    result = parse_check_results(_INVARIANT_FAIL_OUTPUT)
+    assert result["total"] == 2
+    assert result["passed"] == 1
+    assert result["failed"] == 1
+    assert result["failed_checks"] == [
+        {
+            "isolate": "this",
+            "action_context": "ext:flip",
+            "checks": [
+                {
+                    "file": "inv_fail.ivy",
+                    "line": 17,
+                    "type": "invariant_preservation",
+                    "result": "FAIL",
+                }
+            ],
+        }
+    ]
+
+
+def test_parse_check_results_init_failures_and_per_action_context():
+    """Init-invariant and initializer-assertion FAILs are counted.
+
+    Each preservation check is attributed to the action printed above it.
+    """
+    result = parse_check_results(_INVARIANT_INIT_FAIL_OUTPUT)
+    # 2 init invariants + 1 initializer assertion + 2x2 preservation
+    # + 1 guarantee.
+    assert result["total"] == 8
+    assert result["failed"] == 2
+    assert result["passed"] == 6
+    (this,) = result["isolate_summary"]
+    assert this["by_type"] == {
+        "invariant_init": {"passed": 1, "failed": 1},
+        "initializer_assertion": {"passed": 0, "failed": 1},
+        "invariant_preservation": {"passed": 4, "failed": 0},
+        "guarantee": {"passed": 1, "failed": 0},
+    }
+    assert result["failed_checks"] == [
+        {
+            "isolate": "this",
+            "action_context": None,
+            "checks": [
+                {
+                    "file": "init_fail.ivy",
+                    "line": 25,
+                    "type": "invariant_init",
+                    "result": "FAIL",
+                },
+                # Ivy prints no location for this obligation.
+                {
+                    "file": "",
+                    "line": 0,
+                    "type": "initializer_assertion",
+                    "result": "FAIL",
+                },
+            ],
+        }
+    ]
+
+
+def test_parse_check_results_failed_count_matches_ivy_verdict():
+    """The parser's failure count agrees with the count Ivy itself prints."""
+    for output, ivy_failed in (
+        (_INVARIANT_PASS_OUTPUT, 0),
+        (_INVARIANT_FAIL_OUTPUT, 1),
+        (_INVARIANT_INIT_FAIL_OUTPUT, 2),
+        (_SAMPLE_IVY_CHECK_OUTPUT, 2),
+    ):
+        assert parse_check_results(output)["failed"] == ivy_failed
+
+
+def test_parse_check_results_preservation_action_with_source_location():
+    """An action name printed with a source location, not "(internal)".
+
+    ivy_check.py prints each action as ``pretty_lineno(action) + actname``,
+    which is ``"(internal) "`` for a synthesised action and
+    ``"<file>: line N: "`` when the action carries a lineno. The toy models
+    only produced the first shape; this covers the second.
+    """
+    output = """\
+Isolate this:
+
+    The following set of external actions must preserve the invariant:
+        bgp_shim.ivy: line 12: ext:bgp.recv
+            bgp_spec.ivy: line 40: hold_ok ... FAIL
+"""
+    result = parse_check_results(output)
+    assert result["failed"] == 1
+    group = result["failed_checks"][0]
+    assert group["action_context"] == "ext:bgp.recv"
+    assert group["checks"][0]["file"] == "bgp_spec.ivy"
+    assert group["checks"][0]["line"] == 40
+
+
 # --- extract_error_summary with check_results tests ---
 
 
