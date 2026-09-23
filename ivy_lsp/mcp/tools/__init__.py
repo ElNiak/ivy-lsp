@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import inspect
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ import time
 import types
 from dataclasses import dataclass
 from itertools import islice
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import anyio
 
@@ -44,6 +45,19 @@ logger = logging.getLogger(__name__)
 # the whole tool registry.
 _TOOL_TIMEOUTS = TOOL_TIMEOUTS
 _DEFAULT_TIMEOUT = DEFAULT_TIMEOUT
+
+# ---------------------------------------------------------------------------
+# Client tool-description budget
+# ---------------------------------------------------------------------------
+
+# Facts about the MCP client (Claude Code), measured from its truncation log
+# on connect, not tunables -- so they live here as code constants rather than
+# in tool_budgets.py (that table holds timeouts, and is slated to move to
+# YAML). CLIENT_DESCRIPTION_LIMIT is the client's hard cutoff for a tool's
+# `description`; DESCRIPTION_BUDGET is the ceiling this project enforces,
+# leaving headroom below the client's own limit.
+CLIENT_DESCRIPTION_LIMIT = 2048
+DESCRIPTION_BUDGET = 1900
 
 # ---------------------------------------------------------------------------
 # Per-tool metadata (cost, category, model dependency)
@@ -731,8 +745,12 @@ class _Heartbeat:
         self._task.cancel()
         try:
             await self._task
-        except (asyncio.CancelledError, Exception):  # noqa: BLE001
-            pass
+        except asyncio.CancelledError:
+            pass  # the awaited cancellation is the expected outcome
+        except Exception:  # noqa: BLE001 - a spinner must never fail a tool
+            logger.warning(
+                "[HEARTBEAT] %s: cancellation raised", self._args[1], exc_info=True
+            )
         self._task = None
 
 
@@ -1170,22 +1188,78 @@ if TYPE_CHECKING:
     from ivy_lsp.mcp.context import ToolContext
 
 
+class _DedentedToolRegistrar:
+    """Proxy for the FastMCP app that registers dedented tool descriptions.
+
+    FastMCP's ``.tool()`` decorator sends the raw handler docstring to the
+    client as the tool's description (``func_doc = description or
+    fn.__doc__ or ""`` in ``mcp/server/fastmcp/tools/base.py``). Every
+    handler under ``ivy_lsp/mcp/tools/`` is nested eight spaces deep, so
+    that raw docstring spends most of a client's 2,048-char description
+    budget on indentation rather than content.
+
+    This proxy is handed to every ``register_*`` function in *mcp*'s place.
+    Its ``.tool()`` computes ``inspect.cleandoc(fn.__doc__ or "")`` and
+    passes that as ``description``, unless the caller already passed one
+    explicitly. Every other attribute forwards to the wrapped app
+    unchanged, so every handler stays spelled ``@mcp.tool(...)``.
+    """
+
+    def __init__(self, mcp: Any) -> None:
+        """Wrap *mcp*, the real FastMCP app.
+
+        Args:
+            mcp: The FastMCP instance to wrap.
+        """
+        self._mcp = mcp
+
+    def tool(self, *args: Any, **kwargs: Any) -> Callable[[Any], Any]:
+        """Return a decorator that registers *fn* with a dedented description.
+
+        Args:
+            *args: Forwarded to the wrapped app's ``.tool()``.
+            **kwargs: Forwarded to the wrapped app's ``.tool()``. If
+                ``description`` is already present, it is left as given.
+
+        Returns:
+            A decorator that registers the handler on the wrapped app.
+        """
+
+        def decorator(fn: Any) -> Any:
+            if "description" not in kwargs:
+                kwargs["description"] = inspect.cleandoc(fn.__doc__ or "")
+            return self._mcp.tool(*args, **kwargs)(fn)
+
+        return decorator
+
+    def __getattr__(self, name: str) -> Any:
+        """Forward any attribute other than ``tool`` to the wrapped app."""
+        return getattr(self._mcp, name)
+
+
 def register_all_tools(mcp: Any, ctx: ToolContext) -> None:
-    """Register every MCP tool group on *mcp* using shared *ctx*."""
-    register_verification_tools(mcp, ctx)
-    register_analysis_tools(mcp, ctx)
-    register_traceability_tools(mcp, ctx)
-    register_readback_tools(mcp, ctx)
-    register_search_tools(mcp, ctx)
-    register_visualization_tools(mcp, ctx)
-    register_pattern_tools(mcp, ctx)
-    register_quality_tools(mcp, ctx)
-    register_workspace_tools(mcp, ctx)
-    register_propagation_tools(mcp, ctx)
-    register_iut_testing_tools(mcp, ctx)
-    register_workflow_state_tools(mcp, ctx)
-    register_rfc_tools(mcp, ctx)
-    register_assumption_tools(mcp, ctx)
+    """Register every MCP tool group on *mcp* using shared *ctx*.
+
+    Wraps *mcp* once in a :class:`_DedentedToolRegistrar` so every
+    handler's registered description is the dedented docstring rather
+    than the raw, indented one FastMCP would otherwise send to the
+    client. No handler file changes: every handler stays ``@mcp.tool()``.
+    """
+    registrar = _DedentedToolRegistrar(mcp)
+    register_verification_tools(registrar, ctx)
+    register_analysis_tools(registrar, ctx)
+    register_traceability_tools(registrar, ctx)
+    register_readback_tools(registrar, ctx)
+    register_search_tools(registrar, ctx)
+    register_visualization_tools(registrar, ctx)
+    register_pattern_tools(registrar, ctx)
+    register_quality_tools(registrar, ctx)
+    register_workspace_tools(registrar, ctx)
+    register_propagation_tools(registrar, ctx)
+    register_iut_testing_tools(registrar, ctx)
+    register_workflow_state_tools(registrar, ctx)
+    register_rfc_tools(registrar, ctx)
+    register_assumption_tools(registrar, ctx)
 
 
 __all__ = [
