@@ -8,6 +8,7 @@ a :class:`CompiledModuleIR`, and sends it back via a
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import os
@@ -19,6 +20,30 @@ from typing import Optional
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 
 logger = logging.getLogger(__name__)
+
+
+def scratch_path_for(scratch_dir: str, filename: str, content_hash: str) -> str:
+    """Compute the private scratch-file path for one compile.
+
+    Both the worker (which writes the file) and :class:`CompilerManager`
+    (which unlinks it afterward) call this so they always agree on the
+    path without any extra round trip through the result pipe.
+
+    Args:
+        scratch_dir: Per-manager private temp directory
+            (``CompilerManager._scratch_dir``).
+        filename: The original (real) source file path -- only its
+            basename is used, so the scratch file's extension and display
+            name match the source it was compiled from.
+        content_hash: ``hashlib.sha256(source.encode()).hexdigest()`` of
+            the exact source text being compiled.
+
+    Returns:
+        The absolute path of the scratch file for this compile.
+    """
+    return os.path.join(
+        scratch_dir, f"{content_hash[:16]}-{os.path.basename(filename)}"
+    )
 
 
 class _LimitedWriter(io.TextIOBase):
@@ -65,17 +90,35 @@ def compiler_worker(
     source: str,
     filename: str,
     result_conn: Connection,
-    staging_dir: Optional[str] = None,
+    cwd: Optional[str],
+    scratch_dir: str,
 ) -> None:
     """Run the full Ivy compilation pipeline in an isolated process.
 
-    1. Set CWD to *staging_dir* (for include resolution).
-    2. Write source to a file and load via ``ivy_load_file`` (matching
-       the ``ivyc`` code path) instead of ``ivy_from_string``.
+    1. Set CWD to *cwd* (for include resolution; *filename*'s siblings and
+       any layered includes are resolved relative to it).
+    2. Write source to a private scratch file under *scratch_dir* -- never
+       into *cwd*, which in production holds symlinks to real protocol
+       ``.ivy`` files -- and load it via ``ivy_load_file`` (matching the
+       ``ivyc`` code path) instead of ``ivy_from_string``.
     3. Extract :class:`CompiledModuleIR` from the populated Module.
     4. Send the IR back via *result_conn*.
 
     Never raises -- sends a failed IR on any exception.
+
+    Args:
+        source: The Ivy source text to compile.
+        filename: The original (real) source file path. Used for the
+            module name, error messages (via ``iu.SourceFile``), and to
+            name the scratch file.
+        result_conn: Pipe end to send the resulting
+            :class:`CompiledModuleIR` back to the parent process.
+        cwd: Directory to ``chdir`` into before compiling, so relative
+            includes resolve the same way they would for a real build.
+            ``None`` means no ``chdir`` (compile in the worker's own CWD).
+        scratch_dir: Private per-manager temp directory to write this
+            compile's source into. Required -- the worker never falls
+            back to writing elsewhere.
     """
     # --- FD isolation ---
     # stdout is the JSON-RPC pipe back to the parent; any write corrupts it.
@@ -86,8 +129,8 @@ def compiler_worker(
 
     start = time.monotonic()
     try:
-        if staging_dir:
-            os.chdir(staging_dir)
+        if cwd:
+            os.chdir(cwd)
 
         import ivy.ivy_compiler as ic
         import ivy.ivy_logic as il
@@ -100,12 +143,12 @@ def compiler_worker(
             "std_include_dir=%s, "
             "ivy_version=%s, "
             "cwd=%s, "
-            "staging_dir=%s",
+            "scratch_dir=%s",
             getattr(__import__("ivy"), "__file__", "UNKNOWN"),
             iu.get_std_include_dir(),
             iu.get_string_version(),
             os.getcwd(),
-            staging_dir,
+            scratch_dir,
         )
         # Check stdlib files exist
         std_dir = iu.get_std_include_dir()
@@ -138,24 +181,12 @@ def compiler_worker(
 
             ic.import_module = _traced_import_module  # type: ignore[attr-defined]
 
-        # --- Step 9: Symlink stdlib files into staging directory ---
-        # Ensures import_module() finds stdlib files in CWD, bypassing
-        # get_std_include_dir() which may fail in subprocess contexts.
-        if staging_dir:
-            if std_dir and os.path.isdir(std_dir):
-                staged_count = 0
-                for fn in os.listdir(std_dir):
-                    if fn.endswith(".ivy"):
-                        link_path = os.path.join(staging_dir, fn)
-                        if not os.path.exists(link_path):
-                            try:
-                                os.symlink(os.path.join(std_dir, fn), link_path)
-                                staged_count += 1
-                            except OSError as exc:
-                                logger.debug("Could not symlink stdlib %s: %s", fn, exc)
-                logger.info("Staged %d stdlib files from %s", staged_count, std_dir)
-            else:
-                logger.warning("Could not locate stdlib include dir: %s", std_dir)
+        # Stdlib resolution: no longer symlinked into cwd. import_module()
+        # (ivy_compiler.py) already falls back to get_std_include_dir()
+        # when a module isn't found in the CWD, so nothing needs staging
+        # here -- and staging it meant writing into a directory that, in
+        # production, holds symlinks to real protocol files. Layered
+        # staging (a later ticket) links the stdlib per layer instead.
 
         # --- ivyc-equivalent initialization ---
         # These match what ivy_to_cpp.main_int does for target=test.
@@ -188,16 +219,17 @@ def compiler_worker(
             }
         )
 
-        # Write source to a file in CWD so ivy_load_file sees a real
-        # file object, matching ivyc's source_file() code path exactly.
-        # This avoids ivy_from_string()'s StringIO path which causes
-        # "vector undefined in instantiation" errors due to PLY parser
-        # state divergence in subprocess contexts.
+        # Write source to a private scratch file so ivy_load_file sees a
+        # real file object, matching ivyc's source_file() code path
+        # exactly. This avoids ivy_from_string()'s StringIO path, which
+        # causes "vector undefined in instantiation" errors due to PLY
+        # parser state divergence in subprocess contexts -- and it must
+        # never be *cwd*, which in production holds symlinks to real
+        # protocol files (writing through the symlink would edit them).
         basename = os.path.basename(filename)
-        source_path = os.path.join(
-            staging_dir if staging_dir else os.getcwd(), basename
-        )
-        with open(source_path, "w") as wf:
+        content_hash = hashlib.sha256(source.encode()).hexdigest()
+        scratch_path = scratch_path_for(scratch_dir, filename, content_hash)
+        with open(scratch_path, "w") as wf:
             wf.write(source)
 
         with im.Module():
@@ -207,9 +239,13 @@ def compiler_worker(
             except (AttributeError, TypeError) as sym_err:
                 logger.debug("Could not add _generating symbol: %s", sym_err)
 
-            # Match ivyc's source_file(): SourceFile context + real file
-            with iu.SourceFile(source_path):
-                with open(source_path, "r") as sf:
+            # Match ivyc's source_file(): SourceFile context + real file.
+            # SourceFile(filename) uses the *original* path -- it only sets
+            # the module-global used in error messages, so diagnostics
+            # still point at the real file even though the parser reads
+            # the scratch copy.
+            with iu.SourceFile(filename):
+                with open(scratch_path, "r") as sf:
                     ic.ivy_load_file(sf, create_isolate=False)
                 try:
                     im.module.name = basename[: basename.rindex(".")]  # type: ignore[union-attr]

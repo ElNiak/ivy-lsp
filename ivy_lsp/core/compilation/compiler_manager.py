@@ -13,12 +13,15 @@ import logging
 import multiprocessing
 import multiprocessing.connection
 import os
+import shutil
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional
 
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
+from ivy_lsp.core.compilation.worker import scratch_path_for
 from ivy_lsp.infra.observability import LogCategory, log_phase
 
 logger = logging.getLogger(__name__)
@@ -50,6 +53,10 @@ class CompilerManager:
         self._lock = threading.Lock()
         self._active: Dict[str, Any] = {}  # Process (spawn or fork)
         self._semaphore = threading.Semaphore(max(1, max_concurrent))
+        # Private per-manager scratch dir: each compile's source is written
+        # here (never into staging_dir, which in production holds symlinks
+        # to real protocol files) and unlinked once that compile finishes.
+        self._scratch_dir = tempfile.mkdtemp(prefix="ivy-lsp-compile-")
 
     def compile_async(
         self,
@@ -80,7 +87,13 @@ class CompilerManager:
         try:
             proc = ctx.Process(
                 target=_worker_entry,
-                args=(source, filepath, child_conn, self._staging_dir),
+                args=(
+                    source,
+                    filepath,
+                    child_conn,
+                    self._staging_dir,
+                    self._scratch_dir,
+                ),
                 daemon=True,
             )
             log_phase(
@@ -208,6 +221,12 @@ class CompilerManager:
                         )
                         callback(ir)
                 except Exception as exc:
+                    logger.warning(
+                        "Compilation dispatch failed for %s: %s",
+                        filepath,
+                        exc,
+                        exc_info=True,
+                    )
                     try:
                         child_conn.close()
                     except OSError:
@@ -218,6 +237,24 @@ class CompilerManager:
                         )
                     )
                 finally:
+                    # One scratch file per compile (worker.scratch_path_for
+                    # computes the same path the worker wrote to); this
+                    # runs on every path -- success, timeout (proc.kill()),
+                    # and dispatch failure alike.
+                    scratch_path = scratch_path_for(
+                        self._scratch_dir, filepath, content_hash
+                    )
+                    try:
+                        os.unlink(scratch_path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as unlink_exc:
+                        logger.warning(
+                            "Could not remove scratch file %s for %s: %s",
+                            scratch_path,
+                            filepath,
+                            unlink_exc,
+                        )
                     try:
                         parent_conn.close()
                     except OSError:
@@ -289,23 +326,42 @@ class CompilerManager:
                 self.invalidate(includer)
 
     def shutdown(self) -> None:
-        """Kill all active compilation subprocesses."""
-        with self._lock:
-            procs = list(self._active.values())
+        """Kill all active compilation subprocesses and remove the scratch dir."""
+        try:
+            with self._lock:
+                procs = list(self._active.values())
+                for proc in procs:
+                    if proc.pid is None:
+                        # Never started (e.g. still queued behind the
+                        # semaphore, registered by compile_async before
+                        # dispatch) -- nothing to kill, and .join() on it
+                        # raises AssertionError for the same reason.
+                        continue
+                    try:
+                        proc.kill()
+                    except (OSError, ProcessLookupError):
+                        pass
+                self._active.clear()
+                self._cache.clear()
+            # Join outside the lock to avoid deadlock with _wait threads
+            # that need to acquire _lock in their finally block.
             for proc in procs:
+                if proc.pid is None:
+                    continue
                 try:
-                    proc.kill()
+                    proc.join(timeout=2)
                 except (OSError, ProcessLookupError):
                     pass
-            self._active.clear()
-            self._cache.clear()
-        # Join outside the lock to avoid deadlock with _wait threads
-        # that need to acquire _lock in their finally block.
-        for proc in procs:
+        finally:
+            # Must run even if the kill/join loops above hit something
+            # unexpected -- an orphaned scratch dir is a resource leak,
+            # not just a skipped cleanup step.
             try:
-                proc.join(timeout=2)
-            except (OSError, ProcessLookupError):
-                pass
+                shutil.rmtree(self._scratch_dir, ignore_errors=False)
+            except OSError as exc:
+                logger.warning(
+                    "Could not remove scratch dir %s: %s", self._scratch_dir, exc
+                )
 
     def _get_cached_by_hash(
         self, filepath: str, content_hash: str
@@ -345,9 +401,10 @@ def _worker_entry(
     source: str,
     filename: str,
     result_conn: multiprocessing.connection.Connection,
-    staging_dir: Optional[str],
+    cwd: Optional[str],
+    scratch_dir: str,
 ) -> None:
     """Trampoline into the real worker (avoids pickling issues)."""
     from ivy_lsp.core.compilation.worker import compiler_worker
 
-    compiler_worker(source, filename, result_conn, staging_dir)
+    compiler_worker(source, filename, result_conn, cwd, scratch_dir)

@@ -120,9 +120,13 @@ class TestCompilerManager:
 
         class FakeProcess:
             def __init__(self, *args, **kwargs):
-                pass
+                # None until start(), matching multiprocessing.Process.pid
+                # (CompilerManager.shutdown() uses this to skip kill/join
+                # on a process that was registered but never started).
+                self.pid = None
 
             def start(self):
+                self.pid = 1  # any non-None value -- "started" for this fake
                 with lock:
                     active_count[0] += 1
                     if active_count[0] > max_active[0]:

@@ -8,7 +8,7 @@ from ivy_lsp.core.compilation.ir import CompiledModuleIR
 
 
 class TestCompilerWorker:
-    def test_worker_returns_failed_ir_when_ivy_unavailable(self):
+    def test_worker_returns_failed_ir_when_ivy_unavailable(self, tmp_path):
         """Worker should send a failed IR when ivy is not importable.
 
         It must not crash the subprocess.
@@ -19,7 +19,7 @@ class TestCompilerWorker:
         ctx = multiprocessing.get_context("spawn")
         proc = ctx.Process(
             target=compiler_worker,
-            args=("type bool", "test.ivy", child_conn, None),
+            args=("type bool", "test.ivy", child_conn, None, str(tmp_path)),
             daemon=True,
         )
         proc.start()
@@ -38,7 +38,7 @@ class TestCompilerWorker:
         parent_conn.close()
         proc.join(timeout=5)
 
-    def test_worker_handles_empty_source(self):
+    def test_worker_handles_empty_source(self, tmp_path):
         """Worker should handle empty source without crashing."""
         from ivy_lsp.core.compilation.worker import compiler_worker
 
@@ -46,7 +46,7 @@ class TestCompilerWorker:
         ctx = multiprocessing.get_context("spawn")
         proc = ctx.Process(
             target=compiler_worker,
-            args=("", "empty.ivy", child_conn, None),
+            args=("", "empty.ivy", child_conn, None, str(tmp_path)),
             daemon=True,
         )
         proc.start()
