@@ -5,23 +5,55 @@ from __future__ import annotations
 import logging
 from typing import Any, Literal
 
+from ivy_lsp.core.rfc.fetcher import FetchError
+from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, safe_tool
+from ivy_lsp.mcp.tools._helpers import _typed
 
 logger = logging.getLogger(__name__)
 
 
 async def _rfc_get_impl(number: str, format: str, ctx: Any) -> dict:
+    if format not in ("full", "metadata", "sections"):
+        return error_response(
+            f"Invalid 'format' {format!r}. Valid: full, metadata, sections."
+        )
+
     if ctx.rfc_service is None:
         return error_response("RFC service not initialized.")
 
-    if format not in ("full", "metadata", "sections"):
-        return error_response(
-            f"Unknown format '{format}'. Valid: full, metadata, sections."
-        )
+    if format == "metadata":
+        try:
+            doc = await ctx.rfc_service.get_rfc_metadata(number)
+        except FetchError as exc:
+            return _typed(
+                error_response(f"RFC {number} metadata unavailable: {exc}"),
+                "ivy_rfc",
+                _outcome.ERROR,
+                "environment_missing",
+            )
+        except Exception as exc:
+            logger.warning("RFC metadata lookup failed for %s", number, exc_info=True)
+            return error_response(f"Failed to fetch RFC {number}: {exc}")
+        meta = doc.metadata
+        return {
+            "status": "ok",
+            "number": doc.number,
+            "title": doc.title,
+            "format": "metadata",
+            "metadata": {
+                "authors": meta.authors,
+                "date": meta.date,
+                "status": meta.status,
+                "obsoletes": meta.obsoletes,
+                "updates": meta.updates,
+            },
+        }
 
     try:
         doc = await ctx.rfc_service.get_rfc(number, format=format)
     except Exception as exc:
+        logger.warning("RFC fetch failed for %s", number, exc_info=True)
         return error_response(f"Failed to fetch RFC {number}: {exc}")
 
     result: dict[str, Any] = {
@@ -31,12 +63,7 @@ async def _rfc_get_impl(number: str, format: str, ctx: Any) -> dict:
         "format": format,
     }
 
-    if format == "metadata":
-        result["note"] = (
-            "Metadata extraction from RFC headers is not yet implemented. "
-            "Use format='sections' for a table of contents."
-        )
-    elif format == "sections":
+    if format == "sections":
         result["sections"] = [
             {"number": s.number, "title": s.title} for s in doc.sections
         ]
@@ -60,6 +87,7 @@ async def _rfc_search_impl(query: str, limit: int, ctx: Any) -> dict:
     try:
         results = await ctx.rfc_service.search(query, limit=limit)
     except Exception as exc:
+        logger.warning("RFC search failed for %r", query, exc_info=True)
         return error_response(f"Search failed: {exc}")
 
     return {
@@ -86,6 +114,7 @@ async def _rfc_section_impl(number: str, section: str, analyze: bool, ctx: Any) 
     try:
         doc = await ctx.rfc_service.get_rfc(number, format="full")
     except Exception as exc:
+        logger.warning("RFC section fetch failed for %s", number, exc_info=True)
         return error_response(f"Failed to fetch RFC {number}: {exc}")
 
     sec = next((s for s in doc.sections if s.number == section), None)
@@ -133,7 +162,7 @@ def register_rfc_tools(mcp: Any, ctx: Any) -> None:
         mode: Literal["get", "search", "section"] = "get",
         number: str | None = None,
         query: str | None = None,
-        format: str = "full",
+        format: Literal["full", "metadata", "sections"] = "full",
         section: str | None = None,
         analyze: bool = True,
         limit: int = 10,
@@ -142,6 +171,7 @@ def register_rfc_tools(mcp: Any, ctx: Any) -> None:
 
         Modes:
         - get: fetch full RFC by number → {number, title, sections: [{number, title, text}]}
+        - get with format="metadata": the RFC Editor record → {number, title, metadata: {authors, date, status, obsoletes, updates}}; ERROR environment_missing when offline and not cached, or the fetch fails
         - search: keyword search via IETF Datatracker → {results: [{number, title, date, status, abstract}], count}
         - section: extract one section with optional normative analysis → {rfc, section, title, text, normative_statements?: [{keyword, text, tag}]}
 

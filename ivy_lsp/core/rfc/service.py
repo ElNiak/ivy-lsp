@@ -6,6 +6,7 @@ facade for all RFC operations.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import List, Optional
 
 from ivy_lsp.core.rfc.analyzer import RfcAnalyzer
 from ivy_lsp.core.rfc.cache import RfcCache
-from ivy_lsp.core.rfc.fetcher import FetchError, fetch_rfc
+from ivy_lsp.core.rfc.fetcher import FetchError, fetch_rfc, fetch_rfc_record
 from ivy_lsp.core.rfc.parser import RfcSection, parse_rfc_text
 from ivy_lsp.core.rfc.search import DataTrackerClient
 from ivy_lsp.core.rfc.types import (
@@ -54,6 +55,48 @@ class RfcService:
         self._search_client = DataTrackerClient()
         self._offline = offline
         self._parsed_cache: dict[str, RfcDocument] = {}
+
+    async def get_rfc_metadata(self, number: str) -> RfcDocument:
+        """Return an RFC's metadata from the RFC Editor's JSON record.
+
+        Args:
+            number: RFC number (e.g. "4271" or "rfc4271").
+
+        Returns:
+            RfcDocument with title and metadata set and no sections.
+
+        Raises:
+            FetchError: The record is not cached and offline mode is enabled,
+                or the fetch failed.
+        """
+        rfc_id = RfcCache.normalize_id(number)
+        record = self._cache.get_record(rfc_id)
+        if record is None:
+            if self._offline:
+                raise FetchError(
+                    f"RFC {rfc_id} metadata is not cached and offline mode is enabled"
+                )
+            record = await asyncio.to_thread(fetch_rfc_record, rfc_id)
+            self._cache.put_record(rfc_id, record)
+
+        return RfcDocument(
+            number=rfc_id,
+            title=record.get("title", ""),
+            sections=[],
+            metadata=RfcMetadata(
+                **{
+                    key: record[src]
+                    for key, src in (
+                        ("authors", "authors"),
+                        ("date", "pub_date"),
+                        ("status", "status"),
+                        ("obsoletes", "obsoletes"),
+                        ("updates", "updates"),
+                    )
+                    if src in record
+                }
+            ),
+        )
 
     async def get_rfc(self, number: str, format: str = "full") -> RfcDocument:
         """Fetch and return an RFC document.

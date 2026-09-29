@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
 import time
 from dataclasses import dataclass
+
+from ivy_lsp.core.rfc.cache import RfcCache
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +19,7 @@ _RFC_NUMBER_RE = re.compile(r"^(?:RFC\s*)?(\d+)$", re.IGNORECASE)
 _DRAFT_RE = re.compile(r"^draft-", re.IGNORECASE)
 _MAX_SIZE = 2 * 1024 * 1024  # 2MB
 _TIMEOUT = 15  # seconds
+_RFC_EDITOR_RECORD_URL = "https://www.rfc-editor.org/rfc/{rfc_id}.json"
 
 
 class FetchError(Exception):
@@ -58,6 +62,32 @@ def _fetch_url(url: str) -> str:
         raise
     except Exception as exc:
         raise FetchError(f"Failed to fetch {url}: {exc}") from exc
+
+
+def fetch_rfc_record(number: str) -> dict:
+    """Fetch the RFC Editor's JSON record for one RFC.
+
+    Args:
+        number: RFC number or id ("9000", "rfc4271", "RFC4271").
+
+    Returns:
+        The decoded record, exactly as the RFC Editor publishes it.
+
+    Raises:
+        FetchError: The fetch failed, or the body is not a JSON object.
+        ValueError: ``number`` is not a valid RFC id (path traversal).
+    """
+    rfc_id = RfcCache.normalize_id(number)
+    text = _fetch_url(_RFC_EDITOR_RECORD_URL.format(rfc_id=rfc_id))
+    try:
+        record = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise FetchError(
+            f"RFC Editor record for {rfc_id} is not valid JSON: {exc}"
+        ) from exc
+    if not isinstance(record, dict):
+        raise FetchError(f"RFC Editor record for {rfc_id} is not a JSON object")
+    return record
 
 
 def _fetch_local(path: str) -> str:

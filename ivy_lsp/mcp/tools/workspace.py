@@ -33,8 +33,8 @@ def register_workspace_tools(mcp: Any, ctx: Any) -> None:
         go through ``error_response()``.
 
         Modes (return shapes):
-        - set: {success, active_layers, files_in_scope}
-        - get: {success, active_group, active_layers, active_tests, granularity, set_by}
+        - set: {success, active_layers, files_in_scope, roles?}
+        - get: {success, active_group, active_layers, active_tests, granularity, set_by, roles?}
         - list: {success, active_group, available_groups}
         - clear: {success}
 
@@ -50,9 +50,10 @@ def register_workspace_tools(mcp: Any, ctx: Any) -> None:
                 a ".ivy" suffix, which made a group named with that suffix
                 unreachable and gave a misspelled group name a confusing error.
             roles: For action="set": comma-separated role filter
-                (e.g. "client,server") to narrow a group to a role pair.
-                Rejected alongside relative_path, which is already a
-                single-file scope.
+                (e.g. "client,server"). The filter is recorded but not yet
+                applied: the workspace does not narrow by role, and the
+                reply's ``roles`` line says so. Rejected alongside
+                relative_path, which is already a single-file scope.
         """
         if action == "set":
             return await _handle_set(ctx, group, relative_path, roles)
@@ -68,6 +69,14 @@ def register_workspace_tools(mcp: Any, ctx: Any) -> None:
             )
 
 
+def _roles_note(roles: list[str]) -> str:
+    """Say honestly that the role filter is stored but does not narrow scope."""
+    return (
+        f"recorded, not applied ({', '.join(roles)}): "
+        "the active workspace does not narrow by role until task 31"
+    )
+
+
 async def _handle_set(
     ctx: Any, group: str | None, relative_path: str | None, roles: str | None
 ) -> dict:
@@ -80,6 +89,8 @@ async def _handle_set(
     that lost its suffix came back as "unknown workspace group".
     """
     from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
+
+    role_list: list[str] = []
 
     if group and relative_path:
         return error_response(
@@ -180,11 +191,14 @@ async def _handle_set(
             1 for layer in file_to_layer.values() if layer in ws.active_layers
         )
 
-    return {
+    reply = {
         "success": True,
         "active_layers": sorted(ws.active_layers),
         "files_in_scope": files_in_scope,
     }
+    if role_list:
+        reply["roles"] = _roles_note(role_list)
+    return reply
 
 
 def _handle_get(ctx: Any) -> dict:
@@ -217,7 +231,7 @@ def _handle_get(ctx: Any) -> dict:
         if ws is None or not ws.is_set():
             ws = ActiveWorkspace.cleared()
 
-    return {
+    reply = {
         "success": True,
         "active_group": ws.active_group,
         "active_layers": sorted(ws.active_layers),
@@ -225,6 +239,10 @@ def _handle_get(ctx: Any) -> dict:
         "granularity": ws.granularity,
         "set_by": ws.set_by,
     }
+    stored_roles = [t[len("role:") :] for t in ws.active_tests if t.startswith("role:")]
+    if stored_roles:
+        reply["roles"] = _roles_note(stored_roles)
+    return reply
 
 
 def _handle_list(ctx: Any) -> dict:

@@ -7,6 +7,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from ivy_lsp.core.rfc.fetcher import fetch_rfc_record
+
 logger = logging.getLogger(__name__)
 
 
@@ -66,6 +68,12 @@ async def check_staleness(
             else:
                 report.info.append("Content hash matches source document.")
         except Exception as exc:
+            logger.warning(
+                "Content-hash re-fetch failed for %s: %s",
+                manifest_source,
+                exc,
+                exc_info=True,
+            )
             report.info.append(f"Could not verify content hash: {exc}")
 
     # 2. RFC editor metadata check (obsolescence, updates, errata)
@@ -92,42 +100,42 @@ async def check_staleness(
                         f"errata entries"
                     )
         except Exception as exc:
+            logger.warning(
+                "RFC editor metadata check failed for %s: %s",
+                rfc_number,
+                exc,
+                exc_info=True,
+            )
             report.info.append(f"Could not check RFC editor metadata: {exc}")
 
     return report
 
 
 def _fetch_rfc_metadata(rfc_number: str) -> dict:
-    """Fetch RFC metadata from the RFC editor JSON API.
+    """Fetch RFC metadata from the RFC editor JSON record.
 
     Returns a dict with optional keys: obsoleted_by, updated_by, errata.
-    All network errors are caught and return an empty dict.
+    Any failure is logged at WARNING and returns an empty dict.
     """
-    import json
-    import urllib.request
-
-    url = f"https://www.rfc-editor.org/rfc/rfc{rfc_number}.json"
     result: dict = {}
 
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "ivy-lsp/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read(1024 * 1024))
+        data = fetch_rfc_record(rfc_number)
 
-        if isinstance(data, dict):
-            obs = data.get("obsoleted_by", [])
-            if isinstance(obs, list) and obs:
-                result["obsoleted_by"] = obs
+        obs = data.get("obsoleted_by", [])
+        if isinstance(obs, list) and obs:
+            result["obsoleted_by"] = obs
 
-            upd = data.get("updated_by", [])
-            if isinstance(upd, list) and upd:
-                result["updated_by"] = upd
+        upd = data.get("updated_by", [])
+        if isinstance(upd, list) and upd:
+            result["updated_by"] = upd
 
-            errata = data.get("errata_url")
-            if errata:
-                result["errata"] = [errata]
+        errata = data.get("errata_url")
+        if errata:
+            result["errata"] = [errata]
 
     except Exception as exc:
-        logger.debug("RFC metadata fetch failed for %s: %s", rfc_number, exc)
+        logger.warning("RFC metadata fetch failed for %s: %s", rfc_number, exc)
+        return {}
 
     return result

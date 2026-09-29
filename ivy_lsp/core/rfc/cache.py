@@ -29,6 +29,7 @@ class RfcCache:
     ) -> None:
         """Initialize cache tiers and configuration."""
         self._memory: dict[str, tuple[dict, float]] = {}
+        self._records: dict[str, tuple[dict, float]] = {}
         self._cache_dir = Path(cache_dir) if cache_dir else None
         self._cache_ttl = cache_ttl
         self._local_dir = Path(local_dir) if local_dir else None
@@ -66,6 +67,51 @@ class RfcCache:
         if self._cache_dir is not None:
             self._write_disk(rfc_id, text, content_hash, source)
 
+    def get_record(self, rfc_id: str) -> Optional[dict]:
+        """Look up the RFC Editor record for *rfc_id*. Returns None on miss.
+
+        The record tier is separate from the text tier: it lives in
+        ``record.json``, never ``meta.json``, so a directory holding only a
+        record stays a miss for :meth:`get`.
+        """
+        rfc_id = self.normalize_id(rfc_id)
+
+        if rfc_id in self._records:
+            record, ts = self._records[rfc_id]
+            if time.time() - ts < self._cache_ttl:
+                return record
+            del self._records[rfc_id]
+
+        if self._cache_dir is not None:
+            record_path = self._cache_dir / rfc_id / "record.json"
+            if record_path.is_file():
+                try:
+                    with open(record_path) as f:
+                        stored = json.load(f)
+                    if time.time() - stored.get("fetch_time", 0) < self._cache_ttl:
+                        record = stored["record"]
+                        self._records[rfc_id] = (record, time.time())
+                        return record
+                except (json.JSONDecodeError, KeyError, AttributeError, OSError) as exc:
+                    logger.warning(
+                        "Failed to read record cache for %s: %s", rfc_id, exc
+                    )
+        return None
+
+    def put_record(self, rfc_id: str, record: dict) -> None:
+        """Store the RFC Editor record in memory and, when enabled, on disk."""
+        rfc_id = self.normalize_id(rfc_id)
+        self._records[rfc_id] = (record, time.time())
+
+        if self._cache_dir is not None:
+            rfc_dir = self._cache_dir / rfc_id
+            try:
+                rfc_dir.mkdir(parents=True, exist_ok=True)
+                with open(rfc_dir / "record.json", "w") as f:
+                    json.dump({"fetch_time": time.time(), "record": record}, f)
+            except OSError as exc:
+                logger.warning("Failed to write record cache for %s: %s", rfc_id, exc)
+
     def get_local(self, rfc_id: str) -> Optional[dict]:
         """Check local RFC directory for a matching file."""
         if self._local_dir is None:
@@ -91,6 +137,7 @@ class RfcCache:
     def clear(self) -> None:
         """Clear the in-memory cache. Disk cache is not deleted."""
         self._memory.clear()
+        self._records.clear()
 
     @staticmethod
     def normalize_id(rfc_id: str) -> str:

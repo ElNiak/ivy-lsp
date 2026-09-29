@@ -243,7 +243,8 @@ async def test_set_workspace_with_roles(make_workspace_tool):
     result = await tool_fn(action="set", group="quic", roles="client,server")
 
     assert result["success"] is True
-    # Canonical state lives on ctx; response does not echo input group/roles
+    # Canonical state lives on ctx; response does not echo input group; it carries
+    # the interim roles line only when roles were given
     assert ctx.active_workspace.active_group == "quic"
     assert ctx.active_workspace.granularity == "role_pair"
 
@@ -377,3 +378,36 @@ class TestHandleGetFallbackToPersisted:
 
         assert result["active_group"] is None
         assert result["set_by"] == "cleared"
+
+
+ROLES_LINE = (
+    "recorded, not applied (client, server): "
+    "the active workspace does not narrow by role until task 31"
+)
+
+
+@pytest.mark.asyncio
+async def test_set_with_roles_says_recorded_not_applied(make_workspace_tool):
+    """46 ruling 3: ``roles=`` is stored, and the reply says it is not applied."""
+    tool_fn, ctx = make_workspace_tool({"quic": ["quic_stack", "quic_tests"]})
+
+    result = await tool_fn(action="set", group="quic", roles="client,server")
+
+    assert result["success"] is True
+    assert result["roles"] == ROLES_LINE
+    assert ctx.active_workspace.active_tests == ["role:client", "role:server"]
+
+    got = await tool_fn(action="get")
+    assert got["roles"] == ROLES_LINE
+
+
+@pytest.mark.asyncio
+async def test_set_and_get_without_roles_carry_no_roles_key(make_workspace_tool):
+    """46 ruling 3: no roles, no ``roles`` line."""
+    tool_fn, _ctx = make_workspace_tool({"quic": ["quic_stack", "quic_tests"]})
+
+    result = await tool_fn(action="set", group="quic")
+    assert "roles" not in result
+
+    got = await tool_fn(action="get")
+    assert "roles" not in got
