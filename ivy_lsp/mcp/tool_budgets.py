@@ -1,10 +1,9 @@
-"""Per-tool time budgets, shared by the tool runner and the stdio bridge.
+"""Per-tool time budgets, read by the tool runner.
 
-This is a deliberate leaf module: ``ivy_lsp.mcp.bridge`` is a thin stdio shim
-that imports almost nothing, and importing ``ivy_lsp.mcp.tools`` would pull the
-whole tool registry into every bridge process. Both need the same numbers --
-the bridge is the OUTERMOST timeout layer, so a budget it does not know about
-is a budget no tool can actually spend.
+The tool runner (``ivy_lsp.mcp.tools``) reads this table to compute each tool's
+effective timeout, and derives the sidecar-delegation wait from it. This is a
+leaf module: it imports nothing from ``ivy_lsp``. The table is slated to move
+into the YAML configuration as defaults.
 """
 
 from __future__ import annotations
@@ -38,10 +37,10 @@ TOOL_TIMEOUTS: dict[str, float] = {
 
 DEFAULT_TIMEOUT: float = 60.0
 
-# Headroom the bridge allows a tool beyond its own budget, so the server's
-# timeout fires first and returns a real diagnostic. If the bridge fired first
-# the client would get a generic transport error while the server kept working
-# on a request nobody is waiting for.
+# No reader at present: the stdio bridge that added this headroom to a tool's
+# budget was deleted. Slated to be renamed into the sidecar-delegation margin
+# (delegation timeout = effective budget + margin) when this table moves to
+# the YAML configuration.
 BRIDGE_MARGIN_SECS: float = 30.0
 
 
@@ -54,7 +53,6 @@ def get_tool_budget(tool_name: str) -> float:
     Returns:
         The tool's configured budget, or :data:`DEFAULT_TIMEOUT` if unknown.
         Env overrides and the global scale factor are applied by the tool
-        runner, not here -- the bridge deliberately uses the unscaled base
-        plus :data:`BRIDGE_MARGIN_SECS`.
+        runner, not here.
     """
     return TOOL_TIMEOUTS.get(tool_name, DEFAULT_TIMEOUT)
