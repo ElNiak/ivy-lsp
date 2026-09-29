@@ -13,6 +13,7 @@ import functools
 import inspect
 import json
 import logging
+import threading
 import time
 import types
 from dataclasses import dataclass
@@ -641,6 +642,124 @@ class _ToolPhase:
 tool_phase = _ToolPhase()
 
 
+#: Seconds a completed call stays visible after it returned. A session crash
+#: inside this window may have eaten that call's reply, so the sidecar's
+#: closed-stream filter keeps the SDK's ERROR and names the call
+#: (map #9 ticket 05, ruling 3). A code constant, not a config key: it
+#: is a fact about how late a closed stream can still take a reply with it,
+#: not a tunable.
+_COMPLETED_TAIL_S: float = 5.0
+
+
+class InFlightRegistry:
+    """The tool calls this process is running, plus the ones that just returned.
+
+    Generalises ``safe_tool``'s enter/exit bracket -- the ``try/finally`` around
+    each local call -- into state another component can read, instead of a
+    third table beside ``_phase_cell`` and ``_verify_in_flight``, which stay
+    what they are (map #9 ticket 05, ruling 4). Today's reader is the
+    sidecar's closed-stream filter; a later task extends the entries in place.
+
+    Guarded by a ``threading.Lock``, not an asyncio one: the sidecar runs tools
+    on its own event loop in a daemon thread, and a logging filter runs on
+    whichever thread logged.
+
+    Each entry is ``{call_id, tool, started, state, completed}``: ``state`` is
+    ``"running"`` or ``"completed"``, ``started`` and ``completed`` are
+    ``time.monotonic()`` values, and ``completed`` is None while running.
+    Completed entries older than ``_COMPLETED_TAIL_S`` are pruned on every
+    access, so the registry never grows past the calls of the last few seconds.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict[str, Any]] = {}
+
+    def enter(self, call_id: str, tool: str, started: float) -> None:
+        """Record *call_id* as running.
+
+        Args:
+            call_id: The runner's id for this call; a reused id replaces the
+                earlier entry.
+            tool: The tool's name.
+            started: ``time.monotonic()`` when the call began.
+        """
+        with self._lock:
+            self._prune_locked(time.monotonic())
+            self._entries[call_id] = {
+                "call_id": call_id,
+                "tool": tool,
+                "started": started,
+                "state": "running",
+                "completed": None,
+            }
+
+    def exit(self, call_id: str) -> None:
+        """Mark *call_id* completed, however the call ended.
+
+        Args:
+            call_id: An id passed to :meth:`enter`. An unknown id is ignored:
+                the runner's ``finally`` must never raise.
+        """
+        with self._lock:
+            now = time.monotonic()
+            entry = self._entries.get(call_id)
+            if entry is not None:
+                entry["state"] = "completed"
+                entry["completed"] = now
+            self._prune_locked(now)
+
+    def snapshot(
+        self,
+    ) -> tuple[list[tuple[str, float, str]], list[tuple[str, float, str]]]:
+        """Return the running calls and the calls in the completed tail.
+
+        Tail membership is decided by the completion's age against
+        ``_COMPLETED_TAIL_S``, never by the entry still being present: a later
+        task keeps completed entries far longer, and that must not widen the
+        window the closed-stream filter reports on.
+
+        Returns:
+            ``(running, tail)``. ``running`` holds ``(tool, elapsed_s,
+            call_id)`` per running call; ``tail`` holds ``(tool,
+            completed_ago_s, call_id)`` per call completed within
+            ``_COMPLETED_TAIL_S``. Seconds are rounded to 0.1; membership uses
+            the unrounded age.
+        """
+        with self._lock:
+            now = time.monotonic()
+            self._prune_locked(now)
+            running = []
+            tail = []
+            for entry in self._entries.values():
+                if entry["state"] == "running":
+                    elapsed = round(now - entry["started"], 1)
+                    running.append((entry["tool"], elapsed, entry["call_id"]))
+                elif now - entry["completed"] <= _COMPLETED_TAIL_S:
+                    ago = round(now - entry["completed"], 1)
+                    tail.append((entry["tool"], ago, entry["call_id"]))
+        return running, tail
+
+    def clear(self) -> None:
+        """Forget every entry, running or completed."""
+        with self._lock:
+            self._entries.clear()
+
+    def _prune_locked(self, now: float) -> None:
+        """Drop completed entries older than the tail. Caller holds the lock."""
+        stale = [
+            call_id
+            for call_id, entry in self._entries.items()
+            if entry["completed"] is not None
+            and now - entry["completed"] > _COMPLETED_TAIL_S
+        ]
+        for call_id in stale:
+            del self._entries[call_id]
+
+
+in_flight = InFlightRegistry()
+
+
 async def _heartbeat(mcp_ctx: Any, tool_name: str, phase: str, started: float) -> None:
     """Beat ``report_progress`` every `HEARTBEAT_INTERVAL_S` until cancelled.
 
@@ -814,6 +933,11 @@ def safe_tool(_fn=None, *, ctx=None):
             metrics = _tool_metrics[tool_name]
 
             start = time.monotonic()
+            # Registered here, and completed first thing in this try's
+            # finally, so every way out -- queue timeout, cancel, any
+            # exception -- leaves the entry completed, never stuck running. A
+            # call still waiting for a concurrency slot counts as running.
+            in_flight.enter(call_id, tool_name, start)
             try:
                 if cfg.debug_log:
                     logger.debug(
@@ -1049,6 +1173,7 @@ def safe_tool(_fn=None, *, ctx=None):
                     reason="internal_error",
                 )
             finally:
+                in_flight.exit(call_id)
                 elapsed = time.monotonic() - start
                 metrics.call_count += 1
                 metrics.total_duration += elapsed
@@ -1083,6 +1208,7 @@ def safe_tool(_fn=None, *, ctx=None):
             # that is missing here is a NameError at call time, not at import.
             "_Heartbeat": _Heartbeat,
             "tool_phase": tool_phase,
+            "in_flight": in_flight,
             "_TOOL_METADATA": _TOOL_METADATA,
             "_model_not_ready_response": _model_not_ready_response,
             "_try_sidecar_delegation": _try_sidecar_delegation,

@@ -15,9 +15,12 @@ import json as _json
 import logging
 import os
 import socket
+import sys
 import threading
 import time as _time
-from typing import Any
+from typing import Any, Iterator
+
+import anyio
 
 from ivy_lsp.infra.observability import (
     LogCategory,
@@ -26,10 +29,121 @@ from ivy_lsp.infra.observability import (
     workspace_hash,
 )
 
+if sys.version_info >= (3, 11):
+    from builtins import BaseExceptionGroup
+else:
+    from exceptiongroup import BaseExceptionGroup
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MCP_PORT = 19847
 _PORT_RETRY_RANGE = 10
+
+#: The SDK logger that reports a crashed Streamable HTTP session
+#: (``mcp/server/streamable_http_manager.py``).
+_SESSION_MANAGER_LOGGER = "mcp.server.streamable_http_manager"
+
+#: What a client closing its stream raises inside the session's task group.
+_CLOSED_STREAM_ERRORS = (anyio.ClosedResourceError, anyio.BrokenResourceError)
+
+
+def _exception_leaves(exc: BaseException) -> Iterator[BaseException]:
+    """Yield every leaf of *exc*: an exception group's members, recursively.
+
+    A non-group exception is its own single leaf.
+    """
+    if isinstance(exc, BaseExceptionGroup):
+        for member in exc.exceptions:
+            yield from _exception_leaves(member)
+    else:
+        yield exc
+
+
+class _ClosedStreamFilter(logging.Filter):
+    """Reclassify the SDK's session-crash ERROR when the client closed the stream.
+
+    The SDK logs ``Session <id> crashed: <group>`` at ERROR for every session
+    whose client went away, so an ordinary disconnect read as a crash. Map #9
+    ticket 05, ruling 3, keyed on every leaf of the exception group and on the
+    in-flight registry:
+
+    - every leaf ``ClosedResourceError``/``BrokenResourceError``, no call
+      running and none in the completed tail -> DEBUG: nothing was lost;
+    - a call running -> still ERROR, with ``pending=[(tool, elapsed_s,
+      call_id)]``;
+    - a call in the completed tail -> still ERROR, with
+      ``reply_may_be_lost=[(tool, completed_ago_s, call_id)]``: the tool had
+      returned and its reply hit the closed stream;
+    - any other leaf -> the untouched ERROR. That rule is what still surfaces
+      a real crash, so it must never be widened into "mostly closed".
+
+    Never drops a record and always keeps ``exc_info``: it reclassifies, it
+    does not hide. It has no broad ``except`` on purpose -- a filter that
+    swallowed its own failure would silently hide the record it was judging.
+    """
+
+    def __init__(self, registry: Any) -> None:
+        """Bind the filter to the registry it reads.
+
+        Args:
+            registry: The runner's ``InFlightRegistry``, passed in rather than
+                imported here because ``ivy_lsp.mcp.tools`` imports the server
+                modules this one sits beside.
+        """
+        super().__init__()
+        self._registry = registry
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Lower, annotate, or pass *record*; it is always kept.
+
+        Args:
+            record: A record logged on the session-manager logger.
+
+        Returns:
+            True, always.
+        """
+        exc = record.exc_info[1] if record.exc_info else None
+        if exc is None:
+            return True
+        if not all(
+            isinstance(leaf, _CLOSED_STREAM_ERRORS) for leaf in _exception_leaves(exc)
+        ):
+            return True
+        running, tail = self._registry.snapshot()
+        if not running and not tail:
+            record.levelno = logging.DEBUG
+            record.levelname = "DEBUG"
+            return True
+        suffix = ""
+        if running:
+            suffix += f" pending={running!r}"
+        if tail:
+            suffix += f" reply_may_be_lost={tail!r}"
+        # Render first: the SDK pre-formats its message, but a record with args
+        # must not have a suffix spliced into its format string.
+        record.msg = record.getMessage() + suffix
+        record.args = ()
+        return True
+
+
+def _install_closed_stream_filter() -> _ClosedStreamFilter:
+    """Attach one `_ClosedStreamFilter` to the SDK's session-manager logger.
+
+    Idempotent: a second call returns the filter already installed, so the
+    finding is never appended twice.
+
+    Returns:
+        The installed filter.
+    """
+    from ivy_lsp.mcp.tools import in_flight
+
+    target = logging.getLogger(_SESSION_MANAGER_LOGGER)
+    for existing in target.filters:
+        if isinstance(existing, _ClosedStreamFilter):
+            return existing
+    installed = _ClosedStreamFilter(in_flight)
+    target.addFilter(installed)
+    return installed
 
 
 def _find_available_port(start: int) -> int:
@@ -296,6 +410,8 @@ async def _serve_mcp_http(
     if ctx is not None:
         asyncio.create_task(_prewarm_model())
 
+    # Before the server exists, so no session can crash unfiltered.
+    _install_closed_stream_filter()
     config = uvicorn.Config(
         app=_health_middleware,
         host="127.0.0.1",
