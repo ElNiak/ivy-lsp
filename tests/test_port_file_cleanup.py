@@ -201,8 +201,10 @@ class TestOwnershipInAChild:
             spy=True,
         )
 
-        if sig is None:
-            assert returncode == 0, files["stderr"].read_text(errors="replace")
+        # The one handler is registered before the mode split, so a signalled
+        # delegator exits through it too (engine-landing ticket 43).
+        expected = 0 if sig is None else 128 + signal.SIGINT
+        assert returncode == expected, files["stderr"].read_text(errors="replace")
         assert spy_calls(files) == []
 
 
