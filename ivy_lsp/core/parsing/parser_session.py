@@ -55,44 +55,55 @@ class ParserSession:
                 f"{self._timeout}s; another parse may be stuck"
             )
 
-        import ivy.ivy_ast as ia
-        import ivy.ivy_parser as ip
-        import ivy.ivy_utils as iu
+        # __exit__ never runs when __enter__ raises, so the lock would otherwise
+        # stay held for the process lifetime (map #9 ticket 02, defect 2).
+        # Release-and-re-raise is the whole fix: the raising region is the
+        # imports and the reads; the resets below them are plain module-attribute
+        # writes, so nothing needs restoring.  BaseException so a
+        # KeyboardInterrupt/SystemExit mid-setup does not leak the lock either.
+        try:
+            import ivy.ivy_ast as ia
+            import ivy.ivy_parser as ip
+            import ivy.ivy_utils as iu
 
-        # Cache module refs for safe restore in __exit__
-        self._ip = ip
-        self._iu = iu
-        self._ia = ia
+            # Cache module refs for safe restore in __exit__
+            self._ip = ip
+            self._iu = iu
+            self._ia = ia
 
-        # Save all 12 globals
-        self._saved = {
-            "ip.error_list": ip.error_list,
-            "ip.stack": ip.stack,
-            "ip.special_attribute": ip.special_attribute,
-            "ip.parent_object": ip.parent_object,
-            "ip.global_attribute": ip.global_attribute,
-            "ip.common_attribute": ip.common_attribute,
-            "ip.importer": getattr(ip, "importer", None),
-            "iu.filename": iu.filename,
-            "iu.ivy_language_version": iu.ivy_language_version,
-            "ia.lf_counter": ia.lf_counter,
-            "ia.reference_lineno": ia.reference_lineno,
-            "ia.always_clone_with_fresh_id": ia.always_clone_with_fresh_id,
-        }
+            # Save all 12 globals
+            self._saved = {
+                "ip.error_list": ip.error_list,
+                "ip.stack": ip.stack,
+                "ip.special_attribute": ip.special_attribute,
+                "ip.parent_object": ip.parent_object,
+                "ip.global_attribute": ip.global_attribute,
+                "ip.common_attribute": ip.common_attribute,
+                "ip.importer": getattr(ip, "importer", None),
+                "iu.filename": iu.filename,
+                "iu.ivy_language_version": iu.ivy_language_version,
+                "ia.lf_counter": ia.lf_counter,
+                "ia.reference_lineno": ia.reference_lineno,
+                "ia.always_clone_with_fresh_id": ia.always_clone_with_fresh_id,
+            }
 
-        # Reset to clean defaults
-        ip.error_list = []
-        ip.stack = []
-        ip.special_attribute = None
-        ip.parent_object = None
-        ip.global_attribute = None
-        ip.common_attribute = None
-        ip.importer = None
-        iu.filename = None
-        iu.ivy_language_version = "1.7"
-        ia.lf_counter = 0
-        ia.reference_lineno = None
-        ia.always_clone_with_fresh_id = False
+            # Reset to clean defaults
+            ip.error_list = []
+            ip.stack = []
+            ip.special_attribute = None
+            ip.parent_object = None
+            ip.global_attribute = None
+            ip.common_attribute = None
+            ip.importer = None
+            iu.filename = None
+            iu.ivy_language_version = "1.7"
+            ia.lf_counter = 0
+            ia.reference_lineno = None
+            ia.always_clone_with_fresh_id = False
+        except BaseException:
+            self._lock_acquired = False
+            _ivy_state_lock.release()
+            raise
 
         return self
 
@@ -174,7 +185,14 @@ class IvyParserWrapper:
             import ivy.ivy_utils as iu
 
             std_dir = iu.get_std_include_dir()
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "Could not resolve stdlib module %r: %s: %s",
+                name,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
             return None
         candidate = os.path.join(std_dir, name + ".ivy")
         return candidate if os.path.isfile(candidate) else None
