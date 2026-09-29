@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 
 import pytest
@@ -65,8 +66,15 @@ def _scope_dict(
     }
 
 
-def _make_manifest(tmp_path, protocol, files_meta=None):
-    """Create a minimal .ivy-index directory with manifest.json."""
+SENTINEL_SOURCE = "_fixture_sentinel.ivy"
+
+
+def _make_manifest(tmp_path, protocol, files_meta=None, with_source=True):
+    """Create a minimal .ivy-index directory with manifest.json.
+
+    ``with_source`` gives the protocol one ``.ivy`` source (a sentinel unless the
+    test already placed one), so the loader does not exclude it as ``empty``.
+    """
     proto_dir = tmp_path / "protocol-testing" / protocol
     index_dir = proto_dir / ".ivy-index"
     index_dir.mkdir(parents=True, exist_ok=True)
@@ -78,6 +86,20 @@ def _make_manifest(tmp_path, protocol, files_meta=None):
     }
     if files_meta is not None:
         manifest["files"] = files_meta
+
+    # A directory with no .ivy source is an `empty` protocol and the loader
+    # excludes it, so a fixture that should load needs one source. A source the
+    # test already placed there is enough; otherwise write a sentinel. Left
+    # unregistered when the caller gave files_meta (the staleness walk covers
+    # manifest entries only, so counts do not move); registered with its real
+    # mtime otherwise, so the fixture reads `fresh`.
+    if with_source and not any(proto_dir.rglob("*.ivy")):
+        sentinel = proto_dir / SENTINEL_SOURCE
+        sentinel.write_text("#lang ivy1.7\n")
+        if files_meta is None:
+            manifest["files"] = {
+                SENTINEL_SOURCE: {"mtime": os.path.getmtime(str(sentinel))}
+            }
 
     (index_dir / "manifest.json").write_text(json.dumps(manifest))
     return index_dir

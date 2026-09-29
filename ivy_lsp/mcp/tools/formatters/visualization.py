@@ -193,6 +193,18 @@ def _format_ivy_health_check(data: dict) -> str:
     if workspace_context:
         parts.append(_kv("Workspace context", workspace_context))
 
+    protocols = data.get("protocols")
+    if protocols:
+        parts.append(
+            _kv(
+                "Protocols",
+                ", ".join(
+                    f"{name} {info.get('status', '?')} ({info.get('files', '?')})"
+                    for name, info in protocols.items()
+                ),
+            )
+        )
+
     # Capabilities
     caps = data.get("capabilities", {})
     if caps:

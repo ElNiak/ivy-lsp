@@ -25,13 +25,19 @@ from ivy_lsp.core.workspace.context import (
 # ---------------------------------------------------------------------------
 
 
-def _make_manifest(tmp_path, protocol, files_meta=None):
+SENTINEL_SOURCE = "_fixture_sentinel.ivy"
+
+
+def _make_manifest(tmp_path, protocol, files_meta=None, with_source=True):
     """Create a minimal .ivy-index directory with manifest.json.
 
     Args:
         tmp_path: Base workspace directory.
         protocol: Protocol name (e.g. "quic").
         files_meta: Optional dict of {rel_path: {"mtime": float}} for staleness.
+        with_source: Give the protocol directory one ``.ivy`` source (a sentinel
+            unless the test already placed one). Pass False for a source-less
+            (``empty``) protocol.
 
     Returns:
         Path to the .ivy-index directory.
@@ -47,6 +53,20 @@ def _make_manifest(tmp_path, protocol, files_meta=None):
     }
     if files_meta is not None:
         manifest["files"] = files_meta
+
+    # A directory with no .ivy source is an `empty` protocol and the loader
+    # excludes it, so a fixture that should load needs one source. A source the
+    # test already placed there is enough; otherwise write a sentinel. Left
+    # unregistered when the caller gave files_meta (the staleness walk covers
+    # manifest entries only, so counts do not move); registered with its real
+    # mtime otherwise, so the fixture reads `fresh`.
+    if with_source and not any(proto_dir.rglob("*.ivy")):
+        sentinel = proto_dir / SENTINEL_SOURCE
+        sentinel.write_text("#lang ivy1.7\n")
+        if files_meta is None:
+            manifest["files"] = {
+                SENTINEL_SOURCE: {"mtime": os.path.getmtime(str(sentinel))}
+            }
 
     (index_dir / "manifest.json").write_text(json.dumps(manifest))
     return index_dir
@@ -325,21 +345,27 @@ class TestStalenessDetection:
         idx = ctx.protocol_indexes["quic"]
         assert idx.staleness.status == "stale_major"
 
-    def test_empty_manifest_is_fresh_when_there_are_no_sources(self, ws):
-        """A protocol with no .ivy files has nothing to be stale about.
+    def test_empty_manifest_is_empty_when_there_are_no_sources(self, ws):
+        """A protocol with no .ivy files is `empty`, and never enters the index map.
 
         `patterns` holds zero .ivy files, so its manifest is legitimately
         empty -- yet an unconditional stale_major made it permanently stale.
         build_mcp_model() accepts the offline index only when NOTHING was
         skipped, so that one protocol forced a full 644-file rebuild of the
-        semantic model on every attempt, which timed out at 600s.
+        semantic model on every attempt, which timed out at 600s. `fresh` hid
+        it as a protocol with nothing to be stale against; `empty` names it and
+        the loader leaves it out (Engine Landing ticket 49, rulings 2 and 6).
         """
-        _make_manifest(ws, "quic")  # no files_meta, and no .ivy files on disk
+        _make_manifest(ws, "quic", with_source=False)  # no .ivy files on disk
+
+        info = WorkspaceContext._check_staleness(
+            {"version": 1, "files": {}}, str(ws / "protocol-testing" / "quic")
+        )
+        assert info.status == "empty"
+        assert info.total_files == 0
 
         ctx = WorkspaceContext.load(str(ws))
-        idx = ctx.protocol_indexes["quic"]
-        assert idx.staleness.status == "fresh"
-        assert idx.staleness.total_files == 0
+        assert "quic" not in ctx.protocol_indexes
 
     def test_stale_deleted_file(self, ws):
         """File in manifest but deleted from disk -> counted as changed."""

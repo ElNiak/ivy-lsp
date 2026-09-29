@@ -9,13 +9,13 @@ from __future__ import annotations
 import json
 import logging
 import os
-import tempfile
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
 import yaml
 
+from ivy_lsp.infra.utils.serialization import write_atomic_stream
 from ivy_lsp.mcp.tools import error_response, safe_tool
 from ivy_lsp.mcp.tools.journal_locking import journal_lock
 
@@ -557,37 +557,20 @@ def _read_journal(state_path: str) -> list[dict]:
 
 
 def _dump_yaml_atomic(path: str, data: Any) -> None:
-    """Serialise *data* to *path* through a same-directory temp file and rename.
+    """Serialise *data* to *path* through the shared atomic writer.
 
     ``open(path, "w")`` truncates before the bytes land, so a crash, a full
-    disk, or a serialisation error left the journal empty. Same-directory
-    placement keeps the rename on one filesystem, which is what makes it
-    atomic.
+    disk, or a serialisation error left the journal empty. The writer places
+    its temp file beside *path*, which keeps the rename on one filesystem.
+    ``yaml.safe_dump`` runs exactly once per write.
     """
-    parent = os.path.dirname(path)
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=parent, prefix=os.path.basename(path) + ".", suffix=".tmp"
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write_atomic_stream(
+        path,
+        lambda f: yaml.safe_dump(data, f, default_flow_style=False),
+        mode="w",
+        encoding="utf-8",
     )
-    try:
-        with os.fdopen(fd, "w") as f:
-            yaml.safe_dump(data, f, default_flow_style=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_name, path)
-        # The rename lives in the directory entry; without this a crash can
-        # leave it pointing at the unlinked temp inode.
-        dir_fd = os.open(parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
 
 
 def _write_journal(state_path: str, entries: list[dict]) -> None:
@@ -810,8 +793,7 @@ def _handle_set(
     }
 
     filepath = os.path.join(state_path, _ACTIVE_WORKFLOW_FILE)
-    with open(filepath, "w") as f:
-        yaml.safe_dump(data, f)
+    _dump_yaml_atomic(filepath, data)
 
     phase_transition: dict[str, str] | None = None
     journal_event_ids: list[str] = []
@@ -1000,8 +982,7 @@ def _handle_set_build(
 
     state_path = _ensure_state_dir(protocol_dir)
     filepath = os.path.join(state_path, _BUILD_STATE_FILE)
-    with open(filepath, "w") as f:
-        yaml.safe_dump(state_dict, f)
+    _dump_yaml_atomic(filepath, state_dict)
 
     logger.info("Build state written in %s", protocol_dir)
     return {

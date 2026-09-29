@@ -52,9 +52,10 @@ def write_health_report(index_dir: str, health: dict) -> None:
 
 
 def _write_json(path: str, data: Any) -> None:
+    from ivy_lsp.infra.utils.serialization import write_atomic
+
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, default=str)
+        write_atomic(path, json.dumps(data, indent=2, default=str))
     except OSError:
         logger.warning("Failed to write %s", path, exc_info=True)
 

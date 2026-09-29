@@ -33,7 +33,11 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import ivy_lsp
-from ivy_lsp.core.workspace.context import empty_manifest_status
+from ivy_lsp.core.workspace.context import (
+    empty_manifest_status,
+    has_ivy_sources,
+    protocol_directories,
+)
 from ivy_lsp.core.workspace.detection import detect_ivy_workspace
 from ivy_lsp.infra.utils.hashing import content_unchanged
 
@@ -224,6 +228,7 @@ def _extract_one_file(
     try:
         result = extractor.extract(source, filepath)
     except Exception as exc:
+        logger.warning("Extraction failed for %s: %s", rel_path, exc)
         try:
             stat = os.stat(filepath)
         except OSError:
@@ -257,6 +262,7 @@ def _extract_one_file(
         exports = export_info.to_dict()
         export_error: Optional[str] = None
     except Exception as exc:
+        logger.warning("Export/import extraction failed for %s: %s", rel_path, exc)
         from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 
         export_info = ExportImportInfo(file=filepath)
@@ -273,6 +279,7 @@ def _extract_one_file(
             r.id = remap_node_id(r.id, lambda _p: rel_path)
         requirements = [r.to_dict() for r in reqs]
     except Exception as exc:
+        logger.warning("Requirement extraction failed for %s: %s", rel_path, exc)
         req_error = f"requirement error: {rel_path}: {exc}"
 
     # -- Tier-1 error details ------------------------------------------------
@@ -503,8 +510,14 @@ class IndexBuilder:
                     try:
                         node = RequirementNode.from_dict(req_dict)
                         req_graph.add_requirement(node)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning(
+                            "Skipped a malformed requirement entry from %s in "
+                            "protocol %s: %s",
+                            rel_path,
+                            protocol,
+                            exc,
+                        )
             for scope in scopes.values():
                 req_graph.register_test_scope(scope)
             requirement_graph = req_graph
@@ -732,8 +745,13 @@ class IndexBuilder:
         for rel_path, exp_dict in exports_map.items():
             try:
                 file_exports[rel_path] = ExportImportInfo.from_dict(exp_dict)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "Skipped a malformed export entry for %s during scope "
+                    "computation: %s",
+                    rel_path,
+                    exc,
+                )
 
         scopes: Dict[str, TestScope] = {}
         for rel_path, info in file_exports.items():
@@ -1015,20 +1033,18 @@ class IndexBuilder:
         return results
 
     def build_all(self) -> List[dict]:
-        """Glob ``protocol-testing/*/``, build each.
+        """Build every protocol directory that has ``.ivy`` sources.
 
         Returns:
             List of summary dicts (one per protocol).
         """
-        pattern = os.path.join(self.workspace_root, "protocol-testing", "*")
         summaries: List[dict] = []
-        for candidate in sorted(glob.glob(pattern)):
-            if not os.path.isdir(candidate):
-                continue
-            # Skip hidden directories
-            if os.path.basename(candidate).startswith("."):
-                continue
+        for candidate in protocol_directories(self.workspace_root):
             protocol = os.path.basename(candidate)
+            # A source-less directory is neither built nor reported.
+            if not has_ivy_sources(candidate):
+                logger.info("Skipping %s: no .ivy sources (empty)", protocol)
+                continue
 
             if not self.force:
                 status = self.check_status(candidate)
@@ -1063,6 +1079,16 @@ class IndexBuilder:
         protocol_dir = os.path.abspath(protocol_dir)
         protocol = os.path.basename(protocol_dir)
         manifest_path = os.path.join(protocol_dir, ".ivy-index", "manifest.json")
+
+        # Source-less comes first, before any manifest is read: a leftover
+        # manifest that lists files still describes an empty directory.
+        if not has_ivy_sources(protocol_dir):
+            return {
+                "protocol": protocol,
+                "status": "empty",
+                "changed_files": 0,
+                "total_files": 0,
+            }
 
         if not os.path.isfile(manifest_path):
             # No index at all. That is only stale if there is something to
@@ -1136,15 +1162,6 @@ class IndexBuilder:
             "changed_files": changed,
             "total_files": total,
         }
-
-    # -- Private helpers ----------------------------------------------------
-
-    @staticmethod
-    def _write_pickle(index_dir: str, filename: str, obj: Any) -> None:
-        """Write a gzipped pickle with file locking."""
-        from ivy_lsp.infra.utils.serialization import write_locked_pickle
-
-        write_locked_pickle(index_dir, filename, obj, logger)
 
 
 # ---------------------------------------------------------------------------
@@ -1241,15 +1258,9 @@ def cli_index(args: list) -> int:
     try:
         if parsed.status:
             if parsed.build_all:
-                pattern = os.path.join(
-                    ws_config.workspace_root, "protocol-testing", "*"
-                )
-                for candidate in sorted(glob.glob(pattern)):
-                    if os.path.isdir(candidate) and not os.path.basename(
-                        candidate
-                    ).startswith("."):
-                        result = builder.check_status(candidate)
-                        print(json.dumps(result, indent=2))
+                for candidate in protocol_directories(ws_config.workspace_root):
+                    result = builder.check_status(candidate)
+                    print(json.dumps(result, indent=2))
             elif parsed.protocol_dir:
                 result = builder.check_status(parsed.protocol_dir)
                 print(json.dumps(result, indent=2))

@@ -66,21 +66,23 @@ def _both_surfaces(tmp_path, proto_dir):
     return context_status, builder_status
 
 
-def test_source_less_protocol_reads_fresh_on_both_surfaces(tmp_path):
-    """A protocol with no ``.ivy`` files is fresh, never permanently stale.
+def test_source_less_protocol_reads_empty_on_both_surfaces(tmp_path):
+    """A protocol with no ``.ivy`` files is ``empty``, never permanently stale.
 
     ``patterns`` ships zero sources, so an empty manifest describes it
     correctly.  Reporting it stale makes it skipped forever, and one skipped
     protocol is enough for ``build_mcp_model()`` to reject the offline index
     and rebuild the semantic model from scratch, which hits the 600-second
-    timeout on every call.
+    timeout on every call.  ``fresh`` hid it as a protocol with something to
+    be fresh about; ``empty`` names the state, and the loader leaves such a
+    directory out of ``protocol_indexes`` (Engine Landing ticket 49).
     """
     proto_dir = _make_protocol(tmp_path, with_source=False)
 
     context_status, builder_status = _both_surfaces(tmp_path, proto_dir)
 
-    assert context_status == "fresh"
-    assert builder_status == "fresh"
+    assert context_status == "empty"
+    assert builder_status == "empty"
 
 
 def test_destroyed_index_reads_stale_major_on_both_surfaces(tmp_path):
@@ -193,8 +195,8 @@ def test_missing_sha256_falls_back_to_the_mtime_verdict(tmp_path):
     assert builder_status == "stale_major"
 
 
-def test_absent_manifest_with_no_sources_reads_fresh(tmp_path):
-    """A placeholder protocol with no index and no sources is fresh.
+def test_absent_manifest_with_no_sources_reads_empty(tmp_path):
+    """A placeholder protocol with no index and no sources is ``empty``.
 
     ``http/`` (a lone ``.gitkeep``) and ``system/`` (empty scaffold
     subdirectories) have no ``.ivy-index/`` at all.  ``check_status`` answered
@@ -212,7 +214,7 @@ def test_absent_manifest_with_no_sources_reads_fresh(tmp_path):
     config = WorkspaceConfig(workspace_root=str(tmp_path), detected_by="test")
     builder = IndexBuilder(str(tmp_path), config)
 
-    assert builder.check_status(str(proto_dir))["status"] == "fresh"
+    assert builder.check_status(str(proto_dir))["status"] == "empty"
 
 
 def test_absent_manifest_with_sources_reads_stale_major(tmp_path):

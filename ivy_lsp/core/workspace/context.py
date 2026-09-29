@@ -7,7 +7,8 @@ tools, CLI) can query without repeating detection or parsing logic.
 The loading sequence is:
 
 1. Detect the Ivy workspace via :func:`workspace_detection.detect_ivy_workspace`.
-2. Glob ``protocol-testing/*/.ivy-index/manifest.json`` under the workspace root.
+2. Walk every non-hidden ``protocol-testing/*/`` directory: one with no ``.ivy``
+   source is excluded (``empty``); the rest need a ``.ivy-index/manifest.json``.
 3. For each protocol, load JSON artifacts and optional pickle files into a
    :class:`ProtocolIndex`.
 4. Compute staleness by comparing manifest mtimes against actual file mtimes.
@@ -26,6 +27,7 @@ import logging
 import os
 import pickle
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 from ivy_lsp.core.analysis.test_scope import ExportImportInfo, TestScope
@@ -56,7 +58,7 @@ class FileChange:
 class StalenessInfo:
     """Staleness assessment for a single protocol index."""
 
-    status: Literal["fresh", "stale_minor", "stale_major"]
+    status: Literal["fresh", "stale_minor", "stale_major", "empty"]
     changed_files: int
     total_files: int
     file_changes: List[FileChange] = field(default_factory=list)
@@ -149,19 +151,31 @@ class WorkspaceContext:
         Populates ``self.protocol_indexes`` in place. Safe to call from
         a background thread — only writes to ``protocol_indexes`` dict.
         """
-        pattern = os.path.join(
-            self.workspace_root,
-            "protocol-testing",
-            "*",
-            ".ivy-index",
-            "manifest.json",
-        )
-        manifest_paths = glob.glob(pattern)
-
-        for manifest_path in sorted(manifest_paths):
-            index_dir = os.path.dirname(manifest_path)
-            protocol_dir = os.path.dirname(index_dir)
+        for protocol_dir in protocol_directories(self.workspace_root):
             protocol = os.path.basename(protocol_dir)
+            index_dir = os.path.join(protocol_dir, ".ivy-index")
+
+            # The source-less test comes before any manifest is read: a
+            # leftover manifest must not make an empty directory a protocol.
+            found, scan_errors = _scan_for_ivy_sources(protocol_dir)
+            if not found and not scan_errors:
+                _exclude_empty_directory(protocol, index_dir)
+                continue
+            if not found:
+                # The walk could not see everything, so "no sources" is not
+                # established and nothing may be moved on it. Treat the
+                # directory as having sources and load it as usual. Accepted
+                # degradation: a truly empty directory with an unreadable
+                # subdirectory warns on every load and is never quarantined.
+                logger.warning(
+                    "Protocol directory %s could not be fully scanned (%s); "
+                    "treating it as having sources, not excluding it",
+                    protocol,
+                    "; ".join(str(e) for e in scan_errors),
+                )
+
+            if not os.path.isfile(os.path.join(index_dir, "manifest.json")):
+                continue
 
             idx = self._load_protocol_index(protocol, index_dir)
             if idx is not None:
@@ -353,19 +367,6 @@ class WorkspaceContext:
             staleness=staleness,
         )
 
-    @staticmethod
-    def _has_ivy_files(protocol_dir: str) -> bool:
-        """Whether *protocol_dir* contains any ``.ivy`` file at all.
-
-        Stops at the first hit, so the common (populated) case costs one
-        directory read.
-        """
-        for _dirpath, dirnames, filenames in os.walk(protocol_dir):
-            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-            if any(f.endswith(".ivy") for f in filenames):
-                return True
-        return False
-
     @classmethod
     def _check_staleness(cls, manifest: dict, protocol_dir: str) -> StalenessInfo:
         """Compare manifest file mtimes against actual file mtimes.
@@ -432,7 +433,7 @@ class WorkspaceContext:
 
         changed = len(changes)
         if changed == 0:
-            status: Literal["fresh", "stale_minor", "stale_major"] = "fresh"
+            status: Literal["fresh", "stale_minor", "stale_major", "empty"] = "fresh"
         elif total > 0 and (changed / total) < 0.10:
             status = "stale_minor"
         else:
@@ -549,7 +550,7 @@ class WorkspaceContext:
 # ---------------------------------------------------------------------------
 
 
-def empty_manifest_status(protocol_dir: str) -> Literal["fresh", "stale_major"]:
+def empty_manifest_status(protocol_dir: str) -> Literal["empty", "stale_major"]:
     """Classify a manifest whose ``files`` map is empty.
 
     An empty manifest is ambiguous: either the protocol genuinely has no
@@ -558,7 +559,8 @@ def empty_manifest_status(protocol_dir: str) -> Literal["fresh", "stale_major"]:
     ``stale_major``, and since ``build_mcp_model()`` accepts the offline index
     only when NOTHING was skipped, that one protocol forced a full workspace
     rebuild of the semantic model every time -- a rebuild that exceeds the
-    600-second tool timeout.
+    600-second tool timeout. Calling it ``fresh`` hid it; a source-less
+    directory is ``empty``, and the loader leaves it out of the index map.
 
     Both staleness surfaces call this -- :meth:`WorkspaceContext._check_staleness`
     and :meth:`ivy_lsp.lsp.index_builder.IndexBuilder.check_status`. They were
@@ -571,9 +573,127 @@ def empty_manifest_status(protocol_dir: str) -> Literal["fresh", "stale_major"]:
 
     Returns:
         ``"stale_major"`` when ``.ivy`` sources exist under *protocol_dir*,
-        ``"fresh"`` when none do.
+        ``"empty"`` when none do.
     """
-    return "stale_major" if WorkspaceContext._has_ivy_files(protocol_dir) else "fresh"
+    return "stale_major" if has_ivy_sources(protocol_dir) else "empty"
+
+
+def protocol_directories(workspace_root: str) -> List[str]:
+    """List every non-hidden directory directly under ``protocol-testing/``.
+
+    The one enumeration of protocol directories: the loader, ``build_all``,
+    ``ivy_index(status=True)`` and the ``protocols`` map all use it, so an
+    empty directory is one vocabulary across them.
+
+    Args:
+        workspace_root: The workspace root.
+
+    Returns:
+        Sorted absolute directory paths; empty when ``protocol-testing/`` is
+        absent or cannot be listed (a WARNING names the cause).
+    """
+    pt_root = os.path.join(workspace_root, "protocol-testing")
+    if not os.path.isdir(pt_root):
+        return []
+    try:
+        entries = os.listdir(pt_root)
+    except OSError as exc:
+        logger.warning("Could not list protocol directories under %s: %s", pt_root, exc)
+        return []
+    found = []
+    for entry in entries:
+        candidate = os.path.join(pt_root, entry)
+        if not entry.startswith(".") and os.path.isdir(candidate):
+            found.append(candidate)
+    return sorted(found)
+
+
+def _scan_for_ivy_sources(protocol_dir: str) -> tuple[bool, list[OSError]]:
+    """Walk *protocol_dir* for a ``.ivy`` file, collecting scan errors.
+
+    Returns:
+        ``(found, errors)``. ``found`` False with no errors means the walk
+        completed and there is no source; ``found`` False with errors means it
+        could not see everything.
+    """
+    errors: list[OSError] = []
+
+    def _unreadable(exc: OSError) -> None:
+        logger.warning("Could not scan %s for .ivy sources: %s", exc.filename, exc)
+        errors.append(exc)
+
+    for _dirpath, dirnames, filenames in os.walk(protocol_dir, onerror=_unreadable):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+        if any(f.endswith(".ivy") for f in filenames):
+            return True, errors
+    return False, errors
+
+
+def has_ivy_sources(protocol_dir: str) -> bool:
+    """Whether *protocol_dir* contains any ``.ivy`` file outside hidden dirs.
+
+    Stops at the first hit, so the common (populated) case costs one
+    directory read.
+
+    Args:
+        protocol_dir: Absolute path to a protocol directory.
+
+    Returns:
+        True when a ``.ivy`` source exists. A directory that cannot be read
+        logs a WARNING and counts as having none. The loader does not act on
+        that answer alone: see :meth:`WorkspaceContext.load_indexes`.
+    """
+    return _scan_for_ivy_sources(protocol_dir)[0]
+
+
+def _quarantine_stamp() -> str:
+    """UTC stamp for ``.corrupt-<stamp>`` names (the journal's format)."""
+    return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+
+
+def _exclude_empty_directory(protocol: str, index_dir: str) -> None:
+    """Log a source-less directory's exclusion; quarantine a leftover index.
+
+    The leftover ``.ivy-index/`` moves whole (its own ``*`` ``.gitignore``
+    goes with it) to ``.ivy-index.corrupt-<stamp>``. Once moved there is
+    nothing left to move, so later loads log the line without the clause.
+    """
+    clause = ""
+    if os.path.lexists(index_dir):
+        stamp = _quarantine_stamp()
+        try:
+            os.rename(index_dir, f"{index_dir}.corrupt-{stamp}")
+        except FileNotFoundError:
+            pass  # another process quarantined it first
+        except OSError as exc:
+            logger.warning(
+                "Could not quarantine leftover index %s of empty protocol "
+                "directory %s: %s",
+                index_dir,
+                protocol,
+                exc,
+            )
+        else:
+            clause = f"; leftover index quarantined to .ivy-index.corrupt-{stamp}"
+    logger.info(
+        "Excluded protocol directory %s: no .ivy sources (empty)%s", protocol, clause
+    )
+
+
+def _pickle_failure_shape(exc: BaseException) -> str:
+    """Name the shape of a pickle load failure for the quarantine log line."""
+    message = str(exc)
+    if isinstance(exc, gzip.BadGzipFile):
+        return "garbage"
+    if isinstance(exc, EOFError) and "end-of-stream" in message:
+        return "truncated gzip"
+    if isinstance(exc, EOFError) and "Ran out of input" in message:
+        return "truncated pickle"
+    if isinstance(exc, ValueError) and message.startswith(
+        "Stale RequirementGraph pickle format"
+    ):
+        return "stale"
+    return f"unloadable ({type(exc).__name__}: {message})"
 
 
 # ---------------------------------------------------------------------------
@@ -594,19 +714,80 @@ def _load_json(path: str) -> Optional[Any]:
 
 
 def _load_pickle(path: str, artifact_name: str, protocol: str) -> Optional[Any]:
-    """Load a gzipped pickle file, returning None on any error."""
+    """Load a gzipped pickle file; quarantine it and return None if it fails.
+
+    Every exception from opening or unpickling (``OSError`` included) renames
+    the file to ``<path>.corrupt-<stamp>``, so the failure is not rediscovered
+    every session, and returns None so the caller rebuilds. The WARNING names
+    the shape: ``truncated gzip``, ``truncated pickle``, ``garbage``, ``stale``
+    or ``unloadable (<ExcType>: <msg>)``.
+
+    Args:
+        path: The ``.pickle.gz`` file.
+        artifact_name: What the pickle holds (``semantic_model`` ...), for the log.
+        protocol: The owning protocol, for the log.
+
+    Returns:
+        The unpickled object, or None when the file is missing or was
+        quarantined.
+    """
     if not os.path.isfile(path):
         return None
+    opened: Optional[os.stat_result] = None
     try:
-        with gzip.open(path, "rb") as f:
-            return pickle.load(f)  # noqa: S301
+        with open(path, "rb") as raw:
+            opened = os.fstat(raw.fileno())
+            with gzip.GzipFile(fileobj=raw, mode="rb") as f:
+                return pickle.load(f)  # noqa: S301
     except Exception as exc:
-        logger.warning(
-            "Failed to load %s pickle for protocol %s: %s",
-            artifact_name,
-            protocol,
-            exc,
-        )
+        shape = _pickle_failure_shape(exc)
+        quarantine = f"{path}.corrupt-{_quarantine_stamp()}"
+        try:
+            # Rename only the file that was read: a writer may have replaced
+            # it since, and the replacement is not the bad one.
+            if opened is not None:
+                now = os.stat(path)
+                if (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino):
+                    logger.warning(
+                        "%s pickle for protocol %s changed during the read "
+                        "(%s); not quarantining %s",
+                        artifact_name,
+                        protocol,
+                        shape,
+                        path,
+                    )
+                    return None
+            os.replace(path, quarantine)
+        except FileNotFoundError:
+            logger.info(
+                "%s pickle for protocol %s (%s) was already quarantined: %s",
+                artifact_name,
+                protocol,
+                shape,
+                path,
+            )
+        except OSError as rename_exc:
+            logger.warning(
+                "Failed to load %s pickle for protocol %s (%s): %s; could not "
+                "move %s to %s: %s",
+                artifact_name,
+                protocol,
+                shape,
+                exc,
+                path,
+                quarantine,
+                rename_exc,
+            )
+        else:
+            logger.warning(
+                "Quarantined %s pickle for protocol %s (%s): %s; moved %s to %s",
+                artifact_name,
+                protocol,
+                shape,
+                exc,
+                path,
+                quarantine,
+            )
         return None
 
 

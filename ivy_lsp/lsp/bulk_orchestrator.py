@@ -167,12 +167,13 @@ class BulkOrchestrationMixin(_BulkBase):
         Called after bulk T1+T2 analysis completes so the MCP process can
         load the model from .ivy-index/ instead of rebuilding from scratch.
 
-        Uses fcntl file locking to avoid races with concurrent indexing.
+        Each write goes through ``write_locked_pickle`` (atomic, guarded by the
+        directory's ``.build.lock``). A protocol directory with no ``.ivy``
+        sources is skipped: it is ``empty``, and writing into its leftover
+        index would re-create what the loader quarantines.
         """
-        import fcntl
-        import glob as glob_mod
-        import gzip
-        import pickle
+        from ivy_lsp.core.workspace.context import has_ivy_sources, protocol_directories
+        from ivy_lsp.infra.utils.serialization import write_locked_pickle
 
         try:
             indexer = self._indexer
@@ -180,9 +181,17 @@ class BulkOrchestrationMixin(_BulkBase):
                 return
             root = indexer._workspace_root
 
-            # Find all .ivy-index/ directories under protocol-testing/*/
-            pattern = os.path.join(root, "protocol-testing", "*", ".ivy-index")
-            index_dirs = [d for d in glob_mod.glob(pattern) if os.path.isdir(d)]
+            # Every existing .ivy-index/ under protocol-testing/*/ whose
+            # protocol has sources.
+            index_dirs = []
+            for protocol_dir in protocol_directories(root):
+                index_dir = os.path.join(protocol_dir, ".ivy-index")
+                if not os.path.isdir(index_dir):
+                    continue
+                if not has_ivy_sources(protocol_dir):
+                    logger.debug("Skipping empty protocol directory %s", protocol_dir)
+                    continue
+                index_dirs.append(index_dir)
 
             # Also include workspace-level .ivy-index/ if it exists
             ws_index = os.path.join(root, ".ivy-index")
@@ -194,33 +203,11 @@ class BulkOrchestrationMixin(_BulkBase):
                 return
 
             for index_dir in index_dirs:
-                lock_path = os.path.join(index_dir, ".build.lock")
-                try:
-                    lock_fd = open(lock_path, "w")
-                    try:
-                        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        out_path = os.path.join(index_dir, "semantic_model.pickle.gz")
-                        with gzip.open(out_path, "wb") as f:
-                            pickle.dump(
-                                self._semantic_model,
-                                f,
-                                protocol=pickle.HIGHEST_PROTOCOL,
-                            )
-                        logger.info("Wrote model to %s", out_path)
-                    except BlockingIOError:
-                        logger.debug(
-                            "Index lock held for %s, skipping write", index_dir
-                        )
-                    finally:
-                        try:
-                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                        except Exception:
-                            pass
-                        lock_fd.close()
-                except OSError:
-                    logger.debug("Cannot write to %s", index_dir, exc_info=True)
+                write_locked_pickle(
+                    index_dir, "semantic_model.pickle.gz", self._semantic_model, logger
+                )
         except Exception:
-            logger.debug("Model write to .ivy-index/ skipped", exc_info=True)
+            logger.warning("Model write to .ivy-index/ skipped", exc_info=True)
 
     def _send_server_ready_notification(self, init_start: float) -> None:
         """Send ``ivy/serverReady`` notification after initialization completes."""
@@ -311,6 +298,12 @@ class BulkOrchestrationMixin(_BulkBase):
                         )
                         state["begun"] = True
                     except Exception:
+                        logger.warning(
+                            "Progress begin failed; disabling progress reports "
+                            "for %s",
+                            title,
+                            exc_info=True,
+                        )
                         state["disabled"] = True
                         return
 

@@ -34,6 +34,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set, Tuple
 
+from ivy_lsp.infra.utils.serialization import write_atomic
+
 logger = logging.getLogger(__name__)
 
 # State file format version — bump when the schema changes in a breaking way.
@@ -307,8 +309,7 @@ class ActiveWorkspace:
             "set_by": self.set_by,
             "timestamp": datetime.now(tz=timezone.utc).isoformat(),
         }
-        with open(state_file_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        write_atomic(state_file_path, json.dumps(data, indent=2))
 
         logger.debug("Workspace state saved to %s", state_file_path)
 

@@ -18,6 +18,7 @@ from ivy_lsp.mcp.tools import (
     safe_tool,
 )
 from ivy_lsp.mcp.tools._helpers import resolve_scope, validated_path_or_error
+from ivy_lsp.mcp.tools.workspace import protocols_summary
 
 logger = logging.getLogger(__name__)
 
@@ -412,6 +413,10 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             logger.warning("workspace_files count failed", exc_info=True)
             health["workspace_files"] = -1
 
+        protocols = protocols_summary(ctx)
+        if protocols is not None:
+            health["protocols"] = protocols
+
         return _tc.finish(health)
 
     @mcp.tool()
@@ -423,7 +428,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
 
         Modes:
         - capabilities: CLI tool availability, parsing tier, staging health → {cli_tools, mcp_tools, mcp_tool_count, workspace_index_loaded, parsing_tiers, staging_health}
-        - health: uptime, memory, cache status, tool call metrics → {server, model_status, verification_cache, tool_metrics, capabilities, workspace_files, workspace_context}
+        - health: uptime, memory, cache status, tool call metrics → {server, model_status, verification_cache, tool_metrics, capabilities, workspace_files, workspace_context, protocols}
 
         Use capabilities to check prerequisites before ivy_verify or ivy_compile.
         """
@@ -478,8 +483,9 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
           ``ok`` | ``skipped_fresh`` | ``refused_tier_downgrade`` | ``empty``.
         * ``status=True``, one protocol: ``{protocol, status, changed_files,
           total_files}`` with ``status`` ``fresh`` | ``stale_minor`` |
-          ``stale_major``.
-        * ``status=True, protocol="all"``: ``{"status_reports": [...]}``.
+          ``stale_major`` | ``empty`` (no ``.ivy`` sources).
+        * ``status=True, protocol="all"``: ``{"status_reports": [...]}``,
+          empty directories included.
 
         Every path also carries the ``outcome`` envelope
         (``ivy_lsp.mcp.outcome``); read ``outcome.status`` for the verdict
@@ -504,6 +510,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         )
 
         try:
+            from ivy_lsp.core.workspace.context import protocol_directories
             from ivy_lsp.core.workspace.detection import detect_ivy_workspace
             from ivy_lsp.lsp.index_builder import IndexBuilder, default_workers
         except ImportError as exc:
@@ -518,14 +525,10 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         if status:
             builder = IndexBuilder(ctx.root, ws_config)
             if protocol == "all":
-                results = []
-                for proto_dir in sorted(
-                    __import__("glob").glob(
-                        os.path.join(ctx.root, "protocol-testing", "*")
-                    )
-                ):
-                    if os.path.isdir(proto_dir):
-                        results.append(builder.check_status(proto_dir))
+                results = [
+                    builder.check_status(proto_dir)
+                    for proto_dir in protocol_directories(ctx.root)
+                ]
                 return _tc.finish({"status_reports": results})
             else:
                 proto_dir = os.path.join(ctx.root, "protocol-testing", protocol)

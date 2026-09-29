@@ -259,7 +259,7 @@ def _offline_graph_is_acceptable(
         tier1_here: Whether this MCP process can itself run Tier 1
             (``tier1_available()``).
         staleness_status: The protocol index's ``staleness.status``
-            (``"fresh"`` | ``"stale_minor"`` | ``"stale_major"``).
+            (``"fresh"`` | ``"stale_minor"`` | ``"stale_major"`` | ``"empty"``).
 
     Returns:
         True if the cached graph should be used as-is.
@@ -623,7 +623,10 @@ def write_model_to_index(
 ) -> None:
     """Write a SemanticModel to .ivy-index/ per-protocol directories.
 
-    Uses :func:`write_locked_pickle` for atomic, lock-guarded writes.
+    The model goes through :func:`write_locked_pickle` (lock-guarded) and
+    ``manifest.json`` / ``.gitignore`` through :func:`write_atomic`, so every
+    write here is a temp-file-plus-rename. Source-less protocol directories
+    are skipped.
     Bootstraps the index directories if they don't exist yet — this
     breaks the original deadlock where ``_write_model_to_index`` required
     pre-existing ``.ivy-index/`` dirs that only ``WorkspaceContext.load()``
@@ -644,7 +647,8 @@ def write_model_to_index(
     import json as _json
 
     from ivy_lsp import __version__
-    from ivy_lsp.infra.utils.serialization import write_locked_pickle
+    from ivy_lsp.core.workspace.context import has_ivy_sources, protocol_directories
+    from ivy_lsp.infra.utils.serialization import write_atomic, write_locked_pickle
 
     try:
         # --- Discover protocol directories ---
@@ -658,12 +662,13 @@ def write_model_to_index(
                     proto_dirs[proto] = os.path.dirname(idx.index_dir)
         else:
             # Bootstrap: discover protocol dirs from filesystem
-            pt_root = os.path.join(root, "protocol-testing")
-            if os.path.isdir(pt_root):
-                for entry in os.listdir(pt_root):
-                    candidate = os.path.join(pt_root, entry)
-                    if os.path.isdir(candidate) and not entry.startswith("."):
-                        proto_dirs[entry] = candidate
+            # A source-less directory is skipped: creating an index there
+            # would re-create the leftover the loader quarantines.
+            for candidate in protocol_directories(root):
+                if has_ivy_sources(candidate):
+                    proto_dirs[os.path.basename(candidate)] = candidate
+                else:
+                    logger.debug("Skipping empty protocol directory %s", candidate)
 
         if not proto_dirs:
             logger.debug("No protocol directories found for index bootstrap")
@@ -691,10 +696,9 @@ def write_model_to_index(
             gitignore_path = os.path.join(index_dir, ".gitignore")
             if not os.path.isfile(gitignore_path):
                 try:
-                    with open(gitignore_path, "w") as gf:
-                        gf.write("*\n")
+                    write_atomic(gitignore_path, "*\n")
                 except OSError:
-                    pass
+                    logger.warning("Failed to write %s", gitignore_path, exc_info=True)
 
             # Build manifest.json with file mtimes for staleness tracking
             prefix = os.path.normpath(proto_dir) + os.sep
@@ -738,13 +742,12 @@ def write_model_to_index(
                     "files": files_meta,
                 }
                 try:
-                    with open(manifest_path, "w") as mf:
-                        _json.dump(manifest, mf, indent=2)
+                    write_atomic(manifest_path, _json.dumps(manifest, indent=2))
                     logger.info(
                         "Wrote manifest.json for %s (%d files)", proto, len(files_meta)
                     )
                 except OSError:
-                    logger.debug(
+                    logger.warning(
                         "Failed to write manifest for %s", proto, exc_info=True
                     )
 

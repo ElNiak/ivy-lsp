@@ -15,6 +15,57 @@ from ivy_lsp.mcp.tools import error_response, safe_tool
 logger = logging.getLogger(__name__)
 
 
+def protocols_summary(ctx: Any) -> dict[str, dict[str, Any]] | None:
+    """Summarise every protocol directory for ``ivy_workspace`` and ``ivy_status``.
+
+    One entry per non-hidden directory under ``protocol-testing/``: ``files``
+    counts the ``find_ivy_files`` results under it (0 when the context has no
+    ``find_ivy_files``), and ``status`` is a live
+    ``IndexBuilder.check_status`` -- ``fresh``, ``stale_minor``,
+    ``stale_major`` or ``empty``. A source-less directory is listed, never
+    hidden.
+
+    Args:
+        ctx: A tool context with ``root`` and, optionally, ``find_ivy_files``.
+
+    Returns:
+        ``{name: {"files": int, "status": str}}``, or None when discovery
+        failed (a WARNING names the cause). A directory whose status cannot
+        be read is left out, with a WARNING.
+    """
+    from ivy_lsp.core.workspace.context import protocol_directories
+    from ivy_lsp.lsp.index_builder import IndexBuilder
+
+    root = ctx.root
+    finder = getattr(ctx, "find_ivy_files", None)
+    discovered: list[str] = []
+    try:
+        if callable(finder):
+            discovered = [os.path.normpath(os.path.join(root, p)) for p in finder(root)]
+        directories = protocol_directories(root)
+    except Exception:
+        logger.warning("protocols summary failed for %s", root, exc_info=True)
+        return None
+
+    builder = IndexBuilder(root, None)
+    summary: dict[str, dict[str, Any]] = {}
+    for protocol_dir in directories:
+        name = os.path.basename(protocol_dir)
+        prefix = os.path.normpath(protocol_dir) + os.sep
+        try:
+            status = builder.check_status(protocol_dir)["status"]
+        except Exception:
+            logger.warning(
+                "protocol status failed for %s in %s", name, root, exc_info=True
+            )
+            continue
+        summary[name] = {
+            "files": sum(1 for path in discovered if path.startswith(prefix)),
+            "status": status,
+        }
+    return summary
+
+
 def register_workspace_tools(mcp: Any, ctx: Any) -> None:
     """Register workspace management MCP tools."""
 
@@ -35,7 +86,7 @@ def register_workspace_tools(mcp: Any, ctx: Any) -> None:
         Modes (return shapes):
         - set: {success, active_layers, files_in_scope, roles?}
         - get: {success, active_group, active_layers, active_tests, granularity, set_by, roles?}
-        - list: {success, active_group, available_groups}
+        - list: {success, active_group, available_groups, protocols: {dir: {files, status}}}
         - clear: {success}
 
         Set workspace before running ivy_coverage or ivy_diagnostics to scope results to a specific test.
@@ -250,11 +301,15 @@ def _handle_list(ctx: Any) -> dict:
     ws = ctx.active_workspace
     active_group = ws.active_group if ws is not None else None
 
-    return {
+    reply = {
         "success": True,
         "active_group": active_group,
         "available_groups": dict(ctx.workspace_groups),
     }
+    protocols = protocols_summary(ctx)
+    if protocols is not None:
+        reply["protocols"] = protocols
+    return reply
 
 
 def _handle_clear(ctx: Any) -> dict:
