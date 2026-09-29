@@ -20,8 +20,6 @@ import threading
 import time as _time
 from typing import Any, Iterator
 
-import anyio
-
 from ivy_lsp.infra.observability import (
     LogCategory,
     log_phase,
@@ -42,9 +40,6 @@ _PORT_RETRY_RANGE = 10
 #: The SDK logger that reports a crashed Streamable HTTP session
 #: (``mcp/server/streamable_http_manager.py``).
 _SESSION_MANAGER_LOGGER = "mcp.server.streamable_http_manager"
-
-#: What a client closing its stream raises inside the session's task group.
-_CLOSED_STREAM_ERRORS = (anyio.ClosedResourceError, anyio.BrokenResourceError)
 
 
 def _exception_leaves(exc: BaseException) -> Iterator[BaseException]:
@@ -90,8 +85,20 @@ class _ClosedStreamFilter(logging.Filter):
                 imported here because ``ivy_lsp.mcp.tools`` imports the server
                 modules this one sits beside.
         """
+        # Imported here, never at module level: ``__main__`` imports this
+        # module at load, and ``anyio`` comes only with the ``[mcp]`` extra, so
+        # a top-level import made ``python -m ivy_lsp`` fail without it. Only
+        # the sidecar builds a filter, and the sidecar needs the extra anyway.
+        import anyio
+
         super().__init__()
         self._registry = registry
+        #: What a client closing its stream raises inside the session's task
+        #: group.
+        self._closed_stream_errors = (
+            anyio.ClosedResourceError,
+            anyio.BrokenResourceError,
+        )
 
     def filter(self, record: logging.LogRecord) -> bool:
         """Lower, annotate, or pass *record*; it is always kept.
@@ -106,7 +113,8 @@ class _ClosedStreamFilter(logging.Filter):
         if exc is None:
             return True
         if not all(
-            isinstance(leaf, _CLOSED_STREAM_ERRORS) for leaf in _exception_leaves(exc)
+            isinstance(leaf, self._closed_stream_errors)
+            for leaf in _exception_leaves(exc)
         ):
             return True
         running, tail = self._registry.snapshot()

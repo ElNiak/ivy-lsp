@@ -26,6 +26,7 @@ import asyncio
 import logging
 import os
 import re
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -411,3 +412,39 @@ def test_file_has_no_silent_broad_handlers(relpath):
     """Ticket 16 ruling 1: no silent broad ``except`` in a file 14 touches."""
     path = os.path.join(os.path.dirname(__file__), "..", "ivy_lsp", *relpath)
     assert find_silent_broad_handlers(path) == []
+
+
+# --- the module stays importable without the [mcp] extra ----------------------
+
+
+def test_the_sidecar_module_imports_without_the_mcp_extra():
+    """``__main__`` imports this module at load, before any MCP dependency is known.
+
+    ``anyio``, ``mcp`` and ``uvicorn`` come only with the ``[mcp]`` extra, and an
+    install without it must still start the LSP: ``start_mcp_sidecar`` catches the
+    ``ImportError`` and serves no sidecar. A module-level ``import anyio`` here
+    made ``python -m ivy_lsp`` fail at import instead. Runs in a child so the
+    blocked modules never touch this process; the coverage variables are
+    stripped so the child writes no stray data file.
+    """
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("COV_CORE_", "COVERAGE_"))
+    }
+    code = (
+        "import sys\n"
+        'for name in ("anyio", "mcp", "uvicorn"):\n'
+        "    sys.modules[name] = None\n"
+        "import ivy_lsp.mcp.sidecar\n"
+    )
+    root = os.path.join(os.path.dirname(__file__), "..")
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr[-2000:]
