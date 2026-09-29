@@ -260,6 +260,9 @@ async def _detect_isolates(
         try:
             nodes = model.get_nodes_in_file(path)
         except Exception:
+            logger.warning(
+                "[ivy_verify] could not read isolates from %s", path, exc_info=True
+            )
             continue
         symbols = [
             {"name": getattr(n, "name", None), "kind": getattr(n, "kind", None)}
@@ -1133,10 +1136,18 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # Auto-redirect: if no isolate specified, try finding a test
             # entry point that includes this file so ivy_show has context.
             effective_path = abs_path
+            redirect_failure: str | None = None
             if not isolate:
                 try:
                     graph = await ctx.get_req_graph()
-                    if graph is not None and hasattr(graph, "get_tests_for_file"):
+                    if graph is None:
+                        redirect_failure = "failed (requirement graph not built)"
+                        logger.warning(
+                            "[ivy_model_info] requirement graph not built; %s was "
+                            "not redirected to a test entry point",
+                            relative_path,
+                        )
+                    elif hasattr(graph, "get_tests_for_file"):
                         tests = sorted(graph.get_tests_for_file(abs_path))
                         if tests:
                             effective_path = tests[0]
@@ -1145,8 +1156,14 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                                 os.path.basename(abs_path),
                                 os.path.basename(effective_path),
                             )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    redirect_failure = f"failed ({type(exc).__name__}: {exc})"
+                    logger.warning(
+                        "[ivy_model_info] requirement-graph lookup failed; %s was "
+                        "not redirected to a test entry point",
+                        relative_path,
+                        exc_info=True,
+                    )
 
             # When no isolate is specified, disable cone-of-influence
             # to match ivyc behavior.  ivy_show (unlike ivy_check) does
@@ -1165,6 +1182,8 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             if effective_path != abs_path:
                 result["redirected_from"] = relative_path
                 result["redirected_to"] = os.path.relpath(effective_path, ctx.root)
+            if redirect_failure is not None:
+                result["redirect"] = redirect_failure
 
             _tt[0] = result
             return _tt[0]

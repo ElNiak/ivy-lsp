@@ -148,6 +148,8 @@ def _format_ivy_model_info(data: dict) -> str:
         parts.append(_kv("File", f"`{data['file']}`"))
     if data.get("type"):
         parts.append(_kv("Type", data["type"]))
+    if data.get("redirect"):
+        parts.append(_kv("Redirect", data["redirect"]))
 
     content = data.get("content") or data.get("raw_output") or data.get("output")
     if content:
