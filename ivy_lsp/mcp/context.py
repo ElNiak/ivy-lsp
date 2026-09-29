@@ -209,30 +209,10 @@ class ToolContext:
     # resolver even if the indexer wasn't ready when this context was created.
     _lsp_server_ref: Any = field(default=None, init=False, repr=False)
 
-    # Known Ivy standard library modules (fallback; overwritten at runtime
-    # by discover_stdlib_modules() which scans ivy/include/1.7/)
-    stdlib_modules: frozenset[str] = frozenset(
-        {
-            "order",
-            "collections",
-            "collections_impl",
-            "ip",
-            "ipv6",
-            "tcp",
-            "tcp_impl",
-            "udp",
-            "udp_impl",
-            "byte_stream",
-            "timeout",
-            "net",
-            "tls",
-            "tls_msg",
-            "serdes",
-            "deserializer",
-            "c_time",
-            "chrono_time",
-        }
-    )
+    # Known Ivy standard library modules. Production contexts are built with the
+    # set discover_stdlib_modules() reports (mcp/server.py, from_lsp_server); an
+    # empty set means "nothing known", never a hard-coded guess.
+    stdlib_modules: frozenset[str] = frozenset()
 
     def build_context_metadata(self) -> dict:
         """Build workspace/scope context metadata for tool result injection.

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -181,6 +183,44 @@ class TestRunIvySubprocessErrors:
         )
         assert result.success is True
         assert str(tmp_path) in "\n".join(result.output_lines)
+
+
+# ---------------------------------------------------------------------------
+# run_ivy_subprocess — display name
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestRunIvySubprocessDisplayName:
+    """`-c` entry commands all begin with sys.executable; `name` tells them apart."""
+
+    async def _spawn_phase_names(self, **kwargs) -> list[str]:
+        timed = MagicMock(side_effect=lambda *a, **kw: contextlib.nullcontext())
+        # Never spawn: a real child inherits COV_CORE_* and starts coverage.
+        with (
+            patch("ivy_lsp.infra.utils.async_subprocess.timed_phase", timed),
+            patch(
+                "asyncio.create_subprocess_exec",
+                new=AsyncMock(side_effect=FileNotFoundError),
+            ),
+        ):
+            result = await run_ivy_subprocess(
+                [sys.executable, "-c", "pass"],
+                timeout=5.0,
+                use_semaphore=False,
+                **kwargs,
+            )
+        # The FileNotFoundError message keeps cmd[0], never the display name.
+        assert result.message == f"{sys.executable} not found on PATH"
+        return [c.kwargs["name"] for c in timed.call_args_list]
+
+    async def test_name_labels_the_spawn_phase(self):
+        names = await self._spawn_phase_names(name="ivy_check")
+        assert "spawn:ivy_check" in names
+
+    async def test_without_name_the_spawn_phase_uses_cmd0(self):
+        names = await self._spawn_phase_names()
+        assert f"spawn:{sys.executable}" in names
 
 
 # ---------------------------------------------------------------------------

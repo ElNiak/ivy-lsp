@@ -1,12 +1,14 @@
 """Tests for shared verification functions."""
 
+import logging
 import os
+import sys
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from ivy_lsp.core import verification
 from ivy_lsp.core.verification import (
-    _get_ivy_include_dir,
     detect_isolates_for_file,
     resolve_staging_path,
     run_ivy_check,
@@ -161,7 +163,14 @@ async def test_run_ivy_check_with_isolate():
             isolate="my_isolate",
         )
         cmd = mock_run.call_args[0][0]
-        assert cmd == ["ivy_check", "isolate=my_isolate", "model.ivy"]
+        assert cmd == [
+            sys.executable,
+            "-c",
+            "import sys; from ivy.ivy_check import main; sys.exit(main())",
+            "isolate=my_isolate",
+            "model.ivy",
+        ]
+        assert mock_run.call_args.kwargs["name"] == "ivy_check"
 
 
 @pytest.mark.asyncio
@@ -214,12 +223,54 @@ async def test_run_ivy_compile_with_isolate(tmp_path):
         )
         cmd = mock_run.call_args[0][0]
         assert cmd == [
-            "ivyc",
+            sys.executable,
+            "-c",
+            "import sys; from ivy.ivy_to_cpp import ivyc; sys.exit(ivyc())",
             "target=repl",
             "isolate=proto_iso",
             "model.ivy",
         ]
+        assert mock_run.call_args.kwargs["name"] == "ivyc"
         assert result["target"] == "repl"
+
+
+@pytest.mark.asyncio
+async def test_run_ivy_show_uses_entry_command_with_coi_before_isolate():
+    """ivy_show launches through sys.executable; coi=false precedes isolate=."""
+    mock_result = SubprocessResult(
+        success=True,
+        message="OK",
+        output_lines=[],
+        duration=0.3,
+    )
+    with patch(
+        "ivy_lsp.core.verification.run_ivy_subprocess", new_callable=AsyncMock
+    ) as mock_run:
+        mock_run.return_value = mock_result
+        await run_ivy_show(
+            filepath="/tmp/model.ivy",
+            isolate="my_isolate",
+            coi=False,
+        )
+        cmd = mock_run.call_args[0][0]
+        assert cmd == [
+            sys.executable,
+            "-c",
+            "import sys; from ivy.ivy_show import main; sys.exit(main())",
+            "coi=false",
+            "isolate=my_isolate",
+            "model.ivy",
+        ]
+        assert mock_run.call_args.kwargs["name"] == "ivy_show"
+
+
+def test_ivy_entry_command_shape():
+    """The helper returns exactly the interpreter, -c and the import prelude."""
+    assert verification._ivy_entry_command("ivy_check", "main") == [
+        sys.executable,
+        "-c",
+        "import sys; from ivy.ivy_check import main; sys.exit(main())",
+    ]
 
 
 @pytest.mark.asyncio
@@ -545,29 +596,41 @@ async def test_run_ivy_check_error_summary_uses_check_results():
         assert "guarantee" in result["error_summary"]
 
 
-def test_get_ivy_include_dir_resolves_real_stdlib():
+def test_ivy_stdlib_dir_resolves_real_stdlib():
     """The include dir must be a real directory holding Ivy's stdlib.
 
     Returning None here does not fail any compile test -- run_ivy_compile just
     skips workspace staging -- so without this assertion the feature can switch
     off silently while the suite stays green.
     """
-    include_dir = _get_ivy_include_dir()
+    from ivy_lsp.core.environment import ivy_stdlib_dir
+
+    include_dir = ivy_stdlib_dir()
 
     assert include_dir is not None
     assert os.path.isdir(include_dir)
     assert os.path.isfile(os.path.join(include_dir, "network_implementation.ivy"))
 
 
-def test_get_ivy_include_dir_survives_non_import_errors():
-    """A failure other than ImportError must yield None, not propagate.
+def test_ivy_stdlib_dir_survives_non_import_errors(caplog):
+    """A failure other than ImportError must yield None and a WARNING, not propagate.
 
     Deriving the path from `ivy.__file__` raised TypeError under an editable
-    install, which the original `except ImportError` did not catch.
+    install, which the original `except ImportError` did not catch. The failure
+    must also be visible: a bare None hides why the stdlib went missing.
     """
     import ivy.ivy_utils as iu
+
+    from ivy_lsp.core.environment import ivy_stdlib_dir
 
     with patch.object(
         iu, "get_std_include_dir", side_effect=TypeError("namespace package")
     ):
-        assert _get_ivy_include_dir() is None
+        with caplog.at_level(logging.WARNING):
+            assert ivy_stdlib_dir() is None
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "TypeError" in r.getMessage() and "namespace package" in r.getMessage()
+        for r in warnings
+    ), [r.getMessage() for r in caplog.records]

@@ -12,9 +12,10 @@ import glob
 import logging
 import os
 import shutil
+import sys
 from typing import Any
 
-from ivy_lsp.core.environment import detect_z3_dir
+from ivy_lsp.core.environment import detect_z3_dir, ivy_stdlib_dir
 from ivy_lsp.core.workspace.detection import (
     _IVYWORKSPACE_FILENAME,
     detect_ivy_workspace,
@@ -104,12 +105,14 @@ async def run_ivy_check(
     ):
         resolved = resolve_staging_path(filepath, staging_dir, resolver=resolver)
         cwd = os.path.dirname(resolved)
-        cmd = ["ivy_check"]
+        cmd = _ivy_entry_command("ivy_check", "main")
         if isolate:
             cmd.append(f"isolate={isolate}")
         cmd.append(os.path.basename(resolved))
 
-        result = await run_ivy_subprocess(cmd, timeout=timeout, cwd=cwd)
+        result = await run_ivy_subprocess(
+            cmd, name="ivy_check", timeout=timeout, cwd=cwd
+        )
         raw_output = "\n".join(result.output_lines)
         diagnostics = parse_ivy_output(raw_output)
         check_results = parse_check_results(raw_output)
@@ -303,23 +306,25 @@ def _find_staging_root(filepath: str, warnings: list[str] | None = None) -> str 
     return root
 
 
-def _get_ivy_include_dir() -> str | None:
-    """Find the Ivy include/1.7 directory from the installed package.
+def _ivy_entry_command(module: str, function: str) -> list[str]:
+    """Build the argv that runs Ivy's ``ivy.<module>.<function>`` entry point.
+
+    Args:
+        module: Submodule of ``ivy`` holding the entry (e.g. ``"ivy_check"``).
+        function: Entry function in that module (e.g. ``"main"``).
 
     Returns:
-        Absolute path to Ivy's stdlib include directory, or None if Ivy is not
-        importable or does not report one.
+        ``[sys.executable, "-c", <prelude>]``; append the tool's arguments.
     """
-    # Ask Ivy, rather than deriving the path from `ivy.__file__`: under an
-    # editable install `ivy` resolves as a PEP 420 namespace package whose
-    # `__file__` is None and whose `__path__` holds only generated parser
-    # tables, so deriving the path yields TypeError and finds no stdlib.
-    try:
-        import ivy.ivy_utils as iu
-
-        return iu.get_std_include_dir()
-    except Exception:
-        return None
+    # Map #9's ruling 25: the subprocess must share the in-process interpreter,
+    # so never the PATH's console script. Never `-m` either: running the module
+    # as `__main__` imports it a second time and registers Ivy's `Parameter`s
+    # twice.
+    return [
+        sys.executable,
+        "-c",
+        f"import sys; from ivy.{module} import {function}; sys.exit({function}())",
+    ]
 
 
 def _stage_workspace_files(workspace_root: str, include_dir: str) -> list[str]:
@@ -371,7 +376,7 @@ async def run_ivy_compile(
         staging_warnings: list[str] = []
         if target == "test":
             ws_root = _find_staging_root(filepath, warnings=staging_warnings)
-            include_dir = _get_ivy_include_dir()
+            include_dir = ivy_stdlib_dir()
             if ws_root is None:
                 staging_warnings.append(
                     f"no {_IVYWORKSPACE_FILENAME} found above {filepath}; "
@@ -396,13 +401,15 @@ async def run_ivy_compile(
         if z3_dir:
             env = {**os.environ, "Z3DIR": z3_dir}
 
-        cmd = ["ivyc", f"target={target}"]
+        cmd = [*_ivy_entry_command("ivy_to_cpp", "ivyc"), f"target={target}"]
         if isolate:
             cmd.append(f"isolate={isolate}")
         cmd.append(os.path.basename(resolved))
 
         try:
-            result = await run_ivy_subprocess(cmd, timeout=timeout, cwd=cwd, env=env)
+            result = await run_ivy_subprocess(
+                cmd, name="ivyc", timeout=timeout, cwd=cwd, env=env
+            )
         finally:
             for f in staged_files:
                 try:
@@ -469,7 +476,7 @@ async def run_ivy_show(
     ):
         resolved = resolve_staging_path(filepath, staging_dir, resolver=resolver)
         cwd = os.path.dirname(resolved)
-        cmd = ["ivy_show"]
+        cmd = _ivy_entry_command("ivy_show", "main")
         if not coi:
             cmd.append("coi=false")
         if isolate:
@@ -478,6 +485,7 @@ async def run_ivy_show(
 
         result = await run_ivy_subprocess(
             cmd,
+            name="ivy_show",
             timeout=timeout,
             cwd=cwd,
             use_semaphore=False,

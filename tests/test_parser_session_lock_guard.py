@@ -75,17 +75,18 @@ def test_stdlib_path_logs_warning_on_failure(monkeypatch, caplog):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(iu, "get_std_include_dir", _boom)
-    with caplog.at_level(logging.WARNING, logger=parser_session.logger.name):
+    with caplog.at_level(logging.WARNING):
         assert IvyParserWrapper()._stdlib_path("some_module") is None
 
-    records = [
-        r
-        for r in caplog.records
-        if r.name == "ivy_lsp.core.parsing.parser_session"
-        and r.levelno == logging.WARNING
-    ]
-    assert records
-    text = records[0].getMessage()
-    assert "some_module" in text
-    assert "RuntimeError" in text
-    assert "boom" in text
+    def _warnings(logger_name):
+        return [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == logger_name and r.levelno == logging.WARNING
+        ]
+
+    # The shared helper names the exception; the parser names the module.
+    env_text = "\n".join(_warnings("ivy_lsp.core.environment"))
+    assert "RuntimeError" in env_text
+    assert "boom" in env_text
+    assert "some_module" in "\n".join(_warnings(parser_session.logger.name))

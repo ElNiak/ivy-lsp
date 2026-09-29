@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import functools
+import logging
 import os
 import subprocess
 import sys
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 
 @functools.lru_cache(maxsize=1)
@@ -46,3 +49,30 @@ def detect_z3_dir() -> Optional[str]:
             return prefix
 
     return None
+
+
+def ivy_stdlib_dir() -> Optional[str]:
+    """Return Ivy's own answer for its standard library include directory.
+
+    Returns:
+        Absolute path to the stdlib include directory, or None (with a WARNING
+        naming the exception) when Ivy cannot say.
+    """
+    # Ask Ivy, rather than deriving the path from `ivy.__file__`: under an
+    # editable install `ivy` resolves as a PEP 420 namespace package whose
+    # `__file__` is None and whose `__path__` holds only generated parser
+    # tables, so deriving the path yields TypeError and finds no stdlib.
+    # Not cached: production resolvers carry the marker's stdlib override, so
+    # the per-include call in `resolve()` reaches this only in a workspace
+    # with no marker.
+    try:
+        import ivy.ivy_utils as iu
+
+        return iu.get_std_include_dir()
+    except Exception as exc:
+        logger.warning(
+            "Ivy could not report its standard library directory: %s: %s",
+            type(exc).__name__,
+            exc,
+        )
+        return None

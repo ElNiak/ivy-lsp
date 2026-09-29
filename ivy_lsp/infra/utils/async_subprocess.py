@@ -137,6 +137,7 @@ def get_tool_semaphore() -> asyncio.Semaphore:
 async def run_ivy_subprocess(
     cmd: Sequence[str],
     *,
+    name: Optional[str] = None,
     timeout: float = 120.0,
     cwd: Optional[str] = None,
     env: Optional[Dict[str, str]] = None,
@@ -145,7 +146,11 @@ async def run_ivy_subprocess(
     """Run an Ivy CLI tool as an async subprocess.
 
     Args:
-        cmd: Command and arguments (e.g. ``["ivy_check", "file.ivy"]``).
+        cmd: Command and arguments (any argv, e.g.
+            ``[sys.executable, "-c", "...", "file.ivy"]``).
+        name: Display name for the spawn phase and the orphan warning.  Defaults
+            to ``cmd[0]``; set it when ``cmd[0]`` is the interpreter and says
+            nothing about the tool.
         timeout: Maximum wall-clock seconds before the process is killed.
         cwd: Working directory for the subprocess.
         env: Environment variables (``None`` inherits the current env).
@@ -159,7 +164,7 @@ async def run_ivy_subprocess(
         lines, duration, and return code.
     """
     start = time.monotonic()
-    cmd_name = cmd[0] if cmd else "unknown"
+    display = name or (cmd[0] if cmd else "unknown")
     call_id = ensure_call_id("subproc")
 
     async def _run() -> SubprocessResult:
@@ -168,7 +173,7 @@ async def run_ivy_subprocess(
             logger,
             category=LogCategory.PERFORMANCE,
             phase="subprocess",
-            name=f"spawn:{cmd_name}",
+            name=f"spawn:{display}",
             channel="tool",
             payload={"call_id": call_id, "cwd": cwd, "cmd": list(cmd)},
         ):
@@ -208,7 +213,7 @@ async def run_ivy_subprocess(
                 stdout, stderr = b"", b""
                 logger.warning(
                     "Process %s (pid=%s) did not exit after kill; may be orphaned",
-                    cmd[0],
+                    display,
                     proc.pid,
                 )
             partial = (stderr + stdout).decode("utf-8", errors="replace")

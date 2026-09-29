@@ -6,6 +6,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional
 
+from ivy_lsp.core.environment import ivy_stdlib_dir
 from ivy_lsp.infra.config import get_config
 
 logger = logging.getLogger(__name__)
@@ -181,17 +182,12 @@ class IvyParserWrapper:
         """
         if self._stdlib_resolve_callback is not None:
             return self._stdlib_resolve_callback(name)
-        try:
-            import ivy.ivy_utils as iu
-
-            std_dir = iu.get_std_include_dir()
-        except Exception as exc:
+        std_dir = ivy_stdlib_dir()
+        if std_dir is None:
+            # ivy_stdlib_dir already logged why; say which module went unresolved.
             logger.warning(
-                "Could not resolve stdlib module %r: %s: %s",
+                "Could not resolve stdlib module %r: Ivy reported no stdlib directory",
                 name,
-                type(exc).__name__,
-                exc,
-                exc_info=True,
             )
             return None
         candidate = os.path.join(std_dir, name + ".ivy")

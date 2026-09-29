@@ -9,6 +9,8 @@ import shutil
 import threading
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from ivy_lsp.core.environment import ivy_stdlib_dir
+
 if TYPE_CHECKING:
     from ivy_lsp.core.staging.flat import FlatStagingStrategy
 
@@ -49,85 +51,40 @@ _EXCLUDED_DIR_PATTERNS = [
 
 _STALE_THRESHOLD_SECS = 3600  # 1 hour
 
-# Hardcoded fallback when stdlib directory cannot be discovered from disk.
-# Should approximate the full set of modules in ivy/include/1.7/.
-_STDLIB_FALLBACK = frozenset(
-    {
-        "order",
-        "collections",
-        "collections_impl",
-        "ip",
-        "ipv6",
-        "tcp",
-        "tcp_impl",
-        "udp",
-        "udp_impl",
-        "byte_stream",
-        "timeout",
-        "net",
-        "tls",
-        "tls_msg",
-        "serdes",
-        "deserializer",
-        "c_time",
-        "chrono_time",
-    }
-)
 
-
-def discover_stdlib_modules(
-    ivy_include_path: Optional[str] = None, preferred_version: str = "1.7"
-) -> frozenset:
+def discover_stdlib_modules(ivy_include_path: Optional[str] = None) -> frozenset:
     """Scan the Ivy stdlib directory and return all module basenames.
 
     Args:
-        ivy_include_path: Explicit path to stdlib directory.  If *None*,
-            auto-discovers from the installed ``ivy`` package.
-        preferred_version: Preferred version subdirectory (default ``"1.7"``).
-            Falls back to the highest version if preferred version is absent.
+        ivy_include_path: Explicit path to the stdlib directory.  If *None*,
+            asks Ivy through :func:`ivy_lsp.core.environment.ivy_stdlib_dir`.
 
     Returns:
         frozenset of module basenames (e.g. ``{"order", "collections", "tls", ...}``).
+        Empty, with a WARNING naming the reason, when Ivy cannot report a
+        stdlib directory, the directory is missing, or it holds no ``.ivy``
+        file.
     """
     std_dir = ivy_include_path
     if std_dir is None:
-        try:
-            import ivy as ivy_mod
+        std_dir = ivy_stdlib_dir()
+        if std_dir is None:
+            logger.warning(
+                "No stdlib modules discovered: Ivy did not report a standard "
+                "library directory"
+            )
+            return frozenset()
 
-            # Guard against namespace-package `ivy` whose ``__file__`` is None
-            # (the import succeeds but the package has no concrete file path).
-            # Mirrors the same guard in ``tests/conftest.py``.
-            ivy_file = getattr(ivy_mod, "__file__", None)
-            if ivy_file is None:
-                return _STDLIB_FALLBACK
-            ivy_dir = os.path.dirname(os.path.realpath(ivy_file))
-            inc_base = os.path.join(ivy_dir, "include")
-            if not os.path.isdir(inc_base):
-                return _STDLIB_FALLBACK
-            # Prefer specified version, fall back to highest
-            preferred = os.path.join(inc_base, preferred_version)
-            if os.path.isdir(preferred):
-                std_dir = preferred
-            else:
-                best = None
-                for d in os.listdir(inc_base):
-                    full = os.path.join(inc_base, d)
-                    if os.path.isdir(full) and d.replace(".", "").isdigit():
-                        if best is None or d > best:
-                            best = d
-                if best:
-                    std_dir = os.path.join(inc_base, best)
-        except (ImportError, AttributeError, OSError):
-            return _STDLIB_FALLBACK
+    if not os.path.isdir(std_dir):
+        logger.warning("No stdlib modules discovered: directory %s is missing", std_dir)
+        return frozenset()
 
-    if not std_dir or not os.path.isdir(std_dir):
-        return _STDLIB_FALLBACK
-
-    modules = set()
-    for f in os.listdir(std_dir):
-        if f.endswith(".ivy"):
-            modules.add(f[:-4])
-    return frozenset(modules) if modules else _STDLIB_FALLBACK
+    modules = frozenset(f[:-4] for f in os.listdir(std_dir) if f.endswith(".ivy"))
+    if not modules:
+        logger.warning(
+            "No stdlib modules discovered: directory %s holds no .ivy file", std_dir
+        )
+    return modules
 
 
 class IncludeResolver:
@@ -1300,143 +1257,16 @@ class IncludeResolver:
         result["symlink_failures"] = symlink_failures
         return result
 
-    # Canonical sentinel file proving a directory is the panther_ivy
-    # stdlib (rather than an unrelated directory tree containing
-    # ``ivy/include/``). Using a known-stable stdlib module avoids false
-    # positives when walking up an unfamiliar workspace.
-    _STDLIB_SENTINEL = "network_implementation.ivy"
-
-    def _discover_workspace_stdlib(self) -> Optional[str]:
-        """Walk up from ``workspace_root`` looking for a stdlib dir.
-
-        Searches each ancestor for ``<ancestor>/ivy/include/<version>/``
-        containing the canonical sentinel file. Prefers ``1.7`` (matches
-        ``#lang ivy1.7``); falls back to the highest version directory
-        that contains the sentinel.
-
-        This is the primary stdlib resolution path for development inside
-        a panther_ivy checkout: it makes worktree edits to
-        ``ivy/include/*.ivy`` take precedence over any system-installed
-        ivy package, which is the architecturally correct behaviour for
-        the shared-source / sibling-submodule layout panther_ivy uses.
-
-        Returns:
-            Absolute path to the workspace-relative stdlib directory,
-            or None when the workspace is not inside a panther_ivy
-            checkout (no ancestor contains the canonical layout).
-        """
-        cur = self._workspace_root
-        last = None
-        while cur != last:
-            inc_base = os.path.join(cur, "ivy", "include")
-            if os.path.isdir(inc_base):
-                preferred = os.path.join(inc_base, "1.7")
-                if os.path.isfile(os.path.join(preferred, self._STDLIB_SENTINEL)):
-                    return preferred
-                # Fall back to highest version dir containing the sentinel
-                best: Optional[str] = None
-                best_full: Optional[str] = None
-                try:
-                    for d in os.listdir(inc_base):
-                        full = os.path.join(inc_base, d)
-                        if not os.path.isdir(full):
-                            continue
-                        if not d.replace(".", "").isdigit():
-                            continue
-                        if not os.path.isfile(
-                            os.path.join(full, self._STDLIB_SENTINEL)
-                        ):
-                            continue
-                        if best is None or d > best:
-                            best = d
-                            best_full = full
-                except OSError:
-                    pass
-                if best_full is not None:
-                    return best_full
-            last = cur
-            cur = os.path.dirname(cur)
-        return None
-
     def _get_std_include_dir(self) -> Optional[str]:
         """Locate the Ivy standard library include directory.
 
-        Resolution chain (priority order):
-
-          1. ``self._ivy_include_path`` — explicit override (constructor
-             arg or env-var-driven setup).
-          2. **Workspace walk-up** via :meth:`_discover_workspace_stdlib`
-             — looks for ``<ancestor>/ivy/include/<version>/`` starting
-             from ``self._workspace_root``. Primary path for development
-             inside a panther_ivy checkout.
-          3. ``import ivy`` fallback — resolves to the installed Python
-             ivy package's ``include/<version>/``. Used outside a
-             panther_ivy checkout (e.g., system-wide tooling).
-
-        When (2) and (3) both resolve and disagree on path, emits a
-        ``[ivy-stale-stdlib]`` warning naming both — the workspace path
-        is authoritative; the warning lets contributors investigate the
-        stale install if needed (commonly: a system-wide ``pip install
-        panther_ivy`` that's now older than the worktree).
-
         Returns:
-            Absolute path to the standard library include directory,
-            or None if no resolution strategy succeeds.
+            The explicit ``ivy_include_path`` override (constructor argument,
+            or the ``.ivyworkspace`` marker's ``standard_library``) when set;
+            otherwise Ivy's own answer from
+            :func:`ivy_lsp.core.environment.ivy_stdlib_dir`; None when Ivy
+            cannot say (that helper logs the reason).
         """
-        # 1. Explicit override.
         if self._ivy_include_path is not None:
             return self._ivy_include_path
-
-        # 2. Workspace walk-up (architecturally correct path inside a
-        #    panther_ivy checkout).
-        ws_stdlib = self._discover_workspace_stdlib()
-
-        # 3. Import-ivy fallback (also computed when ws_stdlib is set so
-        #    we can detect drift between the two).
-        import_stdlib: Optional[str] = None
-        try:
-            import ivy as ivy_mod
-
-            # Guard the namespace-package case where the import succeeds
-            # but ``__file__`` is None (no concrete package file). The
-            # sibling conftest.py guard in tests/ documents the same
-            # failure mode; the resolver should degrade silently rather
-            # than crash with TypeError on realpath(None).
-            ivy_file = getattr(ivy_mod, "__file__", None)
-            if ivy_file is not None:
-                ivy_dir = os.path.dirname(os.path.realpath(ivy_file))
-                inc_base = os.path.join(ivy_dir, "include")
-                if os.path.isdir(inc_base):
-                    preferred = os.path.join(inc_base, "1.7")
-                    if os.path.isdir(preferred):
-                        import_stdlib = preferred
-                    else:
-                        best: Optional[str] = None
-                        for d in os.listdir(inc_base):
-                            full = os.path.join(inc_base, d)
-                            if os.path.isdir(full) and d.replace(".", "").isdigit():
-                                if best is None or d > best:
-                                    best = d
-                        if best is not None:
-                            import_stdlib = os.path.join(inc_base, best)
-        except ImportError:
-            logger.debug("ivy package not importable; no fallback stdlib discovery")
-        except (AttributeError, OSError, TypeError) as exc:
-            logger.warning("Failed to locate ivy standard include directory: %s", exc)
-
-        # Workspace wins if found; warn on drift.
-        if ws_stdlib is not None:
-            if import_stdlib is not None and os.path.realpath(
-                import_stdlib
-            ) != os.path.realpath(ws_stdlib):
-                logger.warning(
-                    "[ivy-stale-stdlib] using workspace stdlib at %s; "
-                    "import ivy resolved to %s (likely a stale install). "
-                    "Set IVY_INCLUDE_PATH to suppress this check.",
-                    ws_stdlib,
-                    import_stdlib,
-                )
-            return ws_stdlib
-
-        # No workspace match — return the import-ivy fallback (or None).
-        return import_stdlib
+        return ivy_stdlib_dir()

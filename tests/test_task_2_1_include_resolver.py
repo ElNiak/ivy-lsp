@@ -1360,13 +1360,35 @@ class TestDiscoverStdlibModules:
         assert "collections" in mods
         assert "ip" in mods
 
-    def test_discover_fallback_nonexistent(self, tmp_path):
+    def test_discover_nonexistent_dir_is_empty_with_warning(self, tmp_path, caplog):
+        import logging
+
         from ivy_lsp.core.indexer.include_resolver import discover_stdlib_modules
 
-        # Non-existent path falls back to hardcoded minimum
-        mods = discover_stdlib_modules(ivy_include_path=str(tmp_path / "nonexistent"))
-        assert "order" in mods
-        assert len(mods) == 18  # _STDLIB_FALLBACK size
+        # No hard-coded list stands in for a directory Ivy cannot show us.
+        missing = tmp_path / "nonexistent"
+        with caplog.at_level(logging.WARNING):
+            mods = discover_stdlib_modules(ivy_include_path=str(missing))
+        assert mods == frozenset()
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= 30]
+        assert any(str(missing) in m for m in warnings), warnings
+
+    def test_discover_ivy_error_is_empty_with_warning(self, caplog):
+        import logging
+        from unittest.mock import patch
+
+        import ivy.ivy_utils as iu
+
+        from ivy_lsp.core.indexer.include_resolver import discover_stdlib_modules
+
+        # get_std_include_dir raises IvyError when Ivy finds no stdlib.
+        err = iu.IvyError(None, "cannot find standard library")
+        with patch.object(iu, "get_std_include_dir", side_effect=err):
+            with caplog.at_level(logging.WARNING):
+                mods = discover_stdlib_modules()
+        assert mods == frozenset()
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= 30]
+        assert any("cannot find standard library" in m for m in warnings), warnings
 
     def test_discover_custom_path(self, tmp_path):
         from ivy_lsp.core.indexer.include_resolver import discover_stdlib_modules
@@ -1376,13 +1398,17 @@ class TestDiscoverStdlibModules:
         mods = discover_stdlib_modules(ivy_include_path=str(tmp_path))
         assert mods == frozenset({"custom", "other"})
 
-    def test_discover_empty_dir_uses_fallback(self, tmp_path):
+    def test_discover_empty_dir_is_empty_with_warning(self, tmp_path, caplog):
+        import logging
+
         from ivy_lsp.core.indexer.include_resolver import discover_stdlib_modules
 
-        # Empty directory has no .ivy files — should fallback
-        mods = discover_stdlib_modules(ivy_include_path=str(tmp_path))
-        assert "order" in mods
-        assert len(mods) == 18  # _STDLIB_FALLBACK size
+        # A directory with no .ivy files is a stdlib Ivy cannot have; say so.
+        with caplog.at_level(logging.WARNING):
+            mods = discover_stdlib_modules(ivy_include_path=str(tmp_path))
+        assert mods == frozenset()
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= 30]
+        assert any(str(tmp_path) in m for m in warnings), warnings
 
     def test_discover_ignores_non_ivy_files(self, tmp_path):
         from ivy_lsp.core.indexer.include_resolver import discover_stdlib_modules
