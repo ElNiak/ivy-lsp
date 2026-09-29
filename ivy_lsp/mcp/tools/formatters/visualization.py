@@ -189,6 +189,10 @@ def _format_ivy_health_check(data: dict) -> str:
         if model.get("error"):
             parts.append(f"  > Error: {model['error']}")
 
+    workspace_context = data.get("workspace_context")
+    if workspace_context:
+        parts.append(_kv("Workspace context", workspace_context))
+
     # Capabilities
     caps = data.get("capabilities", {})
     if caps:

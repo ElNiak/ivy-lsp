@@ -541,6 +541,7 @@ class McpServerState:
                 self.workspace_context = ws_ctx
                 if tool_context is not None:
                     tool_context.workspace_context = ws_ctx
+                    tool_context.workspace_context_error = None
                 if ws_ctx.has_index():
                     logger.info(
                         "[MCP-INDEX] Loaded offline index for: %s",
@@ -548,11 +549,15 @@ class McpServerState:
                     )
                 else:
                     logger.info("[MCP-INDEX] No offline indexes found")
-            except Exception:
+            except Exception as exc:
                 logger.warning(
                     "[MCP-INDEX] WorkspaceContext loading failed",
                     exc_info=True,
                 )
+                if tool_context is not None:
+                    tool_context.workspace_context_error = (
+                        f"{type(exc).__name__}: {exc}"
+                    )
 
             # --- Phase 2: pre-warm model and graph ---
             #

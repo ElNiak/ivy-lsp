@@ -273,8 +273,10 @@ def start_mcp(
             ws_ctx = WorkspaceContext.load(root)
             ctx.workspace_context = ws_ctx
             state.workspace_context = ws_ctx
-        except Exception:
-            logger.debug("WorkspaceContext loading failed in MCP", exc_info=True)
+            ctx.workspace_context_error = None
+        except Exception as exc:
+            logger.warning("WorkspaceContext loading failed in MCP", exc_info=True)
+            ctx.workspace_context_error = f"{type(exc).__name__}: {exc}"
         _restore_workspace_at_boot(ctx, root)
         return mcp
 

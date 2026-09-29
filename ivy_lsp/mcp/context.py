@@ -7,6 +7,7 @@ object can be imported without pulling in the full MCP server machinery.
 from __future__ import annotations
 
 import concurrent.futures
+import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -25,6 +26,8 @@ from ivy_lsp.core.structural_lint import (
     check_unresolved_includes_raw,
 )
 from ivy_lsp.infra.utils.basename_cache import BasenameCache
+
+logger = logging.getLogger(__name__)
 
 
 def _validate_path(root: str, relative_path: str) -> str:
@@ -197,6 +200,9 @@ class ToolContext:
 
     # Workspace context (loaded from .ivy-index/, shared with LSP)
     workspace_context: Any = None
+    # Set on a failed WorkspaceContext.load, cleared on success; health reads it only
+    # when workspace_context is None.
+    workspace_context_error: str | None = None
 
     # LSP server reference for lazy resolver lookup (sidecar path only).
     # When set, the include_resolver descriptor can read the live indexer's
@@ -361,8 +367,11 @@ class ToolContext:
                 from ivy_lsp.core.workspace.context import WorkspaceContext
 
                 _ws_ctx = WorkspaceContext.load(ws_root)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "WorkspaceContext loading failed in the sidecar", exc_info=True
+                )
+                ctx.workspace_context_error = f"{type(exc).__name__}: {exc}"
         ctx.workspace_context = _ws_ctx
 
         async def _get_model():

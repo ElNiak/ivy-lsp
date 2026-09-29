@@ -11,6 +11,7 @@ tool handler returns, so tool files themselves remain unchanged (Phase 1).
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any, Callable
 
 from ivy_lsp.mcp.tools.formatters.primitives import _code_block, _format_context_banner
@@ -37,6 +38,8 @@ from ivy_lsp.mcp.tools.formatters.visualization import (
     _format_ivy_scope,
     _format_ivy_visualize,
 )
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Import per-tool formatters from sub-modules
@@ -184,10 +187,26 @@ def format_tool_result(tool_name: str, data: dict) -> str:
     banner = _format_context_banner(data)
     try:
         body = formatter(data)
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "Formatter %s failed for tool %s (%s: %s); falling back to the generic formatter",
+            getattr(formatter, "__name__", repr(formatter)),
+            tool_name,
+            type(exc).__name__,
+            exc,
+            exc_info=True,
+        )
         try:
             body = _format_generic(data)
-        except Exception:
+        except Exception as generic_exc:
+            logger.warning(
+                "Formatter %s failed for tool %s (%s: %s); falling back to a JSON code block",
+                getattr(_format_generic, "__name__", repr(_format_generic)),
+                tool_name,
+                type(generic_exc).__name__,
+                generic_exc,
+                exc_info=True,
+            )
             body = _code_block(json.dumps(data, indent=2), "json")
     return (banner + "\n" + body) if banner else body
 

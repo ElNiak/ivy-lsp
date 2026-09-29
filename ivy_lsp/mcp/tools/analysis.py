@@ -327,6 +327,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         except asyncio.TimeoutError:
             result["parsing_tiers"] = {"error": "probe timed out (3s)"}
         except Exception:
+            logger.warning("parsing_tiers probe failed", exc_info=True)
             result["parsing_tiers"] = {"error": "probe failed"}
         if ctx.include_resolver is not None and hasattr(
             ctx.include_resolver, "staging_health"
@@ -334,7 +335,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             try:
                 result["staging_health"] = ctx.include_resolver.staging_health()
             except Exception:
-                pass
+                logger.warning("staging_health probe failed", exc_info=True)
         if "staging_health" not in result and ctx.workspace_context is not None:
             ws_cfg = getattr(ctx.workspace_context, "workspace_config", None)
             layers = getattr(ws_cfg, "workspace_layers", None) if ws_cfg else None
@@ -370,10 +371,18 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             "model_status": ctx.get_model_status(),
         }
 
+        if ctx.workspace_context is not None:
+            health["workspace_context"] = "loaded"
+        elif err := getattr(ctx, "workspace_context_error", None):
+            health["workspace_context"] = f"unavailable ({err})"
+        else:
+            health["workspace_context"] = "unavailable (not loaded)"
+
         if hasattr(ctx, "get_verify_cache_summary"):
             try:
                 health["verification_cache"] = ctx.get_verify_cache_summary()
             except Exception as exc:
+                logger.warning("verification_cache summary failed", exc_info=True)
                 health["verification_cache"] = {"error": str(exc)}
 
         metrics = get_tool_metrics()
@@ -400,6 +409,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             ivy_files = ctx.find_ivy_files(ctx.root)
             health["workspace_files"] = len(ivy_files)
         except Exception:
+            logger.warning("workspace_files count failed", exc_info=True)
             health["workspace_files"] = -1
 
         return _tc.finish(health)
@@ -413,7 +423,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
 
         Modes:
         - capabilities: CLI tool availability, parsing tier, staging health → {cli_tools, mcp_tools, mcp_tool_count, workspace_index_loaded, parsing_tiers, staging_health}
-        - health: uptime, memory, cache status, tool call metrics → {server, model_status, verification_cache, tool_metrics, capabilities, workspace_files}
+        - health: uptime, memory, cache status, tool call metrics → {server, model_status, verification_cache, tool_metrics, capabilities, workspace_files, workspace_context}
 
         Use capabilities to check prerequisites before ivy_verify or ivy_compile.
         """
