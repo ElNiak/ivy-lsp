@@ -15,6 +15,10 @@ Two shapes now qualify, because bgp uses both::
 and a tag reached part-way through a sentence does not. Requiring the tag to sit
 on the code line was measured too strict: it drops 13 bgp requirements whose
 annotation is written on the line above the check.
+
+The leading-tag shape qualifies only when code follows the comment before a
+blank line: a tag-leading comment closed by a blank line (or the end of the
+file) is a section header and credits nothing (ticket 24).
 """
 
 from __future__ import annotations
@@ -23,11 +27,13 @@ import sys
 from pathlib import Path
 
 import pytest
+from _silent_handlers import find_silent_broad_handlers
 
 IVY_ROOT = Path(__file__).resolve().parent.parent
 if str(IVY_ROOT) not in sys.path:
     sys.path.insert(0, str(IVY_ROOT))
 
+from ivy_lsp.core.semantic import rfc_annotations  # noqa: E402
 from ivy_lsp.core.semantic.rfc_annotations import (  # noqa: E402
     parse_file_rfc_annotations,
 )
@@ -99,6 +105,40 @@ class TestNotCounted:
         src = "#lang ivy1.7\n# See [rfc4271:1.1] for the identifier rules.\n"
         assert _tags(src) == []
 
+    def test_tag_leading_a_section_header_closed_by_a_blank_line(self):
+        """Ticket 24, the bgp_fsm.ivy:115,121 shape.
+
+        The blank line ends the comment block, so the tag leads a section
+        header and annotates no code.
+        """
+        src = (
+            "#lang ivy1.7\n"
+            "# [rfc4271:6.8.1] close-one: speakers MUST close one of the colliding"
+            " connections.\n"
+            "# [rfc4271:6.8.5] NOTIFICATION Cease: closing the losing connection"
+            " MUST send a\n"
+            "#   NOTIFICATION with Error Code Cease (test asserts on the wire pcap).\n"
+            "\n"
+            "action collision_detect(local_id:bgp_id, new_remote:bgp_id)"
+            " returns (loser:bgp_id) = {\n"
+            "    require conn_state(local_id, new_remote)"
+            " = bgp_connection_state.open_confirm;\n"
+            "}\n"
+        )
+        got = _tags(src)
+        assert "rfc4271:6.8.1" not in got
+        assert "rfc4271:6.8.5" not in got
+
+    def test_tag_leading_a_comment_at_end_of_file(self):
+        """No code follows the comment at all, so there is nothing to annotate."""
+        src = (
+            "#lang ivy1.7\n"
+            "action a = {\n    require x > 0;\n}\n"
+            "# [rfc4271:6.8.1] close-one: speakers MUST close one connection.\n"
+            "#   The losing speaker sends a Cease.\n"
+        )
+        assert "rfc4271:6.8.1" not in _tags(src)
+
 
 class TestPositionsAreStillReported:
     def test_annotation_carries_its_line(self):
@@ -109,3 +149,9 @@ class TestPositionsAreStillReported:
         assert len(anns) == 1
         assert anns[0].line == 2
         assert anns[0].file == "f.ivy"
+
+
+def test_rfc_annotations_has_no_silent_broad_handlers():
+    """Ticket 16 ruling 1 for the file this module's fix touches."""
+    path = Path(rfc_annotations.__file__).resolve()
+    assert find_silent_broad_handlers(str(path)) == []

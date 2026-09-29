@@ -380,6 +380,10 @@ def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation
         require header_length > 0; # [rfc4271:4.1:length]   -- tag on a code line
         # [rfc4271:6.8.1] close-one: speakers MUST close ... -- tag leads its comment
 
+    The leading-tag shape qualifies only when code follows the comment before a
+    blank line. A tag-leading comment closed by a blank line (or the end of the
+    file) is a section header and credits nothing (ticket 24).
+
     A tag cited part-way through prose does not::
 
         # connections" [rfc4271:6.8.3] is exercisable non-trivially with N=2
@@ -387,8 +391,9 @@ def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation
     Crediting that third shape meant *documenting* a requirement counted as
     *covering* it. On quic the two requirements reported covered were precisely
     the two a comment recorded as untestable, and a comment-only commit moved
-    coverage from 0/111 to 2/111. Under this rule quic and apt both hold zero
-    RFC annotations, which matches the hand audit.
+    coverage from 0/111 to 2/111. Under this rule quic and apt credit no
+    requirement, which matches the hand audit: their only annotations are two
+    legacy code-line tags, ``[B:2]`` and ``[1c]``, that resolve to no manifest id.
 
     The leading-tag shape is kept deliberately: requiring the tag to sit on the
     code line drops 13 bgp requirements whose annotation is written on the line
@@ -407,7 +412,10 @@ def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation
         if not tags or not _is_rfc_annotation(line, tags):
             continue
         on_code_line = i < len(masked_lines) and bool(masked_lines[i].strip())
-        if not on_code_line and not _TAG_LEADS_COMMENT_RE.match(line):
+        code = _annotated_code(lines, masked_lines, i)
+        if not on_code_line and (
+            not _TAG_LEADS_COMMENT_RE.match(line) or not code.strip()
+        ):
             continue
         annotations.append(
             RfcAnnotation(
@@ -415,7 +423,7 @@ def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation
                 file=filepath,
                 line=i,
                 tags=tags,
-                trivial=is_trivial_assertion(_annotated_code(lines, masked_lines, i)),
+                trivial=is_trivial_assertion(code),
             )
         )
     return annotations

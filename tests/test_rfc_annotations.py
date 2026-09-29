@@ -314,8 +314,12 @@ class TestMergeDoesNotResurrectAmbiguousBareNumerics:
         # End-to-end: the annotation that actually reaches compute_coverage
         # carries only the real tag, so "8" cannot prefix-expand downstream.
         # Written tag-first so the line is an annotation at all -- the same
-        # tags trailing a description are a citation and reach nothing.
-        anns = parse_file_rfc_annotations("# [rfc4271:5] desc more [8]", "test.ivy")
+        # tags trailing a description are a citation and reach nothing -- and
+        # with code beneath it, since a tag-leading comment that annotates no
+        # code is a section header and credits nothing (ticket 24).
+        anns = parse_file_rfc_annotations(
+            "# [rfc4271:5] desc more [8]\nrequire x > 0;\n", "test.ivy"
+        )
         assert len(anns) == 1
         assert anns[0].tags == ["rfc4271:5"]
 
@@ -664,7 +668,7 @@ def _naive_is_annotation(line: str) -> bool:
 # lines as a unit test). Keyed by 0-indexed line number to match
 # RfcAnnotation.line's convention directly, so this list needs no
 # off-by-one translation against what the parser reports.
-# Empty by design since the attachment rule landed. The four entries that used
+# Empty from the attachment rule's landing until ticket 24. The four entries that used
 # to live here were the commented-out `require` block at
 # bgp_stack/bgp_path_attribute.ivy:515-518, which the naive scan flagged
 # because it looked only for the bracket. `_naive_is_annotation` now rejects
@@ -672,7 +676,16 @@ def _naive_is_annotation(line: str) -> bool:
 # -- so listing them would trip this test's own staleness assertion. Keep the
 # mechanism: the next genuine parser-only exclusion belongs here, with a
 # comment saying why it is not a real annotation.
-_KNOWN_EXCLUDED_LINES: set[tuple[str, int]] = set()
+#
+# bgp_stack/bgp_fsm.ivy:115, 116 and 121 (1-indexed) are tag-leading lines in
+# the comment block at :113-126, which a blank line closes before any code: a
+# section header, so the tags annotate nothing (ticket 24). The naive scan reads one line at a time
+# and cannot see the blank line that decides it.
+_KNOWN_EXCLUDED_LINES: set[tuple[str, int]] = {
+    ("bgp_stack/bgp_fsm.ivy", 114),
+    ("bgp_stack/bgp_fsm.ivy", 115),
+    ("bgp_stack/bgp_fsm.ivy", 120),
+}
 
 
 class TestRfcAnnotationParserParity:
