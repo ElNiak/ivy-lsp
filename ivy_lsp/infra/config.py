@@ -1,65 +1,282 @@
 """Centralized configuration for the Ivy Language Server.
 
-All ``IVY_LSP_*`` environment variables are read **once** at startup and
-exposed as fields on a frozen :class:`ServerConfig` dataclass.  Individual
-modules should import and use the singleton ``get_config()`` rather than
-reading ``os.environ`` directly.
+One loader builds a frozen :class:`ServerConfig` from three sources, in this
+order of precedence:
+
+1. the environment -- each key has exactly one env var, the one it has always
+   had, whatever its prefix (``IVY_LSP_*``, ``IVY_OBSERVABILITY_*``, ...);
+2. ``<root>/.ivy-lsp.yaml`` -- flat keys named as the ``ServerConfig`` fields,
+   plus two maps: ``tool_timeouts`` (tool name to seconds, plus a ``default``
+   row) and ``ivy_install`` (``refuse_on_mismatch``, ``canonical_root``);
+3. the built-in default.
+
+The root is ``IVY_LSP_WORKSPACE``, else ``IVY_WORKSPACE_ROOT``, else the current
+directory. The file is read once, at the first :func:`get_config`, and again only
+when ``IVY_SESSION_ID`` changes. A bad file never stops the server: each problem
+logs one WARNING naming the file and the key, and the loader continues with the
+defaults plus the environment.
+
+*Bootstrap keys* locate the file or are read before it (the workspace roots and
+the log setup), so they are environment-only; a file that sets one is warned
+about and the value ignored. *Plumbing* (``IVY_MCP_PORT``, ``IVY_PID_FILE``,
+the session ids, ``Z3DIR``, ...) stays outside the loader.
+
+Individual modules import and use the singleton :func:`get_config` (reading it
+at use, not at import) rather than reading ``os.environ`` directly.
 """
 
 from __future__ import annotations
 
+import logging
+import math
 import os
 import threading
 from dataclasses import dataclass, field
-from typing import List
+from pathlib import Path
+from typing import Any, List
+
+import yaml
+
+from ivy_lsp.mcp.tool_budgets import (
+    DEFAULT_TIMEOUT,
+    DELEGATION_MARGIN_SECS,
+    TOOL_TIMEOUTS,
+)
+
+logger = logging.getLogger(__name__)
+
+CONFIG_FILE_NAME = ".ivy-lsp.yaml"
+
+_TOOL_TIMEOUT_ENV_PREFIX = "IVY_LSP_TOOL_TIMEOUT_"
+_TOOL_TIMEOUT_SCALE_ENV = "IVY_LSP_TOOL_TIMEOUT_SCALE"
+_DEFAULT_ROW = "default"
+
+# Env-only keys, refused in the file. The last three have no ServerConfig field:
+# the log bootstrap reads them straight from the environment.
+_BOOTSTRAP_ENV = {
+    "workspace": "IVY_LSP_WORKSPACE",
+    "workspace_root": "IVY_WORKSPACE_ROOT",
+    "workspace_hint": "IVY_LSP_WORKSPACE_HINT",
+    "log_level": "IVY_LSP_LOG_LEVEL",
+    "log_file": "IVY_LSP_LOG_FILE",
+    "log_max_bytes": "IVY_LSP_LOG_MAX_BYTES",
+    "log_backup_count": "IVY_LSP_LOG_BACKUP_COUNT",
+}
+
+_UNKNOWN_KEY_HINTS = {
+    "sse_read_timeout": (
+        " (derived from tool_timeouts and delegation_margin, not a key)"
+    ),
+}
 
 
-def _bool_env(name: str, default: str = "1") -> bool:
-    """Read an env var as a boolean (``"0"`` is False, anything else True)."""
-    return os.environ.get(name, default) != "0"
+@dataclass(frozen=True)
+class _Key:
+    """How one configuration key is typed, defaulted, floored and overridden."""
+
+    name: str  # the ServerConfig field, or ``ivy_install.<sub>``
+    kind: str  # bool | int | float | str | opt_str | csv | dict
+    env: str
+    default: Any = None
+    floor: float | None = None
+    upper: bool = False  # normalise a str to upper case (env and file alike)
+    bootstrap: bool = False  # env-only: refused in the file
 
 
-def _int_env(name: str, default: int) -> int:
-    try:
-        return int(os.environ.get(name, str(default)))
-    except (ValueError, TypeError):
-        return default
+_KEYS: tuple[_Key, ...] = (
+    # Logging / activity
+    _Key("log_level", "str", "IVY_LSP_LOG_LEVEL", "INFO", upper=True, bootstrap=True),
+    _Key("activity_level", "str", "IVY_LSP_ACTIVITY_LEVEL", "phase"),
+    # Workspace
+    _Key("workspace", "opt_str", "IVY_LSP_WORKSPACE", bootstrap=True),
+    _Key("workspace_root", "opt_str", "IVY_WORKSPACE_ROOT", bootstrap=True),
+    _Key("workspace_hint", "opt_str", "IVY_LSP_WORKSPACE_HINT", bootstrap=True),
+    _Key("include_paths", "csv", "IVY_LSP_INCLUDE_PATHS"),
+    _Key("exclude_paths", "csv", "IVY_LSP_EXCLUDE_PATHS"),
+    # Bulk analysis flags
+    _Key("bulk_analysis", "bool", "IVY_LSP_BULK_ANALYSIS", True),
+    _Key("bulk_analysis_t2", "bool", "IVY_LSP_BULK_ANALYSIS_T2", True),
+    _Key("bulk_compile", "bool", "IVY_LSP_BULK_COMPILE", True),
+    # Worker / concurrency
+    _Key("compile_workers", "int", "IVY_LSP_COMPILE_WORKERS", 2, floor=1),
+    _Key("compile_timeout", "float", "IVY_LSP_COMPILE_TIMEOUT", 300.0, floor=0.0),
+    _Key("compile_cache_ttl", "float", "IVY_LSP_COMPILE_CACHE_TTL", 600.0, floor=0.0),
+    _Key("compile_queue_timeout", "float", "IVY_LSP_COMPILE_QUEUE_TIMEOUT", 60.0, 5.0),
+    # Derived default (2 x compile_workers) when neither file nor env sets it.
+    _Key("compile_bulk_window", "int", "IVY_LSP_COMPILE_BULK_WINDOW", None, 1),
+    _Key("max_concurrent_tools", "int", "IVY_LSP_MAX_CONCURRENT_TOOLS", 4, floor=1),
+    # Derived default (max_concurrent_tools) when neither file nor env sets it.
+    _Key("tool_pool_size", "int", "IVY_LSP_TOOL_POOL_SIZE", None, 1),
+    _Key("fast_index_workers", "int", "IVY_LSP_FAST_INDEX_WORKERS", 4),
+    _Key("parse_workers", "int", "IVY_LSP_PARSE_WORKERS", 0),
+    _Key("bulk_workers", "int", "IVY_LSP_BULK_WORKERS", 4),
+    # Timeouts
+    _Key("lock_timeout", "float", "IVY_LSP_LOCK_TIMEOUT", 30.0, floor=5.0),
+    _Key("verify_timeout", "float", "IVY_LSP_VERIFY_TIMEOUT", 120.0, floor=5.0),
+    _Key("tool_compile_timeout", "float", "IVY_LSP_TOOL_COMPILE_TIMEOUT", 300.0, 10.0),
+    _Key("show_model_timeout", "float", "IVY_LSP_SHOW_MODEL_TIMEOUT", 30.0, 5.0),
+    # Model build
+    _Key("model_build_timeout", "float", "IVY_LSP_MODEL_BUILD_TIMEOUT", 600.0, 30.0),
+    _Key("model_retry_cooldown", "float", "IVY_LSP_MODEL_RETRY_COOLDOWN", 30.0, 5.0),
+    _Key("req_graph_cooldown", "float", "IVY_LSP_REQ_GRAPH_COOLDOWN", 30.0, 5.0),
+    _Key("prewarm_model", "bool", "IVY_LSP_PREWARM_MODEL", True),
+    _Key("prewarm_graph", "bool", "IVY_LSP_PREWARM_GRAPH", True),
+    # Tool timeout scale (the per-tool rows are the ``tool_timeouts`` map)
+    _Key("tool_timeout_scale", "float", _TOOL_TIMEOUT_SCALE_ENV, 1.0, floor=0.1),
+    _Key("max_raw_output_length", "int", "IVY_LSP_MAX_RAW_OUTPUT_LENGTH", 2000),
+    _Key("max_result_chars", "int", "IVY_LSP_MAX_RESULT_CHARS", 8000),
+    # Sidecar delegation FLOOR (seconds); see the field's comment.
+    _Key("sidecar_delegation_timeout", "float", "IVY_LSP_SIDECAR_TIMEOUT", 8.0, 2.0),
+    # Headroom added to the longest tool budget for the outermost wait.
+    _Key(
+        "delegation_margin",
+        "float",
+        "IVY_LSP_DELEGATION_MARGIN",
+        DELEGATION_MARGIN_SECS,
+        floor=0.0,
+    ),
+    # Cancellation, progress and runtime files
+    _Key("cancel_grace", "float", "IVY_LSP_CANCEL_GRACE", 5.0, floor=0.0),
+    _Key("iut_cancel_grace", "float", "IVY_LSP_IUT_CANCEL_GRACE", 30.0, floor=0.0),
+    _Key("progress_retention", "float", "IVY_LSP_PROGRESS_RETENTION", 900.0, 0.0),
+    _Key("runtime_dir", "str", "IVY_LSP_RUNTIME_DIR", "/tmp"),
+    # Ivy install
+    _Key("ivy_install.refuse_on_mismatch", "bool", "IVY_LSP_REFUSE_ON_MISMATCH", False),
+    _Key("ivy_install.canonical_root", "opt_str", "IVY_CANONICAL_ROOT"),
+    # Debug tracing
+    _Key("debug_log", "bool", "IVY_LSP_DEBUG_LOG", False),
+    _Key("debug_log_path", "opt_str", "IVY_LSP_DEBUG_LOG_PATH"),
+    _Key("trace_all_functions", "bool", "IVY_LSP_TRACE_ALL_FUNCTIONS", False),
+    # Parsing tier override (0 = auto, 1/2/3 = force specific tier)
+    _Key("force_tier", "int", "IVY_LSP_FORCE_TIER", 0),
+    # Session observability
+    _Key("observability_enabled", "bool", "IVY_OBSERVABILITY_ENABLED", True),
+    _Key("observability_dir", "opt_str", "IVY_OBSERVABILITY_DIR"),
+    _Key(
+        "observability_log_level",
+        "str",
+        "IVY_OBSERVABILITY_LOG_LEVEL",
+        "WARNING",
+        upper=True,
+    ),
+    # Per-subsystem log level overrides (e.g. {"parsing": "DEBUG"})
+    _Key("subsystem_levels", "dict", "IVY_LSP_SUBSYSTEM_LEVELS"),
+    # RFC service
+    _Key("rfc_cache_dir", "opt_str", "IVY_LSP_RFC_CACHE_DIR"),
+    _Key("rfc_cache_ttl", "int", "IVY_LSP_RFC_CACHE_TTL", 3600),
+    _Key("rfc_local_dir", "opt_str", "IVY_LSP_RFC_LOCAL_DIR"),
+    _Key("rfc_offline", "bool", "IVY_LSP_RFC_OFFLINE", False),
+    # Diagnostics and output formatting
+    _Key("diagnostic_mode", "str", "IVY_LSP_DIAGNOSTIC_MODE", "standard"),
+    _Key("debounce_delay", "float", "IVY_LSP_DEBOUNCE_DELAY", 0.3, floor=0.0),
+    _Key("raw_json", "bool", "IVY_LSP_RAW_JSON", False),
+    _Key("no_context_banner", "bool", "IVY_LSP_NO_CONTEXT_BANNER", False),
+    # MCP server
+    _Key("mcp_disable_upgrade", "bool", "IVY_MCP_DISABLE_UPGRADE", False),
+    _Key("docker_image", "opt_str", "IVY_DOCKER_IMAGE"),
+    _Key("base_path", "opt_str", "IVY_BASE_PATH"),
+)
+
+_KEYS_BY_NAME = {k.name: k for k in _KEYS}
+_FILE_KEYS = {k.name for k in _KEYS if not k.bootstrap and "." not in k.name}
+_IVY_INSTALL_KEYS = {
+    k.name.split(".", 1)[1] for k in _KEYS if k.name.startswith("ivy_install.")
+}
+
+_KIND_LABEL = {
+    "bool": "a boolean",
+    "int": "an integer",
+    "float": "a number",
+    "str": "a string",
+    "opt_str": "a string or null",
+    "csv": "a list of strings",
+    "dict": "a mapping of strings to strings",
+}
 
 
-def _float_env(name: str, default: float, floor: float = 0.0) -> float:
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        return max(floor, float(raw))
-    except (ValueError, TypeError):
-        return default
+def _parse_env(key: _Key, raw: str) -> Any:
+    """Parse an env var's text for *key*; ``None`` when it does not parse.
 
+    Args:
+        key: The key being read.
+        raw: The env var's value.
 
-def _csv_env(name: str) -> List[str]:
-    raw = os.environ.get(name, "")
-    return [p.strip() for p in raw.split(",") if p.strip()]
-
-
-def _dict_env(name: str) -> dict[str, str]:
-    """Parse ``KEY=VAL,KEY=VAL`` env var into a dict."""
-    raw = os.environ.get(name, "")
+    Returns:
+        The parsed (and floored) value, or ``None`` when the text is not valid
+        for the key's type, in which case the caller falls through to the file
+        value or the default.
+    """
+    kind = key.kind
+    if kind == "bool":
+        return raw != "0"
+    if kind in ("int", "float"):
+        try:
+            value = int(raw) if kind == "int" else float(raw)
+        except (ValueError, TypeError):
+            return None
+        return value if key.floor is None else max(key.floor, value)
+    if kind in ("str", "opt_str"):
+        return raw.upper() if key.upper else raw
+    if kind == "csv":
+        return [p.strip() for p in raw.split(",") if p.strip()]
+    # dict: ``KEY=VAL,KEY=VAL``
     result: dict[str, str] = {}
     for pair in raw.split(","):
-        pair = pair.strip()
         if "=" in pair:
-            k, v = pair.split("=", 1)
-            k, v = k.strip(), v.strip()
+            k, v = (s.strip() for s in pair.split("=", 1))
             if k:
                 result[k] = v
     return result
 
 
+def _coerce_file_value(key: _Key, value: Any) -> tuple[bool, Any]:
+    """Type-check a file value for *key* (bool needs a YAML bool, and so on).
+
+    Args:
+        key: The key being read.
+        value: The value ``yaml.safe_load`` produced.
+
+    Returns:
+        ``(ok, value)``; *value* is normalised (a float key accepts an int).
+    """
+    kind = key.kind
+    if kind == "bool":
+        return isinstance(value, bool), value
+    if kind == "int":
+        return isinstance(value, int) and not isinstance(value, bool), value
+    if kind == "float":
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            # YAML's .nan and .inf parse as floats; neither is a usable setting.
+            return math.isfinite(value), float(value)
+        return False, value
+    if kind == "str" or (kind == "opt_str" and value is not None):
+        if not isinstance(value, str):
+            return False, value
+        return True, value.upper() if key.upper else value
+    if kind == "opt_str":
+        return True, None
+    if kind == "csv":
+        ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
+        return ok, value
+    ok = isinstance(value, dict) and all(
+        isinstance(k, str) and isinstance(v, str) for k, v in value.items()
+    )
+    return ok, value
+
+
+@dataclass(frozen=True)
+class IvyInstallConfig:
+    """The ``ivy_install`` map: how strictly the Ivy installation is checked."""
+
+    refuse_on_mismatch: bool = False
+    canonical_root: str | None = None
+
+
 @dataclass(frozen=True)
 class ServerConfig:
-    """Immutable configuration read from ``IVY_LSP_*`` environment variables.
+    """Immutable server configuration: env over ``.ivy-lsp.yaml`` over defaults.
 
-    Constructed via :meth:`from_env` at startup; consumers should call
+    Constructed via :meth:`load` at startup; consumers should call
     :func:`get_config` to obtain the singleton instance.
     """
 
@@ -83,7 +300,12 @@ class ServerConfig:
     compile_workers: int = 2
     compile_timeout: float = 300.0
     compile_cache_ttl: float = 600.0
+    compile_queue_timeout: float = 60.0
+    # None derives 2 x compile_workers (resolved in __post_init__).
+    compile_bulk_window: int | None = None
     max_concurrent_tools: int = 4
+    # None derives max_concurrent_tools (resolved in __post_init__).
+    tool_pool_size: int | None = None
     fast_index_workers: int = 4
     parse_workers: int = 0
     bulk_workers: int = 4
@@ -99,14 +321,19 @@ class ServerConfig:
     model_retry_cooldown: float = 30.0
     req_graph_cooldown: float = 30.0
     prewarm_model: bool = True
+    prewarm_graph: bool = True
 
-    # Tool timeout
+    # Tool timeouts: the scale, the per-tool rows (built-in table overlaid by the
+    # file's ``tool_timeouts`` map, plus a ``default`` row), and the explicit
+    # ``IVY_LSP_TOOL_TIMEOUT_<TOOL>`` overrides (lower-cased tool name, or
+    # ``default``). Use :meth:`effective_tool_timeout`, not these, to read a budget.
     tool_timeout_scale: float = 1.0
+    tool_timeouts: dict[str, float] = field(
+        default_factory=lambda: {**TOOL_TIMEOUTS, _DEFAULT_ROW: DEFAULT_TIMEOUT}
+    )
+    tool_timeout_overrides: dict[str, float] = field(default_factory=dict)
     max_raw_output_length: int = 2000
     max_result_chars: int = 8000
-
-    # MCP bridge per-request timeout (seconds)
-    bridge_timeout: float = 120.0
 
     # Sidecar delegation FLOOR (seconds).  When the standalone MCP server
     # delegates a tool call to the LSP sidecar, the wait is
@@ -116,6 +343,19 @@ class ServerConfig:
     # expires, the caller re-runs the tool locally, and the sidecar's call is
     # orphaned -- the work is done twice and the delegation saves nothing.
     sidecar_delegation_timeout: float = 8.0
+
+    # Headroom added to the longest tool budget for the outermost wait
+    # (see :attr:`sse_read_timeout`).
+    delegation_margin: float = DELEGATION_MARGIN_SECS
+
+    # Cancellation, progress and runtime files
+    cancel_grace: float = 5.0
+    iut_cancel_grace: float = 30.0
+    progress_retention: float = 900.0
+    runtime_dir: str = "/tmp"
+
+    # Ivy installation checks
+    ivy_install: IvyInstallConfig = field(default_factory=IvyInstallConfig)
 
     # Debug tracing
     debug_log: bool = False
@@ -142,75 +382,346 @@ class ServerConfig:
     rfc_local_dir: str | None = None
     rfc_offline: bool = False
 
-    @classmethod
-    def from_env(cls) -> ServerConfig:
-        """Read all ``IVY_LSP_*`` environment variables and return a config."""
-        debug_log = _bool_env("IVY_LSP_DEBUG_LOG", "0")
-        # Observability defaults ON, decoupled from the debug-log flag (journal
-        # map ticket 10, ruling 4): the plugin's hooks default it on
-        # (lib/log_event.py) and both live configurations run with it on, so a
-        # spawn that carries no environment at all -- Serena's -- used to be the
-        # one server writing no events.jsonl. "0" still disables it.
-        observability_enabled = _bool_env("IVY_OBSERVABILITY_ENABLED", "1")
+    # Diagnostics and output formatting
+    diagnostic_mode: str = "standard"
+    debounce_delay: float = 0.3
+    raw_json: bool = False
+    no_context_banner: bool = False
 
-        return cls(
-            log_level=os.environ.get("IVY_LSP_LOG_LEVEL", "INFO").upper(),
-            activity_level=os.environ.get("IVY_LSP_ACTIVITY_LEVEL", "phase"),
-            workspace=os.environ.get("IVY_LSP_WORKSPACE"),
-            workspace_root=os.environ.get("IVY_WORKSPACE_ROOT"),
-            workspace_hint=os.environ.get("IVY_LSP_WORKSPACE_HINT"),
-            include_paths=_csv_env("IVY_LSP_INCLUDE_PATHS"),
-            exclude_paths=_csv_env("IVY_LSP_EXCLUDE_PATHS"),
-            bulk_analysis=_bool_env("IVY_LSP_BULK_ANALYSIS"),
-            bulk_analysis_t2=_bool_env("IVY_LSP_BULK_ANALYSIS_T2"),
-            bulk_compile=_bool_env("IVY_LSP_BULK_COMPILE"),
-            compile_workers=max(1, _int_env("IVY_LSP_COMPILE_WORKERS", 2)),
-            compile_timeout=_float_env("IVY_LSP_COMPILE_TIMEOUT", 300.0),
-            compile_cache_ttl=_float_env("IVY_LSP_COMPILE_CACHE_TTL", 600.0),
-            max_concurrent_tools=max(1, _int_env("IVY_LSP_MAX_CONCURRENT_TOOLS", 4)),
-            fast_index_workers=_int_env("IVY_LSP_FAST_INDEX_WORKERS", 4),
-            parse_workers=_int_env("IVY_LSP_PARSE_WORKERS", 0),
-            bulk_workers=_int_env("IVY_LSP_BULK_WORKERS", 4),
-            lock_timeout=_float_env("IVY_LSP_LOCK_TIMEOUT", 30.0),
-            verify_timeout=_float_env("IVY_LSP_VERIFY_TIMEOUT", 120.0, floor=5.0),
-            tool_compile_timeout=_float_env(
-                "IVY_LSP_TOOL_COMPILE_TIMEOUT", 300.0, floor=10.0
-            ),
-            show_model_timeout=_float_env(
-                "IVY_LSP_SHOW_MODEL_TIMEOUT", 30.0, floor=5.0
-            ),
-            model_build_timeout=_float_env(
-                "IVY_LSP_MODEL_BUILD_TIMEOUT", 600.0, floor=30.0
-            ),
-            model_retry_cooldown=_float_env(
-                "IVY_LSP_MODEL_RETRY_COOLDOWN", 30.0, floor=5.0
-            ),
-            req_graph_cooldown=_float_env(
-                "IVY_LSP_REQ_GRAPH_COOLDOWN", 30.0, floor=5.0
-            ),
-            prewarm_model=_bool_env("IVY_LSP_PREWARM_MODEL"),
-            tool_timeout_scale=_float_env("IVY_LSP_TOOL_TIMEOUT_SCALE", 1.0, floor=0.1),
-            max_raw_output_length=_int_env("IVY_LSP_MAX_RAW_OUTPUT_LENGTH", 2000),
-            max_result_chars=_int_env("IVY_LSP_MAX_RESULT_CHARS", 8000),
-            debug_log=debug_log,
-            debug_log_path=os.environ.get("IVY_LSP_DEBUG_LOG_PATH"),
-            bridge_timeout=_float_env("IVY_LSP_BRIDGE_TIMEOUT", 120.0, floor=10.0),
-            sidecar_delegation_timeout=_float_env(
-                "IVY_LSP_SIDECAR_TIMEOUT", 8.0, floor=2.0
-            ),
-            trace_all_functions=_bool_env("IVY_LSP_TRACE_ALL_FUNCTIONS", "0"),
-            force_tier=_int_env("IVY_LSP_FORCE_TIER", 0),
-            observability_enabled=observability_enabled,
-            observability_dir=os.environ.get("IVY_OBSERVABILITY_DIR"),
-            observability_log_level=os.environ.get(
-                "IVY_OBSERVABILITY_LOG_LEVEL", "WARNING"
-            ).upper(),
-            subsystem_levels=_dict_env("IVY_LSP_SUBSYSTEM_LEVELS"),
-            rfc_cache_dir=os.environ.get("IVY_LSP_RFC_CACHE_DIR"),
-            rfc_cache_ttl=_int_env("IVY_LSP_RFC_CACHE_TTL", 3600),
-            rfc_local_dir=os.environ.get("IVY_LSP_RFC_LOCAL_DIR"),
-            rfc_offline=_bool_env("IVY_LSP_RFC_OFFLINE", "0"),
+    # MCP server
+    mcp_disable_upgrade: bool = False
+    docker_image: str | None = None
+    base_path: str | None = None
+
+    def __post_init__(self) -> None:
+        """Resolve the two derived defaults from the effective worker counts."""
+        if self.compile_bulk_window is None:
+            object.__setattr__(self, "compile_bulk_window", 2 * self.compile_workers)
+        if self.tool_pool_size is None:
+            object.__setattr__(self, "tool_pool_size", self.max_concurrent_tools)
+
+    def effective_tool_timeout(self, tool_name: str) -> float:
+        """Return the effective timeout for *tool_name*, in seconds.
+
+        Precedence: the explicit env override ``IVY_LSP_TOOL_TIMEOUT_<TOOL>``
+        (unscaled), then the file's row scaled by ``tool_timeout_scale``, then
+        the built-in row scaled. A tool absent from the table follows the same
+        order through ``IVY_LSP_TOOL_TIMEOUT_DEFAULT`` and the ``default`` row.
+
+        Args:
+            tool_name: Bare MCP tool name, e.g. ``ivy_verify``.
+
+        Returns:
+            The budget in seconds, never below 1.0.
+        """
+        name = tool_name.lower()
+        explicit = self.tool_timeout_overrides.get(name)
+        row = name
+        if name not in self.tool_timeouts:
+            row = _DEFAULT_ROW
+            if explicit is None:
+                explicit = self.tool_timeout_overrides.get(_DEFAULT_ROW)
+        if explicit is not None:
+            return max(1.0, explicit)
+        return max(1.0, self.tool_timeouts[row] * self.tool_timeout_scale)
+
+    @property
+    def sse_read_timeout(self) -> float:
+        """The outermost wait: the longest effective budget plus the margin.
+
+        Derived, not a key: the maximum of :meth:`effective_tool_timeout` over
+        every row of ``tool_timeouts`` (``default`` included) and every tool
+        with an explicit env budget, plus ``delegation_margin``.
+        """
+        longest = max(
+            self.effective_tool_timeout(row)
+            for row in {*self.tool_timeouts, *self.tool_timeout_overrides}
         )
+        return longest + self.delegation_margin
+
+    @classmethod
+    def load(cls) -> ServerConfig:
+        """Read ``<root>/.ivy-lsp.yaml`` and the environment; return a config.
+
+        The loader's log lines (one INFO line naming the source, plus one
+        WARNING per file problem) are emitted here, after the config is built.
+
+        Returns:
+            The merged configuration (env over file over default).
+        """
+        config, lines = cls._load()
+        _emit(lines)
+        return config
+
+    @classmethod
+    def _load(cls) -> tuple[ServerConfig, list[tuple[int, str]]]:
+        """Build the config and collect, without emitting, its log lines.
+
+        Collecting first matters: a log record can reach
+        ``SessionJsonLogHandler.emit``, which calls :func:`get_config`, so a
+        line logged while :func:`get_config` holds its lock would deadlock.
+
+        Returns:
+            ``(config, lines)``, where each line is ``(logging level, message)``.
+        """
+        lines: list[tuple[int, str]] = []
+        root = _config_root()
+        path = root / CONFIG_FILE_NAME if root is not None else None
+        file_values, tool_rows, file_note = _read_file(path, lines)
+
+        values: dict[str, Any] = {}
+        env_sourced: list[str] = []
+        for key in _KEYS:
+            raw = os.environ.get(key.env)
+            # An unparsable env value falls through to the file value, then
+            # the default.
+            parsed = _parse_env(key, raw) if raw is not None else None
+            if parsed is not None:
+                values[key.name] = parsed
+                env_sourced.append(key.name)
+            elif key.name in file_values:
+                values[key.name] = file_values[key.name]
+            elif key.default is not None:
+                values[key.name] = key.default
+
+        overrides = _tool_timeout_overrides()
+        env_sourced += [f"tool_timeouts.{tool}" for tool in overrides]
+
+        tool_timeouts = {**TOOL_TIMEOUTS, _DEFAULT_ROW: DEFAULT_TIMEOUT, **tool_rows}
+        install = IvyInstallConfig(
+            refuse_on_mismatch=values.pop("ivy_install.refuse_on_mismatch"),
+            canonical_root=values.pop("ivy_install.canonical_root", None),
+        )
+        config = cls(
+            tool_timeouts=tool_timeouts,
+            tool_timeout_overrides=overrides,
+            ivy_install=install,
+            **values,
+        )
+
+        source = file_note if path is not None else "no working directory"
+        overridden = ", ".join(env_sourced) if env_sourced else "none"
+        lines.append(
+            (
+                logging.INFO,
+                f"ivy-lsp configuration: {source}; from the environment: {overridden}",
+            )
+        )
+        return config, lines
+
+
+def _emit(lines: list[tuple[int, str]]) -> None:
+    """Log the loader's collected lines (call with no lock held)."""
+    for level, message in lines:
+        logger.log(level, "%s", message)
+
+
+def _config_root() -> Path | None:
+    """The directory that may hold ``.ivy-lsp.yaml``.
+
+    Returns:
+        ``IVY_LSP_WORKSPACE``, else ``IVY_WORKSPACE_ROOT``, else the current
+        directory (``None`` when even that is gone).
+    """
+    explicit = os.environ.get("IVY_LSP_WORKSPACE") or os.environ.get(
+        "IVY_WORKSPACE_ROOT"
+    )
+    if explicit:
+        return Path(explicit)
+    try:
+        return Path(os.getcwd())
+    except OSError:
+        return None
+
+
+def _tool_timeout_overrides() -> dict[str, float]:
+    """Scan the environment once for ``IVY_LSP_TOOL_TIMEOUT_<TOOL>`` overrides.
+
+    ``IVY_LSP_TOOL_TIMEOUT_SCALE`` is the scale, not a tool. ``DEFAULT`` names
+    the ``default`` row. An unparsable value is ignored.
+
+    Returns:
+        Lower-cased tool name (or ``default``) to explicit, unscaled seconds.
+    """
+    found: dict[str, float] = {}
+    for name, raw in os.environ.items():
+        if not name.startswith(_TOOL_TIMEOUT_ENV_PREFIX) or name == (
+            _TOOL_TIMEOUT_SCALE_ENV
+        ):
+            continue
+        tool = name[len(_TOOL_TIMEOUT_ENV_PREFIX) :].lower()
+        if not tool:
+            continue
+        try:
+            found[tool] = float(raw)
+        except (ValueError, TypeError):
+            continue
+    return found
+
+
+def _read_file(
+    path: Path | None, lines: list[tuple[int, str]]
+) -> tuple[dict[str, Any], dict[str, float], str]:
+    """Read and validate the configuration file.
+
+    Every problem appends one WARNING to *lines* naming the file and the key,
+    and the offending value is dropped (so the default, or the env, applies).
+
+    Args:
+        path: The file's path, or ``None`` when there is no root.
+        lines: Collector for the loader's log lines.
+
+    Returns:
+        ``(values, tool_rows, note)``: validated flat values by dotted key name,
+        validated ``tool_timeouts`` rows, and the INFO line's description of the
+        source.
+    """
+    if path is None:
+        return {}, {}, ""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        return {}, {}, f"no {CONFIG_FILE_NAME} at {path.parent}"
+    except (OSError, UnicodeDecodeError) as exc:
+        lines.append(
+            (
+                logging.WARNING,
+                f"{path}: cannot read the file ({exc}); using defaults and environment",
+            )
+        )
+        return {}, {}, f"{path} (unreadable)"
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        lines.append(
+            (
+                logging.WARNING,
+                f"{path}: not valid YAML ({exc}); using defaults and environment",
+            )
+        )
+        return {}, {}, f"{path} (ignored)"
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        lines.append(
+            (
+                logging.WARNING,
+                f"{path}: the top level must be a mapping, not "
+                f"{type(data).__name__}; using defaults and environment",
+            )
+        )
+        return {}, {}, f"{path} (ignored)"
+
+    values: dict[str, Any] = {}
+    tool_rows: dict[str, float] = {}
+    for raw_key, value in data.items():
+        name = str(raw_key)
+        if name in _BOOTSTRAP_ENV:
+            lines.append(
+                (
+                    logging.WARNING,
+                    f"{path}: key '{name}' is read only from the environment; "
+                    f"set {_BOOTSTRAP_ENV[name]} instead (the file value is ignored)",
+                )
+            )
+        elif name == "tool_timeouts":
+            tool_rows = _read_tool_rows(path, value, lines)
+        elif name == "ivy_install":
+            _read_ivy_install(path, value, values, lines)
+        elif name in _FILE_KEYS:
+            _accept(path, _KEYS_BY_NAME[name], value, values, lines)
+        else:
+            hint = _UNKNOWN_KEY_HINTS.get(name, "")
+            lines.append(
+                (logging.WARNING, f"{path}: unknown key '{name}' ignored{hint}")
+            )
+    return values, tool_rows, f"{path} applied"
+
+
+def _accept(
+    path: Path,
+    key: _Key,
+    value: Any,
+    values: dict[str, Any],
+    lines: list[tuple[int, str]],
+) -> None:
+    """Validate one file value, keep it in *values*, or warn and drop it."""
+    ok, coerced = _coerce_file_value(key, value)
+    if not ok:
+        lines.append(
+            (
+                logging.WARNING,
+                f"{path}: key '{key.name}' must be {_KIND_LABEL[key.kind]}, got "
+                f"{value!r}; using the default",
+            )
+        )
+        return
+    if key.floor is not None and coerced is not None and coerced < key.floor:
+        lines.append(
+            (
+                logging.WARNING,
+                f"{path}: key '{key.name}' value {coerced!r} is below the floor "
+                f"{key.floor:g}; using {key.floor:g}",
+            )
+        )
+        coerced = type(coerced)(key.floor)
+    values[key.name] = coerced
+
+
+def _read_tool_rows(
+    path: Path, value: Any, lines: list[tuple[int, str]]
+) -> dict[str, float]:
+    """Validate the ``tool_timeouts`` map: known tools (or ``default``), numbers."""
+    if not isinstance(value, dict):
+        lines.append(
+            (
+                logging.WARNING,
+                f"{path}: key 'tool_timeouts' must be a mapping of tool names to "
+                f"seconds, got {value!r}; using the built-in table",
+            )
+        )
+        return {}
+    rows: dict[str, float] = {}
+    for raw_tool, seconds in value.items():
+        tool = str(raw_tool)
+        if tool != _DEFAULT_ROW and tool not in TOOL_TIMEOUTS:
+            lines.append(
+                (logging.WARNING, f"{path}: unknown key 'tool_timeouts.{tool}' ignored")
+            )
+        elif isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            lines.append(
+                (
+                    logging.WARNING,
+                    f"{path}: key 'tool_timeouts.{tool}' must be a number of "
+                    f"seconds, got {seconds!r}; using the built-in row",
+                )
+            )
+        else:
+            rows[tool] = float(seconds)
+    return rows
+
+
+def _read_ivy_install(
+    path: Path, value: Any, values: dict[str, Any], lines: list[tuple[int, str]]
+) -> None:
+    """Validate the ``ivy_install`` map into dotted keys in *values*."""
+    if not isinstance(value, dict):
+        lines.append(
+            (
+                logging.WARNING,
+                f"{path}: key 'ivy_install' must be a mapping, got {value!r}; "
+                f"using the defaults",
+            )
+        )
+        return
+    for raw_sub, sub_value in value.items():
+        sub = str(raw_sub)
+        if sub in _IVY_INSTALL_KEYS:
+            _accept(path, _KEYS_BY_NAME[f"ivy_install.{sub}"], sub_value, values, lines)
+        else:
+            lines.append(
+                (logging.WARNING, f"{path}: unknown key 'ivy_install.{sub}' ignored")
+            )
 
 
 # Module-level singleton, lazily initialised.
@@ -222,10 +733,17 @@ _config_session_id: str | None = None
 def get_config() -> ServerConfig:
     """Return the global :class:`ServerConfig` singleton.
 
-    On first call, reads environment variables via :meth:`ServerConfig.from_env`.
-    If ``IVY_SESSION_ID`` changes (e.g. a new Claude session starts), the config
-    is automatically rebuilt so fresh environment variables are picked up.
-    Thread-safe via a double-checked locking pattern.
+    On first call, loads the file and the environment via
+    :meth:`ServerConfig._load`. If ``IVY_SESSION_ID`` changes (e.g. a new Claude
+    session starts), the config is rebuilt so a fresh file and fresh environment
+    variables are picked up. Thread-safe via a double-checked locking pattern.
+
+    The loader's log lines are emitted after the lock is released: a log record
+    can reach ``SessionJsonLogHandler.emit``, which calls this function, and
+    the lock is not reentrant.
+
+    Returns:
+        The current configuration.
     """
     global _config, _config_session_id
     current_session = os.environ.get("IVY_SESSION_ID")
@@ -236,13 +754,15 @@ def get_config() -> ServerConfig:
         # Double-check after acquiring lock
         if _config is not None and current_session == _config_session_id:
             return _config
-        _config = ServerConfig.from_env()
+        config, lines = ServerConfig._load()
+        _config = config
         _config_session_id = current_session
-        return _config
+    _emit(lines)
+    return config
 
 
 def reset_config() -> None:
-    """Reset the singleton so the next :func:`get_config` re-reads env vars.
+    """Reset the singleton so the next :func:`get_config` re-reads the sources.
 
     Intended for testing only.
     """

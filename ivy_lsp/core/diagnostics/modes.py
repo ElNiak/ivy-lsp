@@ -8,11 +8,12 @@ Three modes control which diagnostics are reported:
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import Dict, Set
 
 from lsprotocol import types as lsp
+
+from ivy_lsp.infra.config import get_config
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,6 @@ MODES: Dict[str, DiagnosticMode] = {
 
 
 def get_active_mode() -> DiagnosticMode:
-    """Return the active diagnostic mode based on ``IVY_LSP_DIAGNOSTIC_MODE`` env var."""
-    mode_name = os.environ.get("IVY_LSP_DIAGNOSTIC_MODE", "standard").lower()
+    """Return the active diagnostic mode from the configured ``diagnostic_mode``."""
+    mode_name = get_config().diagnostic_mode.lower()
     return MODES.get(mode_name, STANDARD_MODE)

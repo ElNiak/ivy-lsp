@@ -1,9 +1,10 @@
-"""Per-tool time budgets, read by the tool runner.
+"""Built-in per-tool time budgets: the defaults of the ``tool_timeouts`` map.
 
-The tool runner (``ivy_lsp.mcp.tools``) reads this table to compute each tool's
-effective timeout, and derives the sidecar-delegation wait from it. This is a
-leaf module: it imports nothing from ``ivy_lsp``. The table is slated to move
-into the YAML configuration as defaults.
+``ivy_lsp.infra.config`` imports this table as the defaults of the
+``tool_timeouts`` key of ``.ivy-lsp.yaml``, and computes each tool's effective
+timeout from it (file rows and env overrides applied there). This is a leaf
+module: it imports nothing from ``ivy_lsp``, because the configuration loader
+imports it and the loader must stay importable from every other module.
 """
 
 from __future__ import annotations
@@ -37,22 +38,7 @@ TOOL_TIMEOUTS: dict[str, float] = {
 
 DEFAULT_TIMEOUT: float = 60.0
 
-# No reader at present: the stdio bridge that added this headroom to a tool's
-# budget was deleted. Slated to be renamed into the sidecar-delegation margin
-# (delegation timeout = effective budget + margin) when this table moves to
-# the YAML configuration.
-BRIDGE_MARGIN_SECS: float = 30.0
-
-
-def get_tool_budget(tool_name: str) -> float:
-    """Return the base time budget for *tool_name* in seconds.
-
-    Args:
-        tool_name: Bare MCP tool name, e.g. ``ivy_verify``.
-
-    Returns:
-        The tool's configured budget, or :data:`DEFAULT_TIMEOUT` if unknown.
-        Env overrides and the global scale factor are applied by the tool
-        runner, not here.
-    """
-    return TOOL_TIMEOUTS.get(tool_name, DEFAULT_TIMEOUT)
+# Default of the ``delegation_margin`` setting. The configuration derives
+# ``sse_read_timeout`` as the longest effective tool budget plus this margin;
+# the sidecar delegation wait adopts it in plan task 33.
+DELEGATION_MARGIN_SECS: float = 30.0

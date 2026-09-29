@@ -205,9 +205,10 @@ def resolve_session_log_dir(
       2. ``$IVY_WORKSPACE_ROOT/.observability/sessions/<session_id>/``
       3. ``/tmp/ivy-observability/sessions/<session_id>/``
     """
-    explicit = (
-        observability_dir or os.environ.get("IVY_OBSERVABILITY_DIR", "")
-    ).strip()
+    # Lazy import: config's loader logs, and a log record can reach this module.
+    from ivy_lsp.infra.config import get_config
+
+    explicit = (observability_dir or get_config().observability_dir or "").strip()
     if explicit:
         return Path(explicit) / "sessions" / session_id
 

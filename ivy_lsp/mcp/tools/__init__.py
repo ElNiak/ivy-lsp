@@ -13,7 +13,6 @@ import functools
 import inspect
 import json
 import logging
-import os
 import time
 import types
 from dataclasses import dataclass
@@ -32,19 +31,8 @@ from mcp.server.fastmcp import Context  # type: ignore[import-not-found]
 from mcp.types import CallToolResult, TextContent  # type: ignore[import-not-found]
 
 from ivy_lsp.mcp import outcome as _outcome
-from ivy_lsp.mcp.tool_budgets import DEFAULT_TIMEOUT, TOOL_TIMEOUTS
 
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Per-tool timeout configuration (seconds)
-# ---------------------------------------------------------------------------
-
-# The table itself lives in ivy_lsp.mcp.tool_budgets so the stdio bridge --
-# the outermost timeout layer -- can read the same numbers without importing
-# the whole tool registry.
-_TOOL_TIMEOUTS = TOOL_TIMEOUTS
-_DEFAULT_TIMEOUT = DEFAULT_TIMEOUT
 
 # ---------------------------------------------------------------------------
 # Client tool-description budget
@@ -52,10 +40,11 @@ _DEFAULT_TIMEOUT = DEFAULT_TIMEOUT
 
 # Facts about the MCP client (Claude Code), measured from its truncation log
 # on connect, not tunables -- so they live here as code constants rather than
-# in tool_budgets.py (that table holds timeouts, and is slated to move to
-# YAML). CLIENT_DESCRIPTION_LIMIT is the client's hard cutoff for a tool's
-# `description`; DESCRIPTION_BUDGET is the ceiling this project enforces,
-# leaving headroom below the client's own limit.
+# in the configuration (whose ``tool_timeouts`` map holds the per-tool
+# timeouts, defaulting to ivy_lsp.mcp.tool_budgets). CLIENT_DESCRIPTION_LIMIT
+# is the client's hard cutoff for a tool's `description`; DESCRIPTION_BUDGET is
+# the ceiling this project enforces, leaving headroom below the client's own
+# limit.
 CLIENT_DESCRIPTION_LIMIT = 2048
 DESCRIPTION_BUDGET = 1900
 
@@ -285,28 +274,15 @@ def get_tool_metrics() -> dict[str, ToolMetrics]:
 def _get_effective_timeout(tool_name: str) -> float:
     """Compute the effective timeout for *tool_name*.
 
-    Resolution order:
-    1. Per-tool env override  ``IVY_LSP_TOOL_TIMEOUT_<TOOL_NAME_UPPER>``
-    2. Base timeout from ``_TOOL_TIMEOUTS`` (or ``_DEFAULT_TIMEOUT``)
-       scaled by ``get_config().tool_timeout_scale``
+    The resolution order (per-tool env override, then the file's row, then the
+    built-in row, the last two scaled by ``tool_timeout_scale``) lives in
+    :meth:`ServerConfig.effective_tool_timeout`, so the runner and the sidecar
+    delegation read the same budgets.
     """
-    # Lazy import to avoid circular dependency (config -> tools -> config).
+    # Lazy import, like this module's other config reads.
     from ivy_lsp.infra.config import get_config
 
-    cfg = get_config()
-
-    # 1. Per-tool env var override (unscaled – explicit value wins)
-    env_key = f"IVY_LSP_TOOL_TIMEOUT_{tool_name.upper()}"
-    env_val = os.environ.get(env_key)
-    if env_val is not None:
-        try:
-            return max(1.0, float(env_val))
-        except (ValueError, TypeError):
-            pass
-
-    # 2. Base * scale
-    base = _TOOL_TIMEOUTS.get(tool_name, _DEFAULT_TIMEOUT)
-    return max(1.0, base * cfg.tool_timeout_scale)
+    return get_config().effective_tool_timeout(tool_name)
 
 
 def _ensure_semaphore() -> asyncio.Semaphore:
@@ -441,10 +417,12 @@ def _format_result(tool_name: str, result: object) -> str | object:
 
     If the result is neither, or parsing fails, return it unchanged.
 
-    Set ``IVY_LSP_RAW_JSON=1`` to disable formatting (useful for tests
-    that assert on the raw JSON structure).
+    Set ``raw_json`` (``IVY_LSP_RAW_JSON=1``) to disable formatting (useful for
+    tests that assert on the raw JSON structure).
     """
-    if os.environ.get("IVY_LSP_RAW_JSON"):
+    from ivy_lsp.infra.config import get_config
+
+    if get_config().raw_json:
         return result
     if isinstance(result, str):
         try:

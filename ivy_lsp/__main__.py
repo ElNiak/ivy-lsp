@@ -534,8 +534,8 @@ def _main_impl(startup_t0: float) -> None:
             from ivy_lsp.mcp.startup import start_mcp
 
             workspace = None
-            docker_image = os.environ.get("IVY_DOCKER_IMAGE")
-            base_path = os.environ.get("IVY_BASE_PATH")
+            docker_image = get_config().docker_image
+            base_path = get_config().base_path
             staging_dir = None
 
             for i, arg in enumerate(sys.argv):

@@ -264,7 +264,7 @@ def start_mcp(
 
     # Start sidecar upgrade monitor in a daemon thread
     # (FastMCP's run() blocks the main event loop, so we use a separate thread)
-    if os.environ.get("IVY_MCP_DISABLE_UPGRADE") != "1":
+    if not get_config().mcp_disable_upgrade:
 
         def _start_monitor_in_thread():
             loop = asyncio.new_event_loop()

@@ -11,7 +11,7 @@ from ivy_lsp.infra.config import ServerConfig, get_config, reset_config
 
 
 class TestServerConfigFromEnv:
-    """Test ServerConfig.from_env() reads environment variables correctly."""
+    """Test ServerConfig.load() reads environment variables correctly."""
 
     def setup_method(self):
         reset_config()
@@ -22,7 +22,7 @@ class TestServerConfigFromEnv:
     def test_defaults(self):
         """All defaults match when no IVY_LSP_* env vars are set."""
         with patch.dict(os.environ, {}, clear=True):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.log_level == "INFO"
         assert cfg.activity_level == "phase"
         assert cfg.workspace is None
@@ -48,17 +48,17 @@ class TestServerConfigFromEnv:
 
     def test_bulk_analysis_disabled(self):
         with patch.dict(os.environ, {"IVY_LSP_BULK_ANALYSIS": "0"}):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.bulk_analysis is False
 
     def test_bulk_analysis_t2_disabled(self):
         with patch.dict(os.environ, {"IVY_LSP_BULK_ANALYSIS_T2": "0"}):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.bulk_analysis_t2 is False
 
     def test_bulk_compile_disabled(self):
         with patch.dict(os.environ, {"IVY_LSP_BULK_COMPILE": "0"}):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.bulk_compile is False
 
     def test_csv_paths(self):
@@ -69,13 +69,13 @@ class TestServerConfigFromEnv:
                 "IVY_LSP_EXCLUDE_PATHS": "x , y",
             },
         ):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.include_paths == ["a", "b", "c"]
         assert cfg.exclude_paths == ["x", "y"]
 
     def test_csv_empty_segments_stripped(self):
         with patch.dict(os.environ, {"IVY_LSP_INCLUDE_PATHS": ",a,,b,"}):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.include_paths == ["a", "b"]
 
     def test_integer_env_vars(self):
@@ -89,7 +89,7 @@ class TestServerConfigFromEnv:
                 "IVY_LSP_MAX_CONCURRENT_TOOLS": "10",
             },
         ):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.compile_workers == 8
         assert cfg.fast_index_workers == 2
         assert cfg.parse_workers == 3
@@ -108,7 +108,7 @@ class TestServerConfigFromEnv:
                 "IVY_LSP_SHOW_MODEL_TIMEOUT": "15",
             },
         ):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.compile_timeout == 60.0
         assert cfg.compile_cache_ttl == 120.0
         assert cfg.lock_timeout == 10.0
@@ -118,7 +118,7 @@ class TestServerConfigFromEnv:
 
     def test_log_level_uppercased(self):
         with patch.dict(os.environ, {"IVY_LSP_LOG_LEVEL": "debug"}):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.log_level == "DEBUG"
 
     def test_workspace_and_hint(self):
@@ -129,27 +129,27 @@ class TestServerConfigFromEnv:
                 "IVY_LSP_WORKSPACE_HINT": "proto",
             },
         ):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.workspace == "/tmp/ws"
         assert cfg.workspace_hint == "proto"
 
     def test_compile_workers_floor_at_1(self):
         with patch.dict(os.environ, {"IVY_LSP_COMPILE_WORKERS": "0"}):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.compile_workers == 1
 
     def test_invalid_int_falls_back_to_default(self):
         with patch.dict(os.environ, {"IVY_LSP_COMPILE_WORKERS": "abc"}):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.compile_workers == 2
 
     def test_invalid_float_falls_back_to_default(self):
         with patch.dict(os.environ, {"IVY_LSP_COMPILE_TIMEOUT": "abc"}):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.compile_timeout == 300.0
 
     def test_frozen(self):
-        cfg = ServerConfig.from_env()
+        cfg = ServerConfig.load()
         with pytest.raises(AttributeError):
             cfg.log_level = "DEBUG"  # type: ignore[misc]
 
@@ -160,13 +160,13 @@ class TestServerConfigFromEnv:
         with no environment at all (Serena's) ran with observability off.
         """
         with patch.dict(os.environ, {}, clear=True):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.debug_log is False
         assert cfg.observability_enabled is True
 
     def test_observability_enabled_does_not_follow_debug(self):
         with patch.dict(os.environ, {"IVY_LSP_DEBUG_LOG": "1"}, clear=True):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.debug_log is True
         assert cfg.observability_enabled is True
 
@@ -180,7 +180,7 @@ class TestServerConfigFromEnv:
             },
             clear=True,
         ):
-            cfg = ServerConfig.from_env()
+            cfg = ServerConfig.load()
         assert cfg.debug_log is True
         assert cfg.observability_enabled is False
         assert cfg.observability_dir == "/tmp/obs-test"

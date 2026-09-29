@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import os
 from typing import Any
+
+from ivy_lsp.infra.config import get_config
 
 
 def _section(title: str, level: int = 3) -> str:
@@ -75,10 +76,10 @@ def _format_context_banner(data: dict) -> str:
 
     Reads ``_context`` from the result dict (injected by safe_tool).
     Returns empty string when no context is available or when
-    ``IVY_LSP_NO_CONTEXT_BANNER=1`` is set.
+    the ``no_context_banner`` setting (``IVY_LSP_NO_CONTEXT_BANNER``) is on.
     """
     ctx = data.get("_context")
-    if not ctx or os.environ.get("IVY_LSP_NO_CONTEXT_BANNER"):
+    if not ctx or get_config().no_context_banner:
         return ""
     parts: list[str] = []
     ws = ctx.get("workspace")

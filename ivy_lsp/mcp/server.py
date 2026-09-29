@@ -72,8 +72,8 @@ async def _sidecar_monitor(
         _poll_interval: Override for testing (default 2s).
         _max_iterations: If >0, exit after N iterations (for testing).
     """
-    if os.environ.get("IVY_MCP_DISABLE_UPGRADE") == "1":
-        logger.info("[SIDECAR-MONITOR] Upgrade disabled by IVY_MCP_DISABLE_UPGRADE")
+    if get_config().mcp_disable_upgrade:
+        logger.info("[SIDECAR-MONITOR] Upgrade disabled by mcp_disable_upgrade")
         return
 
     ws_hash = workspace_hash(workspace_root)
@@ -224,17 +224,8 @@ class McpServerState:
         # Dedicated thread pool for MCP tool handlers — isolates tool
         # execution from the default pool used by model/graph builders,
         # preventing starvation during heavy background compilation.
-        try:
-            _pool_size = int(
-                os.environ.get(
-                    "IVY_LSP_TOOL_POOL_SIZE",
-                    os.environ.get("IVY_LSP_MAX_CONCURRENT_TOOLS", "4"),
-                )
-            )
-        except (ValueError, TypeError):
-            _pool_size = 4
         self._tool_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=_pool_size,
+            max_workers=get_config().tool_pool_size,
             thread_name_prefix="ivy-tool",
         )
 
@@ -528,7 +519,7 @@ class McpServerState:
         """
         _cfg = get_config()
         _prewarm_model = _cfg.prewarm_model
-        _prewarm_graph = os.environ.get("IVY_LSP_PREWARM_GRAPH", "1") != "0"
+        _prewarm_graph = _cfg.prewarm_graph
 
         def _prewarm_fn():
             import asyncio as _asyncio

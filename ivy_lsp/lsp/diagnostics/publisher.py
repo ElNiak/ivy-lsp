@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import os
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
@@ -19,6 +18,7 @@ from lsprotocol import types as lsp
 
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
 from ivy_lsp.core.patterns import EXPORT_RE as _EXPORT_RE
+from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.lsp.diagnostics.compute import (
     check_structural_issues,
@@ -27,8 +27,6 @@ from ivy_lsp.lsp.diagnostics.compute import (
 )
 
 logger = logging.getLogger(__name__)
-
-DEBOUNCE_DELAY = float(os.environ.get("IVY_LSP_DEBOUNCE_DELAY", "0.3"))
 
 
 def _cancel_task(tasks: dict[str, asyncio.Task], key: str) -> None:
@@ -313,7 +311,7 @@ def register(server) -> None:
 
         async def _debounced():
             try:
-                await asyncio.sleep(DEBOUNCE_DELAY)
+                await asyncio.sleep(get_config().debounce_delay)
                 doc = server.workspace.get_text_document(uri)
                 filepath = uri_to_path(uri)
                 source = doc.source or ""
@@ -395,7 +393,11 @@ def register(server) -> None:
                     try:
                         server.workspace_diagnostic_refresh(None)
                     except Exception:
-                        pass
+                        logger.warning(
+                            "workspace/diagnostic/refresh failed for %s",
+                            uri,
+                            exc_info=True,
+                        )
                     return
                 else:
                     deep_filepath = _resolve_via_staging(server, filepath)
