@@ -7,6 +7,7 @@ Supports three modes:
 """
 
 import atexit
+import functools
 import hashlib
 import logging
 import os
@@ -15,7 +16,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 if sys.version_info >= (3, 11):
     _BaseExceptionGroup = BaseExceptionGroup
@@ -28,7 +29,9 @@ from ivy_lsp.infra.observability import (
     enable_package_instrumentation,
     log_phase,
 )
+from ivy_lsp.infra.utils.async_subprocess import kill_all_registered
 from ivy_lsp.mcp.client import set_sidecar_client, set_sidecar_port
+from ivy_lsp.mcp.sidecar import _remove_port_file
 
 
 def _fixed_params_hook(obj: dict, cls: type) -> Any:
@@ -115,8 +118,14 @@ def _setup_log_rotation() -> str:
                 session_dir = resolve_session_log_dir(session_id)
                 session_dir.mkdir(parents=True, exist_ok=True)
                 log_path = str(session_dir / _launcher_style_log_name())
-        except Exception:
+        except Exception as exc:
             log_path = "/tmp/ivy-lsp.log"
+            logging.getLogger(__name__).warning(
+                "Session log path resolution failed (%s: %s); logging to %s",
+                type(exc).__name__,
+                exc,
+                log_path,
+            )
     try:
         max_bytes = int(os.environ.get("IVY_LSP_LOG_MAX_BYTES", str(10 * 1024 * 1024)))
     except (ValueError, TypeError):
@@ -172,17 +181,125 @@ def _overwrite_pid_file() -> str | None:
     After exec, uvx spawns the Python ivy_lsp process as a child, so the
     tracked PID goes stale when uvx exits. This overwrites with the real PID.
 
+    A file that names a process no longer running is reclaimed with an INFO
+    line (engine-landing ticket 43, ruling 3).
+
     Returns the PID file path (for reuse by the caller), or None.
     """
     pid_path = os.environ.get("IVY_PID_FILE")
     if not pid_path:
         return None
+    log = logging.getLogger(__name__)
+    stale_pid = _dead_pid_in(pid_path)
+    if stale_pid is not None:
+        log.info(
+            "Reclaimed stale PID file %s (PID %d was not running)", pid_path, stale_pid
+        )
     try:
         with open(pid_path, "w") as f:
             f.write(str(os.getpid()))
     except OSError as exc:
-        logging.getLogger(__name__).debug("PID file overwrite failed: %s", exc)
+        log.debug("PID file overwrite failed: %s", exc)
     return pid_path
+
+
+def _dead_pid_in(pid_path: str) -> int | None:
+    """Return the PID *pid_path* holds when that process is not running.
+
+    Args:
+        pid_path: The PID file to read.
+
+    Returns:
+        The PID when signalling it raises ``ProcessLookupError``; None when
+        the file is missing, unreadable or unparseable, the PID is not
+        positive, or the process exists (``PermissionError`` included: it is
+        alive, only not ours).
+    """
+    try:
+        with open(pid_path) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return pid
+    except (OSError, OverflowError):
+        # PermissionError: alive, only not ours. OverflowError: not a pid_t.
+        return None
+    return None
+
+
+def _unlink_quietly(path: str) -> None:
+    """Remove *path*, ignoring any ``OSError``; never logs (signal-safe)."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _cleanup_and_exit(actions: list[Callable[[], Any]], exit_code: int) -> None:
+    """Kill registered subprocesses, run the cleanup actions, and terminate.
+
+    Uses os._exit() to avoid the threading deadlock that occurs when
+    SystemExit is raised during interpreter finalization. Avoids
+    logging.shutdown() which can itself deadlock if a daemon thread
+    holds a logging lock when the signal arrives.
+
+    The ``finally`` makes the exit unconditional: whatever
+    ``kill_all_registered`` or an action raises, the process still ends with
+    *exit_code*. Runs inside the signal handler, so nothing here may log.
+
+    Args:
+        actions: Zero-argument callables run in order (PID file, heartbeat
+            and port file removal). ``_main_impl`` keeps appending to this
+            list after the handler is registered.
+        exit_code: The process exit status.
+    """
+    try:
+        kill_all_registered()
+        for action in actions:
+            action()
+    finally:
+        os._exit(exit_code)
+
+
+def _make_signal_handler(
+    cleanup_and_exit: Callable[[int], None],
+) -> Callable[[int, Any], None]:
+    """Build the one handler ``_main_impl`` registers for SIGINT and SIGTERM.
+
+    The handler writes one line tagged with the signal's name straight to
+    fd 2, then hands over to *cleanup_and_exit* with ``128 + signum``.
+    ``os.write`` is unbuffered: a buffered ``sys.stderr.write`` here raised
+    ``RuntimeError: reentrant call`` when a signal interrupted another write
+    to the same stream, and the process stayed alive until SIGKILL. Logging
+    calls can deadlock here, so none are made.
+
+    There is deliberately no ``except``: the ``finally`` runs whatever the
+    write raises, and *cleanup_and_exit* never returns, so nothing leaves the
+    handler (engine-landing ticket 43, ruling 2).
+
+    Args:
+        cleanup_and_exit: Called with the exit code; expected never to return.
+
+    Returns:
+        A handler to pass to ``signal.signal``.
+    """
+
+    def _signal_handler(signum: int, frame: Any) -> None:
+        try:
+            os.write(
+                2,
+                f"[{signal.Signals(signum).name}] Server received signal {signum} "
+                f"(PID={os.getpid()}). Shutting down.\n".encode(),
+            )
+        finally:
+            cleanup_and_exit(128 + signum)
+
+    return _signal_handler
 
 
 def main():
@@ -202,7 +319,7 @@ def _main_impl(startup_t0: float) -> None:
         format="%(asctime)s %(name)s %(levelname)s: %(message)s",
     )
     # Subcommand dispatch: index, detect — lightweight CLI commands that
-    # don't need log rotation, debug tracing, or SIGTERM handling.
+    # don't need log rotation, debug tracing, or signal handling.
     if len(sys.argv) > 1 and sys.argv[1] == "index":
         from ivy_lsp.lsp.index_builder import cli_index
 
@@ -335,40 +452,16 @@ def _main_impl(startup_t0: float) -> None:
             level=logging.INFO,
         )
 
-    # Paths populated after discovery; the SIGTERM handler closes over this list.
-    _sigterm_cleanup_paths: list[str] = []
+    # Cleanup actions populated after discovery; the signal handler and the
+    # parent watchdog both exit through this list.
+    _cleanup_actions: list[Callable[[], Any]] = []
+    _exit_with_cleanup = functools.partial(_cleanup_and_exit, _cleanup_actions)
 
-    def _sigterm_cleanup_and_exit(exit_code: int) -> None:
-        """Clean up PID/heartbeat files and terminate immediately.
-
-        Uses os._exit() to avoid the threading deadlock that occurs when
-        SystemExit is raised during interpreter finalization. Avoids
-        logging.shutdown() which can itself deadlock if a daemon thread
-        holds a logging lock when the signal arrives.
-        """
-        from ivy_lsp.infra.utils.async_subprocess import kill_all_registered
-
-        kill_all_registered()
-        for path in _sigterm_cleanup_paths:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-        os._exit(exit_code)
-
-    def _sigterm_handler(signum, frame):
-        # Write directly to stderr — logging calls can deadlock here.
-        try:
-            sys.stderr.write(
-                f"[SIGTERM] Server received signal {signum} "
-                f"(PID={os.getpid()}). Shutting down.\n"
-            )
-            sys.stderr.flush()
-        except OSError:
-            pass
-        _sigterm_cleanup_and_exit(128 + signum)
-
-    signal.signal(signal.SIGTERM, _sigterm_handler)
+    # One handler for SIGINT and SIGTERM, registered before the mode split so
+    # the delegator (--mcp) and the sidecar host both get it.
+    _signal_handler = _make_signal_handler(_exit_with_cleanup)
+    signal.signal(signal.SIGINT, _signal_handler)
+    signal.signal(signal.SIGTERM, _signal_handler)
 
     # Overwrite PID file with real Python PID (bash script wrote the uvx
     # wrapper PID which becomes stale when uvx exits after spawning us).
@@ -376,7 +469,7 @@ def _main_impl(startup_t0: float) -> None:
 
     # Clean up PID file and session heartbeat on exit.
     if _pid_file:
-        _sigterm_cleanup_paths.append(_pid_file)
+        _cleanup_actions.append(functools.partial(_unlink_quietly, _pid_file))
 
         def _cleanup_pid(path: str = _pid_file) -> None:
             try:
@@ -393,7 +486,7 @@ def _main_impl(startup_t0: float) -> None:
     # at /tmp/ivy-lsp-sessions/{ws_hash}/{session_tag}.heartbeat.
     _heartbeat = _find_session_heartbeat()
     if _heartbeat:
-        _sigterm_cleanup_paths.append(_heartbeat)
+        _cleanup_actions.append(functools.partial(_unlink_quietly, _heartbeat))
 
         def _cleanup_heartbeat(path: str = _heartbeat) -> None:
             try:
@@ -417,7 +510,7 @@ def _main_impl(startup_t0: float) -> None:
             time.sleep(5)
             current_ppid = os.getppid()
             if current_ppid != _parent_pid:
-                # Call _sigterm_cleanup_and_exit directly instead of
+                # Call _exit_with_cleanup directly instead of
                 # os.kill(SIGTERM) — signal handlers run on the main thread,
                 # so if it's blocked in a C extension without GIL release,
                 # the signal is delayed indefinitely.
@@ -429,7 +522,7 @@ def _main_impl(startup_t0: float) -> None:
                     sys.stderr.flush()
                 except OSError:
                     pass
-                _sigterm_cleanup_and_exit(143)  # 128 + SIGTERM(15)
+                _exit_with_cleanup(143)  # 128 + SIGTERM(15)
 
     _watchdog = threading.Thread(target=_parent_watchdog, daemon=True)
     _watchdog.start()
@@ -540,6 +633,18 @@ def _main_impl(startup_t0: float) -> None:
             if "--lsp-only" not in sys.argv:
                 mcp_port = _parse_mcp_port()
                 server.start_mcp_sidecar(port=mcp_port)
+                # The sidecar host owns its port file (engine-landing ticket
+                # 43, ruling 1): remove the exact path on the signal path and
+                # at exit, only while it still names this sidecar's port.
+                port_file = server.mcp_sidecar_port_file
+                if port_file is not None:
+                    port_file_path, sidecar_port = port_file
+                    _cleanup_actions.append(
+                        functools.partial(
+                            _remove_port_file, port_file_path, sidecar_port
+                        )
+                    )
+                    atexit.register(_remove_port_file, port_file_path, sidecar_port)
 
             server.start_io()
         except ImportError as e:

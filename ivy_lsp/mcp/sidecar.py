@@ -5,7 +5,7 @@ sharing the LSP server's live workspace state (SemanticModel,
 RequirementGraph, WorkspaceIndexer) via ToolContext.from_lsp_server().
 
 Usage (from IvyLanguageServer):
-    thread, port = start_mcp_http_thread(lsp_server, port=19847)
+    thread, port, port_file = start_mcp_http_thread(lsp_server, port=19847)
 """
 
 from __future__ import annotations
@@ -62,16 +62,34 @@ def _write_port_file(root: str, port: int) -> str:
     return path
 
 
-def _remove_port_file(root: str) -> None:
-    """Remove the port file on shutdown."""
-    ws_hash = workspace_hash(root)
-    path = os.path.join("/tmp", f"ivy-mcp-{ws_hash}.port")
+def _remove_port_file(path: str, port: int) -> bool:
+    """Remove the port file at *path* if it still names *port*.
+
+    Every sidecar host of one workspace writes the same file and the last
+    writer wins, so a removal unlinks the file only while it still holds this
+    sidecar's port (engine-landing ticket 43, ruling 4); the read-then-unlink
+    race is accepted. The file is read as bytes, so a corrupt file cannot
+    raise ``UnicodeDecodeError`` past the ``OSError`` handler.
+
+    Runs inside the signal handler, so it never logs.
+
+    Args:
+        path: The exact path ``start_mcp_http_thread`` wrote.
+        port: The port this sidecar wrote into it.
+
+    Returns:
+        True when the file was removed; False when it was missing,
+        unreadable, or named another port.
+    """
     try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if data.strip() != str(port).encode():
+            return False
         os.unlink(path)
-    except FileNotFoundError:
-        pass
-    except OSError as exc:
-        logger.debug("Failed to remove MCP port file: %s", exc)
+    except OSError:
+        return False
+    return True
 
 
 def _health_middleware_factory(ctx: Any, start_time: float) -> Any:
@@ -88,6 +106,7 @@ def _health_middleware_factory(ctx: Any, start_time: float) -> Any:
             try:
                 model_status = ctx.get_model_status().get("state", "unknown")
             except Exception:
+                logger.warning("/health could not read the model status", exc_info=True)
                 model_status = "error"
         body = _json.dumps(
             {
@@ -113,7 +132,7 @@ def _health_middleware_factory(ctx: Any, start_time: float) -> Any:
 def start_mcp_http_thread(
     lsp_server: Any,
     port: int = 0,
-) -> tuple[threading.Thread, int]:
+) -> tuple[threading.Thread, int, str]:
     """Start the MCP HTTP sidecar in a daemon thread.
 
     Args:
@@ -122,7 +141,9 @@ def start_mcp_http_thread(
             on conflict up to +10.
 
     Returns:
-        (thread, actual_port) — the daemon thread and the bound port.
+        (thread, actual_port, port_file_path) — the daemon thread, the bound
+        port, and the port file written for it. The caller owns the file's
+        removal: ``_remove_port_file(port_file_path, actual_port)``.
 
     Raises:
         RuntimeError: If no port is available or dependencies are missing.
@@ -205,7 +226,7 @@ def start_mcp_http_thread(
         data={"port": actual_port, "workspace_root": ctx.root},
         level=logging.INFO,
     )
-    return thread, actual_port
+    return thread, actual_port, port_file_path
 
 
 async def _serve_mcp_http(

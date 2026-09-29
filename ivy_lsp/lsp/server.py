@@ -1,7 +1,6 @@
 """Ivy Language Server implementation."""
 
 import logging
-import os
 import threading
 import time
 import uuid
@@ -68,6 +67,7 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         self._diagnostic_cache: DiagnosticCache = DiagnosticCache()
         self._mcp_sidecar_thread: Optional[Any] = None
         self._mcp_sidecar_port: int = 0
+        self._mcp_sidecar_port_file: Optional[str] = None
         self.__init_features()
 
     def _install_audit_logging(self) -> None:
@@ -274,6 +274,18 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         """Public accessor for the bulk analysis cancel event."""
         return self._bulk_analysis_cancel
 
+    @property
+    def mcp_sidecar_port_file(self) -> Optional[tuple[str, int]]:
+        """The sidecar's port file and the port written in it, or None.
+
+        None until ``start_mcp_sidecar`` succeeds and again after
+        ``_stop_mcp_sidecar``. The sidecar host removes exactly this path
+        (engine-landing ticket 43, ruling 1).
+        """
+        if self._mcp_sidecar_port_file is None:
+            return None
+        return self._mcp_sidecar_port_file, self._mcp_sidecar_port
+
     def start_mcp_sidecar(self, port: int = 0) -> None:
         """Start the MCP HTTP sidecar in a daemon thread.
 
@@ -286,9 +298,10 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         try:
             from ivy_lsp.mcp.sidecar import start_mcp_http_thread
 
-            thread, actual_port = start_mcp_http_thread(self, port=port)
+            thread, actual_port, port_file = start_mcp_http_thread(self, port=port)
             self._mcp_sidecar_thread = thread
             self._mcp_sidecar_port = actual_port
+            self._mcp_sidecar_port_file = port_file
             logger.info("MCP sidecar started on port %d", actual_port)
         except ImportError as exc:
             logger.info(
@@ -300,24 +313,30 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
             logger.warning("MCP sidecar failed to start", exc_info=True)
 
     def _stop_mcp_sidecar(self) -> None:
-        """Clean up MCP sidecar resources on shutdown."""
+        """Clean up MCP sidecar resources on shutdown.
+
+        Removes exactly the port file the sidecar wrote, and only while it
+        still names this sidecar's port (engine-landing ticket 43, rulings 1
+        and 4).
+        """
         if self._mcp_sidecar_thread is None:
             return
-        try:
+        if self._mcp_sidecar_port_file is not None:
             from ivy_lsp.mcp.sidecar import _remove_port_file
 
-            # Get workspace root for port file cleanup
-            ws_root = ""
-            if self._indexer is not None:
-                ws_root = self._indexer._workspace_root
-            if not ws_root:
-                ws_root = os.environ.get("IVY_WORKSPACE_ROOT", os.getcwd())
-            _remove_port_file(ws_root)
-        except Exception:
-            logger.debug("MCP sidecar cleanup failed", exc_info=True)
+            if not _remove_port_file(
+                self._mcp_sidecar_port_file, self._mcp_sidecar_port
+            ):
+                logger.debug(
+                    "MCP port file %s left in place: missing, unreadable, or "
+                    "no longer naming port %d",
+                    self._mcp_sidecar_port_file,
+                    self._mcp_sidecar_port,
+                )
         # Daemon thread will die when the process exits
         self._mcp_sidecar_thread = None
         self._mcp_sidecar_port = 0
+        self._mcp_sidecar_port_file = None
 
     def __init_features(self):
         # -- Feature registration (below) ---
