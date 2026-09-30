@@ -31,12 +31,15 @@ from ivy_lsp.mcp.tools.formatters.visualization import (
     _format_ivy_capabilities,
     _format_ivy_health_check,
     _format_ivy_include_graph,
-    _format_ivy_model_summary,
     _format_ivy_pattern_scaffold,
     _format_ivy_patterns,
     _format_ivy_quality,
     _format_ivy_scope,
-    _format_ivy_visualize,
+    _format_model_summary_requirements,
+    _format_model_summary_table,
+    _format_viz_dependencies,
+    _format_viz_layers,
+    _format_viz_state_machine,
 )
 
 logger = logging.getLogger(__name__)
@@ -128,11 +131,11 @@ _FORMATTERS: dict[str, Callable | dict[str, Callable]] = {
     "ivy_extract_requirements": _format_ivy_extract_requirements,
     "ivy_manifest": _format_ivy_manifest,
     "ivy_visualize": {
-        "dependencies": _format_ivy_visualize,
-        "state_machine": _format_ivy_visualize,
-        "layers": _format_ivy_visualize,
-        "summary": _format_ivy_model_summary,
-        "requirements": _format_ivy_model_summary,
+        "dependencies": _format_viz_dependencies,
+        "state_machine": _format_viz_state_machine,
+        "layers": _format_viz_layers,
+        "summary": _format_model_summary_table,
+        "requirements": _format_model_summary_requirements,
     },
     "ivy_patterns": {
         "analyze": _format_ivy_patterns,

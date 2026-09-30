@@ -901,68 +901,220 @@ class TestScopeFormatter:
 # ---------------------------------------------------------------------------
 
 
-class TestVisualizeFormatter:
-    def test_dependencies(self):
-        md = format_tool_result(
-            "ivy_visualize",
-            {
-                "mode": "dependencies",
-                "nodes": [{"name": "send_packet"}, {"name": "recv_packet"}],
-                "edges": [{"from": "send_packet", "to": "recv_packet"}],
-            },
+def _render_visualize(mode: str, result: dict) -> str:
+    """Render a real handler result the way the MCP layer does (mode injected)."""
+    return format_tool_result("ivy_visualize", {"mode": mode, **result})
+
+
+def _build_graph_with_labels_unlike_ids():
+    """Two actions whose ids differ from their names, sharing one variable."""
+    from ivy_lsp.core.analysis.requirement_graph import (
+        ActionNode,
+        EdgeType,
+        RequirementNode,
+        StateVarNode,
+    )
+    from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+
+    graph = ScopedRequirementModel()
+    r_w = RequirementNode(
+        id="/test/quic.ivy:15",
+        kind="ensure",
+        formula_text="conn_state(C) := sending",
+        line=15,
+        col=0,
+        file="/test/quic.ivy",
+        monitor_action="act:send",
+        mixin_kind="after",
+    )
+    r_r = RequirementNode(
+        id="/test/quic.ivy:25",
+        kind="require",
+        formula_text="conn_state(C) = open",
+        line=25,
+        col=0,
+        file="/test/quic.ivy",
+        monitor_action="act:recv",
+        mixin_kind="before",
+    )
+    graph.add_file_requirements("/test/quic.ivy", [r_w, r_r])
+    for action_id, name, line in (
+        ("act:send", "send_pkt", 10),
+        ("act:recv", "recv_pkt", 20),
+    ):
+        graph.add_action(
+            ActionNode(
+                id=action_id,
+                name=name,
+                qualified_name=f"quic.{name}",
+                file="/test/quic.ivy",
+                line=line,
+            )
         )
-        assert "Dependencies" in md
-        assert "send_packet" in md
+    graph.add_state_var(
+        StateVarNode(
+            id="conn_state",
+            name="conn_state",
+            qualified_name="quic.conn_state",
+            file="/test/quic.ivy",
+            line=3,
+            is_relation=False,
+        )
+    )
+    graph.add_edge(r_w.id, EdgeType.WRITES, "conn_state")
+    graph.add_edge(r_r.id, EdgeType.READS, "conn_state")
+    return graph
+
+
+class TestVisualizeFormatter:
+    """Each graph formatter, fed real handler output (57 Q3)."""
+
+    def test_dependencies(self):
+        from ivy_lsp.lsp.viz_graphs import handle_action_dependency_graph
+        from tests.test_visualization import _build_graph_with_shared_state, _FakeServer
+
+        server = _FakeServer(_build_graph_with_shared_state())
+        result = handle_action_dependency_graph(
+            server, {"includeStateVars": True, "maxItems": 2}
+        )
+        md = _render_visualize("dependencies", result)
+        assert "## Action Dependencies" in md
+        assert "**Nodes**: 2 of 3" in md
+        assert "**Edges**: 2 of 3" in md
+        assert "`send_pkt` (action)" in md
+
+    def test_dependencies_reads_label_not_id(self):
+        from ivy_lsp.lsp.viz_graphs import handle_action_dependency_graph
+        from tests.test_visualization import _FakeServer
+
+        server = _FakeServer(_build_graph_with_labels_unlike_ids())
+        result = handle_action_dependency_graph(server, {})
+        md = _render_visualize("dependencies", result)
+        assert "`send_pkt` (action)" in md
+        assert "`recv_pkt` (action)" in md
+        assert "`send_pkt` -> `recv_pkt` via `conn_state`" in md
+        assert "act:send" not in md
 
     def test_state_machine(self):
-        md = format_tool_result(
-            "ivy_visualize",
-            {
-                "mode": "state_machine",
-                "states": [{"name": "conn_state", "type": "enum"}],
-                "transitions": [
-                    {
-                        "action": "connect",
-                        "reads": ["conn_state"],
-                        "writes": ["conn_state"],
-                    }
-                ],
-            },
-        )
-        assert "State Machine" in md
-        assert "conn_state" in md
+        from ivy_lsp.lsp.viz_graphs import handle_state_machine_view
+        from tests.test_visualization import _build_graph_for_state_machine, _FakeServer
+
+        server = _FakeServer(_build_graph_for_state_machine())
+        result = handle_state_machine_view(server, {})
+        md = _render_visualize("state_machine", result)
+        assert "## State Machine View" in md
+        assert "**Nodes**: 2" in md
+        assert "**Transitions**: 2" in md
+        assert "`conn_state` (state)" in md
+        assert "`conn_valid` (invariant)" in md
+        assert "`recv_pkt`: `conn_state` -> `conn_state`" in md
+        assert "conn_state(C) = open" in md
+
+    def test_state_machine_renders_totals(self):
+        from ivy_lsp.lsp.viz_graphs import handle_state_machine_view
+        from tests.test_visualization import _build_graph_for_state_machine, _FakeServer
+
+        server = _FakeServer(_build_graph_for_state_machine())
+        result = handle_state_machine_view(server, {"maxItems": 1})
+        md = _render_visualize("state_machine", result)
+        assert "**Nodes**: 1 of 2" in md
+        assert "**Transitions**: 1 of 2" in md
 
     def test_layers(self):
-        md = format_tool_result(
-            "ivy_visualize",
-            {
-                "mode": "layers",
-                "layers": [{"name": "quic_types.ivy", "items": ["type1", "type2"]}],
-            },
+        from ivy_lsp.lsp.viz_graphs import handle_layered_overview
+        from tests.test_visualization import _build_graph, _FakeServer
+
+        server = _FakeServer(_build_graph())
+        result = handle_layered_overview(server, {})
+        md = _render_visualize("layers", result)
+        assert "## Layered Overview" in md
+        assert "- **/test/quic.ivy**: 2 actions, 1 state vars, 2 requirements" in md
+        assert "actions: `send_pkt`, `recv_pkt`" in md
+        assert "state vars: `sent`" in md
+
+    def test_layers_by_module_renders_total(self):
+        from ivy_lsp.core.analysis.requirement_graph import ActionNode
+        from ivy_lsp.lsp.viz_graphs import handle_layered_overview
+        from tests.test_visualization import _build_graph, _FakeServer
+
+        graph = _build_graph()
+        graph.add_action(
+            ActionNode(
+                id="close_conn",
+                name="close_conn",
+                qualified_name="other.close_conn",
+                file="/test/other.ivy",
+                line=3,
+            )
         )
-        assert "Layered Overview" in md
+        server = _FakeServer(graph)
+        result = handle_layered_overview(server, {"groupBy": "module", "maxItems": 1})
+        md = _render_visualize("layers", result)
+        assert "**Layers**: 1 of 2" in md
+        assert "- **quic**: 2 actions, 1 state vars, 2 requirements" in md
 
 
 # ---------------------------------------------------------------------------
-# ivy_visualize (mode="summary")
+# ivy_visualize (mode="summary" and mode="requirements")
 # ---------------------------------------------------------------------------
 
 
 class TestModelSummaryFormatter:
+    """The summary and requirements formatters, fed real handler output (57 Q3)."""
+
     def test_summary_table(self):
-        md = format_tool_result(
-            "ivy_visualize",
-            {
-                "mode": "summary",
-                "rows": [
-                    {"actionName": "send", "counts": {"MUST": 3}, "stateVarCount": 2},
-                    {"actionName": "recv", "counts": {"SHOULD": 1}, "stateVarCount": 1},
-                ],
-            },
-        )
-        assert "Model Summary" in md
-        assert "send" in md
-        assert "recv" in md
+        from ivy_lsp.lsp.visualization import handle_model_summary_table
+        from tests.test_visualization import _build_graph, _FakeServer
+
+        server = _FakeServer(_build_graph())
+        result = handle_model_summary_table(server, {})
+        md = _render_visualize("summary", result)
+        assert "## Model Summary" in md
+        assert "| `send_pkt` | 2 | 1 | 0 |" in md
+        assert "| `recv_pkt` | 0 | 0 | 0 |" in md
+        assert "**Totals**: 2 actions, 2 requirements, 1 state vars, 0/0 RFC tags" in md
+
+    def test_summary_table_renders_total_and_has_more(self):
+        from ivy_lsp.lsp.visualization import handle_model_summary_table
+        from tests.test_visualization import _build_graph, _FakeServer
+
+        server = _FakeServer(_build_graph())
+        result = handle_model_summary_table(server, {})
+        # What the MCP layer's limit=1 adds on top of the handler's result.
+        result["rows"] = result["rows"][:1]
+        result.update({"truncated": True, "total": 2, "hasMore": True})
+        md = _render_visualize("summary", result)
+        assert "*(showing 1 of 2 rows)*" in md
+        assert "*(more rows available)*" in md
+
+    def test_requirements(self):
+        from ivy_lsp.lsp.visualization import handle_action_requirements
+        from tests.test_visualization import _build_graph, _FakeServer
+
+        server = _FakeServer(_build_graph())
+        result = handle_action_requirements(server, {})
+        md = _render_visualize("requirements", result)
+        assert "## Action Requirements" in md
+        assert "**`send_pkt`** (2 requirements)" in md
+        assert "- before: `require` conn_state(C) = open" in md
+        assert "- after: `ensure` sent(C, P)" in md
+        assert "**`recv_pkt`** (0 requirements)" in md
+
+
+class TestVisualizeFormatterRegistry:
+    def test_each_mode_resolves_to_a_distinct_formatter(self):
+        """57 Q11: one formatter per mode, no shape-sniffing dispatcher."""
+        from ivy_lsp.mcp.tools.formatters import _FORMATTERS
+
+        entry = _FORMATTERS["ivy_visualize"]
+        assert set(entry) == {
+            "dependencies",
+            "state_machine",
+            "layers",
+            "summary",
+            "requirements",
+        }
+        assert len(set(entry.values())) == 5
 
 
 # ---------------------------------------------------------------------------

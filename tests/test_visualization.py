@@ -1386,42 +1386,56 @@ class TestVisualizationRegister:
 class TestNumericParamValidation:
     """H4: String-type numeric params should be coerced safely."""
 
-    def test_max_edges_string_coercion_no_error(self):
-        """MaxEdges as '1' (string) should not raise TypeError."""
+    def test_max_items_string_caps_dependency_lists(self):
+        """MaxItems as '1' (string) coerces to 1 and caps nodes and edges alike."""
         graph = _build_graph_with_shared_state()
         server = _FakeServer(graph)
-        # With string "1", should coerce to int and truncate (not error out)
-        result = handle_action_dependency_graph(server, {"maxEdges": "1"})
-        assert isinstance(result, dict)
-        assert "edges" in result
-        assert len(result["edges"]) <= 1
+        baseline = handle_action_dependency_graph(server, {"includeStateVars": True})
+        assert len(baseline["nodes"]) > 1, "Test graph needs >1 nodes"
+        assert len(baseline["edges"]) > 1, "Test graph needs >1 edges"
 
-    def test_max_transitions_string_truncates_correctly(self):
-        """MaxTransitions as '1' (string) should truncate to exactly 1 transition."""
+        result = handle_action_dependency_graph(
+            server, {"includeStateVars": True, "maxItems": "1"}
+        )
+        assert len(result["nodes"]) == 1
+        assert len(result["edges"]) == 1
+        assert result["total_nodes"] == len(baseline["nodes"])
+        assert result["total_edges"] == len(baseline["edges"])
+        assert result["truncated"] is True
+
+    def test_max_items_string_truncates_transitions(self):
+        """MaxItems as '1' (string) should truncate to exactly 1 transition."""
         graph = _build_graph_for_state_machine()
         server = _FakeServer(graph)
         # First verify >1 transitions with default
-        baseline = handle_state_machine_view(server, {"maxTransitions": 500})
+        baseline = handle_state_machine_view(server, {})
         baseline_count = len(baseline["transitions"])
         assert baseline_count > 1, "Test graph needs >1 transitions"
 
-        result = handle_state_machine_view(server, {"maxTransitions": "1"})
+        result = handle_state_machine_view(server, {"maxItems": "1"})
         assert isinstance(result, dict)
         assert len(result["transitions"]) == 1
+        assert result["total_transitions"] == baseline_count
         assert result["truncated"] is True
 
-    def test_max_edges_invalid_string_uses_default(self):
-        """Non-numeric string for maxEdges should fall back to default."""
+    def test_max_items_invalid_string_uses_default_for_dependencies(self):
+        """Non-numeric maxItems falls back to no maxItems: nodes and edges whole."""
         graph = _build_graph_with_shared_state()
         server = _FakeServer(graph)
-        result = handle_action_dependency_graph(server, {"maxEdges": "not-a-number"})
-        assert isinstance(result, dict)
-        assert "edges" in result
+        baseline = handle_action_dependency_graph(server, {"includeStateVars": True})
+        result = handle_action_dependency_graph(
+            server, {"includeStateVars": True, "maxItems": "not-a-number"}
+        )
+        assert result["nodes"] == baseline["nodes"]
+        assert result["edges"] == baseline["edges"]
+        assert result["truncated"] is False
 
-    def test_max_transitions_invalid_string_uses_default(self):
-        """Non-numeric string for maxTransitions should fall back to default."""
+    def test_max_items_invalid_string_uses_default_for_state_machine(self):
+        """Non-numeric maxItems falls back to no maxItems: every list whole."""
         graph = _build_graph_for_state_machine()
         server = _FakeServer(graph)
-        result = handle_state_machine_view(server, {"maxTransitions": "not-a-number"})
-        assert isinstance(result, dict)
-        assert "transitions" in result
+        baseline = handle_state_machine_view(server, {})
+        result = handle_state_machine_view(server, {"maxItems": "not-a-number"})
+        assert result["nodes"] == baseline["nodes"]
+        assert result["transitions"] == baseline["transitions"]
+        assert result["truncated"] is False

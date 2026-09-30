@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from collections import defaultdict
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 from ivy_lsp.core.analysis.requirement_graph import EdgeType
 from ivy_lsp.core.protocols import IvyServerProtocol
@@ -18,6 +18,56 @@ from ivy_lsp.lsp.visualization import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Without a maxItems, edges and transitions are cut here to prevent an O(n^2)
+# blowup in large models; nodes and layers stay whole.
+_DEFAULT_PAIR_LIST_CAP = 500
+
+
+def _resolve_caps(
+    params: dict, defaults: Dict[str, Optional[int]]
+) -> Dict[str, Optional[int]]:
+    """Return the cap for each list a graph handler returns.
+
+    One ``maxItems`` caps every list. Without it -- or when it is not a number
+    -- each list keeps its LSP default from *defaults*.
+
+    Args:
+        params: The request params; ``maxItems`` is read from here.
+        defaults: List key -> cap used when there is no numeric ``maxItems``
+            (``None`` means uncapped).
+
+    Returns:
+        List key -> cap, for :func:`_cap_lists`.
+    """
+    try:
+        max_items = int(params["maxItems"])
+    except (KeyError, TypeError, ValueError):
+        return dict(defaults)
+    return {key: max_items for key in defaults}
+
+
+def _cap_lists(result: dict, caps: Dict[str, Optional[int]]) -> bool:
+    """Cut each named list to its cap, recording ``total_<list>`` before cutting.
+
+    Each list is capped independently, so an edge or transition can name a
+    node that was cut. ``total_<list>`` is written only for a list that was cut.
+
+    Args:
+        result: The handler's response; each key of *caps* names a list in it.
+        caps: List key -> cap. ``None`` or a cap ``<= 0`` leaves the list whole.
+
+    Returns:
+        True when any list was cut.
+    """
+    cut = False
+    for key, cap in caps.items():
+        items = result[key]
+        if cap is not None and 0 < cap < len(items):
+            result[f"total_{key}"] = len(items)
+            result[key] = items[:cap]
+            cut = True
+    return cut
 
 
 def handle_action_dependency_graph(server: IvyServerProtocol, params: dict) -> dict:
@@ -128,24 +178,19 @@ def handle_action_dependency_graph(server: IvyServerProtocol, params: dict) -> d
                             }
                         )
 
-        # Cap edges to prevent O(n^2) blowup in large models
-        try:
-            max_edges = int(params.get("maxEdges", 500))
-        except (TypeError, ValueError):
-            max_edges = 500
-        truncated = len(edges) > max_edges
-        if truncated:
-            edges = edges[:max_edges]
-
         result = {
             "nodes": nodes,
             "edges": edges,
-            "truncated": truncated,
+            "truncated": False,
             "scopeInfo": {
                 "testFile": scope_info.get("testFile"),
                 "scoped": scope_info.get("scoped", False),
             },
         }
+        result["truncated"] = _cap_lists(
+            result,
+            _resolve_caps(params, {"nodes": None, "edges": _DEFAULT_PAIR_LIST_CAP}),
+        )
         logger.info(
             "handle_action_dependency_graph: total %.1fms (snapshot %.1fms)",
             (time.monotonic() - t0) * 1000,
@@ -240,7 +285,7 @@ def handle_state_machine_view(server: IvyServerProtocol, params: dict) -> dict:
 
         active_var_ids = {n["id"] for n in nodes if n["type"] == "state"}
 
-        for action_id, action_node in snap.actions.items():
+        for action_id, action_node in actions_filtered.items():
             reqs = snap.get_requirements_for_action(action_id)
 
             read_vars: Set[str] = set()
@@ -270,26 +315,21 @@ def handle_state_machine_view(server: IvyServerProtocol, params: dict) -> dict:
                         }
                     )
 
-        # Cap transitions to prevent O(n^2) blowup
-        try:
-            max_transitions = int(
-                params.get("maxItems", params.get("maxTransitions", 500))
-            )
-        except (TypeError, ValueError):
-            max_transitions = 500
-        truncated = len(transitions) > max_transitions
-        if truncated:
-            transitions = transitions[:max_transitions]
-
         result = {
             "nodes": nodes,
             "transitions": transitions,
-            "truncated": truncated,
+            "truncated": False,
             "scopeInfo": {
                 "testFile": scope_info.get("testFile"),
                 "scoped": scope_info.get("scoped", False),
             },
         }
+        result["truncated"] = _cap_lists(
+            result,
+            _resolve_caps(
+                params, {"nodes": None, "transitions": _DEFAULT_PAIR_LIST_CAP}
+            ),
+        )
         logger.info(
             "handle_state_machine_view: total %.1fms (snapshot %.1fms)",
             (time.monotonic() - t0) * 1000,
@@ -383,6 +423,8 @@ def handle_layered_overview(server: IvyServerProtocol, params: dict) -> dict:
                 "scoped": scope_info.get("scoped", False),
             },
         }
+        if _cap_lists(result, _resolve_caps(params, {"layers": None})):
+            result["truncated"] = True
         return _cap_response(result, "layers")
     except Exception as exc:
         logger.exception("handle_layered_overview failed")

@@ -61,14 +61,7 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         # P1: Post-process rows with sort_by and limit
         rows = result.get("rows", [])
         if sort_by == "requirement_count":
-            rows.sort(
-                key=lambda r: (
-                    sum(r.get("counts", {}).values())
-                    if isinstance(r.get("counts"), dict)
-                    else 0
-                ),
-                reverse=True,
-            )
+            rows.sort(key=lambda r: r.get("totalRequirements", 0), reverse=True)
         elif sort_by == "name":
             rows.sort(key=lambda r: r.get("actionName", ""))
 
@@ -85,9 +78,10 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         return result
 
     async def _ivy_action_dependency_graph(
-        test_file: str | None = None,
-        include_state_vars: bool = False,
-        protocol: str | None = None,
+        test_file: str | None,
+        include_state_vars: bool,
+        protocol: str | None,
+        max_items: int,
     ) -> dict:
         """Return the action dependency graph showing shared-state relationships."""
         from ivy_lsp.lsp.viz_graphs import handle_action_dependency_graph
@@ -98,12 +92,14 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         server_proxy = await ctx.make_viz_server_proxy()
         if include_state_vars:
             params["includeStateVars"] = True
+        params["maxItems"] = max_items
         return handle_action_dependency_graph(server_proxy, params)
 
     async def _ivy_state_machine_view(
-        test_file: str | None = None,
-        state_var_filter: str | None = None,
-        protocol: str | None = None,
+        test_file: str | None,
+        state_var_filter: str | None,
+        protocol: str | None,
+        max_items: int,
     ) -> dict:
         """Return a state-machine view of the Ivy specification."""
         from ivy_lsp.lsp.viz_graphs import handle_state_machine_view
@@ -114,12 +110,14 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         server_proxy = await ctx.make_viz_server_proxy()
         if state_var_filter:
             params["stateVarFilter"] = state_var_filter
+        params["maxItems"] = max_items
         return handle_state_machine_view(server_proxy, params)
 
     async def _ivy_layered_overview(
-        test_file: str | None = None,
-        group_by: str = "file",
-        protocol: str | None = None,
+        test_file: str | None,
+        group_by: str,
+        protocol: str | None,
+        max_items: int,
     ) -> dict:
         """Get a layered overview of the Ivy model organized by file or module."""
         from ivy_lsp.lsp.viz_graphs import handle_layered_overview
@@ -130,22 +128,12 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         server_proxy = await ctx.make_viz_server_proxy()
         if group_by:
             params["groupBy"] = group_by
+        params["maxItems"] = max_items
         return handle_layered_overview(server_proxy, params)
 
     # ------------------------------------------------------------------
     # Public MCP tools
     # ------------------------------------------------------------------
-
-    def _apply_max_items(result: dict, list_key: str, max_items: int) -> dict:
-        """Apply max_items limit to a result dict's main list field."""
-        if max_items <= 0:
-            return result
-        items = result.get(list_key, [])
-        if len(items) > max_items:
-            result["total"] = len(items)
-            result[list_key] = items[:max_items]
-            result["truncated"] = True
-        return result
 
     async def _model_summary_impl(
         detail: str,
@@ -181,9 +169,9 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         protocol: str | None = None,
         include_state_vars: bool = False,
         state_var_filter: str | None = None,
-        group_by: str = "file",
+        group_by: Literal["file", "module"] = "file",
         max_items: int = 50,
-        sort_by: str | None = None,
+        sort_by: Literal["name", "requirement_count"] | None = None,
         action_name: str | None = None,
         action_file: str | None = None,
         offset: int = 0,
@@ -240,15 +228,24 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
                     f"Unknown mode '{mode}'. Valid modes: {sorted(_valid_modes)}"
                 )
             )
+        if sort_by is not None and sort_by not in ("name", "requirement_count"):
+            return _tc.finish(
+                error_response(
+                    f"Invalid 'sort_by' {sort_by!r}. Valid: name, requirement_count."
+                )
+            )
+        if group_by not in ("file", "module"):
+            return _tc.finish(
+                error_response(f"Invalid 'group_by' {group_by!r}. Valid: file, module.")
+            )
         if mode == "state_machine":
             result = await _ivy_state_machine_view(
-                relative_path, state_var_filter, protocol
+                relative_path, state_var_filter, protocol, max_items
             )
-            result = _apply_max_items(result, "states", max_items)
-            result = _apply_max_items(result, "transitions", max_items)
         elif mode == "layers":
-            result = await _ivy_layered_overview(relative_path, group_by, protocol)
-            result = _apply_max_items(result, "layers", max_items)
+            result = await _ivy_layered_overview(
+                relative_path, group_by, protocol, max_items
+            )
         elif mode in ("summary", "requirements"):
             result = await _model_summary_impl(
                 detail=mode,
@@ -263,7 +260,6 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
             )
         else:  # default: dependencies
             result = await _ivy_action_dependency_graph(
-                relative_path, include_state_vars, protocol
+                relative_path, include_state_vars, protocol, max_items
             )
-            result = _apply_max_items(result, "nodes", max_items)
         return _tc.finish(inject_dispatch_key(result, mode))

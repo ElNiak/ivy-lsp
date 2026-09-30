@@ -7,6 +7,8 @@ ivy_quality.
 
 from __future__ import annotations
 
+from typing import Any
+
 from ivy_lsp.mcp.tools.formatters.primitives import (
     _badge,
     _bullet_list,
@@ -255,72 +257,112 @@ def _format_ivy_health_check(data: dict) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Visualization formatters
+# Visualization formatters (ivy_visualize, one per mode)
+#
+# Each reads only keys its handler returns: lsp/viz_graphs.py for the three
+# graph modes, lsp/visualization.py for summary and requirements.
 # ---------------------------------------------------------------------------
 
+# The monitor slots of a requirements-mode action, in render order.
+_MONITOR_SLOTS = ("before", "after", "around", "implement", "direct")
 
-def _format_ivy_visualize(data: dict) -> str:
-    """Dispatcher by view (detected from response shape)."""
-    if "states" in data or "transitions" in data:
-        return _format_viz_state_machine(data)
-    if "layers" in data:
-        return _format_viz_layers(data)
-    # dependencies (default) -- has nodes/edges
-    return _format_viz_dependencies(data)
+
+def _count_of(shown: int, total: Any) -> str:
+    """Return ``shown``, or ``shown of total`` when the list was cut."""
+    return f"{shown} of {total}" if total is not None else str(shown)
+
+
+def _node_labels(nodes: list) -> dict:
+    """Map each graph node's id to its label, for rendering edge endpoints."""
+    return {n.get("id"): n.get("label") or n.get("id") for n in nodes}
+
+
+def _names(values: list, limit: int = 10) -> str:
+    """Render up to *limit* names as inline code, noting how many were left out."""
+    shown = ", ".join(f"`{v}`" for v in values[:limit])
+    if len(values) > limit:
+        shown += f", ... and {len(values) - limit} more"
+    return shown
 
 
 def _format_viz_dependencies(data: dict) -> str:
     nodes = data.get("nodes", [])
     edges = data.get("edges", [])
     parts = ["## Action Dependencies"]
-    parts.append(_kv("Nodes", len(nodes)))
-    parts.append(_kv("Edges", len(edges)))
+    parts.append(_kv("Nodes", _count_of(len(nodes), data.get("total_nodes"))))
+    parts.append(_kv("Edges", _count_of(len(edges), data.get("total_edges"))))
 
     if nodes:
         parts.append("")
-        parts.append(_section("Actions"))
+        parts.append(_section("Nodes"))
         for n in nodes[:30]:
-            name = n.get("name", n.get("id", "?"))
-            parts.append(f"- `{name}`")
+            label = n.get("label") or n.get("id", "?")
+            type_ = n.get("type", "")
+            parts.append(f"- `{label}`" + (f" ({type_})" if type_ else ""))
         if len(nodes) > 30:
             parts.append(f"- ... and {len(nodes) - 30} more")
 
+    if edges:
+        labels = _node_labels(nodes)
+        parts.append("")
+        parts.append(_section("Edges"))
+        for e in edges[:30]:
+            source = labels.get(e.get("source"), e.get("source", "?"))
+            target = labels.get(e.get("target"), e.get("target", "?"))
+            line = f"- `{source}` -> `{target}`"
+            if e.get("label"):
+                line += f" via `{e['label']}`"
+            elif e.get("type"):
+                line += f" ({e['type']})"
+            parts.append(line)
+        if len(edges) > 30:
+            parts.append(f"- ... and {len(edges) - 30} more")
+
     if data.get("truncated"):
-        parts.append(f"\n*(truncated, {data.get('total', '?')} total)*")
+        parts.append("\n*(truncated)*")
 
     return "\n".join(parts)
 
 
 def _format_viz_state_machine(data: dict) -> str:
-    states = data.get("states", [])
+    nodes = data.get("nodes", [])
     transitions = data.get("transitions", [])
     parts = ["## State Machine View"]
-    parts.append(_kv("States", len(states)))
-    parts.append(_kv("Transitions", len(transitions)))
+    parts.append(_kv("Nodes", _count_of(len(nodes), data.get("total_nodes"))))
+    parts.append(
+        _kv(
+            "Transitions",
+            _count_of(len(transitions), data.get("total_transitions")),
+        )
+    )
 
-    if states:
+    if nodes:
         parts.append("")
-        parts.append(_section("States"))
-        for s in states[:20]:
-            name = s.get("name", s.get("var", "?"))
-            type_ = s.get("type", "")
-            parts.append(f"- `{name}`" + (f" ({type_})" if type_ else ""))
-        if len(states) > 20:
-            parts.append(f"- ... and {len(states) - 20} more")
+        parts.append(_section("Nodes"))
+        for n in nodes[:20]:
+            label = n.get("label") or n.get("id", "?")
+            type_ = n.get("type", "")
+            parts.append(f"- `{label}`" + (f" ({type_})" if type_ else ""))
+        if len(nodes) > 20:
+            parts.append(f"- ... and {len(nodes) - 20} more")
 
     if transitions:
+        labels = _node_labels(nodes)
         parts.append("")
         parts.append(_section("Transitions"))
         for t in transitions[:20]:
-            action = t.get("action", t.get("name", "?"))
-            reads = t.get("reads", [])
-            writes = t.get("writes", [])
-            parts.append(f"- `{action}` reads:{len(reads)} writes:{len(writes)}")
+            source = labels.get(t.get("source"), t.get("source", "?"))
+            target = labels.get(t.get("target"), t.get("target", "?"))
+            line = f"- `{t.get('action', '?')}`: `{source}` -> `{target}`"
+            guards = t.get("guards") or []
+            if guards:
+                line += f" [guards: {'; '.join(guards)[:120]}]"
+            parts.append(line)
         if len(transitions) > 20:
             parts.append(f"- ... and {len(transitions) - 20} more")
 
     if data.get("truncated"):
-        parts.append(f"\n*(truncated, {data.get('total', '?')} total)*")
+        parts.append("\n*(truncated)*")
 
     return "\n".join(parts)
 
@@ -328,30 +370,27 @@ def _format_viz_state_machine(data: dict) -> str:
 def _format_viz_layers(data: dict) -> str:
     layers = data.get("layers", [])
     parts = ["## Layered Overview"]
-    parts.append(_kv("Layers", len(layers)))
+    parts.append(_kv("Layers", _count_of(len(layers), data.get("total_layers"))))
 
     for layer in layers[:20]:
-        name = layer.get("name", layer.get("file", "?"))
-        items = layer.get("items", layer.get("symbols", []))
-        parts.append(f"- **{name}** ({len(items)} items)")
+        name = layer.get("file") or layer.get("module") or "?"
+        actions = layer.get("actions", [])
+        state_vars = layer.get("stateVars", [])
+        parts.append(
+            f"- **{name}**: {len(actions)} actions, {len(state_vars)} state vars, "
+            f"{layer.get('requirements', 0)} requirements"
+        )
+        if actions:
+            parts.append(f"  - actions: {_names(actions)}")
+        if state_vars:
+            parts.append(f"  - state vars: {_names(state_vars)}")
     if len(layers) > 20:
         parts.append(f"- ... and {len(layers) - 20} more")
 
     if data.get("truncated"):
-        parts.append(f"\n*(truncated, {data.get('total', '?')} total)*")
+        parts.append("\n*(truncated)*")
 
     return "\n".join(parts)
-
-
-def _format_ivy_model_summary(data: dict) -> str:
-    """Dispatcher by detail (detected from response shape)."""
-    if (
-        "actions" in data
-        or "requirements" in data
-        and isinstance(data.get("requirements"), list)
-    ):
-        return _format_model_summary_requirements(data)
-    return _format_model_summary_table(data)
 
 
 def _format_model_summary_table(data: dict) -> str:
@@ -361,42 +400,77 @@ def _format_model_summary_table(data: dict) -> str:
     if rows_data:
         rows = []
         for r in rows_data:
-            name = r.get("actionName", r.get("name", "?"))
-            counts = r.get("counts", {})
-            total = sum(counts.values()) if isinstance(counts, dict) else 0
-            state_vars = r.get("stateVarCount", r.get("state_vars", ""))
-            rows.append([f"`{name}`", str(total), str(state_vars)])
-        parts.append(_table(["Action", "Requirements", "State Vars"], rows))
+            rows.append(
+                [
+                    f"`{r.get('actionName', '?')}`",
+                    str(r.get("totalRequirements", 0)),
+                    str(r.get("stateVarsRead", 0)),
+                    str(r.get("stateVarsWritten", 0)),
+                ]
+            )
+        parts.append(
+            _table(
+                ["Action", "Requirements", "State Vars Read", "State Vars Written"],
+                rows,
+            )
+        )
 
-        if data.get("truncated"):
-            parts.append(f"*(showing {len(rows_data)} of {data.get('total', '?')})*")
+        if data.get("total") is not None:
+            parts.append(f"*(showing {len(rows_data)} of {data['total']} rows)*")
         if data.get("hasMore"):
             parts.append("*(more rows available)*")
     else:
         parts.append("No actions found.")
 
+    totals = data.get("totals")
+    if totals:
+        parts.append(
+            _kv(
+                "Totals",
+                f"{totals.get('actions', 0)} actions, "
+                f"{totals.get('requirements', 0)} requirements, "
+                f"{totals.get('stateVars', 0)} state vars, "
+                f"{totals.get('rfcTagsCovered', 0)}/{totals.get('rfcTagsTotal', 0)} "
+                "RFC tags",
+            )
+        )
+
     return "\n".join(parts)
 
 
 def _format_model_summary_requirements(data: dict) -> str:
-    actions = data.get("actions", data.get("requirements", []))
+    actions = data.get("actions", [])
     parts = ["## Action Requirements"]
 
-    if isinstance(actions, list):
-        for a in actions[:30]:
-            name = a.get("actionName", a.get("name", "?"))
-            reqs = a.get("requirements", [])
-            parts.append(f"\n**`{name}`** ({len(reqs)} requirements)")
-            for r in reqs[:10]:
-                kind = r.get("kind", "")
-                text = r.get("text", r.get("id", ""))[:80]
-                parts.append(f"- {_badge(kind)} {text}" if kind else f"- {text}")
-            if len(reqs) > 10:
-                parts.append(f"  - ... and {len(reqs) - 10} more")
-        if len(actions) > 30:
-            parts.append(f"\n... and {len(actions) - 30} more actions")
-    else:
+    if not actions:
         parts.append("No action requirements found.")
+        return "\n".join(parts)
+
+    for a in actions[:30]:
+        monitors = a.get("monitors", {})
+        entries = [
+            (slot, entry) for slot in _MONITOR_SLOTS for entry in monitors.get(slot, [])
+        ]
+        parts.append(
+            f"\n**`{a.get('actionName', '?')}`** ({len(entries)} requirements)"
+        )
+        for slot, entry in entries[:10]:
+            kind = entry.get("kind", "")
+            text = entry.get("formulaText", "")[:80]
+            parts.append(
+                f"- {slot}: {_badge(kind)} {text}" if kind else f"- {slot}: {text}"
+            )
+        if len(entries) > 10:
+            parts.append(f"  - ... and {len(entries) - 10} more")
+    if len(actions) > 30:
+        parts.append(f"\n... and {len(actions) - 30} more actions")
+
+    pagination = data.get("pagination") or {}
+    if pagination.get("hasMore"):
+        parts.append(
+            f"\n*(showing {len(actions)} of {pagination.get('total', '?')} actions; "
+            "more available)*"
+        )
 
     return "\n".join(parts)
 

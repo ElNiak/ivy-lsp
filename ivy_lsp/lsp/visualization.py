@@ -13,7 +13,7 @@ import logging
 import os
 import time
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ivy_lsp.core.analysis.requirement_graph import (
     EdgeType,
@@ -21,6 +21,7 @@ from ivy_lsp.core.analysis.requirement_graph import (
     RequirementGraph,
     RequirementNode,
     StateVarNode,
+    _covered_exact_ids,
 )
 from ivy_lsp.core.protocols import IvyServerProtocol
 from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
@@ -382,11 +383,105 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 
+def _summary_protocol(params: dict) -> Optional[str]:
+    """Return the protocol a summary call is scoped to, or None.
+
+    ``protocolFilter`` first -- the MCP layer sends it as
+    ``protocol-testing/<p>/`` -- else the ``protocol-testing/<p>/`` segment of
+    ``testFile``. An APT-layout path infers ``apt`` (the helper's documented
+    limitation).
+    """
+    # Lazy: lsp/ takes no module-level ivy_lsp.mcp import.
+    from ivy_lsp.mcp.tools._helpers import infer_protocol_from_path
+
+    for key in ("protocolFilter", "testFile"):
+        value = params.get(key)
+        if value:
+            protocol = infer_protocol_from_path(value)
+            if protocol:
+                return protocol
+    return None
+
+
+def _protocol_manifest_ids(
+    server: IvyServerProtocol, snap: GraphSnapshot, protocol: Optional[str]
+) -> Set[str]:
+    """Return the manifest requirement ids the summary's RFC pair counts against.
+
+    With no protocol, or no workspace root to find the protocol's manifests
+    under, this is every manifest requirement the graph has loaded.
+
+    Args:
+        server: The LSP server or MCP proxy; its workspace root locates the
+            protocol's manifests.
+        snap: The graph snapshot, whose loaded manifest ids are the fallback.
+        protocol: The protocol the call is scoped to, or None.
+
+    Returns:
+        The union of the protocol's manifest ids, or the loaded ids.
+    """
+    if not protocol:
+        return set(snap.rfc_requirements)
+    root = getattr(server, "workspace_root", "") or getattr(
+        server.indexer, "_workspace_root", ""
+    )
+    if not root:
+        logger.warning(
+            "handle_model_summary_table: no workspace root on the server or its "
+            "indexer, so protocol %r's manifests cannot be loaded; rfcTagsTotal "
+            "counts every loaded manifest requirement instead",
+            protocol,
+        )
+        return set(snap.rfc_requirements)
+    from ivy_lsp.core.semantic.rfc_annotations import (
+        find_manifests,
+        load_requirement_manifest,
+    )
+
+    ids: Set[str] = set()
+    for path in find_manifests(root, protocol):
+        ids.update(load_requirement_manifest(path).keys())
+    return ids
+
+
+def _scoped_rfc_pair(
+    server: IvyServerProtocol,
+    snap: GraphSnapshot,
+    params: dict,
+    scoped_actions: dict,
+    scoped_reqs: List[RequirementNode],
+) -> Tuple[int, int]:
+    """Return ``(rfcTagsCovered, rfcTagsTotal)`` for the scoped set.
+
+    Covered counts the protocol's manifest ids that the scoped actions'
+    requirements tag exactly (``require true`` demoted); total is the number
+    of those manifest ids.
+
+    Args:
+        server: The LSP server or MCP proxy, for the workspace root.
+        snap: The graph snapshot.
+        params: The request params, for the protocol.
+        scoped_actions: The actions left after the scope and protocol filters.
+        scoped_reqs: Every requirement constraining one of those actions.
+
+    Returns:
+        The covered and total counts; both 0 when no action is scoped.
+    """
+    # Checked before any manifest read: find_manifests falls back to every
+    # manifest when protocol-testing/<p>/ does not exist.
+    if not scoped_actions:
+        return 0, 0
+    protocol_ids = _protocol_manifest_ids(server, snap, _summary_protocol(params))
+    return len(_covered_exact_ids(scoped_reqs, protocol_ids)), len(protocol_ids)
+
+
 def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
     """Handle ivy/modelSummaryTable request.
 
     Returns a flat summary table with one row per action and aggregated
-    totals for requirements, state variables, and RFC coverage.
+    totals for requirements, state variables, and RFC coverage. Every total
+    counts the scoped set: the actions left after the scope and protocol
+    filters, before ``limit`` and the response-size cap.
     """
     _not_ready = {
         "rows": [],
@@ -410,6 +505,8 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
         scope_info = _resolve_scope(graph, params)
         rows: List[dict] = []
         total_reqs = 0
+        scoped_reqs: List[RequirementNode] = []
+        scoped_var_ids: Set[str] = set()
 
         # C2/H1: Apply scope and protocol filtering
         actions_to_iter = dict(snap.actions)
@@ -420,6 +517,7 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
 
         for action_id, action_node in actions_to_iter.items():
             reqs = snap.get_requirements_for_action(action_id)
+            scoped_reqs.extend(reqs)
             before_reqs = [r for r in reqs if r.mixin_kind == "before"]
             after_reqs = [r for r in reqs if r.mixin_kind == "after"]
 
@@ -439,6 +537,8 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
                 for sv in snap.get_state_vars_read_by(r.id):
                     vars_read_ids.add(sv.id)
             vars_written = snap.get_state_vars_written_by_action(action_id)
+            scoped_var_ids |= vars_read_ids
+            scoped_var_ids.update(sv.id for sv in vars_written)
 
             direction = _classify_direction(action_id, scope_info)
 
@@ -464,15 +564,17 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
                 }
             )
 
-        coverage = snap.get_coverage_stats()
+        rfc_covered, rfc_total = _scoped_rfc_pair(
+            server, snap, params, actions_to_iter, scoped_reqs
+        )
         result = {
             "rows": rows,
             "totals": {
-                "actions": len(snap.actions),
+                "actions": len(actions_to_iter),
                 "requirements": total_reqs,
-                "stateVars": len(snap.state_vars),
-                "rfcTagsCovered": coverage.get("covered", 0),
-                "rfcTagsTotal": coverage.get("total", 0),
+                "stateVars": len(scoped_var_ids),
+                "rfcTagsCovered": rfc_covered,
+                "rfcTagsTotal": rfc_total,
             },
             "scopeInfo": {
                 "testFile": scope_info.get("testFile"),
