@@ -25,6 +25,7 @@ from ivy_lsp.mcp.tools import (
     tool_phase,
 )
 from ivy_lsp.mcp.tools._helpers import (
+    identifier_problem,
     resolve_effective_protocol,
     resolve_scope,
     validated_path_or_error,
@@ -119,6 +120,15 @@ def _record_fingerprint(
     protocol = resolve_effective_protocol(
         None, relative_path, getattr(ctx, "workspace_context", None)
     )
+    problem = identifier_problem("protocol", protocol) if protocol else None
+    if problem is not None:
+        logger.warning(
+            "[fingerprint] not recorded for %s: the protocol inferred from its "
+            "path is unusable. %s",
+            relative_path,
+            problem,
+        )
+        return
     protocol_dir = _resolve_protocol_dir(ctx, protocol)
     if protocol_dir is None:
         logger.debug(

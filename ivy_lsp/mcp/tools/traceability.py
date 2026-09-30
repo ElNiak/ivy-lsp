@@ -27,6 +27,7 @@ from ivy_lsp.mcp.tools._helpers import (
     get_model_or_error,
     load_requirements_from_manifests,
     resolve_effective_protocol,
+    validated_identifier_or_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -274,7 +275,8 @@ def _model_state(ctx: Any) -> str | None:
         return None
     try:
         return getter().get("state")
-    except Exception:  # pragma: no cover - a status read must never break coverage
+    except Exception as exc:  # pragma: no cover - never break coverage on a status read
+        logger.warning("[ivy_coverage] model status could not be read: %s", exc)
         return None
 
 
@@ -978,6 +980,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                     f"Unknown mode '{mode}'. Valid modes: {sorted(_valid_modes)}"
                 )
             )
+        # An explicit protocol is joined and walked by find_manifests in every mode.
+        if protocol:
+            refusal = validated_identifier_or_error("protocol", protocol)
+            if refusal is not None:
+                return _tc.finish(refusal)
         if mode == "matrix":
             result_dict = await _ivy_traceability_matrix(relative_path, protocol)
             if max_items > 0:

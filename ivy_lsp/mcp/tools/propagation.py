@@ -7,6 +7,8 @@ import os
 import re
 from typing import Any, Dict, List, Literal, Optional
 
+from ivy_lsp.mcp.tools._helpers import existing_protocol_dir_or_error
+
 logger = logging.getLogger(__name__)
 
 
@@ -559,16 +561,22 @@ def serdes_correlation_impl(
     return {"type_name": type_name, "correlations": correlations}
 
 
-def _resolve_protocol_dir(ctx: Any, protocol: Optional[str]) -> str:
-    """Resolve the protocol directory from workspace root and optional protocol name."""
-    if protocol:
-        candidate = os.path.join(ctx.root, protocol)
-        if os.path.isdir(candidate):
-            return candidate
-        candidate = os.path.join(ctx.root, "protocol-testing", protocol)
-        if os.path.isdir(candidate):
-            return candidate
-    return ctx.root
+def _resolve_protocol_dir(
+    ctx: Any, protocol: Optional[str]
+) -> tuple[Optional[str], Optional[dict]]:
+    """Resolve the scope directory from the workspace root and an optional protocol.
+
+    Without a ``protocol`` the scope is the whole workspace root. An explicit
+    one must be a bare identifier naming a directory under
+    ``protocol-testing/``: a misspelt name is an argument error, never a
+    silent widening to the whole root.
+
+    Returns:
+        ``(directory, None)``, or ``(None, error_response)`` naming ``protocol``.
+    """
+    if not protocol:
+        return ctx.root, None
+    return existing_protocol_dir_or_error(ctx.root, protocol)
 
 
 def register_propagation_tools(mcp: Any, ctx: Any) -> None:
@@ -592,7 +600,10 @@ def register_propagation_tools(mcp: Any, ctx: Any) -> None:
 
         Use variants to understand type shape, then serdes or impact for change planning.
         """
-        protocol_dir = _resolve_protocol_dir(ctx, protocol)
+        protocol_dir, refusal = _resolve_protocol_dir(ctx, protocol)
+        if refusal is not None:
+            return refusal
+        assert protocol_dir is not None
         if mode == "variants":
             return find_variants_impl(type_name, protocol_dir)
         if mode == "serdes":

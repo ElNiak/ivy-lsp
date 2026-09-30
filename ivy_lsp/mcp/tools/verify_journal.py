@@ -24,6 +24,7 @@ from ivy_lsp.mcp.outcome import ERROR, FAIL, INCOMPLETE, PASS, VACUOUS
 from ivy_lsp.mcp.outcome import check_evaluated as _evaluated
 from ivy_lsp.mcp.outcome import compute_verify_outcome as _verify_outcome
 from ivy_lsp.mcp.outcome import isolate_summary as _isolate_summary
+from ivy_lsp.mcp.tools._helpers import identifier_problem
 from ivy_lsp.mcp.tools.workflow_state import (
     _append_journal_entries,
     _read_active_state,
@@ -230,6 +231,10 @@ def _journal(
             f"{_NOT_JOURNALLED}no protocol named -- pass protocol=<the "
             "workflow's protocol> to file the verify_result in its home"
         )
+        return
+    problem = identifier_problem("protocol", protocol)
+    if problem is not None:
+        warnings.append(f"{_NOT_JOURNALLED}{problem}")
         return
     protocol_dir = _resolve_protocol_dir(ctx, protocol, for_write=True)
     if protocol_dir is None:

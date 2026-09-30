@@ -17,6 +17,8 @@ from typing import Any
 import yaml
 
 from ivy_lsp.mcp import outcome as _outcome
+from ivy_lsp.mcp.context import _validate_path
+from ivy_lsp.mcp.tools._helpers import identifier_problem
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +42,11 @@ def _validate_inputs(
         return "iut_name is required"
 
     protocol = protocol.strip().lower()
+    problem = identifier_problem("protocol", protocol) or identifier_problem(
+        "iut_name", iut_name
+    )
+    if problem:
+        return problem
 
     protocol_dir = os.path.join(
         root, "panther", "plugins", "protocols", "client_server", protocol
@@ -430,6 +437,18 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
             if validation_error:
                 return {"success": False, "error": validation_error}
 
+        if using_user_config:
+            try:
+                config_path = _validate_path(panther_root, config_path)
+            except ValueError:
+                return {
+                    "success": False,
+                    "error": (
+                        "Invalid 'config_path': it must resolve under the "
+                        f"PANTHER root {panther_root}."
+                    ),
+                }
+
         tmp_dir = os.path.join(tempfile.gettempdir(), f"ivy-iut-{run_id}")
         os.makedirs(tmp_dir, exist_ok=True)
 
@@ -447,13 +466,50 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
                     run_id=run_id,
                     extra_params=extra_params,
                 )
+        except (FileNotFoundError, ValueError) as exc:
+            # _prepare_user_config's own messages carry only the path
+            # ("Config file not found: <path>", "No tests found in config at
+            # <path>"); a YAMLError is neither of these types.
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            logger.warning(
+                "[ivy_iut_test] config_path=%r unusable (%s)",
+                config_path,
+                type(exc).__name__,
+            )
+            return {"success": False, "error": str(exc)}
+        except Exception as exc:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            # The type only, never str(exc): a YAML problem mark quotes the
+            # offending lines of the file.
+            logger.warning(
+                "[ivy_iut_test] config error (%s) preparing config_path=%r",
+                type(exc).__name__,
+                config_path,
+            )
+            source = "'config_path'" if using_user_config else "the generated config"
+            return {
+                "success": False,
+                "error": f"Config error in {source}: {type(exc).__name__}",
+            }
 
-            final_config_path = os.path.join(tmp_dir, "config.yaml")
+        final_config_path = os.path.join(tmp_dir, "config.yaml")
+        try:
             with open(final_config_path, "w") as f:
                 yaml.dump(config, f, default_flow_style=False)
         except Exception as exc:
             shutil.rmtree(tmp_dir, ignore_errors=True)
-            return {"success": False, "error": f"Config error: {exc}"}
+            logger.warning(
+                "[ivy_iut_test] could not write the temporary config %s (%s)",
+                final_config_path,
+                type(exc).__name__,
+            )
+            return {
+                "success": False,
+                "error": (
+                    "Config error: could not write the temporary config "
+                    f"{final_config_path}: {type(exc).__name__}"
+                ),
+            }
 
         wall_start = time.time()
         t0 = time.monotonic()
@@ -488,6 +544,12 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
             verdict = "timeout"
         except Exception as exc:
             duration = time.monotonic() - t0
+            logger.warning(
+                "[ivy_iut_test] could not run %s (%s): %s",
+                panther_bin,
+                type(exc).__name__,
+                exc,
+            )
             stdout = ""
             stderr = str(exc)
             verdict = "error"

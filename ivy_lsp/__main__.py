@@ -162,15 +162,24 @@ def _find_session_heartbeat() -> str | None:
     """Locate this session's heartbeat file, if one was registered.
 
     The bash launcher writes heartbeat files at
-    ``/tmp/ivy-lsp-sessions/{ws_hash}/{session_tag}.heartbeat``.
-    We reconstruct the path from the same environment variables.
+    ``<sessions_dir>/{ws_hash}/{session_tag}.heartbeat``, where the launcher
+    reads only ``IVY_LSP_SESSIONS_DIR`` (default ``/tmp/ivy-lsp-sessions``).
+    We reconstruct the path from the same environment variables and the
+    configured ``sessions_dir``, which the engine derives as
+    ``<runtime_dir>/ivy-lsp-sessions`` -- equal to the launcher's default only
+    while ``runtime_dir`` is ``/tmp``. ``main`` has already loaded the config by the
+    time it calls this, so the root the file is read from is settled.
     """
+    from ivy_lsp.infra.config import get_config
+
     ws_root = os.environ.get("IVY_WORKSPACE_ROOT", "")
     session_tag = os.environ.get("IVY_SESSION_ID", "")
     if not ws_root or not session_tag:
         return None
     ws_hash = hashlib.sha256(ws_root.encode()).hexdigest()[:12]
-    path = f"/tmp/ivy-lsp-sessions/{ws_hash}/{session_tag}.heartbeat"
+    path = os.path.join(
+        get_config().sessions_dir or "", ws_hash, f"{session_tag}.heartbeat"
+    )
     return path if os.path.exists(path) else None
 
 
@@ -483,7 +492,8 @@ def _main_impl(startup_t0: float) -> None:
 
     # Remove session heartbeat file so other tooling knows this session
     # is no longer active.  The heartbeat is written by start-ivy-server.sh
-    # at /tmp/ivy-lsp-sessions/{ws_hash}/{session_tag}.heartbeat.
+    # at <IVY_LSP_SESSIONS_DIR, default /tmp/ivy-lsp-sessions>/{ws_hash}/
+    # {session_tag}.heartbeat; the engine reads it back through sessions_dir.
     _heartbeat = _find_session_heartbeat()
     if _heartbeat:
         _cleanup_actions.append(functools.partial(_unlink_quietly, _heartbeat))

@@ -9,7 +9,7 @@ from typing import Any, Literal
 from ivy_lsp.core.patterns import BRACKET_BLOCK_RE, EXPORT_RE, MONITOR_RE
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, safe_tool
-from ivy_lsp.mcp.tools._helpers import build_viz_params
+from ivy_lsp.mcp.tools._helpers import build_viz_params, validated_identifier_or_error
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,9 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
         gate_level: str = "minimal",
     ) -> dict:
         """Validate a protocol model against quality gates."""
+        refusal = validated_identifier_or_error("protocol", protocol)
+        if refusal is not None:
+            return refusal
         prot_dir = os.path.join(ctx.root, "protocol-testing", protocol)
         if not os.path.isdir(prot_dir):
             return error_response(

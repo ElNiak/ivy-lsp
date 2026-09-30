@@ -170,9 +170,13 @@ def _find_available_port(start: int) -> int:
 
 
 def _write_port_file(root: str, port: int) -> str:
-    """Write port to /tmp/ivy-mcp-{workspace_hash}.port, return the path."""
+    """Write port to <runtime_dir>/ivy-mcp-{workspace_hash}.port, return the path."""
+    # Lazy: this module is loaded by __main__ on installs without the [mcp]
+    # extra, and the config module's loader logs.
+    from ivy_lsp.infra.config import get_config
+
     ws_hash = workspace_hash(root)
-    path = os.path.join("/tmp", f"ivy-mcp-{ws_hash}.port")
+    path = os.path.join(get_config().runtime_dir, f"ivy-mcp-{ws_hash}.port")
     try:
         with open(path, "w") as f:
             f.write(str(port))

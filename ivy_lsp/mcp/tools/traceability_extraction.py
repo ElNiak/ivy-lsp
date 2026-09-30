@@ -18,6 +18,7 @@ from ivy_lsp.core.rfc.analyzer import RfcAnalyzer
 from ivy_lsp.core.rfc.parser import RfcSection, parse_rfc_text
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, safe_tool
+from ivy_lsp.mcp.tools._helpers import validated_identifier_or_error
 
 logger = logging.getLogger(__name__)
 
@@ -241,6 +242,13 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
             },
         )
 
+        # protocol only feeds mode="manifest"'s suggested_path, but it is a path
+        # component wherever it is given.
+        if protocol:
+            refusal = validated_identifier_or_error("protocol", protocol)
+            if refusal is not None:
+                return _tc.finish(refusal)
+
         fetch_result = None
         # If rfc_source is provided, fetch and optionally filter by section
         if rfc_source:
@@ -263,6 +271,11 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                     rfc_text = fetch_result.text
 
             except Exception as exc:
+                logger.warning(
+                    "[ivy_extract_requirements] failed to fetch RFC %r: %s",
+                    rfc_source,
+                    exc,
+                )
                 return _tc.finish(error_response(f"Failed to fetch RFC: {exc}"))
 
         if not rfc_text:
@@ -400,6 +413,12 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                     with open(mpath, encoding="utf-8") as f:
                         data = yaml.safe_load(f)
                 except Exception as exc:
+                    # The type only: a YAML problem mark quotes the file.
+                    logger.warning(
+                        "[ivy_manifest] validate: failed to load %s (%s)",
+                        mpath,
+                        type(exc).__name__,
+                    )
                     results.append(
                         {
                             "path": mpath,
@@ -468,8 +487,14 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                                 if isinstance(rdata, dict)
                                 else ""
                             )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            # Keep the fallback (no rfc field read); say why.
+                            logger.warning(
+                                "[ivy_manifest] staleness: could not read the rfc "
+                                "field of %s (%s)",
+                                rpath,
+                                type(exc).__name__,
+                            )
                         break
 
                 import re as _re
@@ -513,6 +538,9 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                 # Extract requirements from fetched text
                 new_reqs = await _ivy_extract_requirements_logic(fetch_result.text)
             except Exception as exc:
+                logger.warning(
+                    "[ivy_manifest] failed to fetch/parse %r: %s", rfc_source, exc
+                )
                 return _tc.finish(error_response(f"Failed to fetch/parse: {exc}"))
 
             # Load current manifest requirements

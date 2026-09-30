@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Any
 
 from ivy_lsp.mcp import outcome as _outcome
@@ -22,6 +23,71 @@ def validated_path_or_error(ctx: Any, path: str) -> tuple[str | None, dict | Non
         return ctx.validate_path(path), None
     except ValueError as exc:
         return None, error_response(str(exc))
+
+
+_IDENTIFIER = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def identifier_problem(argument: str, value: str | None) -> str | None:
+    """Say why *value* is not a protocol identifier, or ``None`` when it is.
+
+    A protocol identifier (``protocol``, ``iut_name``, ``reference_protocol``)
+    is joined into a filesystem path, so the whole value must match
+    ``[A-Za-z0-9_-]+``: no separator, no dot, no whitespace, not empty. The
+    text names the argument and never quotes the value.
+
+    Args:
+        argument: The tool argument's name, as the caller knows it.
+        value: The value to check.
+
+    Returns:
+        The refusal text, or ``None`` for an identifier.
+    """
+    if isinstance(value, str) and _IDENTIFIER.fullmatch(value):
+        return None
+    return (
+        f"Invalid '{argument}': it must be a bare identifier of letters, "
+        "digits, '_' and '-' (no path separators, dots or spaces)."
+    )
+
+
+def validated_identifier_or_error(argument: str, value: str | None) -> dict | None:
+    """Refuse a value that is not a protocol identifier, as an ``error_response``.
+
+    Args:
+        argument: The tool argument's name.
+        value: The value to check.
+
+    Returns:
+        ``None`` for an identifier, else an ``error_response`` naming *argument*.
+    """
+    problem = identifier_problem(argument, value)
+    return None if problem is None else error_response(problem)
+
+
+def existing_protocol_dir_or_error(
+    root: str, protocol: str
+) -> tuple[str | None, dict | None]:
+    """Resolve an explicit ``protocol`` to its directory under ``protocol-testing/``.
+
+    Args:
+        root: The workspace root.
+        protocol: An explicit protocol name.
+
+    Returns:
+        ``(directory, None)``, or ``(None, error_response)`` naming ``protocol``
+        when it is not a bare identifier or names no directory.
+    """
+    err = validated_identifier_or_error("protocol", protocol)
+    if err is not None:
+        return None, err
+    proto_dir = os.path.join(root, "protocol-testing", protocol)
+    if not os.path.isdir(proto_dir):
+        return None, error_response(
+            f"Invalid 'protocol': it names no directory under protocol-testing/ "
+            f"({protocol!r})."
+        )
+    return proto_dir, None
 
 
 def build_viz_params(

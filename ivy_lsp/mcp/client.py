@@ -54,13 +54,26 @@ def set_sidecar_port(port: int | None) -> None:
     _sidecar_port = port
 
 
-def read_port_file(port_dir: str = "/tmp", ws_hash: str | None = None) -> int | None:
-    """Read the sidecar port from ``/tmp/ivy-mcp-{ws_hash}.port``.
+def read_port_file(
+    port_dir: str | None = None, ws_hash: str | None = None
+) -> int | None:
+    """Read the sidecar port from ``<port_dir>/ivy-mcp-{ws_hash}.port``.
 
-    Returns ``None`` if the file is missing, corrupt, or *ws_hash* is None.
+    Args:
+        port_dir: Where the port file lives; the configured ``runtime_dir``
+            when omitted (the directory ``_write_port_file`` writes to).
+        ws_hash: The workspace hash the file is keyed on.
+
+    Returns:
+        The port, or ``None`` if the file is missing, corrupt, or *ws_hash*
+        is None.
     """
     if ws_hash is None:
         return None
+    if port_dir is None:
+        from ivy_lsp.infra.config import get_config
+
+        port_dir = get_config().runtime_dir
     path = os.path.join(port_dir, f"ivy-mcp-{ws_hash}.port")
     try:
         with open(path) as f:

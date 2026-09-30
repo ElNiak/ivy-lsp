@@ -17,7 +17,11 @@ from ivy_lsp.mcp.tools import (
     inject_scope_metadata,
     safe_tool,
 )
-from ivy_lsp.mcp.tools._helpers import resolve_scope, validated_path_or_error
+from ivy_lsp.mcp.tools._helpers import (
+    existing_protocol_dir_or_error,
+    resolve_scope,
+    validated_path_or_error,
+)
 from ivy_lsp.mcp.tools.workspace import protocols_summary
 
 logger = logging.getLogger(__name__)
@@ -509,6 +513,15 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             {"protocol": protocol, "fast": fast, "status": status, "force": force},
         )
 
+        # "all" is reserved and joins nothing. Any other value is joined into a
+        # path, so it must be an identifier that names a real directory: a
+        # misspelt name would otherwise grade as an empty protocol.
+        named_dir: str | None = None
+        if protocol != "all":
+            named_dir, refusal = existing_protocol_dir_or_error(ctx.root, protocol)
+            if refusal is not None:
+                return _tc.finish(refusal)
+
         try:
             from ivy_lsp.core.workspace.context import protocol_directories
             from ivy_lsp.core.workspace.detection import detect_ivy_workspace
@@ -531,8 +544,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                 ]
                 return _tc.finish({"status_reports": results})
             else:
-                proto_dir = os.path.join(ctx.root, "protocol-testing", protocol)
-                return _tc.finish(builder.check_status(proto_dir))
+                return _tc.finish(builder.check_status(named_dir))
 
         # Parallel by default. This tool runs under a fixed call timeout, and a
         # sequential full parse of a large protocol cannot finish inside it --
@@ -550,9 +562,8 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         if protocol == "all":
             summaries = await loop.run_in_executor(ctx.tool_executor, builder.build_all)
         else:
-            proto_dir = os.path.join(ctx.root, "protocol-testing", protocol)
             summary = await loop.run_in_executor(
-                ctx.tool_executor, builder.build_protocol, proto_dir
+                ctx.tool_executor, builder.build_protocol, named_dir
             )
             summaries = [summary]
 

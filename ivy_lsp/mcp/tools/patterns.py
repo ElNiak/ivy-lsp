@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
+from ivy_lsp.mcp.tools._helpers import validated_identifier_or_error
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,7 @@ def register_pattern_tools(mcp: Any, ctx: Any) -> None:
             if file_pattern:
                 import fnmatch
 
-                pat = file_pattern.replace("{p}", protocol.split("/")[-1])
+                pat = file_pattern.replace("{p}", protocol)
                 for f in prot_files:
                     basename = os.path.basename(f)
                     if fnmatch.fnmatch(basename, pat):
@@ -251,6 +252,14 @@ def register_pattern_tools(mcp: Any, ctx: Any) -> None:
                     f"Unknown mode '{mode}'. Valid: {sorted(_VALID_PATTERN_MODES)}"
                 )
             )
+        # reference_protocol is optional: falsy means "not given", as downstream.
+        refusal = validated_identifier_or_error("protocol", protocol) or (
+            validated_identifier_or_error("reference_protocol", reference_protocol)
+            if reference_protocol
+            else None
+        )
+        if refusal is not None:
+            return _tc.finish(refusal)
         if mode == "scaffold":
             if not pattern:
                 return _tc.finish(

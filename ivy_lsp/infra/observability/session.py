@@ -54,7 +54,7 @@ def workspace_hash(workspace_root: str) -> str:
 def _read_session_file(
     workspace_root: str,
     *,
-    session_dir: str = "/tmp",
+    session_dir: str | None = None,
 ) -> str | None:
     """Read the bare session id the SessionStart hook filed for ``workspace_root``.
 
@@ -69,7 +69,10 @@ def _read_session_file(
         The id, or ``None`` when the file is missing, empty, unreadable or
         holds the retired ``unknown`` sentinel.
     """
-    path = Path(session_dir) / f"ivy-session-{workspace_hash(workspace_root)}.id"
+    path = (
+        Path(session_dir or _runtime_dir())
+        / f"ivy-session-{workspace_hash(workspace_root)}.id"
+    )
     try:
         value = path.read_text().strip()
     except OSError:
@@ -77,6 +80,18 @@ def _read_session_file(
     if value and value != "unknown":
         return value
     return None
+
+
+def _runtime_dir() -> str:
+    """The configured ``runtime_dir``, where the session-id file lives.
+
+    Read lazily, like :func:`_session_file_root`: the config loader logs, a log
+    record can reach this module, and nothing on this path may log while the
+    loader holds its non-reentrant lock.
+    """
+    from ivy_lsp.infra.config import get_config
+
+    return get_config().runtime_dir
 
 
 def _session_file_root() -> str | None:
@@ -93,7 +108,9 @@ def _session_file_root() -> str | None:
     return root or None
 
 
-def get_session_id_with_source(*, session_dir: str = "/tmp") -> tuple[str | None, str]:
+def get_session_id_with_source(
+    *, session_dir: str | None = None
+) -> tuple[str | None, str]:
     """Resolve this process's session id and say which source supplied it.
 
     The order (journal map ticket 11, ruling 2). The plugin's
@@ -108,6 +125,9 @@ def get_session_id_with_source(*, session_dir: str = "/tmp") -> tuple[str | None
         5. /tmp/ivy-session-<hash of the resolved workspace root>.id   (bootstrap hint; last fallback)
         6. unresolved                           (never the string "unknown" as an id)
 
+    The directory in step 5 is the configured ``runtime_dir`` (default
+    ``/tmp``, so the path above is the default).
+
     Line 1 has no engine form: a server is handed no hook payload, so it
     starts at line 2. Explicit before ambient, this process's environment
     before a shared file: the file says "the most recently started session
@@ -116,7 +136,8 @@ def get_session_id_with_source(*, session_dir: str = "/tmp") -> tuple[str | None
     source are returned and nothing is consulted again.
 
     Args:
-        session_dir: Where the session file lives (``/tmp``; tests redirect it).
+        session_dir: Where the session file lives (the configured
+            ``runtime_dir`` when omitted; tests redirect it).
 
     Returns:
         ``(id, source)``: the bare id and the environment variable's name or
@@ -136,14 +157,15 @@ def get_session_id_with_source(*, session_dir: str = "/tmp") -> tuple[str | None
     return None, UNRESOLVED
 
 
-def get_session_id(*, session_dir: str = "/tmp") -> str | None:
+def get_session_id(*, session_dir: str | None = None) -> str | None:
     """The bare session id this process serves, or ``None`` when unresolved.
 
     :func:`get_session_id_with_source` is the one implementation and carries
     the written order; this is the id alone.
 
     Args:
-        session_dir: Where the session file lives (``/tmp``; tests redirect it).
+        session_dir: Where the session file lives (the configured
+            ``runtime_dir`` when omitted; tests redirect it).
 
     Returns:
         The id, or ``None``. Never the string ``"unknown"``.
@@ -203,7 +225,7 @@ def resolve_session_log_dir(
     Priority:
       1. ``$IVY_OBSERVABILITY_DIR/sessions/<session_id>/``
       2. ``$IVY_WORKSPACE_ROOT/.observability/sessions/<session_id>/``
-      3. ``/tmp/ivy-observability/sessions/<session_id>/``
+      3. ``<runtime_dir>/ivy-observability/sessions/<session_id>/``
     """
     # Lazy import: config's loader logs, and a log record can reach this module.
     from ivy_lsp.infra.config import get_config
@@ -216,7 +238,9 @@ def resolve_session_log_dir(
     if workspace:
         return Path(workspace) / ".observability" / "sessions" / session_id
 
-    return Path("/tmp/ivy-observability") / "sessions" / session_id
+    return (
+        Path(get_config().runtime_dir) / "ivy-observability" / "sessions" / session_id
+    )
 
 
 # --- Error reporting helper ---
@@ -481,7 +505,7 @@ def reset_session_jsonl_handler() -> None:
             _jsonl_handler = None
 
 
-def get_session_logger(*, session_dir: str = "/tmp") -> SessionEventLogger:
+def get_session_logger(*, session_dir: str | None = None) -> SessionEventLogger:
     """Return a session logger keyed by current config/session state.
 
     The id is the pinned one once ``__main__`` has pinned it, else resolved

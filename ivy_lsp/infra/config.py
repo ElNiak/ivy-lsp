@@ -140,6 +140,9 @@ _KEYS: tuple[_Key, ...] = (
     _Key("iut_cancel_grace", "float", "IVY_LSP_IUT_CANCEL_GRACE", 30.0, floor=0.0),
     _Key("progress_retention", "float", "IVY_LSP_PROGRESS_RETENTION", 900.0, 0.0),
     _Key("runtime_dir", "str", "IVY_LSP_RUNTIME_DIR", "/tmp"),
+    # Derived default (<runtime_dir>/ivy-lsp-sessions) when neither file nor env
+    # sets it; the launcher's own variable, read for the heartbeat file.
+    _Key("sessions_dir", "str", "IVY_LSP_SESSIONS_DIR", None),
     # Ivy install
     _Key("ivy_install.refuse_on_mismatch", "bool", "IVY_LSP_REFUSE_ON_MISMATCH", False),
     _Key("ivy_install.canonical_root", "opt_str", "IVY_CANONICAL_ROOT"),
@@ -192,6 +195,10 @@ _KIND_LABEL = {
     "csv": "a list of strings",
     "dict": "a mapping of strings to strings",
 }
+
+
+#: Keys naming a directory the engine writes runtime files into.
+_ABSOLUTE_DIR_KEYS = frozenset({"runtime_dir", "sessions_dir"})
 
 
 def _parse_env(key: _Key, raw: str) -> Any:
@@ -353,6 +360,8 @@ class ServerConfig:
     iut_cancel_grace: float = 30.0
     progress_retention: float = 900.0
     runtime_dir: str = "/tmp"
+    # None derives <runtime_dir>/ivy-lsp-sessions (resolved in __post_init__).
+    sessions_dir: str | None = None
 
     # Ivy installation checks
     ivy_install: IvyInstallConfig = field(default_factory=IvyInstallConfig)
@@ -394,7 +403,11 @@ class ServerConfig:
     base_path: str | None = None
 
     def __post_init__(self) -> None:
-        """Resolve the two derived defaults from the effective worker counts."""
+        """Resolve the derived defaults from the effective worker counts and dirs."""
+        if self.sessions_dir is None:
+            object.__setattr__(
+                self, "sessions_dir", os.path.join(self.runtime_dir, "ivy-lsp-sessions")
+            )
         if self.compile_bulk_window is None:
             object.__setattr__(self, "compile_bulk_window", 2 * self.compile_workers)
         if self.tool_pool_size is None:
@@ -476,13 +489,35 @@ class ServerConfig:
             # An unparsable env value falls through to the file value, then
             # the default.
             parsed = _parse_env(key, raw) if raw is not None else None
+            source_name = "the environment"
             if parsed is not None:
                 values[key.name] = parsed
                 env_sourced.append(key.name)
             elif key.name in file_values:
                 values[key.name] = file_values[key.name]
+                source_name = "the config file"
             elif key.default is not None:
                 values[key.name] = key.default
+                continue
+            else:
+                continue
+            # A runtime file directory that is empty or relative would put the
+            # port file in the process's working directory. Collected, not
+            # logged: this runs under _config_lock.
+            if key.name in _ABSOLUTE_DIR_KEYS and not os.path.isabs(values[key.name]):
+                lines.append(
+                    (
+                        logging.WARNING,
+                        f"ivy-lsp configuration: {key.name} from {source_name} "
+                        f"is {values[key.name]!r}, not an absolute path; using "
+                        "the default",
+                    )
+                )
+                env_sourced = [n for n in env_sourced if n != key.name]
+                if key.default is not None:
+                    values[key.name] = key.default
+                else:
+                    del values[key.name]
 
         overrides = _tool_timeout_overrides()
         env_sourced += [f"tool_timeouts.{tool}" for tool in overrides]

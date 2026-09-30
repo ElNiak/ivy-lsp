@@ -17,6 +17,7 @@ import yaml
 
 from ivy_lsp.infra.utils.serialization import write_atomic_stream
 from ivy_lsp.mcp.tools import error_response, safe_tool
+from ivy_lsp.mcp.tools._helpers import identifier_problem, validated_identifier_or_error
 from ivy_lsp.mcp.tools.journal_locking import journal_lock
 
 logger = logging.getLogger(__name__)
@@ -415,9 +416,17 @@ def _resolve_protocol_dir(
     row is filed in the home of the workflow it belongs to, never by whatever
     someone last selected, so ``for_write=True`` returns ``None`` and the
     caller refuses with an error naming the parameter.
+
+    A non-empty ``protocol`` that is not a bare identifier names no home at
+    all: it is never joined. ``ivy_workflow_state`` refuses it with an error
+    naming ``protocol`` before it gets here; the other callers (the verify
+    journal, the fingerprint recorder) infer or receive a protocol themselves
+    and decline on the ``None``.
     """
     root = getattr(ctx, "root", None)
     if root is None:
+        return None
+    if protocol and identifier_problem("protocol", protocol) is not None:
         return None
 
     proto_testing = os.path.join(root, "protocol-testing")
@@ -717,6 +726,10 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
             detail: For action="clear": optional free text beside the
                 closed outcome, truncated at 500 characters, never parsed.
         """
+        if protocol:
+            refusal = validated_identifier_or_error("protocol", protocol)
+            if refusal is not None:
+                return refusal
         if action == "set":
             return _handle_set(ctx, protocol, workflow, phase)
         elif action == "get":
