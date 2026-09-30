@@ -10,10 +10,11 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 import yaml
+from pydantic import Field
 
 from ivy_lsp.infra.utils.serialization import write_atomic_stream
 from ivy_lsp.mcp.tools import error_response, safe_tool
@@ -623,23 +624,88 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
     @mcp.tool()
     @safe_tool(ctx=ctx)
     async def ivy_workflow_state(
-        action: Literal[
-            "set",
-            "get",
-            "clear",
-            "get_build",
-            "set_build",
-            "append_journal",
-            "get_journal",
+        action: Annotated[
+            Literal[
+                "set",
+                "get",
+                "clear",
+                "get_build",
+                "set_build",
+                "append_journal",
+                "get_journal",
+            ],
+            Field(
+                description="The operation to run; the description gives each "
+                "action one line."
+            ),
         ],
-        workflow: str | None = None,
-        phase: str | None = None,
-        protocol: str | None = None,
-        state: str | dict | None = None,
-        event_type: str | None = None,
-        last_n: int = 20,
-        outcome: str | None = None,
-        detail: str | None = None,
+        workflow: Annotated[
+            str | None,
+            Field(
+                description='For action="set": one of the seven canonical '
+                'workflow names -- "navigate", "scaffold", "refine", '
+                '"experiment", "review", "triage", "meta". Anything else is '
+                "written but warned about."
+            ),
+        ] = None,
+        phase: Annotated[
+            str | None,
+            Field(
+                description='For action="set": the current phase within the '
+                "workflow."
+            ),
+        ] = None,
+        protocol: Annotated[
+            str | None,
+            Field(
+                description="The workflow's home: a protocol name (e.g. "
+                '"bgp") or "plugin". Required by set, clear, append_journal '
+                "and set_build, which refuse and write nothing without it; "
+                "reads fall back to the active workspace."
+            ),
+        ] = None,
+        state: Annotated[
+            str | dict | None,
+            Field(
+                description='JSON-encoded dict. For action="set_build": the '
+                'build state. For action="append_journal": the event payload.'
+            ),
+        ] = None,
+        event_type: Annotated[
+            str | None,
+            Field(
+                description='For action="append_journal": the event type '
+                '(e.g. "decision", "error", "progress").'
+            ),
+        ] = None,
+        last_n: Annotated[
+            int,
+            Field(
+                description='For action="get_journal": the number of recent '
+                "entries to return (default 20)."
+            ),
+        ] = 20,
+        outcome: Annotated[
+            str | None,
+            Field(
+                description='For action="clear": why the workflow ended -- one '
+                'of "completed" (an ops-skill\'s terminal gate), "abandoned" '
+                '(the user chose to stop), "expired" (a later session cleared '
+                'a flag silent for more than 2 h), "superseded" (replaced by '
+                'a different workflow). Omitting it records "unspecified" '
+                "with a warning; the clear is never refused, because a zombie "
+                "flag is the worse failure. The clear writes the journal's "
+                "terminal `workflow_ended` event itself."
+            ),
+        ] = None,
+        detail: Annotated[
+            str | None,
+            Field(
+                description='For action="clear": optional free text beside '
+                "the closed outcome, truncated at 500 characters, never "
+                "parsed."
+            ),
+        ] = None,
     ) -> dict:
         """Manages workflow state files for multi-session build tracking.
 
@@ -647,85 +713,16 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         parameters). Success paths return ``{"success": True, ...}``; failures
         go through ``error_response()``.
 
-        Modes (return shapes):
-        - set: {success, protocol_dir, started, phase_transition,
-          journal_event_ids, warnings?} (journal_event_ids names the
-          phase_transition row when one was written -- never the
-          `superseded` row, which ended a workflow that may be a peer's)
-          (warnings present when a phase transition found the journal
-          unreadable and quarantined it)
-        - get: {success, active, workflow, phase, protocol_dir, ...}
-        - clear: {success, protocol_dir, ended, journal_event_ids, warnings?}
-          (journal_event_ids names the workflow_ended row when one was
-          written, for the plugin's stamp hook) -- `ended` is
-          whether a workflow_ended event was written (False when no workflow
-          was active); warnings present when no `outcome` was given (the
-          event is written with outcome "unspecified") or the journal was
-          quarantined
-        - get_build: {success, has_build, state, protocol_dir}
-        - set_build: {success, protocol_dir}
-        - append_journal: {success, protocol_dir, ts, event_id,
-          journal_event_ids, journal_size, rotated, warnings?} (event_id is
-          the row just written, journal_event_ids the same id as a one-element
-          list -- every journal row is written with session_id null and the
-          plugin's PostToolUse hook record/journal-stamp.py stamps the rows
-          these ids name; warnings present when the payload is missing a
-          required field for a known event_type, or when it carries a key
-          outside that type's closed required/optional set -- the latter
-          check is skipped for the four open-payload types in
-          _OPEN_PAYLOAD_TYPES; when a value is outside its closed vocabulary
-          (_EVENT_VALUE_ENUMS, written as given); when a path-shaped field
-          such as gate_dispatched.artifact holds a newline or more than its
-          _FIELD_SHAPES cap (written as null); also when an unreadable
-          journal was moved to a sibling ``.corrupt-<stamp>`` file and a
-          fresh one started, or when rotation was skipped because the
-          archive is unreadable)
-        - get_journal: {success, entries, count, total, protocol_dir};
-          {success: false, message} when the journal exists but cannot be
-          parsed -- the bytes are left in place for the next write to
-          quarantine
+        Actions:
+        - set — start a workflow (workflow, phase, protocol)
+        - get — the active flag
+        - clear — end it with an ``outcome``
+        - get_build / set_build — the build-state dict
+        - append_journal — one event
+        - get_journal — the last N entries
 
         Use set at workflow start, append_journal for progress events,
         get_journal to resume after session break.
-
-        Args:
-            action: One of "set", "get", "clear", "get_build", "set_build",
-                "append_journal", "get_journal".
-            workflow: For action="set": one of the seven canonical workflow
-                names -- "navigate", "scaffold", "refine", "experiment",
-                "review", "triage", "meta". Anything else is written but
-                warned about. This line used to give "build" and "verify" as
-                its examples; both are retired prefixed names (`workflow-build`,
-                `workflow-verify`) that PROJECT.md now renders as `mode: idle`,
-                so the docstring was recommending the one thing the validator
-                below flags.
-            phase: For action="set": current phase within the workflow.
-            protocol: The home the workflow's state lives in: a protocol
-                name (e.g. "bgp", "quic"), or the reserved name "plugin" for
-                plugin-maintenance work, whose flag and journal live in
-                protocol-testing/.panther-ivy/. REQUIRED for every write --
-                set, clear, append_journal, set_build -- which refuse with an
-                error and write nothing when it is omitted: a journal row is
-                filed in the home of the workflow it belongs to, never by the
-                workspace setting (journal map ticket 06). The reads -- get,
-                get_journal, get_build -- fall back to the active workspace as
-                a scope when it is omitted.
-            state: For action="set_build": JSON-encoded build state dict.
-                For action="append_journal": JSON-encoded event payload dict.
-            event_type: For action="append_journal": event type
-                (e.g. "decision", "error", "progress").
-            last_n: For action="get_journal": number of recent entries
-                to return (default 20).
-            outcome: For action="clear": why the workflow ended -- one of
-                "completed" (an ops-skill's terminal gate), "abandoned" (the
-                user chose to stop), "expired" (a later session cleared a
-                flag silent for more than 2 h), "superseded" (replaced by a
-                different workflow). Omitting it records "unspecified" with
-                a warning; the clear is never refused, because a zombie flag
-                is the worse failure. The clear writes the journal's
-                terminal `workflow_ended` event itself.
-            detail: For action="clear": optional free text beside the
-                closed outcome, truncated at 500 characters, never parsed.
         """
         if protocol:
             refusal = validated_identifier_or_error("protocol", protocol)

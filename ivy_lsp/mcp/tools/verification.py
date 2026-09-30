@@ -8,7 +8,9 @@ import os
 import sys
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from ivy_lsp.core.environment import ivy_entry_importable
 from ivy_lsp.core.verification import detect_isolates_for_file
@@ -545,50 +547,71 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
     @mcp.tool()
     @safe_tool(ctx=ctx)
     async def ivy_verify(
-        relative_path: str,
-        isolate: str | None = None,
-        use_cache: bool = False,
-        compact: bool = True,
-        scope: str = "",
-        timeout: float = 120.0,
-        fan_out: bool = False,
-        protocol: str | None = None,
+        relative_path: Annotated[
+            str, Field(description="Relative path to the .ivy file to check.")
+        ],
+        isolate: Annotated[
+            str | None,
+            Field(description="Optional isolate name to check in isolation."),
+        ] = None,
+        use_cache: Annotated[
+            bool,
+            Field(
+                description="When True, return the cached result if one is "
+                "available."
+            ),
+        ] = False,
+        compact: Annotated[
+            bool,
+            Field(
+                description="When True (default), strip raw_output; the "
+                "structured counterexample and its counterexample_trace "
+                "summary are kept."
+            ),
+        ] = True,
+        scope: Annotated[
+            str,
+            Field(
+                description="Optional test scope name; when the workspace "
+                "context has a matching scope, the result summary names it. "
+                "Empty (default) means no scoping."
+            ),
+        ] = "",
+        timeout: Annotated[
+            float,
+            Field(
+                description="Maximum seconds to wait for ivy_check (default "
+                "120); models with many isolates may need longer. Under "
+                "fan_out it is the budget for the whole fan-out, shared "
+                "between the isolates."
+            ),
+        ] = 120.0,
+        fan_out: Annotated[
+            bool,
+            Field(
+                description="When True and no isolate is named, verify each "
+                "declared isolate in its own run with a fair share of "
+                "timeout; the result names every isolate that reached no "
+                "verdict. Ignored with isolate=."
+            ),
+        ] = False,
+        protocol: Annotated[
+            str | None,
+            Field(
+                description="Where this run's verify_result rows are "
+                'journalled: the workflow\'s protocol, or "plugin". Never '
+                "derived from relative_path; omitted means not journalled, "
+                "and warnings say so."
+            ),
+        ] = None,
     ) -> dict:
         """Runs ivy_check on an Ivy file to verify formal properties.
 
-        Returns: {success: bool, diagnostics: [{file, line, severity, message}], check_results, cached: bool, duration_seconds, warnings: [str] when the run could not be journalled, journal_event_ids: [str] and journal_protocol_dir: str when verify_result rows were journalled (absent otherwise) -- the plugin's PostToolUse hook stamps those rows with the calling session's id}
+        Returns: {success, diagnostics: [{file, line, severity, message}], check_results, cached, duration_seconds, warnings?, journal_event_ids?, journal_protocol_dir?}
 
         Run ivy_compile first to catch compilation errors. For fast structural lint, use ivy_diagnostics mode=structural.
 
         IMPORTANT: verification takes 30s-10min depending on model complexity. Use compact=True (default) to reduce output size.
-
-        Args:
-            relative_path: Relative path to the .ivy file to check.
-            isolate: Optional isolate name to check in isolation.
-            use_cache: When True, return cached result if available.
-            compact: When True (default), strip raw_output to reduce context
-                window usage. Both the structured counterexample and its
-                formatted counterexample_trace summary are kept.
-            scope: Optional test scope name.  When set and the workspace
-                context has a matching scope, the scope name is included in
-                the result summary.  Empty string (default) = no scoping.
-            timeout: Maximum seconds to wait for ivy_check (default 120).
-                Complex models with many isolates may need longer timeouts.
-            protocol: The home to file this run's verify_result rows in --
-                the protocol of the workflow the run belongs to, or "plugin".
-                Never derived from relative_path (journal map ticket 06): a
-                run that names no protocol is not journalled, and its
-                warnings say so.
-                Under fan_out this is the budget for the whole fan-out, shared
-                out between the isolates, not a per-isolate figure.
-            fan_out: When True and no isolate was named, verify each declared
-                isolate in its own ivy_check run instead of the whole file in
-                one. Each isolate gets a fair share of timeout, so one stalled
-                isolate no longer costs the others their verdicts, and the
-                result names every isolate that reached none. Off by default:
-                a whole-file run is one solver invocation and stays cheaper
-                whenever it completes. Ignored when isolate= is given, and it
-                falls back to the whole-file run when no isolate is declared.
         """
         # Importability, not PATH: the runner launches `sys.executable -c
         # "from ivy.ivy_check import main"` (core/verification.py's

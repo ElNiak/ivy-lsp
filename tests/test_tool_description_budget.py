@@ -9,9 +9,8 @@ thin proxy that registers ``inspect.cleandoc(fn.__doc__)`` instead, and this
 module is the budget/regression suite for that proxy:
 
 1. every registered description equals the dedented handler docstring;
-2. every registered description stays under ``DESCRIPTION_BUDGET`` -- except
-   the tools still over after dedenting alone, which stay
-   ``xfail(strict=True)`` until a later task cuts their text;
+2. every registered description stays under ``DESCRIPTION_BUDGET`` (the five
+   tools still over after dedenting alone were cut by engine-landing 04);
 3. every ``@safe_tool``-decorated handler is still also spelled
    ``@mcp.tool(...)`` (the plugin's parity check parses the source for
    exactly this shape);
@@ -67,24 +66,6 @@ _EXPECTED_TOOL_NAMES = (
     "ivy_workspace",
 )
 
-# Measured (inspect.cleandoc against the real handler docstrings, via
-# ivy_lsp.mcp.server.create_mcp_app) still over DESCRIPTION_BUDGET=1900
-# after dedenting alone. Plan task 3's ruling names four of these
-# (ivy_workflow_state, ivy_search, ivy_coverage, ivy_verify); measurement
-# adds a fifth, ivy_visualize (cleandoc length 1,964) -- see the ticket 03
-# report for the full 21-row table. This is a measured deviation from the
-# ruling, not a re-decision: cutting description text is a later task (plan
-# task 4 / ticket 41), so this set stays xfail(strict=True) until that lands.
-_OVER_BUDGET_AFTER_DEDENT = frozenset(
-    {
-        "ivy_coverage",
-        "ivy_search",
-        "ivy_verify",
-        "ivy_visualize",
-        "ivy_workflow_state",
-    }
-)
-
 
 def _budget_constants() -> tuple[int, int]:
     """Import the budget constants lazily.
@@ -110,25 +91,6 @@ def app():
     """
     ctx = ToolContext(root="/tmp/test-tool-description-budget", executor=None)
     return create_mcp_app(ctx)
-
-
-def _budget_params() -> list:
-    """Build parametrize() entries, xfail-marking the measured over-budget names."""
-    params = []
-    for name in _EXPECTED_TOOL_NAMES:
-        if name in _OVER_BUDGET_AFTER_DEDENT:
-            params.append(
-                pytest.param(
-                    name,
-                    marks=pytest.mark.xfail(
-                        strict=True,
-                        reason="over budget until plan task 4 / ticket 41 cuts it",
-                    ),
-                )
-            )
-        else:
-            params.append(name)
-    return params
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +126,7 @@ class TestRegistrationUsesCleandoc:
 
 class TestDescriptionBudget:
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool_name", _budget_params())
+    @pytest.mark.parametrize("tool_name", _EXPECTED_TOOL_NAMES)
     async def test_description_within_budget(self, app, tool_name):
         """Every registered tool's description stays within DESCRIPTION_BUDGET."""
         description_budget, _client_limit = _budget_constants()

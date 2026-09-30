@@ -518,7 +518,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
 
         Run before ivy_coverage, ivy_visualize, or ivy_diagnostics mode=full. Use status=True to check staleness without rebuilding.
 
-        IMPORTANT: full index build takes 30s-5min. Use fast=True for Tier 2 (lexer-only) when full parsing is not needed.
+        IMPORTANT: full index build takes 30s-5min.
 
         Args:
             protocol: Protocol name (e.g. "quic") or "all" for all protocols.

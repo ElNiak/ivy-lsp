@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
 
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
@@ -162,54 +164,101 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
     @mcp.tool()
     @safe_tool(ctx=ctx)
     async def ivy_visualize(
-        mode: Literal[
-            "dependencies", "state_machine", "layers", "summary", "requirements"
+        mode: Annotated[
+            Literal[
+                "dependencies", "state_machine", "layers", "summary", "requirements"
+            ],
+            Field(description="Which view to render; the description lists the five."),
         ] = "dependencies",
-        relative_path: str | None = None,
-        protocol: str | None = None,
-        include_state_vars: bool = False,
-        state_var_filter: str | None = None,
-        group_by: Literal["file", "module"] = "file",
-        max_items: int = 50,
-        sort_by: Literal["name", "requirement_count"] | None = None,
-        action_name: str | None = None,
-        action_file: str | None = None,
-        offset: int = 0,
-        limit: int | None = None,
+        relative_path: Annotated[
+            str | None,
+            Field(
+                description="Optional test entry point; its transitive include "
+                "closure scopes the view. Distinct from action_file, which "
+                "filters by declaration site."
+            ),
+        ] = None,
+        protocol: Annotated[
+            str | None,
+            Field(description='Protocol name to scope results (e.g. "quic", "bgp").'),
+        ] = None,
+        include_state_vars: Annotated[
+            bool,
+            Field(
+                description="Add state-variable nodes and their writes/reads "
+                'edges to the graph. Used by mode="dependencies".'
+            ),
+        ] = False,
+        state_var_filter: Annotated[
+            str | None,
+            Field(
+                description="Keep only the state variable with exactly this "
+                'name. Used by mode="state_machine".'
+            ),
+        ] = None,
+        group_by: Annotated[
+            Literal["file", "module"],
+            Field(
+                description='"file" (default) groups by declaring file; '
+                '"module" groups by module. Used by mode="layers".'
+            ),
+        ] = "file",
+        max_items: Annotated[
+            int,
+            Field(
+                description="Maximum items per returned list (default 50); 0 "
+                "means unlimited. A capped list reports its full length as "
+                "total_<list>."
+            ),
+        ] = 50,
+        sort_by: Annotated[
+            Literal["name", "requirement_count"] | None,
+            Field(
+                description='"name" sorts rows by actionName; '
+                '"requirement_count" by total requirements, highest first. '
+                'Used by mode="summary".'
+            ),
+        ] = None,
+        action_name: Annotated[
+            str | None,
+            Field(
+                description="Show only the action with this name. Used by "
+                'mode="requirements".'
+            ),
+        ] = None,
+        action_file: Annotated[
+            str | None,
+            Field(
+                description="Show only actions declared in this file; "
+                "relative_path scopes by include closure instead. Used by "
+                'mode="requirements".'
+            ),
+        ] = None,
+        offset: Annotated[
+            int,
+            Field(
+                description="Index of the first action to return, for paging. "
+                'Used by mode="requirements".'
+            ),
+        ] = 0,
+        limit: Annotated[
+            int | None,
+            Field(
+                description="Maximum actions to return; overrides max_items. "
+                'Used by mode="summary" and mode="requirements".'
+            ),
+        ] = None,
     ) -> dict:
         """Visualizes Ivy model structure: dependency graphs, state machines, layers, and action summaries.
 
-        Modes:
-        - dependencies: file/module dependency graph → {nodes: [{id, file, type}], edges: [{source, target}]}
-        - state_machine: state transitions per protocol object → {states[], transitions: [{from, to, action, guard?}]}
-        - layers: layered architecture overview → {layers: [{name, files[], role}]}
-        - summary: per-action requirement counts and state variable usage → {actions: [{name, requirement_count, state_vars[]}]}
-        - requirements: requirements organized by action boundaries → {actions: [{name, before[], after[], monitors[]}]}
+        Modes (each result also carries mode and scopeInfo):
+        - dependencies: action dependency graph → {nodes, edges, truncated}
+        - state_machine: state variables and the actions that move them → {nodes, transitions, truncated}
+        - layers: actions and state variables grouped by file or module → {layers}
+        - summary: per-action requirement and state-variable counts → {rows, totals}
+        - requirements: per-action monitors, paged → {actions, pagination}
 
         Run ivy_index first. For RFC coverage stats (not per-action), use ivy_coverage mode=stats instead.
-
-        Args:
-            mode: Visualization to render (see the list above).
-            relative_path: Optional test entry point to scope the view to; its
-                transitive include closure defines the scope.
-            protocol: Protocol name to scope results (e.g. "quic", "bgp").
-            include_state_vars: Add state-variable nodes to the dependency
-                graph. Used by mode="dependencies".
-            state_var_filter: Restrict the state machine to variables matching
-                this name. Used by mode="state_machine".
-            group_by: How to group the layer overview ("file" by default).
-                Used by mode="layers".
-            max_items: Maximum number of items per list in the response
-                (default 50). Set to 0 for unlimited.
-            sort_by: Sort key for the action summary. Used by mode="summary".
-            action_name: Show only this action. Used by mode="requirements".
-            action_file: Show only actions declared in this file. Distinct from
-                relative_path, which scopes by include closure rather than by
-                declaration site. Used by mode="requirements".
-            offset: Index of the first action to return, for paging through
-                mode="requirements".
-            limit: Maximum actions to return; overrides max_items for
-                mode="summary" and mode="requirements".
         """
         _tc = ToolTraceContext(
             "ivy_visualize",

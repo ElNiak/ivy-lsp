@@ -14,7 +14,9 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
 
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.infra.utils.source_masking import mask_non_code
@@ -889,48 +891,76 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
     @mcp.tool()
     @safe_tool(ctx=ctx)
     async def ivy_coverage(
-        mode: Literal["matrix", "stats", "gaps", "diff"] = "stats",
-        relative_path: str | None = None,
-        protocol: str | None = None,
-        compact: bool = True,
-        max_items: int = 50,
-        scope: str = "",
+        mode: Annotated[
+            Literal["matrix", "stats", "gaps", "diff"],
+            Field(
+                description="Which analysis to run; the description lists the "
+                "four modes."
+            ),
+        ] = "stats",
+        relative_path: Annotated[
+            str | None,
+            Field(
+                description="Optional scope for the analysis, resolved in "
+                "three ways: a directory covers everything beneath it; a test "
+                "entry point the requirement graph knows covers its "
+                "transitive include closure (endpoint-mirror scoping, "
+                "NCT-aligned); anything else covers that one file. Used by "
+                'every mode, though "gaps" scopes through the visualization '
+                "layer and narrows only for an exact test entry point."
+            ),
+        ] = None,
+        protocol: Annotated[
+            str | None,
+            Field(
+                description="Protocol name to scope results (used by "
+                '"gaps", "stats", and "diff" modes; "diff" must match the '
+                'protocol passed to the "stats" call that set the baseline '
+                "it compares against). Inferred from relative_path when "
+                "omitted."
+            ),
+        ] = None,
+        compact: Annotated[
+            bool,
+            Field(
+                description="When True (default), strip internal fields "
+                "(_uncovered_ids_full, _covered_ids) from stats results to "
+                "reduce context window usage."
+            ),
+        ] = True,
+        max_items: Annotated[
+            int,
+            Field(
+                description="Maximum number of list items to return (default "
+                "50); 0 disables this cut. matrix: cuts the matrix rows. "
+                "gaps: cuts uncoveredRfcRequirements, unguardedStateVars, "
+                "orphanRequirements and the pattern-coverage gap lists. "
+                "diff: cuts new_gaps and recovered. stats: cuts uncovered_ids "
+                "only when compact is True, and uncovered_ids is capped at 50 "
+                "whatever max_items is."
+            ),
+        ] = 50,
+        scope: Annotated[
+            str,
+            Field(
+                description="Optional test scope name from the workspace "
+                "context. When set and relative_path is not provided, the "
+                "scope's test file becomes the relative_path. Empty string "
+                "(default) = no scope-based override."
+            ),
+        ] = "",
     ) -> dict:
         """Analyzes RFC requirement coverage across Ivy protocol models.
 
         Modes:
-        - matrix: requirement-to-annotation traceability map -> {matrix[], coverage_pct, warnings[]}
-        - stats: coverage by priority (MUST/SHOULD/MAY) and layer -> {summary, by_level: {MUST|SHOULD|MAY: {total, covered}}, by_layer{}}
-        - gaps: unguarded state vars, uncovered requirements, orphan annotations -> {unguarded[], uncovered[], orphans[]}
-        - diff: delta against last stats baseline -> {new_gaps[], recovered[], delta_pct}
+        - matrix: requirement-to-annotation traceability map -> {total_requirements, covered, uncovered, matrix}
+        - stats: coverage by priority (MUST/SHOULD/MAY) and layer -> {total, covered, uncovered, coverage_percent, by_level, by_layer, uncovered_ids}
+        - gaps: unguarded state vars, uncovered requirements, orphan annotations -> {unguardedStateVars, uncoveredRfcRequirements, orphanRequirements}
+        - diff: delta against last stats baseline -> {delta_percent, delta_direction, new_gaps, recovered}
 
         Run ivy_index first to populate the semantic model. Use ivy_extract_requirements to load manifests before first matrix/stats run.
 
         IMPORTANT: point relative_path at a test entry point for NCT-aligned results -- a test resolves to its transitive include closure, which is the scope the methodology is defined over. A directory scopes to everything beneath it, and any other file scopes to itself.
-
-        Args:
-            mode: Analysis mode ("matrix", "stats", "gaps", or "diff").
-            relative_path: Optional scope for the analysis, resolved in three
-                ways: a directory covers everything beneath it; a test entry
-                point the requirement graph knows covers its transitive include
-                closure (endpoint-mirror scoping, NCT-aligned); anything else
-                covers that one file. Used by every mode, though "gaps" scopes
-                through the visualization layer and narrows only for an exact
-                test entry point.
-            protocol: Protocol name to scope results (used by "gaps", "stats",
-                and "diff" modes; "diff" must match the protocol passed to
-                the "stats" call that set the baseline it compares against).
-                Inferred from relative_path when omitted.
-            compact: When True (default), strip internal fields
-                (_uncovered_ids_full, _covered_ids) from stats results
-                to reduce context window usage.
-            max_items: Maximum number of list items to return (default 50).
-                Truncates matrix rows and uncovered_ids lists.  Set to 0
-                to disable truncation.
-            scope: Optional test scope name from the workspace context.
-                When set and relative_path is not provided, the scope's test
-                file becomes the relative_path.  Empty string (default) = no
-                scope-based override.
         """
         # Resolve a named scope -> relative_path when one is provided
         _resolved_scope = None

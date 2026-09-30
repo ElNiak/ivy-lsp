@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Dict, List
+from typing import Annotated, Any, Dict, List
+
+from pydantic import Field
 
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, safe_tool
@@ -143,12 +145,36 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
 
     @mcp.tool()
     @safe_tool(ctx=ctx)
-    async def ivy_search(q: str = "", protocol: str | None = None, limit: int = 25):
+    async def ivy_search(
+        q: Annotated[
+            str,
+            Field(
+                description="Substring to look for, matched against each "
+                "record's RFC description, formula text and file:line id. "
+                "Required; a blank query is refused rather than answered with "
+                'zero hits, because it searched nothing. It defaults to "" '
+                "only so that omitting it hits that explicit guard rather "
+                "than a raw schema-validation error."
+            ),
+        ] = "",
+        protocol: Annotated[
+            str | None,
+            Field(
+                description='Restrict the corpus to one protocol, e.g. "bgp". '
+                "Matched case-insensitively. Omit to search every protocol "
+                "the graph covers."
+            ),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(
+                description="Maximum records to return, default 25. Must be at "
+                'least 1. When more matched, "truncated" is true and '
+                '"total_matches" gives the full count.'
+            ),
+        ] = 25,
+    ):
         """Find modelled predicates by substring, over RFC text and formulas.
-
-        Searches THIS workspace's Ivy model corpus: every require/ensure/
-        assume/assert the requirement graph holds, matched against the RFC
-        sentence it is tagged with, its formula, and its file:line id.
 
         This is a case-insensitive SUBSTRING match, in corpus order. It does
         not rank, stem, tokenise or correct spelling -- "holdtimer" will not
@@ -165,32 +191,6 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
         Returns {query, protocol, corpus_size, described_records,
         total_matches, count, truncated, results: [{id, kind, formula_text,
         description, req_ids, file, line, protocol}]}.
-
-        Read count against BOTH counters before concluding anything from a
-        zero. corpus_size 0 means the scope matched no predicates. Otherwise
-        described_records 0 means nothing in scope carries an RFC description,
-        so the description half of the search matched empty strings and a miss
-        on RFC wording proves nothing. Only when both counters are non-zero is
-        zero hits a real miss.
-
-        A "note" is present whenever either counter is 0, and it distinguishes
-        an untagged scope from a workspace whose manifests never loaded. Do
-        NOT read described_records 0 as a broken server on its own -- the note
-        says which of the two it is.
-
-        Args:
-            q: Substring to look for, matched against each record's RFC
-                description, formula text and file:line id. Required; a
-                blank query is refused rather than answered with zero hits,
-                because it searched nothing. It defaults to "" only so that
-                omitting it hits that explicit guard rather than a raw
-                schema-validation error.
-            protocol: Restrict the corpus to one protocol, e.g. "bgp".
-                Matched case-insensitively. Omit to search every protocol
-                the graph covers.
-            limit: Maximum records to return, default 25. Must be at least 1.
-                When more matched, "truncated" is true and "total_matches"
-                gives the full count.
         """
         if not q.strip():
             return error_response(
