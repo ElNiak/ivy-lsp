@@ -101,7 +101,7 @@ def _show_stub():
 async def _call(ivy_model_info, show, **kwargs):
     with (
         patch.object(verification, "shared_ivy_show", show),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_show"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         result = await ivy_model_info(relative_path="model.ivy", **kwargs)
     return _payload(result)

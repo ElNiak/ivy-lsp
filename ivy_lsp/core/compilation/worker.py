@@ -86,17 +86,60 @@ class _LimitedWriter(io.TextIOBase):
         return self._count >= self._limit
 
 
+def _record_install(canonical_root: Optional[str], real_stderr) -> Optional[str]:
+    """Record this worker's Ivy install; return its origin for the DIAG line.
+
+    Never raises, so a recording failure never costs the compile: it is logged
+    at WARNING and the origin reads as None. On a mismatch the one-line
+    message also goes to *real_stderr*, because the logging WARNING reaches
+    only the worker's stderr capture, which a successful compile discards.
+
+    Args:
+        canonical_root: The parent's canonical Ivy root, or None.
+        real_stderr: The stream that was ``sys.stderr`` before the capture
+            replaced it, or None.
+
+    Returns:
+        The recorded ``ivy.ivy_check`` origin, or None when unknown.
+    """
+    try:
+        # Imported here, not at module top: the spawned child imports this
+        # module from the working tree, and a broken import must cost only
+        # the record.
+        from ivy_lsp.core.environment import record_ivy_install
+
+        install = record_ivy_install("compile_worker", canonical_root=canonical_root)
+    except Exception as exc:
+        logger.warning(
+            "Compile worker could not record its Ivy install (canonical_root=%s): "
+            "%s: %s",
+            canonical_root,
+            type(exc).__name__,
+            exc,
+        )
+        return None
+    if install.match is False and real_stderr is not None:
+        try:
+            real_stderr.write(install.mismatch_message() + "\n")
+            real_stderr.flush()
+        except (OSError, ValueError) as write_err:
+            logger.debug("Could not write the Ivy mismatch line: %s", write_err)
+    return install.origin
+
+
 def compiler_worker(
     source: str,
     filename: str,
     result_conn: Connection,
     cwd: Optional[str],
     scratch_dir: str,
+    canonical_root: Optional[str] = None,
 ) -> None:
     """Run the full Ivy compilation pipeline in an isolated process.
 
     1. Set CWD to *cwd* (for include resolution; *filename*'s siblings and
-       any layered includes are resolved relative to it).
+       any layered includes are resolved relative to it), import Ivy, and
+       record which Ivy this process imported.
     2. Write source to a private scratch file under *scratch_dir* -- never
        into *cwd*, which in production holds symlinks to real protocol
        ``.ivy`` files -- and load it via ``ivy_load_file`` (matching the
@@ -119,10 +162,17 @@ def compiler_worker(
         scratch_dir: Private per-manager temp directory to write this
             compile's source into. Required -- the worker never falls
             back to writing elsewhere.
+        canonical_root: The parent's canonical Ivy root, recorded as-is.
+            It defaults to None (the worker computes its own) because a
+            running parent loaded before this parameter existed passes
+            only the five arguments above.
     """
     # --- FD isolation ---
     # stdout is the JSON-RPC pipe back to the parent; any write corrupts it.
     # stderr inherits the parent's stderr and floods it with "redefining" warnings.
+    # The real stderr is kept for the one line that must reach it (an Ivy
+    # install mismatch); the capture is discarded on a successful compile.
+    _real_stderr = sys.stderr
     _captured_stderr = _LimitedWriter(50)
     sys.stdout = open(os.devnull, "w")  # noqa: SIM115 — intentional devnull redirect
     sys.stderr = _captured_stderr  # type: ignore[assignment]
@@ -137,14 +187,19 @@ def compiler_worker(
         import ivy.ivy_module as im
         import ivy.ivy_utils as iu
 
+        # Never raises; warns when the imported Ivy is not the canonical one.
+        origin = _record_install(canonical_root, _real_stderr)
+
         # --- Step 8: Diagnostic instrumentation ---
+        # `ivy.__file__` is None under the production (namespace) install, so
+        # the DIAG line names the recorded ivy_check origin instead.
         logger.debug(
-            "DIAG: subprocess env — ivy.__file__=%s, "
+            "DIAG: subprocess env — ivy_check origin=%s, "
             "std_include_dir=%s, "
             "ivy_version=%s, "
             "cwd=%s, "
             "scratch_dir=%s",
-            getattr(__import__("ivy"), "__file__", "UNKNOWN"),
+            origin,
             iu.get_std_include_dir(),
             iu.get_string_version(),
             os.getcwd(),

@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import shutil
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from ivy_lsp.core.environment import ivy_entry_importable
 from ivy_lsp.core.verification import detect_isolates_for_file
 from ivy_lsp.core.verification import run_ivy_check as shared_ivy_check
 from ivy_lsp.core.verification import run_ivy_compile as shared_ivy_compile
@@ -25,6 +26,7 @@ from ivy_lsp.mcp.tools import (
     tool_phase,
 )
 from ivy_lsp.mcp.tools._helpers import (
+    _typed,
     identifier_problem,
     resolve_effective_protocol,
     resolve_scope,
@@ -588,11 +590,21 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 whenever it completes. Ignored when isolate= is given, and it
                 falls back to the whole-file run when no isolate is declared.
         """
-        if not shutil.which("ivy_check"):
-            return error_response(
-                "ivy_check CLI not found on PATH. "
-                "This tool requires the Ivy compiler, typically available "
-                "inside Docker containers built by PANTHER."
+        # Importability, not PATH: the runner launches `sys.executable -c
+        # "from ivy.ivy_check import main"` (core/verification.py's
+        # _ivy_entry_command), so a console script on PATH is never used. A
+        # broken ivy package reads as not importable (with a WARNING), so this
+        # stays an environment_missing ERROR rather than an internal_error.
+        if not ivy_entry_importable("ivy_check"):
+            return _typed(
+                error_response(
+                    "ivy.ivy_check is not importable by this server's "
+                    f"interpreter ({sys.executable}). ivy_verify runs Ivy in "
+                    "that interpreter, so Ivy must be installed into it."
+                ),
+                "ivy_verify",
+                _outcome.ERROR,
+                "environment_missing",
             )
         logger.debug(
             "[ivy_verify] workspace=%s, args=%r",
@@ -930,11 +942,21 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 context has a matching scope, the scope name is included in
                 the result summary.  Empty string (default) = no scoping.
         """
-        if not shutil.which("ivyc") and ctx.executor is None:
-            return error_response(
-                "ivyc CLI not found on PATH and no Docker image configured. "
-                "This tool requires the Ivy compiler, typically available "
-                "inside Docker containers built by PANTHER."
+        # ivyc is ivy.ivy_to_cpp's entry. With an executor configured, this
+        # skips the local-module probe only: the Docker path below also needs
+        # ctx.base_path, and it may still fall back to the local subprocess
+        # (on ImportError, ConnectionError, OSError or RuntimeError).
+        if ctx.executor is None and not ivy_entry_importable("ivy_to_cpp"):
+            return _typed(
+                error_response(
+                    "ivy.ivy_to_cpp is not importable by this server's "
+                    f"interpreter ({sys.executable}), and no Docker image is "
+                    "configured. Without Docker, ivy_compile runs Ivy in that "
+                    "interpreter, so Ivy must be installed into it."
+                ),
+                "ivy_compile",
+                _outcome.ERROR,
+                "environment_missing",
             )
         logger.debug(
             "[ivy_compile] workspace=%s, args=%r",
@@ -1112,12 +1134,16 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             relative_path: Relative path to the .ivy file to inspect.
             isolate: Optional isolate name for a specific isolate.
         """
-        if not shutil.which("ivy_show"):
-            return error_response(
-                "ivy_show CLI not found on PATH. "
-                "This tool requires the Ivy compiler, which is typically "
-                "available inside Docker containers built by PANTHER. "
-                "Run 'panther run' with a config to build the Docker environment first."
+        if not ivy_entry_importable("ivy_show"):
+            return _typed(
+                error_response(
+                    "ivy.ivy_show is not importable by this server's "
+                    f"interpreter ({sys.executable}). ivy_model_info runs Ivy "
+                    "in that interpreter, so Ivy must be installed into it."
+                ),
+                "ivy_model_info",
+                _outcome.ERROR,
+                "environment_missing",
             )
         logger.debug(
             "[ivy_model_info] workspace=%s, args=%r",

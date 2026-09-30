@@ -179,7 +179,7 @@ async def test_fan_out_runs_one_check_per_isolate(tmp_path):
     stub = _stub_checks({"iso_a": _check_run("iso_a"), "iso_b": _check_run("iso_b")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
 
@@ -195,7 +195,7 @@ async def test_default_is_a_single_whole_file_run(tmp_path):
     stub = _stub_checks({None: _check_run("iso_a")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(await ivy_verify(relative_path="entry.ivy"))
 
@@ -210,7 +210,7 @@ async def test_no_detected_isolates_falls_back_to_whole_file(tmp_path):
     stub = _stub_checks({None: _check_run("this")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
 
@@ -270,7 +270,7 @@ async def test_an_unbuilt_model_degrades_the_fan_out_to_whole_file(tmp_path):
     stub = _stub_checks({None: _check_run("this")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
 
@@ -290,7 +290,7 @@ async def test_an_explicit_isolate_wins_over_fan_out(tmp_path):
     stub = _stub_checks({"iso_a": _check_run("iso_a")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(
             await ivy_verify(relative_path="entry.ivy", isolate="iso_a", fan_out=True)
@@ -311,7 +311,7 @@ async def test_every_isolate_passing_is_a_pass(tmp_path):
     stub = _stub_checks({"iso_a": _check_run("iso_a"), "iso_b": _check_run("iso_b")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
 
@@ -332,7 +332,7 @@ async def test_a_refutation_is_not_collapsed_by_a_neighbours_timeout(tmp_path):
     )
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
 
@@ -351,7 +351,7 @@ async def test_every_isolate_timing_out_is_incomplete(tmp_path):
     )
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
 
@@ -368,7 +368,7 @@ async def test_a_fan_out_pass_says_the_whole_file_scope_was_not_attempted(tmp_pa
     stub = _stub_checks({"iso_a": _check_run("iso_a"), "iso_b": _check_run("iso_b")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
 
@@ -385,7 +385,7 @@ async def test_a_ran_timeout_beside_a_pass_is_incomplete(tmp_path):
     stub = _stub_checks({"iso_a": _check_run("iso_a"), "iso_b": _timeout_run("iso_b")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
 
@@ -403,7 +403,7 @@ async def test_an_unevaluated_isolate_is_listed_in_check_results(tmp_path):
     stub = _stub_checks({"iso_a": _check_run("iso_a"), "iso_b": _timeout_run("iso_b")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(await ivy_verify(relative_path="entry.ivy", fan_out=True))
 
@@ -430,7 +430,7 @@ async def test_the_budget_is_shared_between_isolates(tmp_path):
     with (
         patch.object(verification, "shared_ivy_check", stub),
         patch.object(verification, "time", clock),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(
             await ivy_verify(relative_path="entry.ivy", fan_out=True, timeout=100.0)
@@ -458,7 +458,7 @@ async def test_an_exhausted_budget_stops_the_fan_out(tmp_path):
     with (
         patch.object(verification, "shared_ivy_check", stub),
         patch.object(verification, "time", clock),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(
             await ivy_verify(relative_path="entry.ivy", fan_out=True, timeout=100.0)
@@ -487,7 +487,7 @@ async def test_a_skipped_isolate_denies_the_fan_out_a_pass(tmp_path):
     with (
         patch.object(verification, "shared_ivy_check", stub),
         patch.object(verification, "time", clock),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(
             await ivy_verify(relative_path="entry.ivy", fan_out=True, timeout=100.0)
@@ -516,7 +516,7 @@ async def test_each_isolate_is_journalled_on_its_own(tmp_path):
         patch.object(
             verify_journal, "journal_verify_result", return_value=[]
         ) as journal,
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         await ivy_verify(relative_path="entry.ivy", fan_out=True)
 
@@ -530,7 +530,7 @@ async def test_each_isolate_result_is_cached_under_its_own_key(tmp_path):
     stub = _stub_checks({"iso_a": _check_run("iso_a"), "iso_b": _check_run("iso_b")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
         stub.reset_mock()
@@ -559,7 +559,7 @@ async def test_a_fan_out_verdict_is_never_served_to_a_plain_request(tmp_path):
     )
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
         assert stub.await_count == 2
@@ -583,7 +583,7 @@ async def test_a_whole_file_verdict_is_never_served_to_a_fan_out_request(tmp_pat
     )
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         await ivy_verify(relative_path="entry.ivy", use_cache=True)
         assert stub.await_count == 1
@@ -602,7 +602,7 @@ async def test_a_repeated_fan_out_hits_its_own_cache_entry(tmp_path):
     stub = _stub_checks({"iso_a": _check_run("iso_a"), "iso_b": _check_run("iso_b")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
         data = _payload(
@@ -625,7 +625,7 @@ async def test_an_unresolvable_include_is_named_in_the_result(tmp_path):
     stub = _stub_checks({None: _check_run("this")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         data = _payload(await ivy_verify(relative_path="entry.ivy", use_cache=True))
 
@@ -695,7 +695,7 @@ async def test_an_incomplete_closure_is_not_served_across_a_verify(tmp_path):
     stub = _stub_checks({None: _check_run("this")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         await ivy_verify(relative_path="entry.ivy", use_cache=True)
         data = _payload(await ivy_verify(relative_path="entry.ivy", use_cache=True))
@@ -717,7 +717,7 @@ async def test_a_raise_before_the_run_releases_the_in_flight_slot(tmp_path):
     stub = _stub_checks({None: _check_run("this")})
     with (
         patch.object(verification, "shared_ivy_check", stub),
-        patch.object(verification.shutil, "which", return_value="/usr/bin/ivy_check"),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
     ):
         with patch.object(
             verification,

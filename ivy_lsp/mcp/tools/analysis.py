@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import shutil
 from typing import Any, Literal
 
+from ivy_lsp.core.environment import ivy_entry_importable, recorded_ivy_install
 from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
+from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import (
@@ -27,6 +28,22 @@ from ivy_lsp.mcp.tools.workspace import protocols_summary
 logger = logging.getLogger(__name__)
 
 _extractor = TieredExtractor()
+
+
+def _ivy_entry_capabilities() -> dict[str, bool]:
+    """The ``ivy_status`` capability booleans, under their historical keys.
+
+    Returns:
+        ``ivy_check``, ``ivyc`` (the entry of ``ivy.ivy_to_cpp``) and
+        ``ivy_show``, each :func:`ivy_entry_importable` of its module (False,
+        with a WARNING, for a broken ``ivy`` package, so ``ivy_status`` still
+        answers).
+    """
+    return {
+        "ivy_check": ivy_entry_importable("ivy_check"),
+        "ivyc": ivy_entry_importable("ivy_to_cpp"),
+        "ivy_show": ivy_entry_importable("ivy_show"),
+    }
 
 
 def register_analysis_tools(mcp: Any, ctx: Any) -> None:
@@ -294,11 +311,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         _tc = ToolTraceContext("ivy_status", {"mode": "capabilities"})
         result: dict[str, Any] = {
             "success": True,
-            "cli_tools": {
-                "ivy_check": shutil.which("ivy_check") is not None,
-                "ivyc": shutil.which("ivyc") is not None,
-                "ivy_show": shutil.which("ivy_show") is not None,
-            },
+            "cli_tools": _ivy_entry_capabilities(),
             "mcp_tools": {
                 name: {
                     "category": meta.get("category", ""),
@@ -383,6 +396,18 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         else:
             health["workspace_context"] = "unavailable (not loaded)"
 
+        # This answering process's record only: ivy_status is local_only, so a
+        # sidecar's record is never consulted here.
+        install = recorded_ivy_install()
+        if install is None:
+            health["ivy_install"] = "unavailable (not recorded)"
+        else:
+            refuse = get_config().ivy_install.refuse_on_mismatch
+            health["ivy_install"] = {
+                **install.as_dict(),
+                "on_mismatch": "refuse" if refuse else "warn",
+            }
+
         if hasattr(ctx, "get_verify_cache_summary"):
             try:
                 health["verification_cache"] = ctx.get_verify_cache_summary()
@@ -404,11 +429,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             }
         health["tool_metrics"] = tool_stats
 
-        health["capabilities"] = {
-            "ivy_check": shutil.which("ivy_check") is not None,
-            "ivyc": shutil.which("ivyc") is not None,
-            "ivy_show": shutil.which("ivy_show") is not None,
-        }
+        health["capabilities"] = _ivy_entry_capabilities()
 
         try:
             ivy_files = ctx.find_ivy_files(ctx.root)
@@ -428,11 +449,11 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
     async def ivy_status(
         mode: Literal["capabilities", "health"] = "capabilities",
     ) -> dict:
-        """Reports server state: available CLI tools, MCP tool metadata, and runtime health.
+        """Reports server state: whether Ivy is importable, MCP tool metadata, and runtime health.
 
         Modes:
-        - capabilities: CLI tool availability, parsing tier, staging health → {cli_tools, mcp_tools, mcp_tool_count, workspace_index_loaded, parsing_tiers, staging_health}
-        - health: uptime, memory, cache status, tool call metrics → {server, model_status, verification_cache, tool_metrics, capabilities, workspace_files, workspace_context, protocols}
+        - capabilities: Ivy entry-module importability (cli_tools: ivy_check, ivyc, ivy_show booleans — importable by this server's interpreter, not on PATH), parsing tier, staging health → {cli_tools, mcp_tools, mcp_tool_count, workspace_index_loaded, parsing_tiers, staging_health}
+        - health: uptime, memory, cache status, tool call metrics → {server, model_status, verification_cache, tool_metrics, capabilities, workspace_files, workspace_context, ivy_install, protocols}
 
         Use capabilities to check prerequisites before ivy_verify or ivy_compile.
         """

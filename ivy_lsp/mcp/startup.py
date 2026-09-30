@@ -14,6 +14,7 @@ if sys.version_info >= (3, 11):
 else:
     from exceptiongroup import BaseExceptionGroup as _BaseExceptionGroup
 
+from ivy_lsp.core.environment import record_ivy_install
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
 from ivy_lsp.mcp.server import McpServerState, _sidecar_monitor, create_mcp_app
@@ -168,6 +169,15 @@ def start_mcp(
             "IncludeResolver init failed; tier-1 parsing will be limited",
             exc_info=True,
         )
+
+    # --- Which Ivy this process imported (never raises; warns on mismatch) ---
+    # The detected root when there is one; ws_config is still None here when
+    # detection itself raised above. That root may be the panther_ivy
+    # directory (the PANTHER heuristic) or a PANTHER checkout (an explicit
+    # --workspace is kept as given); the canonical-root check accepts both.
+    record_ivy_install(
+        "mcp", workspace_root=getattr(ws_config, "workspace_root", None) or root
+    )
 
     # Create executor for Docker-aware compilation
     executor = None

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from ivy_lsp.core import environment as ivy_environment
 from ivy_lsp.infra.config import reset_config
 
 
@@ -19,6 +20,18 @@ def _reset_server_config():
     reset_config()
     yield
     reset_config()
+
+
+@pytest.fixture(autouse=True)
+def _reset_ivy_install_record(monkeypatch):
+    """Start every test with no Ivy install record, and restore it afterwards.
+
+    ``start_mcp``, ``_setup_indexer`` and the worker initialisers write a
+    process-global record (``ivy_lsp.core.environment._recorded_install``);
+    without this, one test's in-process start would leak its record into the
+    next.
+    """
+    monkeypatch.setattr(ivy_environment, "_recorded_install", None)
 
 
 @pytest.fixture(autouse=True)

@@ -1,6 +1,7 @@
 """Ivy Language Server implementation."""
 
 import logging
+import os
 import threading
 import time
 import uuid
@@ -12,6 +13,7 @@ from pygls.lsp.server import LanguageServer
 # Apply pygls patches at import time (side-effect import).
 import ivy_lsp.lsp.pygls_patches  # noqa: F401
 from ivy_lsp import __version__
+from ivy_lsp.core.environment import record_ivy_install
 from ivy_lsp.infra.observability import (
     LogCategory,
     LogEvent,
@@ -295,6 +297,14 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         Args:
             port: Desired port (0 = default 19847). Auto-increments on conflict.
         """
+        # Record this process's Ivy install before the port file exists: once
+        # it does, delegated tool calls run here and the install gate reads
+        # this record, long before _setup_indexer re-records with the detected
+        # root. The root is the one the sidecar's context falls back to
+        # (mcp/sidecar.py). Never raises.
+        record_ivy_install(
+            "lsp", workspace_root=os.environ.get("IVY_WORKSPACE_ROOT") or os.getcwd()
+        )
         try:
             from ivy_lsp.mcp.sidecar import start_mcp_http_thread
 

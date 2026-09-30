@@ -82,6 +82,11 @@ class CompilerManager:
 
         self._cancel_if_running(filepath)
 
+        # Parent side only: the spawned child imports this module from the
+        # working tree to find _worker_entry, and must not import the
+        # environment module (and its config) through it.
+        from ivy_lsp.core.environment import canonical_root_for_workers
+
         ctx = multiprocessing.get_context("spawn")
         parent_conn, child_conn = ctx.Pipe(duplex=False)
         try:
@@ -93,6 +98,9 @@ class CompilerManager:
                     child_conn,
                     self._staging_dir,
                     self._scratch_dir,
+                    # Read per compile, so a record written after this
+                    # manager was built is still the one handed down.
+                    canonical_root_for_workers(),
                 ),
                 daemon=True,
             )
@@ -403,8 +411,14 @@ def _worker_entry(
     result_conn: multiprocessing.connection.Connection,
     cwd: Optional[str],
     scratch_dir: str,
+    canonical_root: Optional[str] = None,
 ) -> None:
-    """Trampoline into the real worker (avoids pickling issues)."""
+    """Trampoline into the real worker (avoids pickling issues).
+
+    *canonical_root* defaults to None because the spawned child imports this
+    function from the working tree while a running parent, loaded before the
+    parameter existed, passes only the five arguments before it.
+    """
     from ivy_lsp.core.compilation.worker import compiler_worker
 
-    compiler_worker(source, filename, result_conn, cwd, scratch_dir)
+    compiler_worker(source, filename, result_conn, cwd, scratch_dir, canonical_root)

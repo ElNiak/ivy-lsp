@@ -52,6 +52,8 @@ DESCRIPTION_BUDGET = 1900
 # ---------------------------------------------------------------------------
 # Per-tool metadata (cost, category, model dependency)
 # `local_only`: skip sidecar delegation — tool runs faster locally than via HTTP round-trip.
+# `install_gate`: what an Ivy install mismatch does to the tool (see
+# _check_ivy_install) -- "refuse" or "warn"; absent means no effect.
 # ---------------------------------------------------------------------------
 
 _TOOL_METADATA: dict[str, dict[str, Any]] = {
@@ -61,6 +63,7 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
         "needs_model": False,
         "rendering": "hook",
         "tier": "blocking",
+        "install_gate": "refuse",
     },
     "ivy_assumptions": {
         "cost": "medium",
@@ -68,6 +71,7 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
         "needs_model": False,
         "rendering": "raw",
         "tier": "slow",
+        "install_gate": "refuse",
     },
     "ivy_compile": {
         "cost": "high",
@@ -75,6 +79,7 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
         "needs_model": False,
         "rendering": "hook",
         "tier": "blocking",
+        "install_gate": "refuse",
     },
     "ivy_model_info": {
         "cost": "medium",
@@ -82,6 +87,7 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
         "needs_model": False,
         "rendering": "raw",
         "tier": "fast",
+        "install_gate": "warn",
     },
     "ivy_diagnostics": {
         "cost": "medium",
@@ -216,6 +222,7 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
         "needs_model": False,
         "rendering": "raw",
         "tier": "blocking",
+        "install_gate": "refuse",
     },
 }
 
@@ -583,6 +590,108 @@ def _check_model_readiness(ctx: Any, tool_name: str) -> dict | None:
     return None
 
 
+def _check_ivy_install(tool_name: str) -> tuple[CallToolResult | None, str | None]:
+    """Apply *tool_name*'s Ivy-install gate against this process's record.
+
+    Called after the sidecar-delegation branch has returned, so a delegated
+    call is gated inside the sidecar, by the sidecar's own record, and never
+    by the delegating process's.
+
+    Args:
+        tool_name: The tool being called. Its ``install_gate`` metadata
+            (``"refuse"``, ``"warn"``, or absent) decides the effect.
+
+    Returns:
+        ``(refusal, warning)``. *refusal* is the ERROR ``ivy_install_mismatch``
+        envelope to return instead of running the tool: a ``"refuse"`` tool
+        with ``ivy_install.refuse_on_mismatch`` on. *warning* is the entry to
+        append to the tool's ``warnings`` when it returns a dict: a ``"warn"``
+        tool in either flag state, or a ``"refuse"`` tool with the flag off.
+        Both are None when the tool has no gate, this process has no record,
+        or the record's ``match`` is not False (None means "cannot tell").
+    """
+    gate = _TOOL_METADATA.get(tool_name, {}).get("install_gate")
+    if gate is None:
+        return None, None
+    # Lazy imports, like this module's other config reads.
+    from ivy_lsp.core.environment import recorded_ivy_install
+    from ivy_lsp.infra.config import get_config
+
+    record = recorded_ivy_install()
+    if record is None or record.match is not False:
+        return None, None
+    if gate == "refuse" and get_config().ivy_install.refuse_on_mismatch:
+        logger.info(
+            "[TOOL-SKIP] %s: refused, ivy_install.refuse_on_mismatch is on: %s",
+            tool_name,
+            record.mismatch_message(),
+        )
+        refusal = _error_result(
+            {
+                "success": False,
+                "tool": tool_name,
+                "message": record.mismatch_message(),
+                "ivy_install": record.as_dict(),
+            },
+            status=_outcome.ERROR,
+            reason="ivy_install_mismatch",
+        )
+        return refusal, None
+    return None, "ivy_install_mismatch: " + record.mismatch_message()
+
+
+def _attach_install_warning(tool_name: str, result: Any, warning: str) -> None:
+    """Append *warning* to a dict result's ``warnings`` list, creating it when absent.
+
+    A result that is not a dict (a JSON string, a ``CallToolResult``), or a
+    ``warnings`` value that is not a list, is left as the tool returned it, and
+    the dropped warning is logged at WARNING rather than lost silently.
+
+    Args:
+        tool_name: The tool that produced *result*, for the log line.
+        result: The tool's result; a dict is mutated in place.
+        warning: The entry :func:`_check_ivy_install` returned.
+    """
+    if not isinstance(result, dict):
+        logger.warning(
+            "%s returned a %s result, which cannot carry warnings; not adding: %s",
+            tool_name,
+            type(result).__name__,
+            warning,
+        )
+        return
+    existing = result.setdefault("warnings", [])
+    if isinstance(existing, list):
+        existing.append(warning)
+        return
+    logger.warning(
+        "%s returned a non-list warnings field (%s); not adding: %s",
+        tool_name,
+        type(existing).__name__,
+        warning,
+    )
+
+
+def _with_install_warning(data: dict, warning: str | None) -> dict:
+    """Return *data*, one of ``safe_tool``'s own error envelopes, with *warning*.
+
+    Every result of a call made under a mismatched install carries the warning
+    (Engine Landing 19, ruling 5), including the envelopes ``safe_tool`` builds
+    itself -- queue timeout, cancellation, timeout, abort, internal error --
+    and not only a dict the tool returned.
+
+    Args:
+        data: The envelope payload, mutated in place.
+        warning: The entry :func:`_check_ivy_install` returned, or None.
+
+    Returns:
+        *data*, with ``warnings: [warning]`` when *warning* is set.
+    """
+    if warning is not None:
+        data["warnings"] = [warning]
+    return data
+
+
 # ---------------------------------------------------------------------------
 # Progress heartbeat
 # ---------------------------------------------------------------------------
@@ -917,6 +1026,11 @@ def safe_tool(_fn=None, *, ctx=None):
             if model_err is not None:
                 return model_err
 
+            # --- Ivy install gate (after delegation: this process's record) ---
+            install_refusal, install_warning = _check_ivy_install(tool_name)
+            if install_refusal is not None:
+                return install_refusal
+
             sem = _ensure_semaphore()
             cfg = get_config()
             call_id = (
@@ -976,12 +1090,15 @@ def safe_tool(_fn=None, *, ctx=None):
                         sem_timeout,
                     )
                     return _error_result(
-                        {
-                            "success": False,
-                            "message": f"Tool queued too long (>{sem_timeout:.0f}s). Other tools may be stuck.",
-                            "timeout": True,
-                            "tool": tool_name,
-                        },
+                        _with_install_warning(
+                            {
+                                "success": False,
+                                "message": f"Tool queued too long (>{sem_timeout:.0f}s). Other tools may be stuck.",
+                                "timeout": True,
+                                "tool": tool_name,
+                            },
+                            install_warning,
+                        ),
                         status=_outcome.INCOMPLETE,
                         reason="queue_timeout",
                     )
@@ -996,6 +1113,11 @@ def safe_tool(_fn=None, *, ctx=None):
                         )
                 finally:
                     sem.release()
+
+                # Before _format_result, so the rendered text and
+                # structuredContent both carry the install warning.
+                if install_warning is not None:
+                    _attach_install_warning(tool_name, result, install_warning)
 
                 # Inject workspace context metadata into dict results
                 raw_dict = None
@@ -1083,12 +1205,15 @@ def safe_tool(_fn=None, *, ctx=None):
                         call_id=call_id,
                     )
                 return _error_result(
-                    {
-                        "success": False,
-                        "message": f"Tool {tool_name} was cancelled.",
-                        "cancelled": True,
-                        "tool": tool_name,
-                    },
+                    _with_install_warning(
+                        {
+                            "success": False,
+                            "message": f"Tool {tool_name} was cancelled.",
+                            "cancelled": True,
+                            "tool": tool_name,
+                        },
+                        install_warning,
+                    ),
                     status=_outcome.INCOMPLETE,
                     reason="cancelled",
                 )
@@ -1113,12 +1238,15 @@ def safe_tool(_fn=None, *, ctx=None):
                         call_id=call_id,
                     )
                 return _error_result(
-                    {
-                        "success": False,
-                        "message": f"Tool timed out after {timeout:.0f}s",
-                        "timeout": True,
-                        "tool": tool_name,
-                    },
+                    _with_install_warning(
+                        {
+                            "success": False,
+                            "message": f"Tool timed out after {timeout:.0f}s",
+                            "timeout": True,
+                            "tool": tool_name,
+                        },
+                        install_warning,
+                    ),
                     status=_outcome.INCOMPLETE,
                     reason="timeout",
                 )
@@ -1133,11 +1261,14 @@ def safe_tool(_fn=None, *, ctx=None):
                         exc,
                     )
                     return _error_result(
-                        {
-                            "success": False,
-                            "message": f"Internal concurrency error in {tool_name}. Please retry.",
-                            "tool": tool_name,
-                        },
+                        _with_install_warning(
+                            {
+                                "success": False,
+                                "message": f"Internal concurrency error in {tool_name}. Please retry.",
+                                "tool": tool_name,
+                            },
+                            install_warning,
+                        ),
                         status=_outcome.INCOMPLETE,
                         reason="aborted",
                     )
@@ -1164,11 +1295,14 @@ def safe_tool(_fn=None, *, ctx=None):
                         call_id=call_id,
                     )
                 return _error_result(
-                    {
-                        "success": False,
-                        "message": f"Internal error in {tool_name}: {exc}",
-                        "tool": tool_name,
-                    },
+                    _with_install_warning(
+                        {
+                            "success": False,
+                            "message": f"Internal error in {tool_name}: {exc}",
+                            "tool": tool_name,
+                        },
+                        install_warning,
+                    ),
                     status=_outcome.ERROR,
                     reason="internal_error",
                 )
@@ -1213,6 +1347,9 @@ def safe_tool(_fn=None, *, ctx=None):
             "_model_not_ready_response": _model_not_ready_response,
             "_try_sidecar_delegation": _try_sidecar_delegation,
             "_check_model_readiness": _check_model_readiness,
+            "_check_ivy_install": _check_ivy_install,
+            "_attach_install_warning": _attach_install_warning,
+            "_with_install_warning": _with_install_warning,
             "json": json,
             "CallToolResult": CallToolResult,
             "TextContent": TextContent,

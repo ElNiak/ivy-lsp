@@ -365,6 +365,46 @@ def _build_panther_workspace(
     )
 
 
+def is_panther_workspace(root: str) -> bool:
+    """Return whether *root* has the shape of a panther_ivy checkout.
+
+    The shape is a ``protocol-testing/`` directory beside a ``panther_ivy.py``
+    file; nothing else is checked.
+
+    Args:
+        root: Directory to test.
+
+    Returns:
+        True when both are present.
+    """
+    return os.path.isdir(os.path.join(root, "protocol-testing")) and os.path.isfile(
+        os.path.join(root, "panther_ivy.py")
+    )
+
+
+# Where a PANTHER checkout holds its panther_ivy plugin directory.
+_PANTHER_IVY_SUBPATH = ("panther", "plugins", "services", "testers", "panther_ivy")
+
+
+def panther_ivy_dir(root: str) -> Optional[str]:
+    """Return the panther_ivy directory that *root* is or holds, if any.
+
+    Args:
+        root: A workspace root: a panther_ivy checkout itself, or a PANTHER
+            checkout holding one at ``panther/plugins/services/testers/panther_ivy``.
+
+    Returns:
+        *root* when :func:`is_panther_workspace` holds for it; otherwise the
+        nested panther_ivy directory when it holds for that; otherwise None.
+    """
+    if is_panther_workspace(root):
+        return root
+    nested = os.path.join(root, *_PANTHER_IVY_SUBPATH)
+    if is_panther_workspace(nested):
+        return nested
+    return None
+
+
 def _panther_heuristic(start_dir: str) -> Optional[WorkspaceConfig]:
     """Detect PANTHER project by looking for ``protocol-testing/`` with ``.ivy`` files.
 
@@ -377,15 +417,11 @@ def _panther_heuristic(start_dir: str) -> Optional[WorkspaceConfig]:
     """
     current = os.path.abspath(start_dir)
     for _ in range(10):
-        candidate = os.path.join(
-            current, "panther", "plugins", "services", "testers", "panther_ivy"
-        )
+        candidate = os.path.join(current, *_PANTHER_IVY_SUBPATH)
         if os.path.isdir(os.path.join(candidate, "protocol-testing")):
             return _build_panther_workspace(candidate)
         # Maybe CWD is inside panther_ivy
-        if os.path.isdir(os.path.join(current, "protocol-testing")) and os.path.isfile(
-            os.path.join(current, "panther_ivy.py")
-        ):
+        if is_panther_workspace(current):
             return _build_panther_workspace(current)
         parent = os.path.dirname(current)
         if parent == current:

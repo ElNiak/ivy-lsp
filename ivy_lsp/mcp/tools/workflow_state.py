@@ -242,6 +242,7 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
                 "permission_denied",
                 "schema_downgrade",
                 "lock_contended",
+                "ivy_install_mismatch",
                 "internal_error",
             }
         ),

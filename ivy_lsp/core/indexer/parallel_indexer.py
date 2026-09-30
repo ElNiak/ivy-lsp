@@ -10,6 +10,8 @@ from concurrent.futures import BrokenExecutor, ProcessPoolExecutor
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+from ivy_lsp.core.environment import canonical_root_for_workers
+
 logger = logging.getLogger(__name__)
 
 
@@ -207,11 +209,14 @@ class ParallelDeepIndexer:
 
         results: Dict[str, WorkerResult] = {}
         parent_path = list(sys.path)
+        # Each worker records its Ivy install against this process's
+        # canonical root, so a child importing another copy is reported.
+        canonical_root = canonical_root_for_workers((cfg or {}).get("workspace_root"))
         try:
             with ProcessPoolExecutor(
                 max_workers=self._num_workers,
                 initializer=_worker_init,
-                initargs=(parent_path,),
+                initargs=(parent_path, canonical_root),
             ) as pool:
                 futures = {}
                 for f in filepaths:
@@ -222,6 +227,9 @@ class ParallelDeepIndexer:
                     except RuntimeError:
                         # Interpreter shutting down — stop submitting
                         break
+                # A broken pool fails every file still pending in it; say so
+                # once per pool, not once per file.
+                pool_break_logged = False
                 for future in futures:
                     filepath = futures[future]
                     if self._stop_event is not None and self._stop_event.is_set():
@@ -229,7 +237,23 @@ class ParallelDeepIndexer:
                         continue
                     try:
                         results[filepath] = future.result(timeout=60)
-                    except (BrokenExecutor, Exception) as e:
+                    except Exception as e:
+                        if not isinstance(e, BrokenExecutor):
+                            logger.warning(
+                                "Parallel indexer worker failed for %s: %s: %s",
+                                filepath,
+                                type(e).__name__,
+                                e,
+                            )
+                        elif not pool_break_logged:
+                            pool_break_logged = True
+                            logger.warning(
+                                "Parallel indexer pool broke at %s (%s: %s); "
+                                "every file still pending in it fails",
+                                filepath,
+                                type(e).__name__,
+                                e,
+                            )
                         results[filepath] = WorkerResult(
                             filepath=filepath,
                             success=False,

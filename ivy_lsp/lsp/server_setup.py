@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 
 from lsprotocol import types as lsp
 
+from ivy_lsp.core.environment import record_ivy_install
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import (
     LogCategory,
@@ -141,6 +142,10 @@ class ServerSetupMixin(_SetupBase):
             channel="lsp",
         ):
             resolver, ws_root = self._create_resolver(ws_root)
+        # Which Ivy this process imported, against the detected root (never
+        # raises; warns on mismatch). Before the early return, so a failed
+        # resolver still leaves a record.
+        record_ivy_install("lsp", workspace_root=ws_root)
         if resolver is None:
             return
 

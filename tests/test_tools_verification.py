@@ -28,6 +28,11 @@ from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 # Helpers
 # ---------------------------------------------------------------------------
 
+# ivy_verify gates on ivy.ivy_check being importable (Engine Landing 19), not
+# on a console script on PATH; patching it makes these tests independent of
+# whether the test interpreter has Ivy.
+_IMPORTABLE_PATCH = "ivy_lsp.mcp.tools.verification.ivy_entry_importable"
+
 
 # ---------------------------------------------------------------------------
 # Unit tests for _ISOLATE_STATUS_RE pattern
@@ -247,7 +252,7 @@ class TestVerifyJournalsResult:
             new_callable=AsyncMock,
             return_value=_verify_result(summary),
         ):
-            with patch("shutil.which", return_value="/usr/bin/ivy_check"):
+            with patch(_IMPORTABLE_PATCH, return_value=True):
                 first = json.loads(
                     extract_text(
                         await mcp.call_tool(
@@ -291,7 +296,7 @@ class TestVerifyJournalsResult:
             new_callable=AsyncMock,
             return_value=_verify_result(summary),
         ):
-            with patch("shutil.which", return_value="/usr/bin/ivy_check"):
+            with patch(_IMPORTABLE_PATCH, return_value=True):
                 data = json.loads(
                     extract_text(
                         await mcp.call_tool(
@@ -326,7 +331,7 @@ class TestVerifyJournalsResult:
             new_callable=AsyncMock,
             return_value=_verify_result(summary),
         ):
-            with patch("shutil.which", return_value="/usr/bin/ivy_check"):
+            with patch(_IMPORTABLE_PATCH, return_value=True):
                 data = json.loads(
                     extract_text(
                         await mcp.call_tool(
@@ -399,7 +404,7 @@ class TestCompactKeepsCounterexample:
             new_callable=AsyncMock,
             return_value=_failing_result_with_counterexample(),
         ):
-            with patch("shutil.which", return_value="/usr/bin/ivy_check"):
+            with patch(_IMPORTABLE_PATCH, return_value=True):
                 result = json.loads(
                     extract_text(
                         await mcp.call_tool(

@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import ivy_lsp
+from ivy_lsp.core.environment import canonical_root_for_workers
 from ivy_lsp.core.workspace.context import (
     empty_manifest_status,
     has_ivy_sources,
@@ -968,12 +969,15 @@ class IndexBuilder:
         results: List[FileExtractionResult] = []
 
         parent_path = list(sys.path)
+        # Each worker records its Ivy install against this process's
+        # canonical root, so a child importing another copy is reported.
+        canonical_root = canonical_root_for_workers(self.workspace_root)
 
         try:
             executor = concurrent.futures.ProcessPoolExecutor(
                 max_workers=self.workers,
                 initializer=_worker_init,
-                initargs=(parent_path,),
+                initargs=(parent_path, canonical_root),
             )
         except (PermissionError, OSError) as exc:
             # Recorded, not merely logged. The Bash sandbox denies
