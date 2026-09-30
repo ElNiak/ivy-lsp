@@ -35,6 +35,10 @@ def _make_server_state(root: str) -> MagicMock:
     state.root = root
     state.workspace_context = None
     state._effective_exclude_dirs = frozenset()
+    # _model_builder is an instance attribute, so the spec'd mock lacks it; the write path
+    # asks it whether the running build was superseded by invalidate().
+    state._model_builder = MagicMock()
+    state._model_builder.is_current_build.return_value = True
 
     # Make find_ivy_files actually scan the filesystem
     def _find_ivy_files(search_root):
@@ -204,6 +208,8 @@ def _make_server_state_realistic(root: str) -> MagicMock:
     state.root = root
     state.workspace_context = None
     state._effective_exclude_dirs = frozenset()
+    state._model_builder = MagicMock()
+    state._model_builder.is_current_build.return_value = True
     state.find_ivy_files_calls = []
 
     def _find_ivy_files(search_root):

@@ -197,21 +197,38 @@ class McpServerState:
         self._REQ_GRAPH_COOLDOWN = _cfg.req_graph_cooldown
 
         # Lazy SemanticModel (via LazyAsyncBuilder)
+        # The builder owns the build thread; the timeout is a reporting deadline. The token
+        # strings are literals HERE because the plugin's TestReadinessTokensMatchTheEngine
+        # requires them verbatim in this file. ``lambda`` keeps ``self._build_model`` late-bound.
         self._model_builder: LazyAsyncBuilder[Any] = LazyAsyncBuilder(
-            lambda: asyncio.to_thread(self._build_model),
+            lambda: self._build_model(),
             timeout=self._MODEL_BUILD_TIMEOUT,
             retry_cooldown=self._MODEL_RETRY_COOLDOWN,
             name="semantic_model",
+            subject="SemanticModel",
+            deadline_token="[INDEX-MODEL-DEADLINE]",
+            late_token="[INDEX-MODEL-LATE]",
+            ready_token="[INDEX-MODEL-READY]",
+            failed_token="[INDEX-MODEL-FAILED]",
+            on_disk=True,
+            log=logger,
         )
         if semantic_model is not None:
             self._model_builder.value = semantic_model
 
         # Lazy RequirementGraph (via LazyAsyncBuilder)
         self._graph_builder: LazyAsyncBuilder[Any] = LazyAsyncBuilder(
-            lambda: asyncio.to_thread(self._build_requirement_graph),
+            lambda: self._build_requirement_graph(),
+            timeout=self._MODEL_BUILD_TIMEOUT,
             retry_cooldown=self._REQ_GRAPH_COOLDOWN,
             permanent_failure_check=lambda exc: isinstance(exc, ImportError),
             name="requirement_graph",
+            subject="RequirementGraph",
+            deadline_token="[INDEX-GRAPH-DEADLINE]",
+            late_token="[INDEX-GRAPH-LATE]",
+            ready_token="[INDEX-GRAPH-READY]",
+            failed_token="[INDEX-GRAPH-FAILED]",
+            log=logger,
         )
         if requirement_graph is not None:
             self._graph_builder.value = requirement_graph
@@ -222,8 +239,8 @@ class McpServerState:
         self._basename_cache_obj = BasenameCache(self.find_ivy_files_cached, root)
 
         # Dedicated thread pool for MCP tool handlers — isolates tool
-        # execution from the default pool used by model/graph builders,
-        # preventing starvation during heavy background compilation.
+        # execution from the builders' own threads (LazyAsyncBuilder starts one
+        # per build), preventing starvation during heavy background compilation.
         self._tool_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=get_config().tool_pool_size,
             thread_name_prefix="ivy-tool",
@@ -373,6 +390,15 @@ class McpServerState:
             self._basename_cache_obj.invalidate()
 
     def _write_model_to_index(self, model):
+        # Runs on the model build's thread, from both build_mcp_model write sites. One generation
+        # check per call, before the per-protocol loop. The window between this check and the
+        # write is accepted: an invalidate() landing inside it still writes one stale model.
+        if not self._model_builder.is_current_build():
+            logger.warning(
+                "SemanticModel build superseded by invalidate(); "
+                "not written to .ivy-index"
+            )
+            return
         write_model_to_index(
             root=self.root,
             model=model,
@@ -406,8 +432,16 @@ class McpServerState:
         unified SemanticModel so that both models stay consistent.  This
         function only *adds* to the SemanticModel, never replaces it.
 
-        If the SemanticModel has not been built yet, this is a no-op.
+        If the SemanticModel has not been built yet, this is a no-op.  So is it
+        for a graph build that ``invalidate()`` superseded: that landing is stored
+        neither in memory nor on disk, so it must not feed the live model either.
         """
+        if not self._graph_builder.is_current_build():
+            logger.warning(
+                "RequirementGraph build superseded by invalidate(); "
+                "not merged into the SemanticModel"
+            )
+            return
         if self.semantic_model is None:
             logger.debug(
                 "SemanticModel not yet built; skipping requirement "
@@ -491,13 +525,14 @@ class McpServerState:
         lazily builds the requirement graph on first use and returns a
         lightweight proxy that satisfies that contract.
 
-        Uses ``get_or_wait`` to handle the case where another coroutine
-        is already building the graph (``get`` would return None
-        immediately in that case).
+        ``get`` comes first so an idle builder starts and waits (up to its
+        reporting deadline); only when it answers None -- a build another
+        caller started is already running, and ``get`` does not queue up --
+        does ``get_or_wait`` wait on that build.
         """
-        graph = await self._graph_builder.get_or_wait(timeout=15.0)
+        graph = await self.get_req_graph()
         if graph is None:
-            graph = await self.get_req_graph()
+            graph = await self._graph_builder.get_or_wait(timeout=15.0)
         return _ServerProxy(
             indexer=_IndexerProxy(requirement_graph=graph),
             workspace_root=self.root,
@@ -558,8 +593,14 @@ class McpServerState:
             # on both success and failure cannot be read, and its consumers end up matching
             # message prose they do not own. Three levels:
             #   start   [INDEX-PREWARM]                     a stage/the thread is starting
-            #   stage   [INDEX-{MODEL,GRAPH}-{READY,FAILED}] one per requested stage reached
-            #   thread  [MCP-PREWARM-{SKIPPED,DONE,FAILED}]  exactly one per run, logged last
+            #   stage   [INDEX-{MODEL,GRAPH}-{READY,FAILED,DEADLINE,LATE}]
+            #           a reached stage ends in READY, in FAILED, or in DEADLINE followed later
+            #           by LATE + READY or by FAILED. The builders log DEADLINE, LATE, FAILED
+            #           and the READY of a late landing from their own threads.
+            #   thread  [MCP-PREWARM-{SKIPPED,DONE,FAILED}]  exactly one per run; LATE and READY
+            #           may follow it (a build's timeout is a reporting deadline, not a kill)
+            # A stage is "past its deadline" ONLY when that build's DEADLINE was logged: a build
+            # another caller started is waited on like one the pre-warm started.
             # Keep every token a string LITERAL ending in "]": consumers grep for them and
             # match by substring, so the bracket is what keeps one token from matching inside
             # another. Pinned by tests/test_mcp_prewarm_sentinels.py and by the plugin's
@@ -571,31 +612,40 @@ class McpServerState:
             loop = _asyncio.new_event_loop()
             stage = ""
             failed_stages: list[str] = []
+            deadline_stages: list[str] = []
+
+            def _stage_outcome(stage_name: str, value: Any, builder: Any) -> bool:
+                """Classify a stage that returned; return True when it produced a value."""
+                if value is None:
+                    # get() answers None at once when a build another caller started is
+                    # running. Wait on it as a starter would: until it lands or its DEADLINE
+                    # is logged, so "building" below always means "past its deadline".
+                    loop.run_until_complete(builder.wait_for_active())
+                    value = builder.value
+                if value is not None:
+                    return True
+                if builder.get_status().get("state") == "building":
+                    # Past its reporting deadline: the build runs on and the builder logs
+                    # LATE + READY (or FAILED) itself. Move on to the next stage.
+                    deadline_stages.append(stage_name)
+                else:
+                    # The builder already logged FAILED.
+                    failed_stages.append(stage_name)
+                return False
+
             try:
                 if _prewarm_model:
                     stage = "model"
                     logger.info("[INDEX-PREWARM] Starting model pre-warm...")
                     model = loop.run_until_complete(self.get_model())
-                    if model is not None:
+                    if _stage_outcome("model", model, self._model_builder):
                         logger.info("[INDEX-MODEL-READY] SemanticModel pre-warmed")
-                    else:
-                        # The ordinary shape of a build failure: LazyAsyncBuilder.get()
-                        # catches every build exception and returns None.
-                        failed_stages.append(stage)
-                        logger.warning(
-                            "[INDEX-MODEL-FAILED] Model pre-warm returned None"
-                        )
                 if _prewarm_graph:
                     stage = "graph"
                     logger.info("[INDEX-PREWARM] Starting graph pre-warm...")
                     graph = loop.run_until_complete(self.get_req_graph())
-                    if graph is not None:
+                    if _stage_outcome("graph", graph, self._graph_builder):
                         logger.info("[INDEX-GRAPH-READY] RequirementGraph pre-warmed")
-                    else:
-                        failed_stages.append(stage)
-                        logger.warning(
-                            "[INDEX-GRAPH-FAILED] Graph pre-warm returned None"
-                        )
             except Exception:
                 # Attribute the raise to its stage first: without a stage-level token a
                 # reader is left with only [INDEX-PREWARM] and takes it for "still building".
@@ -611,10 +661,19 @@ class McpServerState:
             else:
                 # DONE means every REQUESTED stage produced a value -- not merely that
                 # nothing raised, which is also true after a stage returned None.
-                if failed_stages:
+                if failed_stages or deadline_stages:
+                    parts = [
+                        (
+                            f"{name} (still running past its reporting deadline)"
+                            if name in deadline_stages
+                            else name
+                        )
+                        for name in ("model", "graph")
+                        if name in failed_stages or name in deadline_stages
+                    ]
                     logger.warning(
                         "[MCP-PREWARM-FAILED] Pre-warming finished without: %s",
-                        ", ".join(failed_stages),
+                        ", ".join(parts),
                     )
                 else:
                     logger.info("[MCP-PREWARM-DONE] Background pre-warming complete")

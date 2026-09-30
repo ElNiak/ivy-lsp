@@ -10,14 +10,18 @@ coupling these tests exist to keep out.
 The vocabulary has three levels, and **one token asserts one outcome**:
 
 * start  -- ``[INDEX-PREWARM]``: a stage, or the thread, is starting. Never an outcome.
-* stage  -- ``[INDEX-MODEL-READY]`` / ``[INDEX-MODEL-FAILED]`` and the ``GRAPH`` pair: exactly one
-  per requested stage that was reached.
+* stage  -- ``[INDEX-MODEL-READY]`` / ``[INDEX-MODEL-FAILED]`` and the ``GRAPH`` pair, plus
+  ``[INDEX-MODEL-DEADLINE]`` / ``[INDEX-MODEL-LATE]`` and their ``GRAPH`` twins. A reached stage ends
+  in READY, in FAILED, or in DEADLINE followed later by LATE + READY or by FAILED (a build's
+  timeout is a reporting deadline: the build runs on). The builders log DEADLINE, LATE, FAILED and
+  the READY of a late landing from their own threads.
 * thread -- ``[MCP-PREWARM-SKIPPED]`` / ``[MCP-PREWARM-DONE]`` / ``[MCP-PREWARM-FAILED]``: exactly
-  one per run.
+  one per run. LATE and READY may follow it, when a stage was still running past its deadline.
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import re
@@ -41,6 +45,12 @@ _SKIPPED = "[MCP-PREWARM-SKIPPED]"
 _DONE = "[MCP-PREWARM-DONE]"
 _FAILED = "[MCP-PREWARM-FAILED]"
 
+_MODEL_DEADLINE = "[INDEX-MODEL-DEADLINE]"
+_MODEL_LATE = "[INDEX-MODEL-LATE]"
+_GRAPH_DEADLINE = "[INDEX-GRAPH-DEADLINE]"
+_GRAPH_LATE = "[INDEX-GRAPH-LATE]"
+
+_BUILDER_THREAD_SUFFIXES = ("-build", "-deadline")
 _THREAD_TOKENS = (_SKIPPED, _DONE, _FAILED)
 _VOCABULARY = {
     _START,
@@ -76,27 +86,68 @@ def make_state(tmp_path, monkeypatch):
     reset_config()
 
 
-def _prewarm_sentinels(state: McpServerState, caplog) -> list[str]:
-    """Run the pre-warm to completion; return the sentinel tokens its thread logged, in order.
+# Threads started while a test runs. A build leaked by another module in the same xdist worker
+# is neither joined here nor allowed to add tokens to a sequence.
+_STARTED: list[threading.Thread] = []
 
-    Only the ``mcp-prewarm`` thread's records are read: ``prewarm()`` also logs one start line from
-    the calling thread *after* starting the worker, so its position among the worker's lines is a
-    race, not a property.
+
+@pytest.fixture(autouse=True)
+def _track_started_threads(monkeypatch):
+    _STARTED.clear()
+    original = threading.Thread.start
+
+    def _start(self):
+        _STARTED.append(self)
+        return original(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _start)
+    yield
+    _STARTED.clear()
+
+
+def _builder_threads() -> list[threading.Thread]:
+    return [t for t in _STARTED if t.name.endswith(_BUILDER_THREAD_SUFFIXES)]
+
+
+def _run_prewarm(
+    state: McpServerState, caplog, after_thread=None
+) -> list[tuple[str, str]]:
+    """Run the pre-warm to completion; return ``(token, message)`` pairs, in log order.
+
+    Reads the ``mcp-prewarm`` thread's records AND the builders' threads (``...-build``,
+    ``...-deadline``), which log DEADLINE / LATE / READY / FAILED themselves. Only the calling
+    thread is excluded: ``prewarm()`` logs one start line from it *after* starting the worker, so
+    its position among the worker's lines is a race, not a property. ``after_thread`` runs once the
+    pre-warm thread has ended (a test releases a still-running build there); the builder threads are
+    then joined before anything is read.
     """
     with caplog.at_level(logging.INFO, logger="ivy_lsp.mcp.server"):
+        caplog.set_level(logging.INFO)
         state.prewarm()
-        for thread in threading.enumerate():
+        for thread in list(_STARTED):
             if thread.name == _PREWARM_THREAD:
                 thread.join(timeout=120)
                 assert not thread.is_alive(), "pre-warm thread did not finish"
-    tokens = []
+        if after_thread is not None:
+            after_thread()
+        for thread in _builder_threads():
+            thread.join(timeout=120)
+            assert not thread.is_alive(), f"{thread.name} did not finish"
+    own = {t.ident for t in _STARTED}
+    pairs = []
     for record in caplog.records:
-        if record.threadName != _PREWARM_THREAD:
+        if record.thread not in own:
             continue
-        match = _SENTINEL_RE.match(record.getMessage())
+        message = record.getMessage()
+        match = _SENTINEL_RE.match(message)
         if match:
-            tokens.append(match.group(0))
-    return tokens
+            pairs.append((match.group(0), message))
+    return pairs
+
+
+def _prewarm_sentinels(state: McpServerState, caplog, after_thread=None) -> list[str]:
+    """Run the pre-warm to completion; return the sentinel tokens it and its builders logged."""
+    return [token for token, _ in _run_prewarm(state, caplog, after_thread)]
 
 
 def _assert_invariants(tokens: list[str]) -> None:
@@ -104,9 +155,22 @@ def _assert_invariants(tokens: list[str]) -> None:
     assert (
         len(thread_level) == 1
     ), f"exactly one thread-level token per run, got: {tokens}"
-    assert (
-        tokens[-1] == thread_level[0]
-    ), f"the thread-level token is the last word: {tokens}"
+    after = tokens[tokens.index(thread_level[0]) + 1 :]
+    assert all(
+        t in (_MODEL_LATE, _MODEL_READY, _GRAPH_LATE, _GRAPH_READY) for t in after
+    ), f"only LATE and READY may follow the thread-level token: {tokens}"
+    for family, ready, failed, deadline, late in (
+        ("model", _MODEL_READY, _MODEL_FAILED, _MODEL_DEADLINE, _MODEL_LATE),
+        ("graph", _GRAPH_READY, _GRAPH_FAILED, _GRAPH_DEADLINE, _GRAPH_LATE),
+    ):
+        stage = [t for t in tokens if t in (ready, failed, deadline, late)]
+        assert stage in (
+            [],
+            [ready],
+            [failed],
+            [deadline, late, ready],
+            [deadline, failed],
+        ), f"the {family} stage must end in READY, FAILED, or DEADLINE then LATE+READY or FAILED: {tokens}"
     if _DONE in tokens:
         assert not any(
             t.endswith("-FAILED]") for t in tokens
@@ -129,7 +193,8 @@ def test_a_failed_model_build_is_not_followed_by_done(make_state, caplog):
     """The reproduction: a failed model build must end in FAILED, never DONE.
 
     A model build failure reaches ``prewarm`` as ``None``, never as a raise:
-    ``LazyAsyncBuilder.get`` catches every build exception and returns ``None``. Graph pre-warm is
+    ``LazyAsyncBuilder.get`` catches every build exception and returns ``None``; the builder's own
+    thread logs the FAILED line. Graph pre-warm is
     deliberately NOT stubbed -- it runs for real over the empty workspace, which is what shows it
     does not raise on a missing model and therefore that the old ``else: DONE`` was reachable.
     """
@@ -153,7 +218,8 @@ def test_graph_returns_none(make_state, caplog):
     """A graph stage that returns None fails the thread and leaves the model READY."""
     state = make_state()
     state.get_model = AsyncMock(return_value=object())
-    state.get_req_graph = AsyncMock(return_value=None)
+    # Drive the real builder: it, not the pre-warm, logs [INDEX-GRAPH-FAILED] for a None build.
+    state._build_requirement_graph = lambda: None
 
     tokens = _prewarm_sentinels(state, caplog)
 
@@ -226,3 +292,159 @@ def test_every_sentinel_is_a_literal_from_the_vocabulary():
     found = set(_SENTINEL_RE.findall(inspect.getsource(McpServerState.prewarm)))
 
     assert found == _VOCABULARY
+
+
+def test_a_model_stage_past_its_deadline_moves_on_and_lands_late(make_state, caplog):
+    """The deadline is a reporting deadline: the pre-warm takes "not ready" and does the graph next.
+
+    The thread line says the model is still running past its deadline; after the build is released
+    LATE and READY follow the thread line.
+    """
+    state = make_state()
+    state._model_builder._timeout = 0.2
+    release = threading.Event()
+
+    def _slow_build():
+        assert release.wait(30), "the test never released the model build"
+        return object()
+
+    state._build_model = _slow_build
+    state.get_req_graph = AsyncMock(return_value=object())
+
+    pairs = _run_prewarm(state, caplog, after_thread=release.set)
+    tokens = [token for token, _ in pairs]
+
+    assert tokens == [
+        _START,
+        _MODEL_DEADLINE,
+        _START,
+        _GRAPH_READY,
+        _FAILED,
+        _MODEL_LATE,
+        _MODEL_READY,
+    ], f"sentinel sequence was: {tokens}"
+    thread_line = next(message for token, message in pairs if token == _FAILED)
+    assert "model (still running past its reporting deadline)" in thread_line
+    assert thread_line.endswith(
+        "Pre-warming finished without: model (still running past its reporting deadline)"
+    )
+    _assert_invariants(tokens)
+
+
+def test_an_on_time_model_failure_is_logged_by_the_builder_before_the_thread_line(
+    make_state, caplog
+):
+    """A build that raised in time: the builder's FAILED line, then the thread line naming ``model``."""
+    state = make_state()
+
+    def _boom():
+        raise RuntimeError("model build failed")
+
+    state._build_model = _boom
+    state.get_req_graph = AsyncMock(return_value=object())
+
+    pairs = _run_prewarm(state, caplog)
+    tokens = [token for token, _ in pairs]
+
+    assert tokens == [_START, _MODEL_FAILED, _START, _GRAPH_READY, _FAILED], tokens
+    assert not any(
+        "Model pre-warm returned None" in record.getMessage()
+        for record in caplog.records
+    ), "the removed 'Model pre-warm returned None' line must not be logged"
+    assert (
+        pairs[1][1]
+        == "[INDEX-MODEL-FAILED] SemanticModel build raised: model build failed"
+    )
+    assert pairs[-1][1].endswith("Pre-warming finished without: model")
+    _assert_invariants(tokens)
+
+
+def _start_model_build_from_another_caller(state, budget: float):
+    """Start the model build the way a tool call does, before the pre-warm reaches the stage."""
+    state._model_builder._timeout = budget
+    release = threading.Event()
+
+    def _slow_build():
+        assert release.wait(30), "the test never released the model build"
+        return object()
+
+    state._build_model = _slow_build
+    assert asyncio.run(state._model_builder.get_or_wait(0.0)) is None
+    assert state._model_builder.get_status() == {"state": "building"}
+    return release
+
+
+def test_a_build_another_caller_started_is_waited_on_and_lands_on_time(
+    make_state, caplog
+):
+    """``get()`` answers None at once for a running build; the pre-warm must still wait for it.
+
+    The build has passed no deadline, so the stage ends in READY and the thread in DONE: no
+    DEADLINE, and no "still running" text.
+    """
+    state = make_state()
+    release = _start_model_build_from_another_caller(state, budget=30.0)
+    state.get_req_graph = AsyncMock(return_value=object())
+    threading.Timer(0.5, release.set).start()
+
+    pairs = _run_prewarm(state, caplog)
+    tokens = [token for token, _ in pairs]
+
+    assert tokens == [_START, _MODEL_READY, _START, _GRAPH_READY, _DONE], tokens
+    assert not any("still running" in message for _, message in pairs)
+    _assert_invariants(tokens)
+
+
+def test_a_build_another_caller_started_that_passes_its_deadline(make_state, caplog):
+    """Past its deadline the pre-warm moves on; the thread line carries the "still running" part."""
+    state = make_state()
+    release = _start_model_build_from_another_caller(state, budget=0.2)
+    state.get_req_graph = AsyncMock(return_value=object())
+
+    pairs = _run_prewarm(state, caplog, after_thread=release.set)
+    tokens = [token for token, _ in pairs]
+
+    graph_start = len(tokens) - 1 - tokens[::-1].index(_START)
+    assert tokens.count(_START) == 2, tokens
+    assert tokens.index(_MODEL_DEADLINE) < graph_start, tokens
+    assert tokens[graph_start:] == [
+        _START,
+        _GRAPH_READY,
+        _FAILED,
+        _MODEL_LATE,
+        _MODEL_READY,
+    ], tokens
+    thread_line = next(message for token, message in pairs if token == _FAILED)
+    assert thread_line.endswith(
+        "Pre-warming finished without: model (still running past its reporting deadline)"
+    )
+    _assert_invariants(tokens)
+
+
+def test_a_graph_stage_past_its_deadline_moves_on_and_lands_late(make_state, caplog):
+    """The graph twin of the model case: DEADLINE, the thread line's graph part, then LATE + READY."""
+    state = make_state(prewarm_model=False)
+    state._graph_builder._timeout = 0.2
+    release = threading.Event()
+
+    def _slow_build():
+        assert release.wait(30), "the test never released the graph build"
+        return object()
+
+    state._build_requirement_graph = _slow_build
+
+    pairs = _run_prewarm(state, caplog, after_thread=release.set)
+    tokens = [token for token, _ in pairs]
+
+    assert tokens == [
+        _START,
+        _GRAPH_DEADLINE,
+        _FAILED,
+        _GRAPH_LATE,
+        _GRAPH_READY,
+    ], f"sentinel sequence was: {tokens}"
+    thread_line = next(message for token, message in pairs if token == _FAILED)
+    assert thread_line.endswith(
+        "Pre-warming finished without: graph (still running past its reporting deadline)"
+    )
+    _assert_invariants(tokens)
