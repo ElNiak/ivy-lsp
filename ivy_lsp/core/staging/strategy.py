@@ -5,9 +5,10 @@ directories with symlinks that satisfy the Ivy parser's flat-directory
 requirement. Different strategies serve different contexts:
 
 - FlatStagingStrategy: One directory, all symlinks (for external tools)
-- LayeredStagingStrategy: Per-layer directories (for multi-protocol)
-- VirtualStagingStrategy: No filesystem (for LSP-only resolution)
-- ContentAddressedStagingStrategy: Hash-based reusable dirs
+
+Per-layer staging (for multi-protocol workspaces) is not a strategy class;
+it is ``IncludeResolver.build_layered_staging`` in
+``ivy_lsp.core.indexer.include_resolver``.
 """
 
 from __future__ import annotations

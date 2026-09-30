@@ -1,6 +1,12 @@
 """Tests for cross-layer dependency injection in layered staging (P1)."""
 
+import importlib
+import logging
 import os
+import re
+from pathlib import Path
+
+import pytest
 
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.workspace.detection import WorkspaceLayer
@@ -252,3 +258,232 @@ class TestSerializationRoundtripWithDependsOn:
 
         restored_quic = next(l for l in restored._workspace_layers if l.id == "quic")
         assert restored_quic.depends_on == []
+
+
+_RESOLVER_LOGGER = "ivy_lsp.core.indexer.include_resolver"
+
+
+def _build_chain(tmp_path, spec):
+    """Build a workspace from {layer_id: (depends_on, [files])} and stage it."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    layers = []
+    for priority, (layer_id, (deps, files)) in enumerate(spec.items(), start=1):
+        layer_dir = ws / "protocol-testing" / layer_id
+        layer_dir.mkdir(parents=True)
+        for fn in files:
+            (layer_dir / fn).write_text(f"#lang ivy1.7\n# {layer_id} version\n")
+        layers.append(
+            WorkspaceLayer(
+                id=layer_id,
+                include_paths=[f"protocol-testing/{layer_id}"],
+                priority=priority,
+                depends_on=list(deps),
+            )
+        )
+    resolver = IncludeResolver(str(ws), workspace_layers=layers)
+    resolver.create_staging_directory()
+    resolver.build_layered_staging()
+    return ws, resolver
+
+
+def _staged_realpath(resolver, layer_id, basename):
+    """Return the realpath of a staged basename in a layer's staging dir."""
+    return os.path.realpath(
+        os.path.join(resolver._partition_staging[layer_id], basename)
+    )
+
+
+def _real_file(ws, layer_id, basename):
+    """Return the realpath of a layer's own source file."""
+    return os.path.realpath(str(ws / "protocol-testing" / layer_id / basename))
+
+
+class TestTransitiveInjectionTwoHop:
+    """Test that a layer receives files of dependencies-of-dependencies."""
+
+    _SPEC = {
+        "quic": ([], ["random_value.ivy"]),
+        "apt": (["quic"], ["apt_model.ivy"]),
+        "apt_tests": (["apt"], ["apt_test.ivy"]),
+    }
+
+    def test_transitive_file_is_linked_to_real_file(self, tmp_path):
+        """Test quic's file is symlinked into apt_tests pointing at the real file."""
+        ws, resolver = _build_chain(tmp_path, self._SPEC)
+        link = os.path.join(
+            resolver._partition_staging["apt_tests"], "random_value.ivy"
+        )
+        assert os.path.islink(link)
+        assert os.path.realpath(link) == _real_file(ws, "quic", "random_value.ivy")
+
+    def test_transitive_include_resolves(self, tmp_path):
+        """Test an apt_tests file resolves an include owned only by quic."""
+        ws, resolver = _build_chain(tmp_path, self._SPEC)
+        apt_test = str(ws / "protocol-testing" / "apt_tests" / "apt_test.ivy")
+        result = resolver.resolve("random_value", apt_test)
+        assert result is not None
+        assert os.path.realpath(result) == _real_file(ws, "quic", "random_value.ivy")
+
+
+class TestTransitivePrecedence:
+    """Test precedence own > direct dependency > transitive dependency."""
+
+    def test_direct_dependency_beats_transitive(self, tmp_path):
+        """Test mid's shared.ivy wins over base's in top."""
+        ws, resolver = _build_chain(
+            tmp_path,
+            {
+                "base": ([], ["shared.ivy"]),
+                "mid": (["base"], ["shared.ivy"]),
+                "top": (["mid"], ["top.ivy"]),
+            },
+        )
+        assert _staged_realpath(resolver, "top", "shared.ivy") == _real_file(
+            ws, "mid", "shared.ivy"
+        )
+
+    def test_own_file_beats_transitive(self, tmp_path):
+        """Test top's own own.ivy wins over base's transitive one."""
+        ws, resolver = _build_chain(
+            tmp_path,
+            {
+                "base": ([], ["own.ivy", "base_only.ivy"]),
+                "mid": (["base"], ["mid.ivy"]),
+                "top": (["mid"], ["own.ivy"]),
+            },
+        )
+        assert _staged_realpath(resolver, "top", "own.ivy") == _real_file(
+            ws, "top", "own.ivy"
+        )
+        assert _staged_realpath(resolver, "top", "base_only.ivy") == _real_file(
+            ws, "base", "base_only.ivy"
+        )
+
+    def test_direct_dependency_beats_transitive_from_an_earlier_branch(self, tmp_path):
+        """Test m2's y.ivy beats t1's, which is reached only through m1."""
+        ws, resolver = _build_chain(
+            tmp_path,
+            {
+                "t1": ([], ["y.ivy"]),
+                "m1": (["t1"], ["m1.ivy"]),
+                "m2": ([], ["y.ivy"]),
+                "top": (["m1", "m2"], ["top.ivy"]),
+            },
+        )
+        assert _staged_realpath(resolver, "top", "y.ivy") == _real_file(
+            ws, "m2", "y.ivy"
+        )
+        assert os.path.lexists(
+            os.path.join(resolver._partition_staging["top"], "m1.ivy")
+        )
+
+
+class TestTransitiveDiamond:
+    """Test a diamond a -> [b, c], b -> d, c -> d injects d once, quietly."""
+
+    def test_diamond_injects_shared_base_without_warning(self, tmp_path, caplog):
+        """Test d's file reaches a and no symlink-failure warning is logged."""
+        with caplog.at_level(logging.WARNING, logger=_RESOLVER_LOGGER):
+            ws, resolver = _build_chain(
+                tmp_path,
+                {
+                    "d": ([], ["d_only.ivy"]),
+                    "b": (["d"], ["b.ivy"]),
+                    "c": (["d"], ["c.ivy"]),
+                    "a": (["b", "c"], ["a.ivy"]),
+                },
+            )
+        assert _staged_realpath(resolver, "a", "d_only.ivy") == _real_file(
+            ws, "d", "d_only.ivy"
+        )
+        failed = [
+            r
+            for r in caplog.records
+            if "dep injection symlink failed" in r.getMessage()
+        ]
+        assert failed == []
+
+
+class TestTransitiveWalkOrder:
+    """Test transitive layers are walked breadth-first in declared order."""
+
+    def test_first_declared_branch_wins_among_transitive(self, tmp_path):
+        """Test t1 (via m1) beats t2 (via m2) on a shared basename."""
+        ws, resolver = _build_chain(
+            tmp_path,
+            {
+                "t1": ([], ["x.ivy"]),
+                "t2": ([], ["x.ivy"]),
+                "m1": (["t1"], ["m1.ivy"]),
+                "m2": (["t2"], ["m2.ivy"]),
+                "top": (["m1", "m2"], ["top.ivy"]),
+            },
+        )
+        assert _staged_realpath(resolver, "top", "x.ivy") == _real_file(
+            ws, "t1", "x.ivy"
+        )
+
+
+class TestTransitiveInjectionLogLine:
+    """Test the injection INFO line names transitive layers when there are any."""
+
+    _SPEC = {
+        "quic": ([], ["random_value.ivy"]),
+        "apt": (["quic"], ["apt_model.ivy"]),
+        "apt_tests": (["apt"], ["apt_test.ivy"]),
+    }
+
+    def _injection_records(self, caplog, layer_id):
+        prefix = f"Layer '{layer_id}' dependency injection"
+        return [
+            r.getMessage() for r in caplog.records if r.getMessage().startswith(prefix)
+        ]
+
+    def test_transitive_layers_named(self, tmp_path, caplog):
+        """Test apt_tests' line ends with the transitive suffix naming quic."""
+        with caplog.at_level(logging.INFO, logger=_RESOLVER_LOGGER):
+            _build_chain(tmp_path, self._SPEC)
+        records = self._injection_records(caplog, "apt_tests")
+        assert len(records) == 1
+        assert "from ['apt'] (transitive: ['quic'])" in records[0]
+
+    def test_direct_only_has_no_transitive_suffix(self, tmp_path, caplog):
+        """Test apt's line ends with its direct deps and no transitive text."""
+        with caplog.at_level(logging.INFO, logger=_RESOLVER_LOGGER):
+            _build_chain(tmp_path, self._SPEC)
+        records = self._injection_records(caplog, "apt")
+        assert len(records) == 1
+        assert records[0].endswith("from ['quic']")
+        assert "transitive" not in records[0]
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["core/indexer/include_resolver.py", "core/staging/strategy.py"],
+)
+def test_no_silent_broad_handler(relative):
+    """Test a file this landing touches has no silent broad except handler."""
+    from _silent_handlers import find_silent_broad_handlers
+
+    import ivy_lsp
+
+    path = Path(ivy_lsp.__file__).resolve().parent / relative
+    assert find_silent_broad_handlers(str(path)) == []
+
+
+def test_strategy_docstring_names_only_existing_classes():
+    """Test every *StagingStrategy in strategy.py's docstring is importable."""
+    strategy = importlib.import_module("ivy_lsp.core.staging.strategy")
+    names = set(re.findall(r"\b[A-Z]\w*StagingStrategy\b", strategy.__doc__ or ""))
+    assert names, "docstring should still name the concrete strategies"
+    modules = [
+        importlib.import_module(m)
+        for m in (
+            "ivy_lsp.core.staging",
+            "ivy_lsp.core.staging.strategy",
+            "ivy_lsp.core.staging.flat",
+        )
+    ]
+    missing = sorted(n for n in names if not any(hasattr(m, n) for m in modules))
+    assert missing == []

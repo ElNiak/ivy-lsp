@@ -206,25 +206,19 @@ class TestBothBuildersResolveIncludesIdentically:
         assert wired("anything", "anywhere") == "FROM_LINT_CALLBACK"
 
 
-class TestLayerDependsOnReachesExactlyTwoHops:
-    """``depends_on`` resolution reaches two hops down a chain, never three.
+class TestLayerDependsOnReachesTheWholeClosure:
+    """``depends_on`` resolution reaches every layer in a layer's closure.
 
-    The depth is emergent rather than declared, and neither half of the
-    mechanism makes it obvious on its own:
-
-    * ``build_layered_staging`` injects **direct** dependencies only, and it
-      injects each layer's *own* files, so ``layer_top`` never receives
-      ``base``'s modules.
-    * ``_resolve_via_layers`` then searches a direct dependency's *staging
-      directory* — which already holds that dependency's injected parents.
-
-    Composed, a layer sees its parents and its grandparents but not its
-    great-grandparents. Any ``.ivyworkspace`` chain longer than two hops must
-    name the distant layer explicitly. These tests pin the boundary so it
-    cannot drift silently in either direction.
+    ``build_layered_staging`` injects the whole ``depends_on`` closure
+    (breadth-first, own > direct > transitive, first-wins; map #9 ticket 01
+    ruling 1), so a layer resolves every layer it reaches through
+    ``depends_on`` from its OWN staging directory. A layer outside its closure
+    stays unreachable, because layered ``resolve()`` skips flat staging and the
+    workspace root. These tests pin the boundary so it cannot drift silently in
+    either direction.
     """
 
-    _CHAIN = ("l1", "l2", "l3", "l4")
+    _CHAIN = ("l1", "l2", "l3", "l4", "l5")
 
     @classmethod
     def _build(cls, tmp_path: Path):
@@ -246,6 +240,7 @@ class TestLayerDependsOnReachesExactlyTwoHops:
             WorkspaceLayer(
                 id="l4", include_paths=["l4"], priority=4, depends_on=["l3"]
             ),
+            WorkspaceLayer(id="l5", include_paths=["l5"], priority=5),
         ]
         resolver = IncludeResolver(str(tmp_path), workspace_layers=layers)
         resolver.create_staging_directory()
@@ -266,10 +261,10 @@ class TestLayerDependsOnReachesExactlyTwoHops:
             resolver.cleanup_staging()
 
     def test_grandparent_dependency_is_reachable(self, tmp_path: Path) -> None:
-        """Two hops: ``l4`` reaches ``l2`` through ``l3``'s staging directory.
+        """Two hops: ``l4`` reaches ``l2``, which is in ``l4``'s closure.
 
-        ``l4`` never names ``l2``. It resolves because ``l3``'s staging dir
-        holds the copy of ``l2`` that dependency injection placed there.
+        ``l4`` never names ``l2``. It resolves because ``l2`` is injected into
+        ``l4``'s own staging directory, no longer via ``l3``'s directory.
         """
         resolver = self._build(tmp_path)
         try:
@@ -279,18 +274,20 @@ class TestLayerDependsOnReachesExactlyTwoHops:
         finally:
             resolver.cleanup_staging()
 
-    def test_great_grandparent_dependency_is_not_reachable(
-        self, tmp_path: Path
-    ) -> None:
-        """Three hops: ``l4`` does NOT reach ``l1``.
-
-        Injection is single-level, so ``l3``'s staging dir holds ``l2``'s own
-        files but not ``l1``'s. If this ever starts passing, injection became
-        genuinely transitive and long-chain entries in ``.ivyworkspace`` are
-        redundant rather than load-bearing.
-        """
+    def test_great_grandparent_dependency_is_reachable(self, tmp_path: Path) -> None:
+        """Three hops: ``l4`` reaches ``l1``, the far end of its closure."""
         resolver = self._build(tmp_path)
         try:
-            assert self._resolve_from(resolver, tmp_path, "l1_mod", "l4") is None
+            result = self._resolve_from(resolver, tmp_path, "l1_mod", "l4")
+            assert result is not None
+            assert Path(result).name == "l1_mod.ivy"
+        finally:
+            resolver.cleanup_staging()
+
+    def test_layer_outside_the_closure_is_not_reachable(self, tmp_path: Path) -> None:
+        """``l5`` is in no dependency chain of ``l4``, so ``l5_mod`` is unreachable."""
+        resolver = self._build(tmp_path)
+        try:
+            assert self._resolve_from(resolver, tmp_path, "l5_mod", "l4") is None
         finally:
             resolver.cleanup_staging()

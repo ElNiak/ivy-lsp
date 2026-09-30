@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import threading
+from collections import deque
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from ivy_lsp.core.environment import ivy_stdlib_dir
@@ -1035,9 +1036,12 @@ class IncludeResolver:
         APT and standard both have types.ivy) and don't conflict because they're
         in separate staging dirs.
 
-        When a layer declares ``depends_on``, files from the dependency layers
-        are injected as symlinks into the dependent layer's staging directory.
-        The layer's own files take precedence over injected files.
+        When a layer declares ``depends_on``, files from the whole ``depends_on``
+        closure (dependencies of dependencies included) are injected as symlinks
+        into the dependent layer's staging directory.  The closure is walked
+        breadth-first in declared order, so precedence is own file > direct
+        dependency > transitive dependency, and the first layer to provide a
+        basename wins.
 
         Args:
             layers: Optional list of layers to build staging for.  When *None*,
@@ -1112,9 +1116,18 @@ class IncludeResolver:
                     continue
                 layer_dir = self._partition_staging[layer.id]
                 injected_count = 0
-                for dep_id in layer.depends_on:
+                visited = {layer.id}
+                visit_order: List[str] = []
+                pending = deque(layer.depends_on)
+                while pending:
+                    dep_id = pending.popleft()
+                    if dep_id in visited:
+                        continue
                     if dep_id not in self._layer_by_id:
                         continue  # Already warned in _validate_layer_deps
+                    visited.add(dep_id)
+                    visit_order.append(dep_id)
+                    pending.extend(self._layer_by_id[dep_id].depends_on)
                     for filepath in layer_files.get(dep_id, []):
                         basename = os.path.basename(filepath)
                         link_path = os.path.join(layer_dir, basename)
@@ -1133,12 +1146,13 @@ class IncludeResolver:
                                 exc,
                             )
                 if injected_count:
-                    logger.info(
-                        "Layer '%s' dependency injection: %d files from %s",
-                        layer.id,
-                        injected_count,
-                        layer.depends_on,
-                    )
+                    transitive = [d for d in visit_order if d not in layer.depends_on]
+                    log_fmt = "Layer '%s' dependency injection: %d files from %s"
+                    log_args: List[Any] = [layer.id, injected_count, layer.depends_on]
+                    if transitive:
+                        log_fmt += " (transitive: %s)"
+                        log_args.append(transitive)
+                    logger.info(log_fmt, *log_args)
 
         # Stage stdlib modules as shared symlinks in all layer dirs.
         # Layer's own files take precedence (symlink already exists → skip).
