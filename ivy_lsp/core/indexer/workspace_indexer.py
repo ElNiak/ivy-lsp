@@ -30,34 +30,49 @@ from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdap
 logger = logging.getLogger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
-#: Phase 1's progress sentinel: ``[INDEX-PROGRESS] k/N`` lines in the LSP log.
-#: panther-ivy-plugin's ``hooks/scripts/lib/server_evidence.py`` reads the last
-#: one into the statusline's ``lsp:idx k/N`` (Statusline Repair map, ticket 21).
-#: Keep it a string LITERAL ending in "]": the plugin's
+#: Phase 1's progress sentinel: ``[INDEX-PROGRESS] <phase> k/N`` lines in the LSP
+#: log. panther-ivy-plugin's ``hooks/scripts/lib/server_evidence.py`` reads the
+#: last one into the statusline's ``lsp:idx <phase> k/N`` (Statusline Repair map,
+#: ticket 21). Keep it a string LITERAL ending in "]": the plugin's
 #: ``TestReadinessTokensMatchTheEngine`` looks for it in this file's source, and
 #: its readers match by substring. Logged plainly (no structured suffix) so the
-#: line's shape stays ``<token> <k>/<N>``.
+#: line's shape stays ``<token> <phase> <k>/<N>``.
 INDEX_PROGRESS_TOKEN = "[INDEX-PROGRESS]"
+
+#: The two phases a progress line names. ``scan``: the thread pool has read and
+#: lexed k files. ``merge``: k files are in the symbol table and include graph --
+#: the main-thread loop that resolves every include, measured at about half the
+#: indexing window, so a scan-only count sat at N/N for most of it (ticket 21).
+#: The sequential path does both per file and logs ``merge`` alone.
+SCAN_PHASE = "scan"
+MERGE_PHASE = "merge"
 
 
 class _ScanProgress:
-    """Log ``[INDEX-PROGRESS] k/N`` for one Phase 1 scan of *total* files.
+    """Log ``[INDEX-PROGRESS] <phase> k/N`` for one phase over *total* files.
 
     One line each time k crosses a multiple of ``ceil(total / 20)``, and one at
-    ``total``: at most 21 lines whatever the workspace's size, so a 646-file
-    scan does not flood the log (ticket 21's ruling R4).
+    ``total``: at most 21 lines a phase whatever the workspace's size, so a
+    646-file scan does not flood the log (ticket 21's ruling R4).
     """
 
-    def __init__(self, total: int) -> None:
+    def __init__(self, total: int, phase: str) -> None:
         self._total = total
+        self._phase = phase
         self._step = max(1, math.ceil(total / 20))
         self._done = 0
 
     def advance(self) -> None:
-        """Count one more file scanned, logging when a step or the end is reached."""
+        """Count one more file through this phase, logging at each step and at the end."""
         self._done += 1
         if self._done % self._step == 0 or self._done == self._total:
-            logger.info("%s %d/%d", INDEX_PROGRESS_TOKEN, self._done, self._total)
+            logger.info(
+                "%s %s %d/%d",
+                INDEX_PROGRESS_TOKEN,
+                self._phase,
+                self._done,
+                self._total,
+            )
 
 
 def _try_tokenize(source: str, filepath: str) -> Optional[Any]:
@@ -386,7 +401,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         fallback_scan: Any,
     ) -> None:
         """Sequential fast index (original path)."""
-        progress = _ScanProgress(len(files))
+        progress = _ScanProgress(len(files), MERGE_PHASE)
         for filepath in files:
             self._fast_index_file(filepath, fallback_scan)
             progress.advance()
@@ -559,17 +574,18 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
             info = extract_exports_imports_light(source, filepath, token_stream=stream)
             return filepath, False, symbols, includes, source, (reqs, writes), info
 
-        # Collect results from thread pool. Progress is counted here, where the
-        # scan's time goes; the merge below is main-thread bookkeeping.
+        # Collect results from thread pool, counted as the scan phase.
         results = []
-        progress = _ScanProgress(len(files))
+        progress = _ScanProgress(len(files), SCAN_PHASE)
         with ThreadPoolExecutor(max_workers=num_workers) as pool:
             futures = {pool.submit(_process_file, fp): fp for fp in files}
             for future in as_completed(futures):
                 results.append(future.result())
                 progress.advance()
 
-        # Merge on main thread (all shared-state mutations)
+        # Merge on main thread (all shared-state mutations), counted as the merge
+        # phase: it resolves every include and takes about half the window.
+        merged = _ScanProgress(len(results), MERGE_PHASE)
         for (
             filepath,
             from_cache,
@@ -581,6 +597,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         ) in results:
             if symbols is None and not from_cache:
                 logger.warning("Cannot read %s; file will not be indexed", filepath)
+                merged.advance()
                 continue
 
             if not from_cache and symbols is not None:
@@ -626,6 +643,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
                 filepath,
                 extra={"event": LogEvent(LogCategory.ACTIVITY, "indexing")},
             )
+            merged.advance()
 
     # ------------------------------------------------------------------
     # Single-file indexing (used by reindex_file for incremental updates)

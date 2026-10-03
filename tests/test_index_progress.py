@@ -1,9 +1,10 @@
-"""Phase 1's scan reports its progress, and the milestone counts the files it scanned.
+"""Phase 1 reports its progress by phase, and the milestone counts the files it scanned.
 
-panther-ivy-plugin's LSP readiness writers read the last ``[INDEX-PROGRESS] k/N`` line of this
-session's LSP log into the statusline's ``lsp:idx k/N`` (Statusline Repair map, ticket 21). The
-line is a cross-repository contract: its token is pinned by the plugin's
-``TestReadinessTokensMatchTheEngine`` and its shape by ``_PROGRESS_LINE`` below.
+panther-ivy-plugin's LSP readiness writers read the last ``[INDEX-PROGRESS] <phase> k/N`` line of
+this session's LSP log into the statusline's ``lsp:idx <phase> k/N`` (Statusline Repair map,
+ticket 21). The line is a cross-repository contract: its token is pinned by the plugin's
+``TestReadinessTokensMatchTheEngine`` and its shape by ``_PROGRESS_LINE`` below, mirrored by the
+plugin's ``_PROGRESS_RE``.
 """
 
 from __future__ import annotations
@@ -20,13 +21,15 @@ from ivy_lsp.core.indexer import workspace_indexer
 from ivy_lsp.core.indexer.file_cache import FileCache
 from ivy_lsp.core.indexer.workspace_indexer import (
     INDEX_PROGRESS_TOKEN,
+    MERGE_PHASE,
+    SCAN_PHASE,
     WorkspaceIndexer,
 )
 from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
 from ivy_lsp.core.parsing.fallback_scanner import fallback_scan
 
 _INDEXER_LOGGER = "ivy_lsp.core.indexer.workspace_indexer"
-_PROGRESS_LINE = re.compile(r"^\[INDEX-PROGRESS\] (\d+)/(\d+)$")
+_PROGRESS_LINE = re.compile(r"^\[INDEX-PROGRESS\] (scan|merge) (\d+)/(\d+)$")
 
 
 def _workspace(tmp_path, n):
@@ -42,7 +45,7 @@ def _workspace(tmp_path, n):
 
 
 def _progress(caplog):
-    """Every ``[INDEX-PROGRESS]`` record, as ``(k, n)``; fails on a malformed one."""
+    """Every ``[INDEX-PROGRESS]`` record, as ``(phase, k, n)``; fails on a malformed one."""
     out = []
     for record in caplog.records:
         message = record.getMessage()
@@ -53,57 +56,75 @@ def _progress(caplog):
         assert (
             record.levelno == logging.INFO
         ), "the line must reach a file handler at INFO"
-        out.append((int(match.group(1)), int(match.group(2))))
+        out.append((match.group(1), int(match.group(2)), int(match.group(3))))
     return out
 
 
-def _assert_throttled(lines, n):
+def _assert_throttled(lines, phase, n):
     step = max(1, math.ceil(n / 20))
-    assert lines, "the scan logged no progress"
-    assert lines[-1] == (n, n), f"the scan must end on {n}/{n}, got {lines[-1]}"
-    assert all(total == n for _, total in lines)
-    done = [k for k, _ in lines]
+    assert lines, f"no {phase} progress was logged"
+    assert all(p == phase for p, _, _ in lines), lines
+    assert lines[-1] == (phase, n, n), f"{phase} must end on {n}/{n}, got {lines[-1]}"
+    assert all(total == n for _, _, total in lines)
+    done = [k for _, k, _ in lines]
     assert done == sorted(set(done)), f"progress must rise strictly: {done}"
     assert all(k % step == 0 or k == n for k in done), (step, done)
     assert len(lines) <= 21
 
 
-def test_the_token_is_a_closed_bracket_tag():
+def test_the_token_and_phases_are_the_contract():
     assert INDEX_PROGRESS_TOKEN == "[INDEX-PROGRESS]"
+    assert (SCAN_PHASE, MERGE_PHASE) == ("scan", "merge")
 
 
 @pytest.mark.parametrize("n", [1, 7, 20, 21, 45, 646])
 def test_the_throttle_logs_at_most_21_lines_and_ends_on_n(caplog, n):
     caplog.set_level(logging.INFO, logger=_INDEXER_LOGGER)
-    progress = workspace_indexer._ScanProgress(n)
+    progress = workspace_indexer._ScanProgress(n, SCAN_PHASE)
     for _ in range(n):
         progress.advance()
     lines = _progress(caplog)
-    _assert_throttled(lines, n)
+    _assert_throttled(lines, SCAN_PHASE, n)
     if n == 646:
         assert len(lines) == 20  # ceil(646/20) = 33: 33, 66, ..., 627, then 646
 
 
 def test_an_empty_scan_logs_nothing(caplog):
     caplog.set_level(logging.INFO, logger=_INDEXER_LOGGER)
-    workspace_indexer._ScanProgress(0)
+    workspace_indexer._ScanProgress(0, SCAN_PHASE)
     assert _progress(caplog) == []
 
 
-def test_the_parallel_scan_reports_progress(tmp_path, caplog):
+def test_the_parallel_path_reports_its_scan_then_its_merge(tmp_path, caplog):
+    """The merge loop resolves every include: about half the window, so it is counted too."""
     files, resolver = _workspace(tmp_path, 45)
     indexer = WorkspaceIndexer(str(tmp_path), FallbackOnlyParser(), resolver)
     caplog.set_level(logging.INFO, logger=_INDEXER_LOGGER)
     indexer._fast_index_parallel(files, 4, fallback_scan)
-    _assert_throttled(_progress(caplog), 45)
+    lines = _progress(caplog)
+    scan = [line for line in lines if line[0] == SCAN_PHASE]
+    merge = [line for line in lines if line[0] == MERGE_PHASE]
+    _assert_throttled(scan, SCAN_PHASE, 45)
+    _assert_throttled(merge, MERGE_PHASE, 45)
+    assert lines == scan + merge, "every scan line comes before the first merge line"
 
 
-def test_the_sequential_scan_reports_progress(tmp_path, caplog):
+def test_an_unreadable_file_still_counts_through_the_merge(tmp_path, caplog):
+    files, resolver = _workspace(tmp_path, 9)
+    files.append(str(tmp_path / "missing.ivy"))
+    indexer = WorkspaceIndexer(str(tmp_path), FallbackOnlyParser(), resolver)
+    caplog.set_level(logging.INFO, logger=_INDEXER_LOGGER)
+    indexer._fast_index_parallel(files, 4, fallback_scan)
+    merge = [line for line in _progress(caplog) if line[0] == MERGE_PHASE]
+    _assert_throttled(merge, MERGE_PHASE, 10)
+
+
+def test_the_sequential_path_reports_one_merge_pass(tmp_path, caplog):
     files, resolver = _workspace(tmp_path, 45)
     indexer = WorkspaceIndexer(str(tmp_path), FallbackOnlyParser(), resolver)
     caplog.set_level(logging.INFO, logger=_INDEXER_LOGGER)
     indexer._fast_index_sequential(files, fallback_scan)
-    _assert_throttled(_progress(caplog), 45)
+    _assert_throttled(_progress(caplog), MERGE_PHASE, 45)
 
 
 def test_the_sequential_scan_still_indexes_every_file(tmp_path):
