@@ -69,7 +69,7 @@ _BOOTSTRAP_ENV = {
 
 _UNKNOWN_KEY_HINTS = {
     "sse_read_timeout": (
-        " (derived from tool_timeouts and delegation_margin, not a key)"
+        " (computed per call from that call's delegation deadline, not a key)"
     ),
 }
 
@@ -136,9 +136,15 @@ _KEYS: tuple[_Key, ...] = (
     _Key("tool_timeout_scale", "float", _TOOL_TIMEOUT_SCALE_ENV, 1.0, floor=0.1),
     _Key("max_raw_output_length", "int", "IVY_LSP_MAX_RAW_OUTPUT_LENGTH", 2000),
     _Key("max_result_chars", "int", "IVY_LSP_MAX_RESULT_CHARS", 8000),
-    # Sidecar delegation FLOOR (seconds); see the field's comment.
-    _Key("sidecar_delegation_timeout", "float", "IVY_LSP_SIDECAR_TIMEOUT", 8.0, 2.0),
-    # Headroom added to the longest tool budget for the outermost wait.
+    # The sidecar delegation's pre-send bound (seconds); see the field's comment.
+    _Key(
+        "sidecar_handshake_timeout",
+        "float",
+        "IVY_LSP_SIDECAR_HANDSHAKE_TIMEOUT",
+        8.0,
+        2.0,
+    ),
+    # Headroom added to a delegated call's runner deadline for the wait.
     _Key(
         "delegation_margin",
         "float",
@@ -376,17 +382,15 @@ class ServerConfig:
     max_raw_output_length: int = 2000
     max_result_chars: int = 8000
 
-    # Sidecar delegation FLOOR (seconds).  When the standalone MCP server
-    # delegates a tool call to the LSP sidecar, the wait is
-    # max(this, the tool's own effective timeout) -- so a fast tool still gets
-    # at least this long, and a blocking tool gets its full budget.  It is not
-    # a cap: capping delegation below a tool's own timeout guarantees the wait
-    # expires, the caller re-runs the tool locally, and the sidecar's call is
-    # orphaned -- the work is done twice and the delegation saves nothing.
-    sidecar_delegation_timeout: float = 8.0
+    # The handshake bound (seconds): how long the standalone MCP server gives
+    # connect + ``initialize`` + ``list_tools`` together when it delegates a
+    # call to the LSP sidecar. Expiry is a pre-send failure, so the call runs
+    # locally. It never bounds the call itself, which waits the delegation
+    # deadline (Engine Landing 61, R7).
+    sidecar_handshake_timeout: float = 8.0
 
-    # Headroom added to the longest tool budget for the outermost wait
-    # (see :attr:`sse_read_timeout`).
+    # Headroom added to a delegated call's runner deadline: the delegation
+    # deadline, which is also the call's ``sse_read_timeout`` (61, R1 and R6).
     delegation_margin: float = DELEGATION_MARGIN_SECS
 
     # Cancellation, progress and runtime files
@@ -472,19 +476,19 @@ class ServerConfig:
             return max(1.0, explicit)
         return max(1.0, self.tool_timeouts[row] * self.tool_timeout_scale)
 
-    @property
-    def sse_read_timeout(self) -> float:
-        """The outermost wait: the longest effective budget plus the margin.
+    def effective_tool_timeouts(self) -> dict[str, float]:
+        """Return every configured budget at its effective value.
 
-        Derived, not a key: the maximum of :meth:`effective_tool_timeout` over
-        every row of ``tool_timeouts`` (``default`` included) and every tool
-        with an explicit env budget, plus ``delegation_margin``.
+        Covers every row of ``tool_timeouts`` (``default`` included) and every
+        tool with an explicit ``IVY_LSP_TOOL_TIMEOUT_<TOOL>`` budget, each
+        through :meth:`effective_tool_timeout`.
+
+        Returns:
+            Tool name (or ``default``) to its effective budget in seconds,
+            sorted by name.
         """
-        longest = max(
-            self.effective_tool_timeout(row)
-            for row in {*self.tool_timeouts, *self.tool_timeout_overrides}
-        )
-        return longest + self.delegation_margin
+        rows = {*self.tool_timeouts, *self.tool_timeout_overrides}
+        return {row: self.effective_tool_timeout(row) for row in sorted(rows)}
 
     @classmethod
     def load(cls) -> ServerConfig:

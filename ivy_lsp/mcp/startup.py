@@ -56,6 +56,35 @@ def _restore_workspace_at_boot(ctx: Any, root: str) -> None:
     )
 
 
+async def _serve_stdio(app: Any) -> None:
+    """Serve *app* over stdio, dropping replies for cancelled request ids.
+
+    This is ``FastMCP.run_stdio_async`` (mcp 1.26.0,
+    ``mcp/server/fastmcp/server.py:753-760``, pinned by
+    ``tests/test_cancelled_reply_filter.py``) with a ``CancelledReplyFilter``
+    between ``stdio_server()``'s streams and the SDK's ``Server.run``. Claude
+    Code drops the connection on a reply for an id it cancelled (map #9 ticket
+    26 ruling 8). The SDK imports stay here so this module imports without
+    the ``mcp`` extra.
+
+    Args:
+        app: The FastMCP app from ``create_mcp_app``; its private
+            ``_mcp_server`` is the low-level server ``run_stdio_async`` runs.
+    """
+    from mcp.server.stdio import stdio_server  # type: ignore[import-not-found]
+
+    from ivy_lsp.mcp.cancelled_reply_filter import CancelledReplyFilter
+
+    server = app._mcp_server
+    async with stdio_server() as (read_stream, write_stream):
+        server_read, server_write = CancelledReplyFilter().wrap(
+            read_stream, write_stream
+        )
+        await server.run(
+            server_read, server_write, server.create_initialization_options()
+        )
+
+
 def start_mcp(
     workspace_root: str | None = None,
     semantic_model: Any = None,
@@ -273,7 +302,8 @@ def start_mcp(
     state.prewarm(tool_context=ctx)
 
     # Start sidecar upgrade monitor in a daemon thread
-    # (FastMCP's run() blocks the main event loop, so we use a separate thread)
+    # (the stdio server's anyio.run() blocks the main event loop, so we use a
+    # separate thread)
     if not get_config().mcp_disable_upgrade:
 
         def _start_monitor_in_thread():
@@ -292,8 +322,10 @@ def start_mcp(
         monitor_thread.start()
         logger.info("[SIDECAR-MONITOR] Started background upgrade monitor")
 
+    import anyio
+
     try:
-        mcp.run(transport="stdio")
+        anyio.run(_serve_stdio, mcp)
     except _BaseExceptionGroup as eg:
         # Filter: only exit cleanly if ALL sub-exceptions are cancel-scope related.
         # Mixed groups (cancel-scope + real error) must re-raise to avoid masking.

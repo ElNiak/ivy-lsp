@@ -218,29 +218,74 @@ def _remove_port_file(path: str, port: int) -> bool:
     return True
 
 
-def _health_middleware_factory(ctx: Any, start_time: float) -> Any:
+def _health_middleware_factory(ctx: Any, start_time: float, mcp_app: Any = None) -> Any:
     """Create an ASGI middleware that handles /health requests.
 
     Returns an async callable(scope, receive, send) that responds to
     ``GET /health`` with JSON containing status, uptime, tool count,
-    model status, and workspace_root.
+    model status, workspace_root and this process's tool budgets.
+
+    The body only ever grows (plugin hooks parse it): ``model_error`` names
+    the exception behind ``model_status == "error"``, and ``budgets`` carries
+    ``tool_timeout_scale``, ``delegation_margin`` and
+    ``effective_tool_timeouts`` so a delegator can detect a budget skew.
+
+    A failing model-status read logs on change only (engine-landing 61 R4):
+    the first failure, and any failure that differs in type or message, logs
+    a WARNING with the traceback; a repeat logs DEBUG; the first success after
+    a failure logs one INFO line.
+
+    Args:
+        ctx: The tool context whose model status and root are reported.
+        start_time: ``time.monotonic()`` at sidecar start, for the uptime.
+        mcp_app: The FastMCP app being served; its registry is counted at
+            request time. ``None`` reports ``tools_registered`` as null.
     """
+    last_failure: tuple[str, str] | None = None
 
     async def _health_handler(scope: dict, receive: Any, send: Any) -> None:
+        nonlocal last_failure
+        from ivy_lsp.infra.config import get_config
+
         model_status = "unknown"
+        model_error: str | None = None
         if ctx is not None and hasattr(ctx, "get_model_status"):
             try:
                 model_status = ctx.get_model_status().get("state", "unknown")
-            except Exception:
-                logger.warning("/health could not read the model status", exc_info=True)
+            except Exception as exc:
                 model_status = "error"
+                model_error = f"{type(exc).__name__}: {exc}"
+                failure = (type(exc).__name__, str(exc))
+                if failure == last_failure:
+                    logger.debug("/health model status still failing: %s", model_error)
+                else:
+                    logger.warning(
+                        "/health could not read the model status: %s",
+                        model_error,
+                        exc_info=True,
+                    )
+                last_failure = failure
+            else:
+                if last_failure is not None:
+                    logger.info("/health model status read recovered")
+                    last_failure = None
+        tools_registered = (
+            len(await mcp_app.list_tools()) if mcp_app is not None else None
+        )
+        cfg = get_config()
         body = _json.dumps(
             {
                 "status": "ok",
                 "uptime_seconds": round(_time.monotonic() - start_time, 1),
-                "tools_registered": 13,
+                "tools_registered": tools_registered,
                 "model_status": model_status,
+                "model_error": model_error,
                 "workspace_root": getattr(ctx, "root", ""),
+                "budgets": {
+                    "tool_timeout_scale": cfg.tool_timeout_scale,
+                    "delegation_margin": cfg.delegation_margin,
+                    "effective_tool_timeouts": cfg.effective_tool_timeouts(),
+                },
             }
         ).encode()
         await send(
@@ -389,7 +434,9 @@ async def _serve_mcp_http(
 
     # Wrap the ASGI app with a health-check middleware
     sidecar_start_time = _time.monotonic()
-    _health_handler = _health_middleware_factory(ctx, start_time=sidecar_start_time)
+    _health_handler = _health_middleware_factory(
+        ctx, start_time=sidecar_start_time, mcp_app=mcp_app
+    )
 
     async def _health_middleware(scope: dict, receive: Any, send: Any) -> None:
         """ASGI middleware that intercepts /health requests."""

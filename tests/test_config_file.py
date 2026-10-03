@@ -390,44 +390,28 @@ async def test_delegation_reads_the_file_budget(cfg_root):
         patch("ivy_lsp.mcp.tools.get_sidecar_port", return_value=4321),
         patch("ivy_lsp.mcp.tools.call_sidecar_once", call),
     ):
-        result = await tools._try_sidecar_delegation("ivy_verify", {})
+        result = await tools._try_sidecar_delegation(
+            "ivy_verify", {}, tools._runner_deadline("ivy_verify", {})
+        )
 
     assert result == {"ok": True}
-    assert call.await_args.args[3] == 1000.0
+    # The delegation deadline: the 1000 s runner deadline + the 30 s margin.
+    assert call.await_args.args[3] == 1030.0
 
 
 # ---------------------------------------------------------------------------
-# 7. sse_read_timeout = max effective budget + delegation margin
+# 7. sse_read_timeout is computed per call, not a key (Engine Landing 61, R6)
 # ---------------------------------------------------------------------------
 
 
 class TestSseReadTimeout:
-    def test_default(self, cfg_root):
-        assert _fresh().sse_read_timeout == 930.0
-
-    def test_follows_the_scale(self, cfg_root, monkeypatch):
-        monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_SCALE", "2")
-        assert _fresh().sse_read_timeout == 1830.0
-
-    def test_follows_an_explicit_env_budget(self, cfg_root, monkeypatch):
-        monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_IVY_VERIFY", "2000")
-        assert _fresh().sse_read_timeout == 2030.0
-
-    def test_follows_the_file_margin(self, cfg_root):
-        _write(cfg_root, "delegation_margin: 10\n")
-        assert _fresh().sse_read_timeout == 910.0
-
-    def test_counts_an_explicit_env_budget_for_a_tool_missing_from_the_table(
-        self, cfg_root, monkeypatch
-    ):
-        monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_IVY_FUTURE_TOOL", "5000")
-        assert _fresh().sse_read_timeout == 5030.0
-
     def test_is_not_a_file_key(self, cfg_root, caplog):
         caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
         _write(cfg_root, "sse_read_timeout: 5000\n")
-        assert _fresh().sse_read_timeout == 930.0
-        assert _warnings_naming(caplog, cfg_root, "sse_read_timeout")
+        assert not hasattr(_fresh(), "sse_read_timeout")
+        assert _warnings_naming(
+            caplog, cfg_root, "sse_read_timeout", "computed per call"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1312,19 +1296,8 @@ _SESSION_PY_EXEMPT_SCOPES = {
     "SessionJsonLogHandler.emit",
 }
 
-# Plan-time ruling P2 (ticket 16): the two handlers in ``_cancel_safe_wait_for``
-# are a deliberate discard of a timed-out delegation's result -- the discarded
-# result is the point of the function. Task 33 owns that function and carries
-# the CancelledError finding; until it lands, any new silent handler in
-# client.py still fails.
-_CLIENT_PY_EXEMPT_SCOPES = {
-    "_cancel_safe_wait_for._discard_result",
-    "_cancel_safe_wait_for",
-}
-
 _EXEMPT_SCOPES_BY_FILE = {
     "infra/observability/session.py": _SESSION_PY_EXEMPT_SCOPES,
-    "mcp/client.py": _CLIENT_PY_EXEMPT_SCOPES,
 }
 
 

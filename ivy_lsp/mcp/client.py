@@ -17,17 +17,38 @@ import asyncio
 import json
 import logging
 import os
+import time
 import urllib.request
+from dataclasses import dataclass
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
+
+@dataclass(frozen=True)
+class LostInFlight:
+    """A delegated call whose reply was lost after ``session.call_tool`` was sent.
+
+    Returned by :func:`call_sidecar_once` instead of ``None``, which means "the
+    call was never sent; run it locally". A lost-in-flight call may still be
+    running on the sidecar, so the caller never re-runs it (Engine Landing 61,
+    R2).
+
+    Attributes:
+        tool: The delegated tool's name.
+        elapsed_s: Seconds from the send to the observed loss.
+        cause: What ended the wait: the delegation deadline, or the exception
+            (an exception group's leaves named).
+    """
+
+    tool: str
+    elapsed_s: float
+    cause: str
+
+
 # --- Global sidecar client state ---
 _sidecar_client: Any | None = None
 _sidecar_port: int | None = None  # Discovered port (set by monitor thread)
-_list_tools_cache: set[int] = (
-    set()
-)  # Ports with warm list_tools; cleared on port change
 
 
 def get_sidecar_client() -> Any | None:
@@ -49,8 +70,6 @@ def get_sidecar_port() -> int | None:
 def set_sidecar_port(port: int | None) -> None:
     """Store the discovered sidecar port (monitor thread writes, safe_tool reads)."""
     global _sidecar_port
-    if port != _sidecar_port:
-        _list_tools_cache.clear()
     _sidecar_port = port
 
 
@@ -111,10 +130,60 @@ async def validate_sidecar_workspace(port: int, expected_root: str) -> bool:
         return False
     match = os.path.realpath(sidecar_root) == os.path.realpath(expected_root)
     if not match:
+        # A sidecar that will not be used is not warned about: the monitor polls
+        # a mismatched one repeatedly.
         logger.debug(
             "Workspace mismatch: ours=%s sidecar=%s", expected_root, sidecar_root
         )
-    return match
+        return False
+    if health.get("model_status") == "error":
+        logger.warning(
+            "Sidecar on port %d reports its model status as error: %s",
+            port,
+            health.get("model_error"),
+        )
+    _compare_budgets(port, health.get("budgets"))
+    return True
+
+
+def _compare_budgets(port: int, theirs: Any) -> None:
+    """Warn once, naming each value, when the sidecar's budgets differ from ours.
+
+    The delegator still waits its own computed deadline; this only makes a
+    skew visible. A body without ``budgets`` (an older sidecar) logs DEBUG.
+
+    Args:
+        port: The sidecar's port, for the message.
+        theirs: The ``budgets`` object from the sidecar's ``/health`` body.
+    """
+    if not isinstance(theirs, dict):
+        logger.debug("Sidecar on port %d reports no budgets (older sidecar)", port)
+        return
+    from ivy_lsp.infra.config import get_config
+
+    cfg = get_config()
+    diffs: list[str] = []
+    for key, ours in (
+        ("tool_timeout_scale", cfg.tool_timeout_scale),
+        ("delegation_margin", cfg.delegation_margin),
+    ):
+        if theirs.get(key) != ours:
+            diffs.append(f"{key}: ours={ours} sidecar={theirs.get(key)}")
+    their_tools = theirs.get("effective_tool_timeouts")
+    their_tools = their_tools if isinstance(their_tools, dict) else {}
+    our_tools = cfg.effective_tool_timeouts()
+    for tool in sorted({*our_tools, *their_tools}):
+        if our_tools.get(tool) != their_tools.get(tool):
+            diffs.append(
+                f"{tool}: ours={our_tools.get(tool)} sidecar={their_tools.get(tool)}"
+            )
+    if diffs:
+        logger.warning(
+            "Sidecar on port %d serves different tool budgets than this process "
+            "(%s); the delegator still waits its own deadline",
+            port,
+            "; ".join(diffs),
+        )
 
 
 async def connect_to_sidecar(port: int) -> Any:
@@ -195,48 +264,241 @@ async def _cancel_safe_wait_for(coro, timeout):
         return task.result()
 
     def _discard_result(t):
-        try:
-            t.result()
-        except Exception:
-            pass
+        # Inspect the task, never ``t.result()``: on a cancelled task that
+        # raises CancelledError, a BaseException, which escaped this callback
+        # and made asyncio log ``Exception in callback`` at ERROR on every
+        # timeout (Engine Landing 14).
+        if t.cancelled():
+            logger.debug(
+                "[WAIT-TIMEOUT] the task timed out after %g s ended cancelled",
+                timeout,
+            )
+        elif t.exception() is not None:
+            logger.debug(
+                "[WAIT-TIMEOUT] discarded %r from the task timed out after %g s",
+                t.exception(),
+                timeout,
+            )
+        else:
+            logger.debug(
+                "[WAIT-TIMEOUT] discarded the late result of the task timed out "
+                "after %g s",
+                timeout,
+            )
 
     task.add_done_callback(_discard_result)
     task.cancel()
     try:
         await asyncio.shield(task)
-    except (asyncio.CancelledError, Exception):
-        pass
+    except (asyncio.CancelledError, Exception) as exc:
+        # The drain ends with the child's own outcome -- its CancelledError, or
+        # a late exception that _discard_result also logs -- or with a cancel
+        # of this task, which becomes the TimeoutError below. That cancel path
+        # is Engine Landing task 36's, not this function's to change.
+        logger.debug(
+            "[WAIT-TIMEOUT] the drain after the %g s timeout ended with %r; "
+            "raising TimeoutError",
+            timeout,
+            exc,
+        )
     raise asyncio.TimeoutError()
 
 
-async def call_sidecar_once(
-    port: int, tool_name: str, kwargs: dict, timeout: float
-) -> Any:
-    """Single-shot sidecar call with per-call connection lifecycle.
+# ``call_sidecar_once``'s marker for "no reply received".
+_NO_REPLY = object()
 
-    Creates a fresh streamablehttp_client + ClientSession, calls the tool,
-    and lets async-with scoping handle all cleanup. Returns the CallToolResult
-    on success, or None on any failure (caller falls through to local).
+
+def _describe_failure(exc: BaseException | None) -> str:
+    """Name a delegation failure for a log line and ``LostInFlight.cause``.
+
+    Args:
+        exc: The failure. An exception group is named by its leaves, because
+            the transport's anyio task groups wrap every exception that crosses
+            them, once per group (Engine Landing 14).
+
+    Returns:
+        ``"Type: message"``, or ``"ExceptionGroup of [Type: message, ...]"``.
     """
+    if exc is None:
+        return "no exception recorded"
+    # Lazy, like this module's other cross-module imports; sidecar.py imports
+    # neither this module nor tools/__init__.py at load time.
+    from ivy_lsp.mcp.sidecar import _exception_leaves
+
+    def name(leaf: BaseException) -> str:
+        text = str(leaf)
+        return f"{type(leaf).__name__}: {text}" if text else type(leaf).__name__
+
+    leaves = list(_exception_leaves(exc))
+    if leaves == [exc]:
+        return name(exc)
+    return f"{type(exc).__name__} of [{', '.join(name(leaf) for leaf in leaves)}]"
+
+
+async def call_sidecar_once(
+    port: int, tool_name: str, kwargs: dict, deadline: float
+) -> Any:
+    """Make one delegated call on a fresh connection to the sidecar.
+
+    The call is split where ``session.call_tool`` is invoked (Engine Landing
+    61, R2):
+
+    - **Pre-send:** connect, ``initialize`` and ``list_tools``, bounded
+      together by ``sidecar_handshake_timeout`` (R7). ``list_tools`` runs on
+      every call: each call opens a fresh session, whose ``call_tool`` would
+      otherwise fetch the tool list itself to validate the reply, after the
+      send. A failure, or the bound expiring, returns ``None``: nothing
+      started on the sidecar, so the caller runs the tool locally.
+    - **Post-send:** the wait for the reply, bounded by *deadline*. The wait
+      expiring, an SSE cut, an exception group out of the transport or any
+      other exception returns :class:`LostInFlight`: the sidecar may still be
+      running the call, so it must never be re-run.
+
+    Once the outcome is known (a reply received, a :class:`LostInFlight`, or a
+    pre-send failure), the transport's teardown gets ``sidecar_handshake_timeout``
+    as a grace (ruling P5). A teardown that outlasts it, like a frozen
+    sidecar's DELETE, is cut with one WARNING, and the known outcome is
+    returned unchanged. A reply that fully arrived is therefore always
+    returned: when the teardown then raises, with one WARNING, and when it is
+    cut, with the cut's WARNING (ruling P4).
+
+    A cancel of the calling task is a ``BaseException``, never caught here, so
+    it propagates from either phase. Its teardown gets no grace, so the cut can
+    never swallow it. One residual is known: a *native* ``task.cancel()`` that
+    lands after the P5 grace is armed can be absorbed by the grace's own scope
+    cancellation, on Python 3.10. Production cancels are anyio-scope cancels and
+    are never swallowed; the residual is task 36's. The bounds are anyio scopes around awaits in this task,
+    and the SDK's ``send_request`` drops its response stream on the way out, so
+    a reply arriving after *deadline* is never delivered into the caller.
+
+    Args:
+        port: The sidecar's MCP port on 127.0.0.1.
+        tool_name: The tool to call.
+        kwargs: The call's arguments.
+        deadline: The delegation deadline in seconds: how long to wait for the
+            reply once the call is sent. Also the transport's
+            ``sse_read_timeout`` (R6).
+
+    Returns:
+        The sidecar's ``CallToolResult``; ``None`` when the call was never
+        sent; or a :class:`LostInFlight` when it was sent and no reply came.
+    """
+    handshake: float | None = None
+    handshake_expired = False
+    sent_at: float | None = None
+    reply: Any = _NO_REPLY
+    timed_out = False
+    lost_after: float | None = None
+    # Raised inside the session, recorded before the exits run: a teardown cut
+    # by the grace would otherwise replace it on its way out.
+    body_failure: Exception | None = None
+    # What came out of the transport and its exits.
+    failure: Exception | None = None
+    teardown_cut = False
     try:
+        import anyio
         from mcp import ClientSession  # type: ignore[import-not-found]
         from mcp.client.streamable_http import (
             streamablehttp_client,  # type: ignore[import-not-found]
         )
 
+        from ivy_lsp.infra.config import get_config
+
+        handshake = get_config().sidecar_handshake_timeout
         url = f"http://127.0.0.1:{port}/mcp"
-        async with streamablehttp_client(url) as (read, write, _):
-            async with ClientSession(read, write) as session:
-                await session.initialize()
-                if port not in _list_tools_cache:
-                    await session.list_tools()
-                    _list_tools_cache.add(port)
-                return await _cancel_safe_wait_for(
-                    session.call_tool(tool_name, kwargs), timeout
-                )
-    except asyncio.TimeoutError:
-        logger.warning("[SIDECAR-TIMEOUT] %s timed out after %.1fs", tool_name, timeout)
+        # No deadline until the outcome is known; then the exits get the grace.
+        with anyio.CancelScope() as teardown_scope:
+            async with streamablehttp_client(url, sse_read_timeout=deadline) as (
+                read,
+                write,
+                _,
+            ):
+                async with ClientSession(read, write) as session:
+                    try:
+                        # The transport opens no connection before initialize
+                        # sends its POST, so this one scope bounds connect too.
+                        with anyio.move_on_after(handshake) as handshake_scope:
+                            await session.initialize()
+                            await session.list_tools()
+                        handshake_expired = handshake_scope.cancelled_caught
+                        if not handshake_expired:
+                            sent_at = time.monotonic()
+                            with anyio.move_on_after(deadline) as wait_scope:
+                                reply = await session.call_tool(tool_name, kwargs)
+                            if wait_scope.cancelled_caught:
+                                timed_out = True
+                                lost_after = time.monotonic() - sent_at
+                    except Exception as exc:
+                        body_failure = exc
+                        if sent_at is not None:
+                            lost_after = time.monotonic() - sent_at
+                        teardown_scope.deadline = anyio.current_time() + handshake
+                        raise
+                    # Not in a ``finally``: a cancel of the caller gets no grace.
+                    teardown_scope.deadline = anyio.current_time() + handshake
+        teardown_cut = teardown_scope.cancelled_caught
+    except Exception as exc:
+        # Classified below, with one WARNING. A cancel of the caller never lands
+        # here: CancelledError, and a group holding one, are BaseExceptions.
+        failure = exc
+        logger.debug(
+            "[SIDECAR-CLIENT] %s: the delegation raised %s the send",
+            tool_name,
+            "before" if sent_at is None else "after",
+            exc_info=exc,
+        )
+        if sent_at is not None and lost_after is None:
+            lost_after = time.monotonic() - sent_at
+
+    if failure is None:
+        failure = body_failure
+    if teardown_cut:
+        logger.warning(
+            "[SIDECAR-CLIENT] %s: the transport's teardown outlasted the %g s "
+            "grace (sidecar_handshake_timeout) and was cut; keeping the outcome",
+            tool_name,
+            handshake,
+        )
+    if sent_at is None:
+        why = (
+            f"no handshake within the {handshake:g} s sidecar_handshake_timeout"
+            if handshake_expired
+            else _describe_failure(failure)
+        )
+        logger.warning(
+            "[SIDECAR-ERROR] %s: the call was not sent (%s); running it locally",
+            tool_name,
+            why,
+        )
         return None
-    except Exception:
-        logger.warning("[SIDECAR-ERROR] %s call failed", tool_name, exc_info=True)
-        return None
+    if reply is not _NO_REPLY:
+        # P4: a reply that fully arrived is the outcome, whatever the teardown
+        # did afterwards; nothing after this point can make it lost-in-flight.
+        if failure is not None:
+            logger.warning(
+                "[SIDECAR-ERROR] %s: the transport failed after the reply arrived "
+                "(%s); returning the reply",
+                tool_name,
+                _describe_failure(failure),
+            )
+        return reply
+    elapsed = lost_after if lost_after is not None else time.monotonic() - sent_at
+    if timed_out:
+        cause = f"no reply within the {deadline:g} s delegation deadline"
+        logger.warning(
+            "[SIDECAR-TIMEOUT] %s timed out after %.1fs, the %g s delegation "
+            "deadline; the reply is lost and the call is not re-run locally",
+            tool_name,
+            elapsed,
+            deadline,
+        )
+    else:
+        cause = _describe_failure(failure)
+        logger.warning(
+            "[SIDECAR-LOST] %s: the reply was lost %.1f s after the send (%s); "
+            "the call is not re-run locally",
+            tool_name,
+            elapsed,
+            cause,
+        )
+    return LostInFlight(tool=tool_name, elapsed_s=elapsed, cause=cause)

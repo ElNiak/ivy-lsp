@@ -583,7 +583,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 description="Maximum seconds to wait for ivy_check (default "
                 "120); models with many isolates may need longer. Under "
                 "fan_out it is the budget for the whole fan-out, shared "
-                "between the isolates."
+                "between the isolates. A value above the tool's effective "
+                "budget (900 s by default; tool_timeouts.ivy_verify in "
+                ".ivy-lsp.yaml raises it) is refused."
             ),
         ] = 120.0,
         fan_out: Annotated[

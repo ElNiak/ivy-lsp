@@ -38,7 +38,7 @@ TOOL_TIMEOUTS: dict[str, float] = {
 
 DEFAULT_TIMEOUT: float = 60.0
 
-# Default of the ``delegation_margin`` setting. The configuration derives
-# ``sse_read_timeout`` as the longest effective tool budget plus this margin;
-# the sidecar delegation wait adopts it in plan task 33.
+# Default of the ``delegation_margin`` setting. A delegated call waits its
+# runner deadline plus this margin (the delegation deadline), and passes the
+# same value to the transport as that call's ``sse_read_timeout``.
 DELEGATION_MARGIN_SECS: float = 30.0

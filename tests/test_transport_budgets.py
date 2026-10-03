@@ -11,16 +11,26 @@ Each of these silently cost real work rather than failing loudly:
 
 
 class TestSidecarDelegationBudget:
-    def test_delegation_budget_covers_the_tool_itself(self):
-        """max(floor, tool budget) -- a cap below the tool's own guarantees a rerun."""
-        from ivy_lsp.infra.config import get_config
-        from ivy_lsp.mcp.tools import _get_effective_timeout
+    async def test_delegation_budget_covers_the_tool_itself(self):
+        """Budget + margin; the handshake bound never caps the call itself."""
+        from unittest.mock import AsyncMock, patch
 
-        floor = get_config().sidecar_delegation_timeout
+        from ivy_lsp.infra.config import get_config
+        from ivy_lsp.mcp.tools import _get_effective_timeout, _try_sidecar_delegation
+
+        cfg = get_config()
         for name in ("ivy_verify", "ivy_compile", "ivy_index"):
-            effective = max(floor, _get_effective_timeout(name))
-            assert effective > floor, f"{name} delegation still capped at the floor"
-            assert effective >= _get_effective_timeout(name)
+            budget = _get_effective_timeout(name)
+            call = AsyncMock(return_value={"ok": True})
+            with (
+                patch("ivy_lsp.mcp.tools.get_sidecar_port", return_value=4321),
+                patch("ivy_lsp.mcp.tools.call_sidecar_once", call),
+            ):
+                await _try_sidecar_delegation(name, {}, budget)
+            waited = call.await_args.args[3]
+            assert (
+                waited == budget + cfg.delegation_margin > cfg.sidecar_handshake_timeout
+            )
 
 
 class TestErrorEnvelope:

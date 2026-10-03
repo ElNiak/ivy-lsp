@@ -13,6 +13,7 @@ import functools
 import inspect
 import json
 import logging
+import math
 import threading
 import time
 import types
@@ -293,6 +294,65 @@ def _get_effective_timeout(tool_name: str) -> float:
     return get_config().effective_tool_timeout(tool_name)
 
 
+def _render_timeout(value: int | float) -> str:
+    """Render a caller ``timeout`` for a message without ever raising.
+
+    ``:g`` converts an int to float, which overflows for an int too large for
+    one; such an int is described by its size, never through ``str()``, which
+    can exceed the int-to-str digit limit.
+
+    Args:
+        value: The caller's numeric ``timeout``.
+
+    Returns:
+        The ``:g`` rendering, or ``"an integer of N bits"`` (``"a negative
+        integer of N bits"``) for an int too large to format.
+    """
+    try:
+        return f"{value:g}"
+    except OverflowError:
+        sign = "a negative" if value < 0 else "an"
+        return f"{sign} integer of {int(value).bit_length()} bits"
+
+
+def _runner_deadline(tool_name: str, kwargs: dict) -> float:
+    """Return the runner deadline for a call to *tool_name*.
+
+    The runner deadline is what ``safe_tool`` enforces on a call in the process
+    that runs it: the tool's effective budget, or the caller's numeric
+    ``timeout`` plus 30 s when that is larger. The cancelled-reply filter reads
+    it on the stdio read path, so it must never raise.
+
+    Args:
+        tool_name: The tool's registered name.
+        kwargs: The call's keyword arguments. Only an ``int`` or ``float``
+            ``timeout`` that is not a ``bool`` and converts to a finite float
+            counts; a non-finite one (``inf``, ``nan``, or an ``int`` too large
+            for a float) is logged at WARNING and the budget applies.
+
+    Returns:
+        The deadline in seconds.
+    """
+    base_timeout = _get_effective_timeout(tool_name)
+    user_timeout = kwargs.get("timeout")
+    if isinstance(user_timeout, bool) or not isinstance(user_timeout, (int, float)):
+        return base_timeout
+    try:
+        seconds = float(user_timeout)
+    except OverflowError:
+        seconds = math.nan
+    if not math.isfinite(seconds):
+        logger.warning(
+            "[TOOL-TIMEOUT-IGNORED] %s: caller timeout %s is not a finite number "
+            "of seconds; the runner deadline is the %g s budget",
+            tool_name,
+            _render_timeout(user_timeout),
+            base_timeout,
+        )
+        return base_timeout
+    return max(base_timeout, seconds + 30.0)
+
+
 def _ensure_semaphore() -> asyncio.Semaphore:
     """Return the module-level semaphore, creating it on first use.
 
@@ -320,7 +380,7 @@ def error_response(message: str) -> dict:
 # Markdown formatting layer
 # ---------------------------------------------------------------------------
 
-from ivy_lsp.mcp.client import call_sidecar_once, get_sidecar_port
+from ivy_lsp.mcp.client import LostInFlight, call_sidecar_once, get_sidecar_port
 
 
 async def _cleanup_sidecar(client: Any) -> None:
@@ -522,11 +582,22 @@ def _summarize_for_log(value: Any, max_len: int = 240) -> Any:
 # ---------------------------------------------------------------------------
 
 
-async def _try_sidecar_delegation(tool_name: str, kwargs: dict) -> Any | None:
+async def _try_sidecar_delegation(
+    tool_name: str, kwargs: dict, runner_deadline: float
+) -> Any | None:
     """Delegate a tool call to the sidecar process if available.
 
-    Returns the sidecar result on success, or ``None`` to fall through
-    to local execution.
+    Args:
+        tool_name: The tool being called.
+        kwargs: The call's arguments, forwarded unchanged.
+        runner_deadline: The call's runner deadline (``_runner_deadline``):
+            what the sidecar's own ``safe_tool`` enforces on it.
+
+    Returns:
+        The sidecar's result; an INCOMPLETE ``still_computing`` error result
+        when the call was sent and its reply lost (it is never re-run here);
+        or ``None`` when the call was not delegated or not sent, so the caller
+        runs it locally.
     """
     if tool_name in _LOCAL_ONLY_TOOLS:
         logger.debug("[TOOL-ROUTE] %s -> local (local_only)", tool_name)
@@ -537,23 +608,43 @@ async def _try_sidecar_delegation(tool_name: str, kwargs: dict) -> Any | None:
         return None
     from ivy_lsp.infra.config import get_config as _get_cfg
 
-    # The delegation budget has to cover the tool's own execution, not just the
-    # handshake -- _cancel_safe_wait_for wraps session.call_tool itself. A flat
-    # 8s is shorter than every blocking tool's budget (ivy_verify: 900s), so the
-    # wait always expired, the caller fell through to local execution, and the
-    # sidecar's already-running call was orphaned: every delegated verify ran
-    # twice, at full cost, and the delegation saved nothing. The configured
-    # value is a floor for fast tools, never a cap on slow ones.
-    sidecar_timeout = max(
-        _get_cfg().sidecar_delegation_timeout, _get_effective_timeout(tool_name)
-    )
+    # The wait is this call's delegation deadline: its runner deadline -- the
+    # deadline the sidecar enforces on the same call, caller extension
+    # included -- plus delegation_margin, so the sidecar's own timeout result
+    # arrives before this side stops waiting (Engine Landing 61, R1). The old
+    # max(8 s floor, budget) wait equalled the sidecar's deadline: a reply
+    # 0.24 s late was discarded and the call re-run here for another 900 s.
+    margin = _get_cfg().delegation_margin
+    deadline = runner_deadline + margin
     logger.debug(
-        "[TOOL-ROUTE] %s -> sidecar (port %s, timeout=%.1fs)",
+        "[TOOL-ROUTE] %s -> sidecar (port %s, delegation deadline %g s = runner "
+        "deadline %g s + margin %g s)",
         tool_name,
         port,
-        sidecar_timeout,
+        deadline,
+        runner_deadline,
+        margin,
     )
-    result = await call_sidecar_once(port, tool_name, kwargs, sidecar_timeout)
+    result = await call_sidecar_once(port, tool_name, kwargs, deadline)
+    if isinstance(result, LostInFlight):
+        # Sent, and the reply lost: the sidecar may still be running the call,
+        # so it is never re-run here (61, R2 and R3). Task 34 adds the retry
+        # clause and ``recoverable`` once its store keeps the result (R8).
+        logger.debug("[TOOL-ROUTE] %s -> lost in flight, not re-run", tool_name)
+        return _error_result(
+            {
+                "success": False,
+                "tool": result.tool,
+                "elapsed_s": round(result.elapsed_s, 1),
+                "message": (
+                    f"Connection to the Ivy engine was lost "
+                    f"{round(result.elapsed_s)} s into {result.tool}; the call "
+                    "may still complete on the engine."
+                ),
+            },
+            status=_outcome.INCOMPLETE,
+            reason="still_computing",
+        )
     if result is not None:
         return result
     logger.debug("[TOOL-ROUTE] %s -> local (sidecar fallback)", tool_name)
@@ -1003,18 +1094,46 @@ def safe_tool(_fn=None, *, ctx=None):
             # context, so a cell installed later would never reach the beat.
             tool_phase.begin_call()
             base_timeout = _get_effective_timeout(tool_name)
-            # Extend decorator timeout when user supplies a higher timeout param
+            # A caller ``timeout`` above the tool's effective budget is refused
+            # here, before delegation, so a refused call is never run anywhere.
+            # Equal to the budget is accepted.
             user_timeout = kwargs.get("timeout")
-            if user_timeout is not None and isinstance(user_timeout, (int, float)):
-                timeout = max(base_timeout, float(user_timeout) + 30.0)
-            else:
-                timeout = base_timeout
+            if (
+                isinstance(user_timeout, (int, float))
+                and not isinstance(user_timeout, bool)
+                and user_timeout > base_timeout
+            ):
+                logger.info(
+                    "[TOOL-SKIP] %s: refused, timeout=%s exceeds the %.0f s budget",
+                    tool_name,
+                    user_timeout,
+                    base_timeout,
+                )
+                return _error_result(
+                    {
+                        "success": False,
+                        "tool": tool_name,
+                        "message": (
+                            f"Invalid 'timeout': {_render_timeout(user_timeout)} "
+                            "s is above "
+                            f"{tool_name}'s budget of {base_timeout:g} s. Pass "
+                            f"'timeout' at or below {base_timeout:g}, or raise "
+                            f"the budget with tool_timeouts.{tool_name} in "
+                            ".ivy-lsp.yaml."
+                        ),
+                    },
+                    status=_outcome.ERROR,
+                    reason="internal_error",
+                )
+            timeout = _runner_deadline(tool_name, kwargs)
 
             # --- Sidecar delegation ---
             async with _Heartbeat(
                 mcp_ctx, tool_name, "delegated to the LSP sidecar", _hb_started
             ):
-                sidecar_result = await _try_sidecar_delegation(tool_name, kwargs)
+                sidecar_result = await _try_sidecar_delegation(
+                    tool_name, kwargs, timeout
+                )
             if sidecar_result is not None:
                 return sidecar_result
 
@@ -1346,6 +1465,8 @@ def safe_tool(_fn=None, *, ctx=None):
             "_TOOL_METADATA": _TOOL_METADATA,
             "_model_not_ready_response": _model_not_ready_response,
             "_try_sidecar_delegation": _try_sidecar_delegation,
+            "_runner_deadline": _runner_deadline,
+            "_render_timeout": _render_timeout,
             "_check_model_readiness": _check_model_readiness,
             "_check_ivy_install": _check_ivy_install,
             "_attach_install_warning": _attach_install_warning,
