@@ -615,6 +615,11 @@ class ServerSetupMixin(_SetupBase):
                             timeout=_cfg.compile_timeout,
                             cache_ttl=_cfg.compile_cache_ttl,
                             max_concurrent=_cfg.compile_workers,
+                            # Each compile's directory comes from the one
+                            # staging lookup over this resolver's layers.
+                            resolver=(
+                                self._indexer.resolver if self._indexer else None
+                            ),
                         )
                         compiler = CompilerAdapter(self._compiler_manager)
                     except Exception:

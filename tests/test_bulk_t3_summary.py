@@ -220,8 +220,10 @@ def test_a_cached_failure_keeps_its_cause():
 def test_completed_record_on_success_has_no_cause_or_reason():
     _, records = _compile_once(payload=CompiledModuleIR(success=True, source_file=FILE))
     (rec,) = _completed(records)
-    assert rec["message"] == "Compilation completed"
-    assert rec["data"] == {"filepath": FILE, "success": True}
+    # Engine Landing 25 (P1): the staging label rides every outcome; with no
+    # resolver and no staging dir the file compiles in its own directory.
+    assert rec["message"] == "Compilation completed: staging=source_dir"
+    assert rec["data"] == {"filepath": FILE, "success": True, "staging": "source_dir"}
     assert (rec["category"], rec["phase"], rec["level"]) == (
         LogCategory.PERFORMANCE,
         "compile",
@@ -245,9 +247,11 @@ def test_completed_record_on_compile_error_carries_cause_and_first_line():
         "success": False,
         "cause": "compile_error",
         "reason": reason,
+        "staging": "source_dir",
     }
     assert rec["message"] == (
-        f"Compilation completed: cause=compile_error reason={reason}"
+        f"Compilation completed: cause=compile_error reason={reason} "
+        "staging=source_dir"
     )
 
 
@@ -282,12 +286,18 @@ def test_queue_and_poll_timeouts_keep_their_own_lines():
 
     _, polled = _compile_once(ready=False)
     assert _completed(polled) == []
-    (timed,) = [r for r in polled if r["message"] == "Compilation timed out"]
+    (timed,) = [
+        r for r in polled if r["message"] == "Compilation timed out: staging=source_dir"
+    ]
     assert (timed["category"], timed["level"]) == (
         LogCategory.DIAGNOSTIC,
         logging.WARNING,
     )
-    assert timed["data"] == {"filepath": FILE, "timeout_s": 5.0}
+    assert timed["data"] == {
+        "filepath": FILE,
+        "timeout_s": 5.0,
+        "staging": "source_dir",
+    }
 
 
 # -- the T3 summary record ---------------------------------------------------

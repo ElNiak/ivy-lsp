@@ -52,9 +52,23 @@ class CompilerManager:
         timeout: float = 300.0,
         cache_ttl: float = 600.0,
         max_concurrent: int = 1,
+        resolver: Optional[Any] = None,
     ) -> None:
-        """Initialize compiler manager with cache and concurrency settings."""
+        """Initialize compiler manager with cache and concurrency settings.
+
+        Args:
+            staging_dir: The flat staging root, or None.
+            timeout: Seconds one compile may run before it is killed.
+            cache_ttl: Seconds a cached result stays valid.
+            max_concurrent: How many compile subprocesses may run at once.
+            resolver: The workspace's ``IncludeResolver``. It is read here in
+                the parent, at each submission, to choose the compile's
+                directory; it never crosses the spawn boundary. None keeps
+                the flat root (when it stages the basename) or the file's
+                own directory.
+        """
         self._staging_dir = staging_dir
+        self._resolver = resolver
         self._timeout = timeout
         self._cache_ttl = cache_ttl
         self._max_concurrent = max_concurrent
@@ -93,8 +107,17 @@ class CompilerManager:
 
         # Parent side only: the spawned child imports this module from the
         # working tree to find _worker_entry, and must not import the
-        # environment module (and its config) through it.
+        # environment module (and its config) through it -- nor the
+        # verification module, which imports it.
         from ivy_lsp.core.environment import canonical_root_for_workers
+        from ivy_lsp.core.verification import staging_target_for
+
+        # The one staging lookup ivy_check and ivyc use, resolved here in the
+        # parent: the child gets a plain directory, never the resolver.
+        target, staging = staging_target_for(
+            filepath, self._staging_dir, self._resolver
+        )
+        cwd = os.path.dirname(target)
 
         ctx = multiprocessing.get_context("spawn")
         parent_conn, child_conn = ctx.Pipe(duplex=False)
@@ -105,7 +128,7 @@ class CompilerManager:
                     source,
                     filepath,
                     child_conn,
-                    self._staging_dir,
+                    cwd,
                     self._scratch_dir,
                     # Read per compile, so a record written after this
                     # manager was built is still the one handed down.
@@ -118,7 +141,7 @@ class CompilerManager:
                 category=LogCategory.ACTIVITY,
                 phase="compile",
                 message="Compilation process prepared",
-                data={"filepath": filepath, "staging_dir": self._staging_dir},
+                data={"filepath": filepath, "cwd": cwd, "staging": staging},
                 level=logging.DEBUG,
             )
 
@@ -216,11 +239,15 @@ class CompilerManager:
                             "filepath": filepath,
                             "success": ir.success,
                         }
-                        message = "Compilation completed"
+                        message = "Compilation completed:"
                         if not ir.success:
                             reason = _failure_reason(ir)
                             data.update(cause=ir.cause, reason=reason)
-                            message += f": cause={ir.cause} reason={reason}"
+                            message += f" cause={ir.cause} reason={reason}"
+                        # Which directory the child compiled in, on every
+                        # outcome, after the cause and reason.
+                        data["staging"] = staging
+                        message += f" staging={staging}"
                         log_phase(
                             logger,
                             category=LogCategory.PERFORMANCE,
@@ -253,8 +280,12 @@ class CompilerManager:
                             logger,
                             category=LogCategory.DIAGNOSTIC,
                             phase="compile",
-                            message="Compilation timed out",
-                            data={"filepath": filepath, "timeout_s": self._timeout},
+                            message=f"Compilation timed out: staging={staging}",
+                            data={
+                                "filepath": filepath,
+                                "timeout_s": self._timeout,
+                                "staging": staging,
+                            },
                             level=logging.WARNING,
                         )
                         callback(ir)
