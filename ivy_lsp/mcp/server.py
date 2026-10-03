@@ -317,44 +317,20 @@ class McpServerState:
         return self._basename_cache_obj.get()
 
     def make_resolve_callback(self):
-        """Create a resolve callback for structural lint include checking.
+        """Return the include resolver's own ``resolve``, or ``None``.
 
-        The basename cache is populated lazily on first call to avoid a
-        full workspace scan when no include actually needs resolution
-        (the common case for structural-only diagnostics).
+        There is one include chain: ``IncludeResolver.resolve``, which routes
+        through the layer partitions and refuses cross-protocol fallback. This
+        callback is that method, bound to the resolver, so lint and the model
+        builders cannot answer an include differently. It is ``None`` when the
+        resolver's startup init failed; callers skip the include check and
+        report it INCOMPLETE (``resolver_unavailable``) rather than guess.
+
+        Returns:
+            ``self._resolver.resolve`` (``Callable[[str, str], str | None]``),
+            or ``None`` when this state has no resolver.
         """
-        _cache: dict[str, list[str]] | None = None
-
-        def _resolve(inc_name: str, from_file: str) -> str | None:
-            nonlocal _cache
-            # Accept known stdlib modules.  This must return a real, openable
-            # path: the callback is also wired as the parser's file loader
-            # (get_model / get_req_graph), and a marker string would be truthy
-            # enough to suppress the parser's own stdlib search while being
-            # unopenable, aborting the parse at the first stdlib include.
-            if inc_name in self.discovered_stdlib:
-                resolver = self._resolver
-                stdlib_path = (
-                    resolver.resolve_stdlib(inc_name) if resolver is not None else None
-                )
-                if stdlib_path is not None:
-                    return stdlib_path
-                # Known to some stdlib copy but absent from the one we stage
-                # from — fall through rather than assert a path we cannot open.
-            # Try fast parent-directory resolution first (no cache needed)
-            parent_dir = os.path.dirname(from_file)
-            candidate = os.path.join(parent_dir, inc_name + ".ivy")
-            if os.path.isfile(candidate):
-                return candidate
-            # Fall back to full workspace basename cache (lazy build)
-            if _cache is None:
-                _cache = self.get_basename_cache()
-            candidates = _cache.get(inc_name)
-            if candidates:
-                return candidates[0]  # first match is sufficient for lint
-            return None
-
-        return _resolve
+        return self._resolver.resolve if self._resolver is not None else None
 
     # --- Lazy SemanticModel (delegated to LazyAsyncBuilder) ---
 
@@ -417,7 +393,6 @@ class McpServerState:
             exclude_dirs=self._effective_exclude_dirs,
             resolver=self._resolver,
             find_ivy_files_fn=self.find_ivy_files_cached,
-            resolve_callback=self.make_resolve_callback(),
             stdlib_modules=self.discovered_stdlib,
             write_model_fn=self._write_model_to_index,
         )
@@ -515,7 +490,6 @@ class McpServerState:
             workspace_context=self.workspace_context,
             find_ivy_files_cached_fn=self.find_ivy_files_cached,
             populate_semantic_model_fn=self._populate_semantic_model_from_graph,
-            resolve_callback=self.make_resolve_callback(),
         )
 
     # --- Visualization server proxy ---

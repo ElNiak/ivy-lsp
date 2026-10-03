@@ -236,6 +236,7 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
                 "still_computing",
                 "index_stale",
                 "index_unknown",
+                "resolver_unavailable",
                 "model_not_ready",
                 "file_not_found",
                 "compile_error",

@@ -31,7 +31,8 @@ SOURCE = "#lang ivy1.7\naction a = {\n    # require x > 0\n    y := 1\n}\n"
 def _both() -> tuple[set, set]:
     return (
         {d.code for d in lsp_check(SOURCE, "f.ivy")},
-        {d.get("code") for d in mcp_check(SOURCE, "f.ivy")},
+        # None: the caller skips the include check, as the LSP does with no indexer.
+        {d.get("code") for d in mcp_check(SOURCE, "f.ivy", None)},
     )
 
 

@@ -86,45 +86,92 @@ from unittest.mock import MagicMock
 
 
 @pytest.mark.unit
-class TestIncludeResolutionFallback:
-    """Bug 1: Partitioned resolver must fall back to full resolver."""
+class TestLspLintResolvesThroughResolve:
+    """The LSP lint answers an include through ``IncludeResolver.resolve`` only."""
 
-    def test_fallback_when_partitioned_returns_none(self):
-        """If resolve_partitioned returns None, fallback to resolve."""
+    class _SpyResolver:
+        """Only ``resolve`` exists on this spy.
+
+        A call to any other resolution entry point raises AttributeError, so
+        the lint cannot take a second chain.
+        """
+
+        def __init__(self, answer, known_files=()):
+            self._answer = answer
+            self.calls = []
+            self._known_files = list(known_files)
+            self._partition_staging = {"some_partition": "/ws/staging/some_partition"}
+
+        def resolve(self, name, from_file):
+            self.calls.append((name, from_file))
+            return self._answer
+
+        def find_all_ivy_files(self):
+            return list(self._known_files)
+
+    def _lint(self, resolver):
         from ivy_lsp.lsp.diagnostics.compute import check_structural_issues
 
+        indexer = MagicMock()
+        indexer.resolver = resolver
         source = "#lang ivy1.7\n\ninclude quic_types\n"
         filepath = "/ws/protocol-testing/quic/quic_stack/test.ivy"
+        diags = check_structural_issues(source, filepath, indexer=indexer)
+        return filepath, [d for d in diags if "Unresolved include" in d.message]
 
-        indexer = MagicMock()
-        resolver = MagicMock()
-        resolver.resolve_partitioned.return_value = None
-        resolver.resolve.return_value = (
-            "/ws/protocol-testing/quic/quic_stack/quic_types.ivy"
+    def test_a_populated_partition_staging_still_resolves_through_resolve(self):
+        resolver = self._SpyResolver("/ws/quic_types.ivy")
+
+        filepath, unresolved = self._lint(resolver)
+
+        assert resolver.calls == [("quic_types", filepath)]
+        assert unresolved == []
+
+    def test_resolve_returning_none_is_reported_unresolved(self):
+        resolver = self._SpyResolver(None)
+
+        _filepath, unresolved = self._lint(resolver)
+
+        assert len(resolver.calls) == 1
+        assert len(unresolved) == 1
+
+    def test_a_same_basename_file_in_another_layer_never_resolves_an_include(self):
+        """The basename map only suggests near misses; ``resolve`` is the one chain.
+
+        A lint that tried the basename map before (or instead of) ``resolve``
+        would find ``quic_types.ivy`` here and report nothing. ``resolve``
+        answers ``None``, so exactly one unresolved include is reported, and
+        no near-miss fires: ``_find_near_miss`` skips the exact-name candidate.
+        """
+        resolver = self._SpyResolver(
+            None, known_files=["/ws/protocol-testing/bgp/bgp_stack/quic_types.ivy"]
         )
-        resolver._partition_staging = {"some_partition": ["file"]}
-        indexer.resolver = resolver
 
-        diags = check_structural_issues(source, filepath, indexer=indexer)
-        unresolved = [d for d in diags if "Unresolved include" in d.message]
-        assert len(unresolved) == 0
+        _filepath, unresolved = self._lint(resolver)
 
-    def test_no_fallback_when_partitioned_resolves(self):
-        """If resolve_partitioned succeeds, don't call fallback."""
+        assert len(resolver.calls) == 1
+        assert len(unresolved) == 1
+        assert unresolved[0].message == "Unresolved include: quic_types"
+
+    def test_an_unresolved_include_with_a_close_basename_is_a_near_miss(self):
+        """The LSP lint hands the resolver's basename map to the near-miss hint."""
         from ivy_lsp.lsp.diagnostics.compute import check_structural_issues
 
-        source = "#lang ivy1.7\n\ninclude quic_types\n"
-        filepath = "/ws/protocol-testing/quic/quic_stack/test.ivy"
-
+        resolver = self._SpyResolver(
+            None, known_files=["/ws/protocol-testing/quic/quic_stack/quic_type.ivy"]
+        )
         indexer = MagicMock()
-        resolver = MagicMock()
-        resolver.resolve_partitioned.return_value = "/ws/quic_types.ivy"
-        resolver._partition_staging = {"some_partition": ["file"]}
         indexer.resolver = resolver
+        source = "#lang ivy1.7\n\ninclude quic_types\n"
 
-        diags = check_structural_issues(source, filepath, indexer=indexer)
-        unresolved = [d for d in diags if "Unresolved include" in d.message]
-        assert len(unresolved) == 0
+        diags = check_structural_issues(
+            source, "/ws/protocol-testing/quic/quic_stack/test.ivy", indexer=indexer
+        )
+
+        near = [d for d in diags if d.code == "ivy.include.nearMiss"]
+        assert len(near) == 1
+        assert "Did you mean 'quic_type'?" in near[0].message
+        assert not [d for d in diags if "Unresolved include" in d.message]
 
 
 @pytest.mark.unit

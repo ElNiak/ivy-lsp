@@ -6,9 +6,8 @@ convert via ``d.to_lsp()`` (LSP) or ``d.to_mcp_dict()`` (MCP).
 
 from __future__ import annotations
 
-import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from lsprotocol import types as lsp
 
@@ -307,7 +306,7 @@ def _find_near_miss(name: str, basename_map: Dict[str, List[str]]) -> Optional[s
 def check_unresolved_includes_raw(
     source: str,
     filepath: str,
-    resolve_callback: Any = None,
+    resolve_callback: Callable[[str, str], Optional[str]],
     basename_map: Optional[Dict[str, List[str]]] = None,
 ) -> List[IvyDiagnostic]:
     """Check for unresolved include directives.
@@ -315,24 +314,23 @@ def check_unresolved_includes_raw(
     Args:
         source: The Ivy source text to scan for include directives.
         filepath: Absolute path to the source file being checked.
-        resolve_callback: Optional callable(name, from_file) -> Optional[str].
-            If None, uses simple os.path.isfile check in parent directory.
+        resolve_callback: Required callable(name, from_file) -> Optional[str],
+            in practice ``IncludeResolver.resolve``. A ``None`` answer means
+            the include does not resolve; there is no directory guess behind
+            it, and a caller with no resolver skips this check instead of
+            passing a stand-in.
         basename_map: Optional mapping of basename -> list of paths, used
-            to suggest near-miss corrections for unresolved includes.
+            only to suggest a near-miss correction once ``resolve_callback``
+            has answered ``None``; it never resolves an include itself.
 
     Returns:
         List of ``IvyDiagnostic`` instances, one per unresolved include.
     """
     diags: List[IvyDiagnostic] = []
-    parent_dir = os.path.dirname(filepath)
 
     for match in INCLUDE_RE.finditer(source):
         inc_name = match.group(1)
-        if resolve_callback is not None:
-            resolved = resolve_callback(inc_name, filepath)
-        else:
-            candidate = os.path.join(parent_dir, inc_name + ".ivy")
-            resolved = candidate if os.path.isfile(candidate) else None
+        resolved = resolve_callback(inc_name, filepath)
 
         if resolved is None:
             # Span the include name token (group 1 of INCLUDE_RE).

@@ -30,6 +30,18 @@ def _format_ivy_include_graph(data: dict) -> str:
         file_ = data["file"]
         parts = [f"## Include Graph: `{file_}`"]
 
+        unchecked = data.get("includes_unchecked")
+        if unchecked is not None:
+            parts.append("")
+            parts.append(
+                "**INCOMPLETE:** "
+                + data.get(
+                    "note",
+                    f"no include resolver in this process; {unchecked} includes "
+                    "unchecked",
+                )
+            )
+
         includes = data.get("includes", [])
         if includes:
             parts.append("")
@@ -183,6 +195,28 @@ def _format_ivy_health_check(data: dict) -> str:
         staging = server.get("staging_dir")
         if staging:
             parts.append(_kv("Staging", f"`{staging}`"))
+        resolver = server.get("include_resolver")
+        if isinstance(resolver, dict):
+            if not resolver.get("available"):
+                parts.append(
+                    _kv("Include resolver", f"unavailable ({resolver.get('reason')})")
+                )
+            elif resolver.get("error"):
+                parts.append(
+                    _kv(
+                        "Include resolver",
+                        f"available, health failed: {resolver['error']}",
+                    )
+                )
+            else:
+                parts.append(
+                    _kv(
+                        "Include resolver",
+                        f"{resolver.get('layer_count')} layers, "
+                        f"{resolver.get('files_mapped_to_layers')} files mapped, "
+                        f"{resolver.get('symlink_failures')} symlink failures",
+                    )
+                )
 
     model = data.get("model_status", {})
     if model:

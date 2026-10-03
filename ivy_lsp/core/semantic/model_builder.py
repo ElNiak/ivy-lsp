@@ -42,15 +42,35 @@ class PrecomputedFileData:
 logger = logging.getLogger(__name__)
 
 
-def _extraction_record(rel_path: str, result: Any) -> FileRecord:
+def _extraction_record(
+    rel_path: str, result: Any, *, tier1_probe: bool, has_resolver: bool
+) -> FileRecord:
     """Record why a live extraction ended below the full tier.
 
     ``TieredExtractor`` keeps the tier-1 failure on ``result.errors``; the
     shared classifier turns it into the record's cause.
+
+    ``skip_tier1`` makes the extractor report ``parser_unavailable`` for every
+    file, whichever reason set it, so the builder's own two facts decide which
+    detail that was. The parser check runs first.
+
+    Args:
+        rel_path: The file's workspace-relative path.
+        result: The extractor's result for the file.
+        tier1_probe: Whether the one-time ``tier1_available()`` probe passed.
+        has_resolver: Whether the build was handed an include resolver.
+
+    Returns:
+        The file's degradation record.
     """
     tier = result.tier_used
     if result.parser_unavailable:
-        return FileRecord(rel_path, tier, "not_attempted", "parser_unavailable")
+        detail = (
+            "resolver_unavailable"
+            if tier1_probe and not has_resolver
+            else "parser_unavailable"
+        )
+        return FileRecord(rel_path, tier, "not_attempted", detail)
     err = next((e for e in result.errors if e.tier == _FULL_TIER), None)
     if err is not None:
         return classify_degradation(
@@ -86,6 +106,8 @@ def build_semantic_model(
     include_resolver:
         Optional resolve callback for the TieredExtractor parser tier.
         Signature: ``(include_name: str, from_file: str) -> Optional[str]``.
+        With ``None``, tier 1 is not attempted and live extractions are
+        recorded ``not_attempted`` / ``resolver_unavailable``.
     stdlib_modules:
         Known Ivy standard library module names.  When ``None``, defaults
         to the standard set (order, collections, ip, etc.).
@@ -138,17 +160,31 @@ def build_semantic_model(
     # is created on first miss to avoid silently skipping files.
     # Either way it is built once, behind the same one-time capability probe
     # the requirement-graph builder runs, so both record a parser-less
-    # process's files as not_attempted / parser_unavailable.
+    # process's files as not_attempted / parser_unavailable. With a parser but
+    # no include resolver tier 1 is skipped too, and the records say
+    # resolver_unavailable instead.
+    from ivy_lsp.core.parsing.tiered_extractor import tier1_available
+
     extractor = None
-    if precomputed_extractions is None:
-        from ivy_lsp.core.parsing.tiered_extractor import (
-            TieredExtractor,
-            tier1_available,
+    tier1_probe = tier1_available()
+
+    def _new_extractor() -> Any:
+        from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
+
+        if tier1_probe and include_resolver is None:
+            # The build's one summary counts records by cause, so it names
+            # not_attempted but not this detail.
+            logger.warning(
+                "Model: no include resolver (resolver_unavailable); "
+                "tier 1 was not attempted for any file"
+            )
+        return TieredExtractor(
+            resolve_callback=include_resolver,
+            skip_tier1=not tier1_probe or include_resolver is None,
         )
 
-        extractor = TieredExtractor(
-            resolve_callback=include_resolver, skip_tier1=not tier1_available()
-        )
+    if precomputed_extractions is None:
+        extractor = _new_extractor()
 
     file_includes: dict[str, list[str]] = {}
     file_references: dict[str, list] = {}
@@ -207,18 +243,15 @@ def build_semantic_model(
             # Fallback: file not in precomputed dict (or no precomputed data).
             # Lazy-init extractor on first miss to avoid silently skipping files.
             if extractor is None:
-                from ivy_lsp.core.parsing.tiered_extractor import (
-                    TieredExtractor,
-                    tier1_available,
-                )
-
-                extractor = TieredExtractor(
-                    resolve_callback=include_resolver,
-                    skip_tier1=not tier1_available(),
-                )
+                extractor = _new_extractor()
             result = extractor.extract(source, abs_path)
             record = (
-                _extraction_record(rel_path, result)
+                _extraction_record(
+                    rel_path,
+                    result,
+                    tier1_probe=tier1_probe,
+                    has_resolver=include_resolver is not None,
+                )
                 if result.tier_used != _FULL_TIER
                 else None
             )

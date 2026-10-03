@@ -39,6 +39,13 @@ def _write_workspace(tmp_path):
     return "reqtest.ivy"
 
 
+def _resolver(tmp_path):
+    """A real resolver over the workspace: a no-resolver build attempts no tier 1."""
+    from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+
+    return IncludeResolver(workspace_root=str(tmp_path))
+
+
 @pytest.mark.unit
 class TestLiveRouteUsesAst:
     def test_ast_tier_when_parser_available(self, tmp_path):
@@ -50,7 +57,7 @@ class TestLiveRouteUsesAst:
         graph = build_requirement_graph(
             root=str(tmp_path),
             ivy_files=[rel],
-            resolver=None,
+            resolver=_resolver(tmp_path),
             include_paths=[],
             exclude_dirs=frozenset(),
         )
@@ -78,7 +85,7 @@ class TestLiveRouteUsesAst:
         graph = build_requirement_graph(
             root=str(tmp_path),
             ivy_files=[rel],
-            resolver=None,
+            resolver=_resolver(tmp_path),
             include_paths=[],
             exclude_dirs=frozenset(),
         )
@@ -115,7 +122,7 @@ class TestLiveRouteUsesAst:
             graph = build_requirement_graph(
                 root=str(tmp_path),
                 ivy_files=[rel],
-                resolver=None,
+                resolver=_resolver(tmp_path),
                 include_paths=[],
                 exclude_dirs=frozenset(),
             )
@@ -167,42 +174,10 @@ class TestLiveRouteUsesAst:
 
 @pytest.mark.unit
 class TestResolverParity:
-    def test_resolve_callback_kwarg_takes_precedence(self, tmp_path, monkeypatch):
-        """(d) resolve_callback kwarg, when given, is what the wrapper receives."""
-        from ivy_lsp.core.parsing import parser_session
-        from ivy_lsp.mcp import model_builder
-
-        monkeypatch.setattr(model_builder, "tier1_available", lambda: True)
-
-        captured = {}
-        real_init = parser_session.IvyParserWrapper.__init__
-
-        def _record_init(self, resolve_callback=None, stdlib_resolve_callback=None):
-            captured["resolve_callback"] = resolve_callback
-            captured["stdlib_resolve_callback"] = stdlib_resolve_callback
-            real_init(
-                self,
-                resolve_callback=resolve_callback,
-                stdlib_resolve_callback=stdlib_resolve_callback,
-            )
-
-        monkeypatch.setattr(parser_session.IvyParserWrapper, "__init__", _record_init)
-
-        sentinel = object()
-        rel = _write_workspace(tmp_path)
-        model_builder.build_requirement_graph(
-            root=str(tmp_path),
-            ivy_files=[rel],
-            resolver=None,
-            include_paths=[],
-            exclude_dirs=frozenset(),
-            resolve_callback=sentinel,
-        )
-
-        assert captured["resolve_callback"] is sentinel
-
-    def test_resolver_dot_resolve_used_when_no_kwarg(self, tmp_path, monkeypatch):
-        """(d) Without resolve_callback, resolver.resolve is used instead."""
+    def test_resolver_dot_resolve_is_what_the_wrapper_receives(
+        self, tmp_path, monkeypatch
+    ):
+        """(d) The parser wrapper is wired to ``resolver.resolve``."""
         from ivy_lsp.core.parsing import parser_session
         from ivy_lsp.mcp import model_builder
 

@@ -52,24 +52,39 @@ def _validate_path(root: str, relative_path: str) -> str:
 def _check_structural_issues(
     source: str,
     filepath: str,
-    resolve_callback: Any = None,
+    resolve_callback: Callable[[str, str], str | None] | None,
     basename_map: dict[str, list[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Fast structural checks without full parsing.
 
     Returns MCP-compatible dicts so callers using ``d.get("code")`` or
     ``d["severity"]`` continue to work at the MCP boundary.
+
+    Args:
+        source: The Ivy source text.
+        filepath: Absolute path of the file being checked.
+        resolve_callback: The include resolver's own ``resolve``, which the
+            include check runs through. ``None`` means the caller skips the
+            include check explicitly (no resolver exists); it is required so
+            that skipping is never an accident of an omitted argument.
+        basename_map: Basename -> paths map used only to suggest near-miss
+            corrections for includes the resolver could not answer.
+
+    Returns:
+        MCP diagnostic dicts; no unresolved-include diagnostic when
+        ``resolve_callback`` is ``None``.
     """
     # Core checks return IvyDiagnostic; convert to MCP dict at this boundary.
     diags: list[dict[str, Any]] = [
         d.to_mcp_dict() for d in _check_structural_issues_core(source, filepath)
     ]
-    diags.extend(
-        d.to_mcp_dict()
-        for d in check_unresolved_includes_raw(
-            source, filepath, resolve_callback, basename_map
+    if resolve_callback is not None:
+        diags.extend(
+            d.to_mcp_dict()
+            for d in check_unresolved_includes_raw(
+                source, filepath, resolve_callback, basename_map
+            )
         )
-    )
     diags.extend(d.to_mcp_dict() for d in check_duplicate_includes(source, filepath))
     diags.extend(d.to_mcp_dict() for d in check_duplicate_tags(source, filepath))
     diags.extend(
@@ -406,27 +421,10 @@ class ToolContext:
         ctx._basename_cache_invalidate = _basename_cache_obj.invalidate
 
         def _make_resolve_callback():
-            cache = _get_basename_cache()
-
-            def _resolve(inc_name: str, from_file: str) -> str | None:
-                # Must be a real, openable path — this callback doubles as the
-                # parser's file loader, where a marker string is truthy enough
-                # to suppress the parser's own stdlib search yet unopenable.
-                if inc_name in ctx.stdlib_modules:
-                    resolver = ctx.include_resolver
-                    stdlib_path = (
-                        resolver.resolve_stdlib(inc_name)
-                        if resolver is not None
-                        else None
-                    )
-                    if stdlib_path is not None:
-                        return stdlib_path
-                candidates = cache.get(inc_name)
-                if candidates:
-                    return candidates[0]
-                return None
-
-            return _resolve
+            # Read at call time: ``include_resolver`` is the lazy descriptor,
+            # so nothing is captured before the LSP indexer exists.
+            resolver = ctx.include_resolver
+            return resolver.resolve if resolver is not None else None
 
         ctx.make_resolve_callback = _make_resolve_callback
 
@@ -469,9 +467,20 @@ class ToolContext:
         self,
         source: str,
         filepath: str,
-        resolve_callback: Any = None,
+        resolve_callback: Callable[[str, str], str | None] | None,
     ) -> list[dict[str, Any]]:
-        """Fast structural checks without full parsing."""
+        """Fast structural checks without full parsing.
+
+        Args:
+            source: The Ivy source text.
+            filepath: Absolute path of the file being checked.
+            resolve_callback: The include resolver's own ``resolve`` (from
+                ``make_resolve_callback()``), or ``None`` to skip the include
+                check explicitly.
+
+        Returns:
+            MCP diagnostic dicts.
+        """
         # The basename map turns an unresolved include into a near-miss
         # suggestion. It is a lazy cache, so this is a dict lookup after the
         # first call rather than a workspace walk per check.

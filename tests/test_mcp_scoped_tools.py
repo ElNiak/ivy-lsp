@@ -404,6 +404,11 @@ def _make_ctx(root: str, workspace_context=None):
 
     ctx.get_basename_cache = _get_basename_cache
 
+    # A context with a resolver: the lint's include check runs through it. These
+    # tests are about scoping, so the resolver answers every include with None;
+    # without one ivy_diagnostics reports INCOMPLETE resolver_unavailable.
+    ctx.make_resolve_callback = lambda: lambda inc_name, from_file: None
+
     # Async stubs needed by traceability tools
     async def _async_none():
         return None

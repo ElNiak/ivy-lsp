@@ -1,5 +1,7 @@
 """Tests for shared structural lint checks."""
 
+import pytest
+
 from ivy_lsp.core.structural_lint import (
     check_commented_out_requires,
     check_duplicate_tags,
@@ -694,10 +696,62 @@ class TestIncludeNearMiss:
         assert diags[0].code == "ivy.module.unresolvedInclude"
 
     def test_without_the_map_it_falls_back(self):
-        """The pre-change behaviour, kept so the fallback stays intentional."""
+        """A resolver answering ``None`` for everything flags an unresolved include.
+
+        With no basename map there is no near-miss to suggest, so the plain
+        ``ivy.module.unresolvedInclude`` diagnostic is what remains; the
+        near-miss case is pinned beside it by the strict-``None`` test below.
+        """
         from ivy_lsp.core.structural_lint import check_unresolved_includes_raw
 
         diags = check_unresolved_includes_raw(
             "#lang ivy1.7\ninclude quic_tyme\n", "f.ivy", self._unresolvable
         )
         assert diags[0].code == "ivy.module.unresolvedInclude"
+
+    def test_near_miss_still_fires_after_a_strict_none(self):
+        """A resolver's ``None`` is the question the near-miss answers."""
+        from ivy_lsp.core.structural_lint import check_unresolved_includes_raw
+
+        calls = []
+
+        def strict(name, from_file):
+            calls.append(name)
+            return None
+
+        diags = check_unresolved_includes_raw(
+            "#lang ivy1.7\ninclude quic_tyme\n", "f.ivy", strict, self.BASENAMES
+        )
+        assert calls == ["quic_tyme"]
+        assert [d.code for d in diags] == ["ivy.include.nearMiss"]
+
+    def test_the_mcp_context_hands_its_basename_cache_to_the_near_miss(self):
+        """``ToolContext.check_structural_issues`` passes the cache through.
+
+        A context that dropped the map (or passed an empty one) would report
+        the plain unresolved include and the suggestion would be unreachable
+        on the MCP surface.
+        """
+        from ivy_lsp.mcp.context import ToolContext
+
+        ctx = ToolContext(root="/tmp", staging_dir=None, executor=None, base_path=None)
+        ctx.get_basename_cache = lambda: self.BASENAMES
+
+        diags = ctx.check_structural_issues(
+            "#lang ivy1.7\ninclude quic_tyme\n", "f.ivy", self._unresolvable
+        )
+
+        near = [d for d in diags if d.get("code") == "ivy.include.nearMiss"]
+        assert len(near) == 1
+        assert "Did you mean 'quic_time'?" in near[0]["message"]
+        assert not [d for d in diags if d.get("code") == "ivy.module.unresolvedInclude"]
+
+    def test_the_resolve_argument_is_required(self, tmp_path):
+        """No parent-directory guess: a sibling file is not an answer."""
+        from ivy_lsp.core.structural_lint import check_unresolved_includes_raw
+
+        (tmp_path / "quic_time.ivy").write_text("#lang ivy1.7\n")
+        with pytest.raises(TypeError):
+            check_unresolved_includes_raw(  # type: ignore[call-arg]
+                "#lang ivy1.7\ninclude quic_time\n", str(tmp_path / "f.ivy")
+            )

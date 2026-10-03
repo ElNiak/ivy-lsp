@@ -41,7 +41,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "c48ee8a855850a71e183e6d92f09bc23f0136c3ba8108b71e936c1031b5bc62d"
+    "62710291ff616333e2cc662f92b98bd2cbd24a0fbb1a95d2021eda88775857f8"
 )
 
 PASS = "PASS"
@@ -71,11 +71,15 @@ REASONS_BY_STATUS: dict[str, frozenset[str]] = {
             "memory_exhausted",
             "still_computing",
             "index_stale",
-            # Distinct from index_stale on purpose: "unknown" is a dict miss,
-            # not a measured staleness, and _index_freshness documents that it
-            # "says nothing about whether the number is right". Calling that
+            # Distinct from index_stale on purpose: "unknown" means
+            # _index_freshness read no status at all (no protocol, no directory,
+            # or a read that failed), not a measured staleness. Calling that
             # stale would assert the very thing we do not know.
             "index_unknown",
+            # No IncludeResolver in this process (its startup init failed, or the
+            # sidecar's LSP indexer is not ready yet): the include check was
+            # skipped, not passed (Engine Landing 24).
+            "resolver_unavailable",
         }
     ),
     ERROR: frozenset(

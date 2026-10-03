@@ -17,6 +17,7 @@ import sys
 import pytest
 from _silent_handlers import find_silent_broad_handlers
 
+from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.parsing import tiered_extractor
 from ivy_lsp.core.parsing.parser_session import IvyParserWrapper, ParseResult
 from ivy_lsp.core.parsing.tiered_extractor import (
@@ -229,12 +230,15 @@ def _write(tmp_path, names):
     return list(names)
 
 
-def _build_graph(tmp_path, files):
+def _build_graph(tmp_path, files, *, with_resolver=True):
+    """Build the graph; a build with no resolver attempts no tier 1 (ticket 29)."""
     return (
         mb.build_requirement_graph(
             root=str(tmp_path),
             ivy_files=files,
-            resolver=None,
+            resolver=(
+                IncludeResolver(workspace_root=str(tmp_path)) if with_resolver else None
+            ),
             include_paths=[],
             exclude_dirs=frozenset(),
             file_records=(records := []),
@@ -346,7 +350,7 @@ def test_graph_without_a_parser_records_not_attempted(tmp_path, monkeypatch, cap
     monkeypatch.setattr(mb, "tier1_available", lambda: False)
     files = _write(tmp_path, ["a.ivy"])
     with caplog.at_level(logging.INFO, logger="ivy_lsp.mcp.model_builder"):
-        _, records = _build_graph(tmp_path, files)
+        _, records = _build_graph(tmp_path, files, with_resolver=False)
     assert [(r.cause, r.detail) for r in records] == [
         ("not_attempted", "parser_unavailable")
     ]
@@ -568,8 +572,11 @@ def test_real_extractor_without_parser_records_every_file_not_attempted(
     monkeypatch.setattr(TieredExtractor, "_try_parser", _import_error)
     names = ["a.ivy", "b.ivy", "c.ivy"]
     root = _sem_root(tmp_path, names)
+    resolver = IncludeResolver(workspace_root=root)
     with caplog.at_level(logging.INFO, logger=smb.__name__):
-        _, records = _build_semantic(root, names, monkeypatch)
+        _, records = _build_semantic(
+            root, names, monkeypatch, include_resolver=resolver.resolve
+        )
     assert [(r.file, r.cause, r.detail) for r in records] == [
         (n, "not_attempted", "parser_unavailable") for n in names
     ]
@@ -700,7 +707,12 @@ def test_without_z3_the_extractor_alone_reports_the_parser_unavailable(z3_blocke
     (err,) = [e for e in first.errors if e.tier == 1]
     assert err.error_type == "RuntimeError" and "Z3" in err.message
     assert not [e for e in second.errors if e.tier == 1]
-    assert smb._extraction_record("a.ivy", first).cause == "not_attempted"
+    assert (
+        smb._extraction_record(
+            "a.ivy", first, tier1_probe=False, has_resolver=True
+        ).cause
+        == "not_attempted"
+    )
 
 
 def _raise_chained(chain: str, inner: BaseException):
@@ -740,7 +752,12 @@ def test_extractor_runtime_error_over_another_error_stays_a_parse_error(monkeypa
 
     assert not first.parser_unavailable and not second.parser_unavailable
     assert [e.error_type for e in second.errors if e.tier == 1] == ["RuntimeError"]
-    assert smb._extraction_record("a.ivy", first).cause == "parse_error"
+    assert (
+        smb._extraction_record(
+            "a.ivy", first, tier1_probe=True, has_resolver=True
+        ).cause
+        == "parse_error"
+    )
 
 
 @pytest.mark.parametrize(
@@ -776,7 +793,10 @@ def test_semantic_builder_parse_failure_after_the_import_stays_parse_error(
     pytest.importorskip("ivy.ivy_parser")
     (tmp_path / "bad.ivy").write_text("#lang ivy1.7\n\naction broken(x:t) = {\n")
 
-    _, records = _build_semantic(str(tmp_path), ["bad.ivy"], monkeypatch)
+    resolver = IncludeResolver(workspace_root=str(tmp_path))
+    _, records = _build_semantic(
+        str(tmp_path), ["bad.ivy"], monkeypatch, include_resolver=resolver.resolve
+    )
 
     ((rec),) = records
     assert rec.cause == "parse_error"
@@ -848,7 +868,12 @@ def test_with_a_broken_z3_the_extractor_alone_reports_the_parser_unavailable(
     # One probe, on the first failure; the second file does not retry tier 1.
     assert not [e for e in second.errors if e.tier == 1]
     assert len(calls) == 1
-    assert smb._extraction_record("a.ivy", first).cause == "not_attempted"
+    assert (
+        smb._extraction_record(
+            "a.ivy", first, tier1_probe=False, has_resolver=True
+        ).cause
+        == "not_attempted"
+    )
 
 
 def test_extractor_z3_exception_after_the_import_stays_a_parse_error(monkeypatch):
@@ -864,7 +889,12 @@ def test_extractor_z3_exception_after_the_import_stays_a_parse_error(monkeypatch
 
     assert not first.parser_unavailable and not second.parser_unavailable
     assert [e.error_type for e in second.errors if e.tier == 1] == ["Z3Exception"]
-    assert smb._extraction_record("a.ivy", first).cause == "parse_error"
+    assert (
+        smb._extraction_record(
+            "a.ivy", first, tier1_probe=True, has_resolver=True
+        ).cause
+        == "parse_error"
+    )
 
 
 def test_parser_lock_timeout_is_the_builtin_the_classifier_maps():
@@ -902,7 +932,12 @@ def test_real_extractor_lock_timeout_is_classified_lock_timeout(tmp_path):
     finally:
         lock.release()
     assert result.errors[0].error_type == "TimeoutError"
-    assert smb._extraction_record("a.ivy", result).cause == "lock_timeout"
+    assert (
+        smb._extraction_record(
+            "a.ivy", result, tier1_probe=True, has_resolver=True
+        ).cause
+        == "lock_timeout"
+    )
 
 
 def test_file_record_rejects_a_cause_outside_the_closed_set():

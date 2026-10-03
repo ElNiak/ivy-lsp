@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from ivy_lsp.core.indexer.include_resolver import is_excluded_path
+from ivy_lsp.core.patterns import INCLUDE_RE
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response
 
@@ -219,6 +220,32 @@ def _typed(payload: dict, tool: str, status: str, reason: str) -> dict:
     )
     _outcome.validate(payload["outcome"])
     return payload
+
+
+def mark_includes_unchecked(result: dict[str, Any], source: str, tool: str) -> None:
+    """Type a result whose include resolution never ran as INCOMPLETE.
+
+    ``resolver_unavailable`` means nothing could answer an include, so the
+    result must not read as a clean pass: ``success`` is False, the other
+    findings stay in place, and ``includes_unchecked`` says how many
+    ``include`` lines nothing looked at. No resolution is invented for them.
+
+    Args:
+        result: The tool payload, mutated in place to carry the outcome.
+        source: The file's source. The count is the ``include`` lines
+            ``INCLUDE_RE`` matches on this raw, unmasked text -- exactly the
+            set ``check_unresolved_includes_raw`` would have checked -- so an
+            ``include`` line inside a ``<<< >>>`` native block counts, while a
+            ``#``-commented one does not match and is not counted.
+        tool: Bare tool name recorded on the outcome envelope.
+    """
+    unchecked = sum(1 for _ in INCLUDE_RE.finditer(source))
+    result["success"] = False
+    result["includes_unchecked"] = unchecked
+    result["note"] = (
+        f"no include resolver in this process; {unchecked} includes unchecked"
+    )
+    _typed(result, tool, _outcome.INCOMPLETE, "resolver_unavailable")
 
 
 def model_unavailable_response(ctx: Any, tool: str = "unknown") -> dict:

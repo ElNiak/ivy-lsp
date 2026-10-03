@@ -100,24 +100,12 @@ def check_structural_issues(
         core_diags = [d for d in core_diags if d.code != "ivy.action.unguardedWrite"]
     diags: List[lsp.Diagnostic] = [d.to_lsp() for d in core_diags]
 
-    # Include resolution: use partition-aware resolver when available,
-    # falling back to the default resolver.
+    # Include resolution: every include is answered by IncludeResolver.resolve,
+    # which already routes through the layer partitions. With no indexer there
+    # is no resolver, and the include check is skipped rather than guessed.
     resolve_cb = None
     if indexer:
-        resolver = indexer.resolver
-        partition_staging = getattr(resolver, "_partition_staging", None)
-        if isinstance(partition_staging, dict) and partition_staging:
-            _partitioned = resolver.resolve_partitioned
-            _full = resolver.resolve
-
-            def resolve_cb(name, from_file):
-                result = _partitioned(name, from_file)
-                if result is None:
-                    result = _full(name, from_file)
-                return result
-
-        else:
-            resolve_cb = resolver.resolve
+        resolve_cb = indexer.resolver.resolve
 
     # Helpers return IvyDiagnostic; convert to LSP at this boundary.
     helper_diags: list[IvyDiagnostic] = []

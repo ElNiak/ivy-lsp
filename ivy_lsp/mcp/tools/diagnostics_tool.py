@@ -21,7 +21,11 @@ from ivy_lsp.mcp.tools import (
     inject_scope_metadata,
     safe_tool,
 )
-from ivy_lsp.mcp.tools._helpers import resolve_scope, validated_path_or_error
+from ivy_lsp.mcp.tools._helpers import (
+    mark_includes_unchecked,
+    resolve_scope,
+    validated_path_or_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -127,8 +131,11 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
         with open(abs_path, encoding="utf-8", errors="replace") as f:
             source = f.read()
 
+        # The one include chain: the resolver's own ``resolve``, or None when
+        # this process has no resolver. Read once per call, not per mode.
+        resolve_cb = ctx.make_resolve_callback()
+
         if mode == "structural":
-            resolve_cb = ctx.make_resolve_callback()
             diagnostics = ctx.check_structural_issues(source, abs_path, resolve_cb)
             _struct_result: dict[str, Any] = {
                 "success": True,
@@ -141,6 +148,8 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                     1 for d in diagnostics if d["severity"] == "warning"
                 ),
             }
+            if resolve_cb is None:
+                mark_includes_unchecked(_struct_result, source, "ivy_diagnostics")
             inject_scope_metadata(_struct_result, scope, _resolved_scope)
             return _tc.finish(_struct_result)
 
@@ -149,8 +158,8 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
         layer_errors: list[dict[str, str]] = []
 
         # 1. Structural checks
-        if layers is None or "structural" in layers:
-            resolve_cb = ctx.make_resolve_callback()
+        structural_ran = layers is None or "structural" in layers
+        if structural_ran:
             all_diags.extend(ctx.check_structural_issues(source, abs_path, resolve_cb))
 
         # 2. Lexer errors via fallback scanner (no Z3 needed)
@@ -393,6 +402,8 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
             "layer_errors": layer_errors,
             "partial": bool(layer_errors),
         }
+        if structural_ran and resolve_cb is None:
+            mark_includes_unchecked(_diag_result, source, "ivy_diagnostics")
         inject_scope_metadata(_diag_result, scope, _resolved_scope)
 
         return _tc.finish(_diag_result)

@@ -56,3 +56,18 @@ def test_incomplete_never_says_fix_the_model():
     """The whole point: a timeout must not send anyone to edit the spec."""
     assert oc.next_action(oc.INCOMPLETE) == "retry_with_budget"
     assert oc.next_action(oc.FAIL) == "fix_model"
+
+
+def test_resolver_unavailable_is_an_incomplete_reason():
+    """A lint with no IncludeResolver skipped its include check; it did not pass."""
+    assert "resolver_unavailable" in oc.REASONS_BY_STATUS[oc.INCOMPLETE]
+    oc.validate(
+        oc.make(
+            "ivy_diagnostics",
+            oc.INCOMPLETE,
+            reason="resolver_unavailable",
+            detail="no include resolver in this process; 2 includes unchecked",
+        )
+    )
+    with pytest.raises(oc.ContractViolation, match="not a valid reason for ERROR"):
+        oc.validate(oc.make("ivy_diagnostics", oc.ERROR, reason="resolver_unavailable"))

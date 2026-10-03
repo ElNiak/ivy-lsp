@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 from typing import Any, Literal
@@ -21,7 +22,9 @@ from ivy_lsp.mcp.tools import (
 from ivy_lsp.mcp.tools._helpers import (
     existing_protocol_dir_or_error,
     files_honouring_exclude_paths,
+    mark_includes_unchecked,
     resolve_scope,
+    root_relative,
     validated_path_or_error,
 )
 from ivy_lsp.mcp.tools.workspace import protocols_summary
@@ -78,15 +81,14 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             skipped_count = 0
             cache = ctx.get_basename_cache()
 
-            for rel_path in ctx.find_ivy_files(ctx.root):
+            for discovered in ctx.find_ivy_files(ctx.root):
+                # Standalone discovery is root-relative, the sidecar's absolute;
+                # the graph is keyed root-relative either way.
+                rel_path = root_relative(ctx.root, discovered)
                 try:
-                    with open(
-                        os.path.join(ctx.root, rel_path),
-                        encoding="utf-8",
-                        errors="replace",
-                    ) as f:
-                        source = f.read()
                     abs_path = os.path.join(ctx.root, rel_path)
+                    with open(abs_path, encoding="utf-8", errors="replace") as f:
+                        source = f.read()
                     result = _extractor.extract(source, abs_path)
                     graph[rel_path] = result.includes
                 except OSError as exc:
@@ -96,41 +98,13 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
 
             return graph, cache, skipped_count
 
-        def _resolve_closest(
-            inc_name: str,
-            from_file: str,
-            cache: dict[str, list[str]],
-        ) -> str | None:
-            """Resolve include to the closest matching file by path proximity."""
-            candidates = cache.get(inc_name)
-            if not candidates:
-                return None
-            if len(candidates) == 1:
-                return candidates[0]
-            from_dir = os.path.dirname(from_file)
-            best = candidates[0]
-            best_len = 0
-            for c in candidates:
-                c_dir = os.path.dirname(c)
-                if from_dir and c_dir:
-                    try:
-                        prefix = os.path.commonpath([from_dir, c_dir])
-                    except ValueError:
-                        prefix = ""
-                else:
-                    prefix = ""
-                if len(prefix) > best_len:
-                    best_len = len(prefix)
-                    best = c
-            return best
-
         loop = asyncio.get_running_loop()
         graph, basename_cache, _skipped = await loop.run_in_executor(
             ctx.tool_executor, _build_graph
         )
 
         if _scope_files is not None:
-            scope_rel_files = {os.path.relpath(f, ctx.root) for f in _scope_files}
+            scope_rel_files = {root_relative(ctx.root, f) for f in _scope_files}
             graph = {fp: incs for fp, incs in graph.items() if fp in scope_rel_files}
 
         if relative_path is not None:
@@ -151,30 +125,70 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                             break
             if includes is None:
                 includes = []
+            target_basename = os.path.basename(resolved_key)
+            if target_basename.endswith(".ivy"):
+                target_basename = target_basename[:-4]
+            included_by = [fp for fp, incs in graph.items() if target_basename in incs]
+
+            # One include chain: ``resolved_path`` is IncludeResolver.resolve's
+            # answer, never a guess over the basename cache. ``candidates``
+            # stays the shadowing set (every same-basename file).
+            resolver = ctx.include_resolver
+            if resolver is None:
+                try:
+                    with open(
+                        os.path.join(ctx.root, resolved_key),
+                        encoding="utf-8",
+                        errors="replace",
+                    ) as f:
+                        source = f.read()
+                except OSError as exc:
+                    logger.warning(
+                        "Cannot count unchecked includes of %s: %s", resolved_key, exc
+                    )
+                    source = ""
+                _unchecked_result: dict[str, Any] = {
+                    "file": relative_path,
+                    "includes": [{"module": inc} for inc in includes],
+                    "included_by": included_by,
+                }
+                mark_includes_unchecked(_unchecked_result, source, "ivy_analysis")
+                inject_scope_metadata(_unchecked_result, scope, _resolved_scope)
+                return _tc.finish(_unchecked_result)
+
+            # resolve() returns realpaths; a relpath against a non-real root
+            # would climb out of the tree.
+            real_root = os.path.realpath(ctx.root)
+
+            def _resolve_from(inc_name: str, includer_key: str) -> str | None:
+                resolved_abs = resolver.resolve(
+                    inc_name, os.path.join(ctx.root, includer_key)
+                )
+                if resolved_abs is None:
+                    return None
+                return root_relative(real_root, resolved_abs)
+
             resolved = []
             for inc in includes:
-                rp = _resolve_closest(inc, resolved_key, basename_cache)
+                rp = _resolve_from(inc, resolved_key)
                 entry: dict[str, Any] = {"module": inc, "resolved_path": rp}
                 candidates = basename_cache.get(inc, [])
                 if len(candidates) > 1:
                     entry["candidates"] = candidates
                 resolved.append(entry)
 
-            target_basename = os.path.basename(resolved_key)
-            if target_basename.endswith(".ivy"):
-                target_basename = target_basename[:-4]
-            included_by = [fp for fp, incs in graph.items() if target_basename in incs]
-
+            # Each module resolves from the file that includes it: resolve()'s
+            # answer depends on the asking file's layer.
             transitive: set[str] = set()
-            stack = list(includes)
+            stack = [(inc, resolved_key) for inc in includes]
             while stack:
-                mod = stack.pop()
+                mod, includer = stack.pop()
                 if mod in transitive:
                     continue
                 transitive.add(mod)
-                mod_path = _resolve_closest(mod, relative_path, basename_cache)
+                mod_path = _resolve_from(mod, includer)
                 if mod_path and mod_path in graph:
-                    stack.extend(graph[mod_path])
+                    stack.extend((sub, mod_path) for sub in graph[mod_path])
 
             _file_result: dict[str, Any] = {
                 "file": relative_path,
@@ -258,6 +272,8 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         }
 
         req_graph = ctx.get_req_graph()
+        if inspect.isawaitable(req_graph):
+            req_graph = await req_graph
         if req_graph is not None and hasattr(req_graph, "get_tests_for_file"):
             tests = sorted(req_graph.get_tests_for_file(abs_path))
             result["endpoint_mirrors"] = [os.path.relpath(t, ctx.root) for t in tests]
@@ -285,24 +301,18 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             result["endpoint_mirrors"] = []
             result["endpoint_mirror_count"] = 0
 
-        if ctx.staging_dir:
-            resolve_cb = ctx.make_resolve_callback()
-            if hasattr(resolve_cb, "__self__") and hasattr(
-                resolve_cb.__self__, "get_partition_for_file"
-            ):
-                resolver = resolve_cb.__self__
-                partition = resolver.get_partition_for_file(abs_path)
-                result["partition"] = partition
-                if resolver.collision_map:
-                    basename = os.path.basename(abs_path)
-                    if basename in resolver.collision_map:
-                        result["collision_report"] = {
-                            "basename": basename,
-                            "variants": [
-                                os.path.relpath(p, ctx.root)
-                                for p in resolver.collision_map[basename]
-                            ],
-                        }
+        resolver = ctx.include_resolver
+        if resolver is not None:
+            result["partition"] = resolver.get_partition_for_file(abs_path)
+            collisions = resolver.collision_map
+            basename = os.path.basename(abs_path)
+            if basename in collisions:
+                result["collision_report"] = {
+                    "basename": basename,
+                    "variants": [
+                        os.path.relpath(p, ctx.root) for p in collisions[basename]
+                    ],
+                }
 
         return _tc.finish(result)
 
@@ -389,6 +399,30 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             },
             "model_status": ctx.get_model_status(),
         }
+
+        # This answering process's resolver only: ivy_status is local_only, so a
+        # sidecar's resolver is never consulted here.
+        resolver = ctx.include_resolver
+        if resolver is None:
+            health["server"]["include_resolver"] = {
+                "available": False,
+                "reason": "resolver_unavailable",
+            }
+        else:
+            try:
+                sh = resolver.staging_health()
+                health["server"]["include_resolver"] = {
+                    "available": True,
+                    "layer_count": sh["layer_count"],
+                    "files_mapped_to_layers": sh["files_mapped_to_layers"],
+                    "symlink_failures": sh["symlink_failures"],
+                }
+            except Exception as exc:
+                logger.warning("include_resolver staging_health failed", exc_info=True)
+                health["server"]["include_resolver"] = {
+                    "available": True,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
 
         if ctx.workspace_context is not None:
             health["workspace_context"] = "loaded"

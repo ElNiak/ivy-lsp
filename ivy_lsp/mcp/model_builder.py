@@ -92,7 +92,6 @@ def _rebuild_protocol_model(
     protocol_dir: str,
     files: list[str],
     resolver: Any,
-    resolve_callback: Any,
     stdlib_modules: frozenset[str],
 ) -> Any:
     """Rebuild one protocol's semantic model from source.
@@ -105,7 +104,6 @@ def _rebuild_protocol_model(
         protocol_dir: Absolute path of the protocol directory.
         files: That protocol's .ivy files, relative to *protocol_dir*.
         resolver: Include resolver instance, or None.
-        resolve_callback: Fallback resolve callable when *resolver* is None.
         stdlib_modules: Known stdlib module names.
 
     Returns:
@@ -116,7 +114,7 @@ def _rebuild_protocol_model(
     return build_semantic_model(
         root=protocol_dir,
         find_files_fn=lambda _root: files,
-        include_resolver=(resolver.resolve if resolver else resolve_callback),
+        include_resolver=resolver.resolve if resolver is not None else None,
         stdlib_modules=stdlib_modules,
     )
 
@@ -129,7 +127,6 @@ def build_mcp_model(
     resolver: Any,
     find_ivy_files_fn: Any,
     *,
-    resolve_callback: Any = None,
     stdlib_modules: frozenset[str] = frozenset(),
     write_model_fn: Callable[[Any], None] | None = None,
 ) -> Any:
@@ -147,9 +144,9 @@ def build_mcp_model(
         root: Workspace root directory.
         include_paths: Extra include paths for the resolver.
         exclude_dirs: Directory names to exclude when scanning.
-        resolver: Include resolver instance, or None.
+        resolver: Include resolver instance, or None. With none, the model's
+            files are recorded ``not_attempted`` / ``resolver_unavailable``.
         find_ivy_files_fn: Callable used for cached file discovery.
-        resolve_callback: Fallback resolve callable when *resolver* is None.
         stdlib_modules: Set of known stdlib module names.
         write_model_fn: Optional callback ``(model) -> None`` called after a
             successful full rebuild so the caller can persist the model.
@@ -204,7 +201,6 @@ def build_mcp_model(
                         proto_dir,
                         files,
                         resolver,
-                        resolve_callback,
                         stdlib_modules,
                     )
                     if sub_model is None:
@@ -244,7 +240,7 @@ def build_mcp_model(
     model = build_semantic_model(
         root=root,
         find_files_fn=find_ivy_files_fn,
-        include_resolver=(resolver.resolve if resolver else resolve_callback),
+        include_resolver=resolver.resolve if resolver is not None else None,
         stdlib_modules=stdlib_modules,
     )
 
@@ -304,7 +300,6 @@ def build_requirement_graph(
     workspace_context: Any = None,
     find_ivy_files_cached_fn: Any = None,
     populate_semantic_model_fn: Callable[[Any], None] | None = None,
-    resolve_callback: Callable[..., Any] | None = None,
     file_records: list[FileRecord] | None = None,
 ) -> Any:
     """Build a RequirementGraph from workspace .ivy files.
@@ -316,7 +311,9 @@ def build_requirement_graph(
     Args:
         root: Workspace root directory.
         ivy_files: Pre-discovered list of .ivy file paths (relative to root).
-        resolver: Include resolver instance, or None.
+        resolver: Include resolver instance, or None. With none, tier 1 is
+            not attempted: every file is recorded ``not_attempted`` /
+            ``resolver_unavailable`` and served by the light extraction.
         include_paths: Extra include paths for the resolver.
         exclude_dirs: Directory names to exclude when scanning.
         enrichment_adapter: Optional adapter for enriching the graph.
@@ -326,11 +323,6 @@ def build_requirement_graph(
         populate_semantic_model_fn: Optional callback ``(graph) -> None``
             called after a successful build to mirror graph data into the
             SemanticModel.
-        resolve_callback: Include-resolution fallback, used only when
-            *resolver* is None. ``resolver.resolve`` takes precedence so the
-            requirement graph and the symbol model resolve includes
-            identically; a lint-oriented callback resolves by basename and
-            would otherwise pull variants from other protocols.
         file_records: Collector for the live build's per-file degradation
             records, one per discovered file; the offline route adds none.
             Held in memory only: nothing here persists them.
@@ -409,22 +401,25 @@ def build_requirement_graph(
         all_writes: list[tuple[str, str, int]] = []
         known_vars: set[str] = set()
 
+        # Tier 1 resolves every include through the layer-aware resolver, as
+        # build_mcp_model does, so the graph and the symbol model load the
+        # same files. With no resolver there is nothing to resolve them with:
+        # tier 1 is not attempted, rather than guessing by basename across
+        # protocol boundaries.
         parser_wrapper = None
-        if tier1_here:
-            # Prefer the layer-aware resolver, matching build_mcp_model above.
-            # The lint callback's basename tier answers with the first match in
-            # sort order ("sufficient for lint"), which crosses protocol
-            # boundaries: a quic test would load the APT variant of quic_infer,
-            # and quic files would load bgp's random_value. The callback remains
-            # the fallback for callers that have no resolver.
+        if tier1_here and resolver is not None:
             parser_wrapper = IvyParserWrapper(
-                resolve_callback=(
-                    getattr(resolver, "resolve", None)
-                    if resolver is not None
-                    else resolve_callback
-                ),
+                resolve_callback=resolver.resolve,
                 stdlib_resolve_callback=getattr(resolver, "resolve_stdlib", None),
             )
+        elif tier1_here:
+            # The build's one summary counts records by cause, so it names
+            # not_attempted but not this detail.
+            logger.warning(
+                "Requirement graph: no include resolver (resolver_unavailable); "
+                "tier 1 was not attempted for any file"
+            )
+        skip_detail = "parser_unavailable" if not tier1_here else "resolver_unavailable"
 
         discovered = (
             find_ivy_files_cached_fn(root)
@@ -467,7 +462,7 @@ def build_requirement_graph(
 
             ast = None
             if parser_wrapper is None:
-                record = FileRecord(rel_path, 0, "not_attempted", "parser_unavailable")
+                record = FileRecord(rel_path, 0, "not_attempted", skip_detail)
             else:
                 # Nothing may escape from the parse step: TimeoutError (lock
                 # contention), RuntimeError (Z3/ivy missing), or anything

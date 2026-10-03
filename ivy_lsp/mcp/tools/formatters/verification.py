@@ -173,10 +173,17 @@ def _format_ivy_diagnostics(data: dict) -> str:
         c = data.get(f"{sev}_count", 0)
         if c:
             counts.append(f"{c} {sev}{'s' if c != 1 else ''}")
+    unchecked = data.get("includes_unchecked")
     if counts:
         parts.append(_kv("Found", ", ".join(counts)))
-    elif not diags:
+    elif not diags and unchecked is None:
         parts.append("No issues found.")
+    if unchecked is not None:
+        # An INCOMPLETE result is not a clean pass: the include check never ran.
+        parts.append(
+            f"**INCOMPLETE:** include check skipped (no include resolver in "
+            f"this process); {unchecked} includes unchecked"
+        )
 
     # By-source breakdown
     by_source = data.get("by_source", {})

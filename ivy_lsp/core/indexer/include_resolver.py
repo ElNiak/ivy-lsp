@@ -912,52 +912,6 @@ class IncludeResolver:
             len(test_scopes),
         )
 
-    def resolve_partitioned(self, include_name: str, from_file: str) -> Optional[str]:
-        """Resolve an include using partition-aware staging.
-
-        If partitioned staging is active, uses the partition that *from_file*
-        belongs to.  Otherwise falls back to the default resolve method.
-        """
-        if not self._partition_staging or not self._file_to_partition:
-            return self.resolve(include_name, from_file)
-
-        fname = include_name + ".ivy"
-        abs_from = os.path.realpath(from_file)
-
-        # 1. Same directory as the including file
-        from_dir = os.path.dirname(abs_from)
-        candidate = os.path.join(from_dir, fname)
-        if os.path.isfile(candidate):
-            return os.path.realpath(candidate)
-
-        # 2. Partition-specific staging directory
-        partition_id = self._file_to_partition.get(abs_from)
-        if partition_id and partition_id in self._partition_staging:
-            part_dir = self._partition_staging[partition_id]
-            candidate = os.path.join(part_dir, fname)
-            if os.path.isfile(candidate):
-                return os.path.realpath(candidate)
-
-        # 3. Default staging directory (for files not in any partition)
-        if self._staging_dir:
-            candidate = os.path.join(self._staging_dir, fname)
-            if os.path.isfile(candidate):
-                return os.path.realpath(candidate)
-
-        # 4. Workspace root
-        candidate = os.path.join(self._workspace_root, fname)
-        if os.path.isfile(candidate):
-            return os.path.realpath(candidate)
-
-        # 5. Standard library
-        std_dir = self._get_std_include_dir()
-        if std_dir is not None:
-            candidate = os.path.join(std_dir, fname)
-            if os.path.isfile(candidate):
-                return os.path.realpath(candidate)
-
-        return None
-
     def get_partition_for_file(self, filepath: str) -> Optional[str]:
         """Return the partition ID for a file, or None if unpartitioned."""
         return self._file_to_partition.get(os.path.realpath(filepath))
@@ -1198,7 +1152,8 @@ class IncludeResolver:
                     std_dir,
                 )
 
-        # Map files to their layer for resolve_partitioned
+        # Map files to their layer: resolve() routes through it
+        # (_resolve_via_layers), and get_partition_for_file reads it.
         for filepath, layer_id in self._file_to_layer.items():
             self._file_to_partition[filepath] = layer_id
 

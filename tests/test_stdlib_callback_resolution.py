@@ -1,21 +1,23 @@
-"""Tests for include-callback results that must be loadable paths.
+"""Tests for include resolution that must hand back loadable paths.
 
-The MCP resolve callback (``McpServerState.make_resolve_callback`` and its
-``ToolContext`` twin) serves two very different consumers:
+There is one include chain, ``IncludeResolver.resolve``; the MCP resolve
+callback (``McpServerState.make_resolve_callback`` and its ``ToolContext``
+twin) is that method's own bound ``resolve`` or ``None``. Its answer serves
+two very different consumers:
 
   * structural lint, which only asks "does this include resolve at all?"
   * the Ivy parser, which is handed the result and must ``open()`` it
 
-It used to answer the first question with the marker string
-``"<stdlib>/<name>.ivy"``. That marker is truthy, so it satisfied lint while
-suppressing the parser's own same-dir/stdlib search and then failing
-``os.path.isfile``, aborting every parse at its first stdlib include. These
-tests pin both halves of the repair: callbacks hand back real paths, and the
-parser degrades to its built-in search rather than aborting when a callback
-hands back something unopenable.
+An answer must therefore be a real, openable path (never a truthy marker such
+as ``"<stdlib>/<name>.ivy"``, which satisfied lint while suppressing the
+parser's own search and then failed ``os.path.isfile``). These tests pin the
+resolver's stdlib answers as real paths, and the parser degrading to its
+built-in search rather than aborting when a callback hands back something
+unopenable. Both model builders load includes through that same ``resolve``
+(and consult no callback when there is no resolver).
 
-Also pins how far ``depends_on`` reaches in layered staging — two hops, an
-emergent depth rather than a declared one — which governs how
+Also pins how far ``depends_on`` reaches in layered staging — the layer's whole
+``depends_on`` closure and nothing outside it — which governs how
 ``.ivyworkspace`` must declare cross-protocol dependencies.
 """
 
@@ -134,76 +136,99 @@ class TestParserFallsBackOnUnloadableCallbackResult:
 
 
 class TestBothBuildersResolveIncludesIdentically:
-    """The requirement graph must load files through the layer-aware resolver.
+    """Both builders load includes through the layer-aware resolver, or not at all.
 
     ``build_mcp_model`` (semantic model) and ``build_requirement_graph`` once
     had *opposite* precedence: the former preferred ``resolver.resolve``, the
-    latter preferred the lint callback. Because that callback resolves by
-    basename and returns the first match in sort order, the two builders
+    latter preferred the lint callback. Because that callback resolved by
+    basename and returned the first match in sort order, the two builders
     disagreed on 765 include sites in this workspace — quic tests loading APT
     variants, quic files loading bgp's ``random_value`` — which is the
     cross-protocol leakage ``_resolve_via_layers`` refuses fallback to prevent.
+    The callback fallback is gone: with no resolver neither builder attempts
+    tier 1 (map #9 ticket 29, ruling 4).
     """
 
-    def test_requirement_graph_prefers_the_resolver(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """When both are supplied, the parser is wired to ``resolver.resolve``."""
-        from types import SimpleNamespace
-
+    @staticmethod
+    def _spies(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[dict[str, Any]]]:
+        """Replace both builders' tier-1 collaborators with constructor spies."""
+        from ivy_lsp.core.parsing import tiered_extractor
         from ivy_lsp.mcp import model_builder
 
-        captured: dict[str, Any] = {}
+        built: dict[str, list[dict[str, Any]]] = {"wrapper": [], "extractor": []}
 
         class _SpyWrapper:
             def __init__(self, resolve_callback=None, stdlib_resolve_callback=None):
-                captured["callback"] = resolve_callback
-                captured["stdlib"] = stdlib_resolve_callback
+                built["wrapper"].append(
+                    {"callback": resolve_callback, "stdlib": stdlib_resolve_callback}
+                )
+
+        class _SpyExtractor(tiered_extractor.TieredExtractor):
+            def __init__(self, resolve_callback=None, skip_tier1=False):
+                built["extractor"].append(
+                    {"callback": resolve_callback, "skip_tier1": skip_tier1}
+                )
+                super().__init__(
+                    resolve_callback=resolve_callback, skip_tier1=skip_tier1
+                )
 
         monkeypatch.setattr(model_builder, "IvyParserWrapper", _SpyWrapper)
         monkeypatch.setattr(model_builder, "tier1_available", lambda: True)
+        monkeypatch.setattr(tiered_extractor, "tier1_available", lambda: True)
+        monkeypatch.setattr(tiered_extractor, "TieredExtractor", _SpyExtractor)
+        return built
 
-        model_builder.build_requirement_graph(
-            root=str(tmp_path),
-            ivy_files=[],
-            resolver=SimpleNamespace(resolve=lambda name, frm: "FROM_RESOLVER"),
-            include_paths=[],
-            exclude_dirs=frozenset(),
-            resolve_callback=lambda name, frm: "FROM_LINT_CALLBACK",
-        )
-
-        wired = captured.get("callback")
-        assert wired is not None
-        assert wired("anything", "anywhere") == "FROM_RESOLVER"
-
-    def test_callback_is_used_when_there_is_no_resolver(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """The callback remains the fallback for resolver-less callers."""
+    def _build_both(self, tmp_path: Path, resolver: Any) -> list:
+        from ivy_lsp.core.semantic.model_builder import build_semantic_model
         from ivy_lsp.mcp import model_builder
 
-        captured: dict[str, Any] = {}
-
-        class _SpyWrapper:
-            def __init__(self, resolve_callback=None, stdlib_resolve_callback=None):
-                captured["callback"] = resolve_callback
-                captured["stdlib"] = stdlib_resolve_callback
-
-        monkeypatch.setattr(model_builder, "IvyParserWrapper", _SpyWrapper)
-        monkeypatch.setattr(model_builder, "tier1_available", lambda: True)
-
+        (tmp_path / "m.ivy").write_text("#lang ivy1.7\n")
+        records: list = []
         model_builder.build_requirement_graph(
             root=str(tmp_path),
-            ivy_files=[],
-            resolver=None,
+            ivy_files=["m.ivy"],
+            resolver=resolver,
             include_paths=[],
             exclude_dirs=frozenset(),
-            resolve_callback=lambda name, frm: "FROM_LINT_CALLBACK",
+            file_records=records,
         )
+        build_semantic_model(
+            str(tmp_path),
+            lambda _r: ["m.ivy"],
+            include_resolver=resolver.resolve if resolver is not None else None,
+            file_records=records,
+        )
+        return records
 
-        wired = captured.get("callback")
-        assert wired is not None
-        assert wired("anything", "anywhere") == "FROM_LINT_CALLBACK"
+    def test_both_builders_load_includes_through_the_resolvers_resolve(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With a resolver, the parser and the extractor get ``resolver.resolve``."""
+        built = self._spies(monkeypatch)
+        resolver = IncludeResolver(workspace_root=str(tmp_path))
+
+        self._build_both(tmp_path, resolver)
+
+        assert built["wrapper"] == [
+            {"callback": resolver.resolve, "stdlib": resolver.resolve_stdlib}
+        ]
+        assert built["extractor"] == [
+            {"callback": resolver.resolve, "skip_tier1": False}
+        ]
+
+    def test_with_no_resolver_neither_builder_consults_any_callback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """With none, no parser is built and every file says ``resolver_unavailable``."""
+        built = self._spies(monkeypatch)
+
+        records = self._build_both(tmp_path, None)
+
+        assert built["wrapper"] == []
+        assert built["extractor"] == [{"callback": None, "skip_tier1": True}]
+        assert [(r.cause, r.detail) for r in records] == [
+            ("not_attempted", "resolver_unavailable")
+        ] * 2
 
 
 class TestLayerDependsOnReachesTheWholeClosure:
