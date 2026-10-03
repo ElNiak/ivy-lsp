@@ -175,7 +175,9 @@ def run_lsp_child(tmp_path, *, hold, sig=None, delegator=False, spy=False):
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith(("COV_CORE_", "COVERAGE_"))
+        # A plugin option inherited from a live session would steer the
+        # child engine (Statusline Repair ticket 24).
+        if not key.startswith(("COV_CORE_", "COVERAGE_", "CLAUDE_PLUGIN_OPTION_"))
     }
     env.update(
         {

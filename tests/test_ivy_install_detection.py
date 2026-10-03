@@ -86,7 +86,9 @@ def _child_env() -> dict:
     child = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("COV_CORE_", "COVERAGE_"))
+        # A plugin option inherited from a live session would steer the
+        # child engine (Statusline Repair ticket 24).
+        if not k.startswith(("COV_CORE_", "COVERAGE_", "CLAUDE_PLUGIN_OPTION_"))
     }
     package_root = os.path.dirname(os.path.dirname(os.path.abspath(ivy_lsp.__file__)))
     child["PYTHONPATH"] = os.pathsep.join(

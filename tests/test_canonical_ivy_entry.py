@@ -110,7 +110,9 @@ def test_entry_command_matches_the_console_script(tmp_path):
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("COV_CORE_", "COVERAGE_"))
+        # A plugin option inherited from a live session would steer the
+        # child engine (Statusline Repair ticket 24).
+        if not k.startswith(("COV_CORE_", "COVERAGE_", "CLAUDE_PLUGIN_OPTION_"))
     }
 
     def run(cmd):
