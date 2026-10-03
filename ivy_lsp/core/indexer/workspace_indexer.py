@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import logging
+import math
 import os
 import threading
 import time
@@ -28,6 +29,35 @@ from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdap
 
 logger = logging.getLogger(__name__)
 slog = StructuredLogAdapter(logger, {})
+
+#: Phase 1's progress sentinel: ``[INDEX-PROGRESS] k/N`` lines in the LSP log.
+#: panther-ivy-plugin's ``hooks/scripts/lib/server_evidence.py`` reads the last
+#: one into the statusline's ``lsp:idx k/N`` (Statusline Repair map, ticket 21).
+#: Keep it a string LITERAL ending in "]": the plugin's
+#: ``TestReadinessTokensMatchTheEngine`` looks for it in this file's source, and
+#: its readers match by substring. Logged plainly (no structured suffix) so the
+#: line's shape stays ``<token> <k>/<N>``.
+INDEX_PROGRESS_TOKEN = "[INDEX-PROGRESS]"
+
+
+class _ScanProgress:
+    """Log ``[INDEX-PROGRESS] k/N`` for one Phase 1 scan of *total* files.
+
+    One line each time k crosses a multiple of ``ceil(total / 20)``, and one at
+    ``total``: at most 21 lines whatever the workspace's size, so a 646-file
+    scan does not flood the log (ticket 21's ruling R4).
+    """
+
+    def __init__(self, total: int) -> None:
+        self._total = total
+        self._step = max(1, math.ceil(total / 20))
+        self._done = 0
+
+    def advance(self) -> None:
+        """Count one more file scanned, logging when a step or the end is reached."""
+        self._done += 1
+        if self._done % self._step == 0 or self._done == self._total:
+            logger.info("%s %d/%d", INDEX_PROGRESS_TOKEN, self._done, self._total)
 
 
 def _try_tokenize(source: str, filepath: str) -> Optional[Any]:
@@ -356,100 +386,100 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         fallback_scan: Any,
     ) -> None:
         """Sequential fast index (original path)."""
+        progress = _ScanProgress(len(files))
         for filepath in files:
-            cached = self._cache.get(filepath)
-            if cached is not None:
-                for sym in cached.symbols:
-                    self._symbol_table.add_symbol(sym)
-                for inc_name in cached.includes:
-                    resolved = self._resolver.resolve(inc_name, filepath)
-                    if resolved:
-                        self._include_graph.add_edge(filepath, resolved)
-                with self._progress_lock:
-                    self._deep_index_progress.file_statuses[filepath] = FileIndexStatus(
-                        filepath=filepath,
-                        shallow_indexed=True,
-                        last_indexed_at=time.time(),
-                    )
-                # Restore requirements from cache if available
-                if cached.requirements:
-                    self._requirement_graph.add_file_requirements(
-                        filepath, cached.requirements, cached.writes
-                    )
-                    if cached.export_import_info is not None:
-                        with self._exports_lock:
-                            self._file_export_imports[filepath] = (
-                                cached.export_import_info
-                            )
-                    continue
-                # Fallback: re-extract if cache entry predates this feature
-                source = self._read_source(filepath)
-                if source is None:
-                    continue
-                # Tokenize once for requirement + export extraction
-                stream = _try_tokenize(source, filepath)
-                reqs, writes = extract_requirements_light(
-                    source, filepath, token_stream=stream
-                )
-                self._requirement_graph.add_file_requirements(filepath, reqs, writes)
-                info = extract_exports_imports_light(
-                    source, filepath, token_stream=stream
-                )
-                with self._exports_lock:
-                    self._file_export_imports[filepath] = info
-                continue
+            self._fast_index_file(filepath, fallback_scan)
+            progress.advance()
 
-            source = self._read_source(filepath)
-            if source is None:
-                logger.warning("Cannot read %s; file will not be indexed", filepath)
-                continue
-
-            # Tokenize once for symbol scanning + requirement + export extraction
-            stream = _try_tokenize(source, filepath)
-            symbols, _error_info = fallback_scan(source, filepath, token_stream=stream)
-            includes = self._extract_includes(source)
-
+    def _fast_index_file(self, filepath: str, fallback_scan: Any) -> None:
+        """Fast-index one file for the sequential path: from the cache, else a lexer scan."""
+        cached = self._cache.get(filepath)
+        if cached is not None:
+            for sym in cached.symbols:
+                self._symbol_table.add_symbol(sym)
+            for inc_name in cached.includes:
+                resolved = self._resolver.resolve(inc_name, filepath)
+                if resolved:
+                    self._include_graph.add_edge(filepath, resolved)
             with self._progress_lock:
                 self._deep_index_progress.file_statuses[filepath] = FileIndexStatus(
                     filepath=filepath,
                     shallow_indexed=True,
                     last_indexed_at=time.time(),
                 )
-
-            for sym in symbols:
-                if sym.detail != "include":
-                    self._symbol_table.add_symbol(sym)
-
-            for inc_name in includes:
-                resolved = self._resolver.resolve(inc_name, filepath)
-                if resolved:
-                    self._include_graph.add_edge(filepath, resolved)
-
+            # Restore requirements from cache if available
+            if cached.requirements:
+                self._requirement_graph.add_file_requirements(
+                    filepath, cached.requirements, cached.writes
+                )
+                if cached.export_import_info is not None:
+                    with self._exports_lock:
+                        self._file_export_imports[filepath] = cached.export_import_info
+                return
+            # Fallback: re-extract if cache entry predates this feature
+            source = self._read_source(filepath)
+            if source is None:
+                return
+            # Tokenize once for requirement + export extraction
+            stream = _try_tokenize(source, filepath)
             reqs, writes = extract_requirements_light(
                 source, filepath, token_stream=stream
             )
             self._requirement_graph.add_file_requirements(filepath, reqs, writes)
-
             info = extract_exports_imports_light(source, filepath, token_stream=stream)
             with self._exports_lock:
                 self._file_export_imports[filepath] = info
+            return
 
-            # Cache after extraction so requirements/exports are stored too
-            self._cache.put(
-                filepath,
-                None,
-                symbols,
-                includes,
-                requirements=reqs,
-                writes=writes,
-                export_import_info=info,
+        source = self._read_source(filepath)
+        if source is None:
+            logger.warning("Cannot read %s; file will not be indexed", filepath)
+            return
+
+        # Tokenize once for symbol scanning + requirement + export extraction
+        stream = _try_tokenize(source, filepath)
+        symbols, _error_info = fallback_scan(source, filepath, token_stream=stream)
+        includes = self._extract_includes(source)
+
+        with self._progress_lock:
+            self._deep_index_progress.file_statuses[filepath] = FileIndexStatus(
+                filepath=filepath,
+                shallow_indexed=True,
+                last_indexed_at=time.time(),
             )
 
-            slog.debug(
-                "Indexed %s",
-                filepath,
-                extra={"event": LogEvent(LogCategory.ACTIVITY, "indexing")},
-            )
+        for sym in symbols:
+            if sym.detail != "include":
+                self._symbol_table.add_symbol(sym)
+
+        for inc_name in includes:
+            resolved = self._resolver.resolve(inc_name, filepath)
+            if resolved:
+                self._include_graph.add_edge(filepath, resolved)
+
+        reqs, writes = extract_requirements_light(source, filepath, token_stream=stream)
+        self._requirement_graph.add_file_requirements(filepath, reqs, writes)
+
+        info = extract_exports_imports_light(source, filepath, token_stream=stream)
+        with self._exports_lock:
+            self._file_export_imports[filepath] = info
+
+        # Cache after extraction so requirements/exports are stored too
+        self._cache.put(
+            filepath,
+            None,
+            symbols,
+            includes,
+            requirements=reqs,
+            writes=writes,
+            export_import_info=info,
+        )
+
+        slog.debug(
+            "Indexed %s",
+            filepath,
+            extra={"event": LogEvent(LogCategory.ACTIVITY, "indexing")},
+        )
 
     def _fast_index_parallel(
         self,
@@ -529,12 +559,15 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
             info = extract_exports_imports_light(source, filepath, token_stream=stream)
             return filepath, False, symbols, includes, source, (reqs, writes), info
 
-        # Collect results from thread pool
+        # Collect results from thread pool. Progress is counted here, where the
+        # scan's time goes; the merge below is main-thread bookkeeping.
         results = []
+        progress = _ScanProgress(len(files))
         with ThreadPoolExecutor(max_workers=num_workers) as pool:
             futures = {pool.submit(_process_file, fp): fp for fp in files}
             for future in as_completed(futures):
                 results.append(future.result())
+                progress.advance()
 
         # Merge on main thread (all shared-state mutations)
         for (

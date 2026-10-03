@@ -460,11 +460,17 @@ class ServerSetupMixin(_SetupBase):
 
             index_duration = time.time() - index_start
             self.state_tracker.set_indexed(index_duration)
-            n_files = len(self._indexer._cache._cache) if self._indexer._cache else 0  # type: ignore[attr-defined]
-            if n_files == 0:
-                # Offline index pre-population bypasses the file cache;
-                # fall back to progress-tracked file count.
-                n_files = len(self._indexer._deep_index_progress.file_statuses)
+            # Files the scan (or the offline pre-population) marked shallow-
+            # indexed. Not the file cache's length: that is an LRU capped at
+            # 500 entries, which made every 646-file workspace read "Indexed
+            # 500 of 646" (Statusline Repair map, ticket 21).
+            n_files = sum(
+                1
+                for status in self._indexer.get_deep_index_progress()[
+                    "file_statuses"
+                ].values()
+                if status.shallow_indexed
+            )
             n_symbols = sum(1 for _ in self._indexer.lookup_all_symbols())
             # Report coverage, not just volume: "Indexed N files" reads as
             # complete even when the workspace holds many more.  The resolver
@@ -496,10 +502,12 @@ class ServerSetupMixin(_SetupBase):
                 },
             )
             if n_discovered > n_files:
-                # Reports the gap without claiming what causes it: the
-                # offline-index branch above populates no file cache, so a
-                # shortfall here does not by itself mean those files went
-                # unindexed. Worth surfacing, not worth asserting.
+                # Discovered files that neither the scan nor the offline
+                # pre-population marked shallow-indexed: an unreadable file
+                # (the scan warns about each one), or one outside every
+                # offline index. Reported without claiming which. Until
+                # ticket 21 this fired on every start, because n_files read
+                # the 500-entry file cache.
                 logger.info(
                     "Indexed file count (%d) is below the %d discoverable "
                     ".ivy files (%d unaccounted for)",
