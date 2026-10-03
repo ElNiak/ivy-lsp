@@ -4,7 +4,11 @@ One loader builds a frozen :class:`ServerConfig` from three sources, in this
 order of precedence:
 
 1. the environment -- each key has exactly one env var, the one it has always
-   had, whatever its prefix (``IVY_LSP_*``, ``IVY_OBSERVABILITY_*``, ...);
+   had, whatever its prefix (``IVY_LSP_*``, ``IVY_OBSERVABILITY_*``, ...). A key
+   may also name its plugin option's ``CLAUDE_PLUGIN_OPTION_<KEY>``
+   (``_Key.option_env``), which counts only when it moves the key off its
+   default, and then wins. A ``bool`` parses one spelling set: ``1``/``true``/
+   ``yes``/``on`` and ``0``/``false``/``no``/``off``; other text does not parse;
 2. ``<root>/.ivy-lsp.yaml`` -- flat keys named as the ``ServerConfig`` fields,
    plus two maps: ``tool_timeouts`` (tool name to seconds, plus a ``default``
    row) and ``ivy_install`` (``refuse_on_mismatch``, ``canonical_root``);
@@ -81,6 +85,13 @@ class _Key:
     floor: float | None = None
     upper: bool = False  # normalise a str to upper case (env and file alike)
     bootstrap: bool = False  # env-only: refused in the file
+    # The plugin option's env name (``CLAUDE_PLUGIN_OPTION_<KEY>``), read beside
+    # ``env`` (Statusline Repair ticket 16, ruling 3). It counts only when it
+    # parses to a value off the key's default, and then wins over the other
+    # name, the file and the default; at the default it is no opinion, so the
+    # file stays reachable when the plugin always renders the option (ticket
+    # 24, plan-time ruling P1). Only a ``bool`` key with a default carries one.
+    option_env: str | None = None
 
 
 _KEYS: tuple[_Key, ...] = (
@@ -153,7 +164,13 @@ _KEYS: tuple[_Key, ...] = (
     # Parsing tier override (0 = auto, 1/2/3 = force specific tier)
     _Key("force_tier", "int", "IVY_LSP_FORCE_TIER", 0),
     # Session observability
-    _Key("observability_enabled", "bool", "IVY_OBSERVABILITY_ENABLED", True),
+    _Key(
+        "observability_enabled",
+        "bool",
+        "IVY_OBSERVABILITY_ENABLED",
+        True,
+        option_env="CLAUDE_PLUGIN_OPTION_OBSERVABILITY_ENABLED",
+    ),
     _Key("observability_dir", "opt_str", "IVY_OBSERVABILITY_DIR"),
     _Key(
         "observability_log_level",
@@ -200,9 +217,21 @@ _KIND_LABEL = {
 #: Keys naming a directory the engine writes runtime files into.
 _ABSOLUTE_DIR_KEYS = frozenset({"runtime_dir", "sessions_dir"})
 
+#: The boolean spelling set (Statusline Repair ticket 16, ruling 4), matched
+#: case-insensitively after stripping blanks; any other text does not parse.
+#: The plugin's hooks library and ``scripts/workspace-common.sh`` keep their own
+#: copies -- ADR 0002 forbids a shared import -- and a cross-surface parity test
+#: in the plugin repo pins all three.
+_BOOL_ON = frozenset({"1", "true", "yes", "on"})
+_BOOL_OFF = frozenset({"0", "false", "no", "off"})
+
 
 def _parse_env(key: _Key, raw: str) -> Any:
     """Parse an env var's text for *key*; ``None`` when it does not parse.
+
+    A ``bool`` key parses only the spelling set (``_BOOL_ON`` / ``_BOOL_OFF``):
+    empty or unrecognised text does not parse. Until Statusline Repair ticket 24
+    every text but ``"0"`` meant on, ``"false"`` and ``""`` included.
 
     Args:
         key: The key being read.
@@ -215,7 +244,12 @@ def _parse_env(key: _Key, raw: str) -> Any:
     """
     kind = key.kind
     if kind == "bool":
-        return raw != "0"
+        text = raw.strip().lower()
+        if text in _BOOL_ON:
+            return True
+        if text in _BOOL_OFF:
+            return False
+        return None
     if kind in ("int", "float"):
         try:
             value = int(raw) if kind == "int" else float(raw)
@@ -489,6 +523,13 @@ class ServerConfig:
             # An unparsable env value falls through to the file value, then
             # the default.
             parsed = _parse_env(key, raw) if raw is not None else None
+            # The plugin option decides only off the key's default (see
+            # ``_Key.option_env``).
+            option_raw = os.environ.get(key.option_env) if key.option_env else None
+            if option_raw is not None:
+                option = _parse_env(key, option_raw)
+                if option is not None and option != key.default:
+                    parsed = option
             source_name = "the environment"
             if parsed is not None:
                 values[key.name] = parsed

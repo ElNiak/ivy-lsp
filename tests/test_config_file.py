@@ -24,7 +24,7 @@ _CFG_LOGGER = "ivy_lsp.infra.config"
 _FILE_NAME = ".ivy-lsp.yaml"
 
 # Env names whose presence would change what a loader test reads.
-_ENV_PREFIXES = ("IVY_LSP_", "IVY_OBSERVABILITY_", "IVY_MCP_")
+_ENV_PREFIXES = ("IVY_LSP_", "IVY_OBSERVABILITY_", "IVY_MCP_", "CLAUDE_PLUGIN_OPTION_")
 _ENV_NAMES = (
     "IVY_DOCKER_IMAGE",
     "IVY_BASE_PATH",
@@ -1235,7 +1235,9 @@ def test_rebuild_with_a_bad_file_does_not_deadlock_on_the_session_handler(cfg_ro
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith(("COV_CORE_", "COVERAGE_"))
+        # A plugin option inherited from a live session would steer the
+        # child engine (Statusline Repair ticket 24).
+        if not key.startswith(("COV_CORE_", "COVERAGE_", "CLAUDE_PLUGIN_OPTION_"))
     }
     env["PYTHONPATH"] = str(Path(ivy_lsp.__file__).resolve().parent.parent)
     try:
@@ -1363,3 +1365,205 @@ def test_no_silent_broad_handler(relative):
     tree = ast.parse(path.read_text(), filename=str(path))
     scopes = sorted(_enclosing_scope(tree, lineno) for lineno, _ in findings)
     assert scopes == sorted(exempt)
+
+
+# ---------------------------------------------------------------------------
+# 14. One boolean spelling set; observability_enabled reads its plugin option
+#     (Statusline Repair ticket 24, from ticket 16's rulings 3 and 4)
+# ---------------------------------------------------------------------------
+
+# dotted field, env var, default, yaml setting the opposite of the default.
+# Pinned here because every ``ivy_lsp`` import sits inside a test;
+# ``test_the_bool_table_is_every_bool_key`` keeps it equal to the registry. The
+# dotted key is not a flat file key: ``_read_ivy_install`` reads the nested map.
+_BOOL_KEYS = [
+    ("bulk_analysis", "IVY_LSP_BULK_ANALYSIS", True, "bulk_analysis: false\n"),
+    (
+        "bulk_analysis_t2",
+        "IVY_LSP_BULK_ANALYSIS_T2",
+        True,
+        "bulk_analysis_t2: false\n",
+    ),
+    ("bulk_compile", "IVY_LSP_BULK_COMPILE", True, "bulk_compile: false\n"),
+    ("prewarm_model", "IVY_LSP_PREWARM_MODEL", True, "prewarm_model: false\n"),
+    ("prewarm_graph", "IVY_LSP_PREWARM_GRAPH", True, "prewarm_graph: false\n"),
+    (
+        "ivy_install.refuse_on_mismatch",
+        "IVY_LSP_REFUSE_ON_MISMATCH",
+        False,
+        "ivy_install:\n  refuse_on_mismatch: true\n",
+    ),
+    ("debug_log", "IVY_LSP_DEBUG_LOG", False, "debug_log: true\n"),
+    (
+        "trace_all_functions",
+        "IVY_LSP_TRACE_ALL_FUNCTIONS",
+        False,
+        "trace_all_functions: true\n",
+    ),
+    (
+        "observability_enabled",
+        "IVY_OBSERVABILITY_ENABLED",
+        True,
+        "observability_enabled: false\n",
+    ),
+    ("rfc_offline", "IVY_LSP_RFC_OFFLINE", False, "rfc_offline: true\n"),
+    ("raw_json", "IVY_LSP_RAW_JSON", False, "raw_json: true\n"),
+    (
+        "no_context_banner",
+        "IVY_LSP_NO_CONTEXT_BANNER",
+        False,
+        "no_context_banner: true\n",
+    ),
+    (
+        "mcp_disable_upgrade",
+        "IVY_MCP_DISABLE_UPGRADE",
+        False,
+        "mcp_disable_upgrade: true\n",
+    ),
+]
+_BOOL_IDS = [row[0] for row in _BOOL_KEYS]
+
+# Ticket 16 ruling 4: one spelling set, case-insensitive, surrounding blanks
+# stripped. Anything else does not parse and falls through to the file, then
+# the default -- until 24 every text but "0" meant on, "false" included.
+_ON_SPELLINGS = ["1", "true", "yes", "on", "TRUE", " On "]
+_OFF_SPELLINGS = ["0", "false", "no", "off", "False", " OFF "]
+_UNPARSED_SPELLINGS = ["", "2", "enabled"]
+
+
+def _env_sourced(caplog) -> list[str]:
+    """The keys the INFO source line names as coming from the environment."""
+    line = [
+        r.getMessage()
+        for r in _cfg_records(caplog, logging.INFO)
+        if "from the environment: " in r.getMessage()
+    ][-1]
+    return line.split("from the environment: ", 1)[1].split(", ")
+
+
+def test_the_bool_table_is_every_bool_key():
+    from ivy_lsp.infra import config
+
+    registry = {(k.name, k.env, k.default) for k in config._KEYS if k.kind == "bool"}
+    assert registry == {row[:3] for row in _BOOL_KEYS}
+
+
+@pytest.mark.parametrize(
+    "dotted,env_var,default,opposite_yaml", _BOOL_KEYS, ids=_BOOL_IDS
+)
+class TestBoolSpellingSet:
+    @pytest.mark.parametrize("text", _ON_SPELLINGS)
+    def test_an_on_spelling_is_true(
+        self, cfg_root, monkeypatch, dotted, env_var, default, opposite_yaml, text
+    ):
+        monkeypatch.setenv(env_var, text)
+        assert _dig(_fresh(), dotted) is True
+
+    @pytest.mark.parametrize("text", _OFF_SPELLINGS)
+    def test_an_off_spelling_is_false(
+        self, cfg_root, monkeypatch, dotted, env_var, default, opposite_yaml, text
+    ):
+        monkeypatch.setenv(env_var, text)
+        assert _dig(_fresh(), dotted) is False
+
+    @pytest.mark.parametrize("text", _UNPARSED_SPELLINGS)
+    def test_unparsed_text_takes_the_default(
+        self, cfg_root, monkeypatch, dotted, env_var, default, opposite_yaml, text
+    ):
+        monkeypatch.setenv(env_var, text)
+        assert _dig(_fresh(), dotted) is default
+
+    @pytest.mark.parametrize("text", _UNPARSED_SPELLINGS)
+    def test_unparsed_text_falls_through_to_the_file(
+        self, cfg_root, monkeypatch, dotted, env_var, default, opposite_yaml, text
+    ):
+        _write(cfg_root, opposite_yaml)
+        monkeypatch.setenv(env_var, text)
+        assert _dig(_fresh(), dotted) is (not default)
+
+    def test_unparsed_text_is_not_named_as_from_the_environment(
+        self, cfg_root, monkeypatch, caplog, dotted, env_var, default, opposite_yaml
+    ):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        monkeypatch.setenv(env_var, "enabled")
+        _fresh()
+        assert dotted not in _env_sourced(caplog)
+
+
+_OBS_ENV = "IVY_OBSERVABILITY_ENABLED"
+_OBS_OPTION = "CLAUDE_PLUGIN_OPTION_OBSERVABILITY_ENABLED"
+
+# old env var, plugin option, yaml, expected. Ticket 16 ruling 3: a value that
+# moves the key off its default wins from either name. Plan-time ruling P1 of
+# 24: the option counts only off its default, so an option at its default is
+# no opinion and the old env var, the file and the default decide as before.
+_EITHER_WINS = [
+    (None, "false", None, False),
+    (None, "true", None, True),
+    ("0", None, None, False),
+    ("1", "false", None, False),
+    ("0", "true", None, False),
+    (None, "true", "observability_enabled: false\n", False),
+    (None, "false", "observability_enabled: true\n", False),
+    ("1", None, "observability_enabled: false\n", True),
+    (None, "garbage", "observability_enabled: false\n", False),
+]
+_EITHER_WINS_IDS = [
+    "option-off-alone",
+    "option-on-alone",
+    "old-off-alone",
+    "old-on-option-off",
+    "old-off-option-on",
+    "option-at-default-leaves-the-file",
+    "option-off-beats-the-file",
+    "old-on-beats-the-file",
+    "unparsed-option-falls-through",
+]
+
+
+@pytest.mark.parametrize(
+    "old,option,file_yaml,expected", _EITHER_WINS, ids=_EITHER_WINS_IDS
+)
+def test_observability_enabled_either_wins(
+    cfg_root, monkeypatch, old, option, file_yaml, expected
+):
+    if old is not None:
+        monkeypatch.setenv(_OBS_ENV, old)
+    if option is not None:
+        monkeypatch.setenv(_OBS_OPTION, option)
+    if file_yaml is not None:
+        _write(cfg_root, file_yaml)
+    assert _fresh().observability_enabled is expected
+
+
+def test_an_option_that_decides_is_named_as_from_the_environment(
+    cfg_root, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+    monkeypatch.setenv(_OBS_OPTION, "false")
+    _fresh()
+    assert "observability_enabled" in _env_sourced(caplog)
+
+
+def test_an_option_at_its_default_leaves_the_source_to_the_file(
+    cfg_root, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+    monkeypatch.setenv(_OBS_OPTION, "true")
+    _write(cfg_root, "observability_enabled: false\n")
+    _fresh()
+    assert "observability_enabled" not in _env_sourced(caplog)
+
+
+def test_only_observability_enabled_reads_a_plugin_option():
+    """The registry shape ticket 15's cross-surface parity test reads."""
+    from ivy_lsp.infra import config
+
+    with_option = {k.name: k for k in config._KEYS if k.option_env}
+    assert set(with_option) == {"observability_enabled"}
+    for key in with_option.values():
+        assert key.kind == "bool"
+        assert key.default is not None
+        assert key.option_env == f"CLAUDE_PLUGIN_OPTION_{key.name.upper()}"
+    assert config._BOOL_ON == frozenset({"1", "true", "yes", "on"})
+    assert config._BOOL_OFF == frozenset({"0", "false", "no", "off"})
