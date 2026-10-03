@@ -8,7 +8,10 @@ from typing import Any, Literal
 
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
-from ivy_lsp.mcp.tools._helpers import validated_identifier_or_error
+from ivy_lsp.mcp.tools._helpers import (
+    protocol_files_or_no_match,
+    validated_identifier_or_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +66,9 @@ def register_pattern_tools(mcp: Any, ctx: Any) -> None:
             )
 
         # Collect all .ivy files under this protocol
-        prot_files = ctx.find_ivy_files(ctx.root)
-        prot_files = [
-            f for f in prot_files if f.startswith(f"protocol-testing/{protocol}/")
-        ]
+        prot_files, no_match = protocol_files_or_no_match(ctx, "ivy_patterns", protocol)
+        if no_match is not None:
+            return no_match
 
         layers_present = []
         layers_missing = []

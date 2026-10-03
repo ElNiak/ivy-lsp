@@ -15,7 +15,15 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
+from ivy_lsp.core.semantic.summaries import (
+    FileRecord,
+    classify_degradation,
+    emit_build_summary,
+)
 from ivy_lsp.infra.utils.name_utils import get_last_component
+
+# The tier a file is built at when nothing degraded it (the parser).
+_FULL_TIER = 1
 
 
 @dataclass
@@ -34,12 +42,34 @@ class PrecomputedFileData:
 logger = logging.getLogger(__name__)
 
 
+def _extraction_record(rel_path: str, result: Any) -> FileRecord:
+    """Record why a live extraction ended below the full tier.
+
+    ``TieredExtractor`` keeps the tier-1 failure on ``result.errors``; the
+    shared classifier turns it into the record's cause.
+    """
+    tier = result.tier_used
+    if result.parser_unavailable:
+        return FileRecord(rel_path, tier, "not_attempted", "parser_unavailable")
+    err = next((e for e in result.errors if e.tier == _FULL_TIER), None)
+    if err is not None:
+        return classify_degradation(
+            rel_path, tier, error_type=err.error_type, errors=[err.message]
+        )
+    if tier == 0:
+        detail = "no extraction tier produced a result"
+    else:
+        detail = f"tier {tier} served; no tier-1 error recorded"
+    return FileRecord(rel_path, tier, "parse_error", detail)
+
+
 def build_semantic_model(
     root: str,
     find_files_fn: Callable[[str], list[str]],
     include_resolver: Any | None = None,
     stdlib_modules: frozenset[str] | None = None,
     precomputed_extractions: dict[str, "PrecomputedFileData"] | None = None,
+    file_records: list[FileRecord] | None = None,
 ) -> Optional[Any]:
     """Build a SemanticModel from workspace files.
 
@@ -63,6 +93,10 @@ def build_semantic_model(
         Pre-computed extraction results keyed by absolute file path.
         When provided, skips ``TieredExtractor`` and uses deserialized
         symbols instead.  ``None`` falls back to live extraction.
+    file_records:
+        Collector for the build's per-file degradation records, one per
+        file in ``find_files_fn``'s list.  Held in memory only: nothing
+        here persists them.
 
     Returns:
         SemanticModel or ``None`` when required dependencies are missing
@@ -102,17 +136,26 @@ def build_semantic_model(
     # Lazy-init: even when precomputed data is provided, a file may be
     # missing from the dict (e.g., added after Phase B). The extractor
     # is created on first miss to avoid silently skipping files.
+    # Either way it is built once, behind the same one-time capability probe
+    # the requirement-graph builder runs, so both record a parser-less
+    # process's files as not_attempted / parser_unavailable.
     extractor = None
     if precomputed_extractions is None:
-        from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
+        from ivy_lsp.core.parsing.tiered_extractor import (
+            TieredExtractor,
+            tier1_available,
+        )
 
-        extractor = TieredExtractor(resolve_callback=include_resolver)
+        extractor = TieredExtractor(
+            resolve_callback=include_resolver, skip_tier1=not tier1_available()
+        )
 
     file_includes: dict[str, list[str]] = {}
     file_references: dict[str, list] = {}
     basename_to_path: dict[str, str] = {}
     tier_counts: dict[int, int] = {1: 0, 2: 0, 3: 0}
     total_symbols = 0
+    records: list[FileRecord] = []
     build_start = time.monotonic()
 
     all_files = find_files_fn(root)
@@ -127,6 +170,7 @@ def build_semantic_model(
                 source = f.read()
         except OSError as exc:
             logger.warning("Skipping unreadable file %s: %s", rel_path, exc)
+            records.append(classify_degradation(rel_path, 0, exc=exc))
             continue
 
         # RFC annotations (operates on comments, not declarations)
@@ -145,6 +189,17 @@ def build_semantic_model(
             symbols = [IvySymbol.from_dict(d) for d in pre.symbols]
             tier_used = pre.tier_used
             includes = pre.includes
+            # Phase B stores the tier, not why a file missed the full one.
+            record = (
+                None
+                if tier_used == _FULL_TIER
+                else FileRecord(
+                    rel_path,
+                    tier_used,
+                    "parse_error",
+                    f"precomputed tier {tier_used}; cause not recorded",
+                )
+            )
 
             # Extract references via cheap regex (not stored in Phase B)
             references = extract_references_regex(source, abs_path, symbols)
@@ -152,16 +207,30 @@ def build_semantic_model(
             # Fallback: file not in precomputed dict (or no precomputed data).
             # Lazy-init extractor on first miss to avoid silently skipping files.
             if extractor is None:
-                from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
+                from ivy_lsp.core.parsing.tiered_extractor import (
+                    TieredExtractor,
+                    tier1_available,
+                )
 
-                extractor = TieredExtractor(resolve_callback=include_resolver)
+                extractor = TieredExtractor(
+                    resolve_callback=include_resolver,
+                    skip_tier1=not tier1_available(),
+                )
             result = extractor.extract(source, abs_path)
+            record = (
+                _extraction_record(rel_path, result)
+                if result.tier_used != _FULL_TIER
+                else None
+            )
             if result.tier_used == 0:
+                records.append(record)
                 continue
             symbols = result.symbols
             tier_used = result.tier_used
             includes = result.includes
             references = result.references
+
+        records.append(record or FileRecord(rel_path, _FULL_TIER, None, ""))
 
         if tier_used > 0:
             count = populate_model_from_symbols(
@@ -173,24 +242,19 @@ def build_semantic_model(
             if references:
                 file_references[abs_path] = references
 
-    build_elapsed = (time.monotonic() - build_start) * 1000
-    logger.info(
-        "Model built: %d files, tiers={1: %d, 2: %d, 3: %d}, %d symbols (%.1fms)",
-        sum(tier_counts.values()),
-        tier_counts.get(1, 0),
-        tier_counts.get(2, 0),
-        tier_counts.get(3, 0),
-        total_symbols,
-        build_elapsed,
+    emit_build_summary(
+        logger,
+        phase="model_build",
+        builder="Model",
+        records=records,
+        duration_s=time.monotonic() - build_start,
+        extra={
+            "tiers": {str(t): tier_counts.get(t, 0) for t in (1, 2, 3)},
+            "symbols": total_symbols,
+        },
     )
-    fallback_count = tier_counts.get(2, 0) + tier_counts.get(3, 0)
-    if fallback_count > 0:
-        logger.info(
-            "Model build: %d files required fallback parsing (%d tier-2, %d tier-3)",
-            fallback_count,
-            tier_counts.get(2, 0),
-            tier_counts.get(3, 0),
-        )
+    if file_records is not None:
+        file_records.extend(records)
 
     # -- Wire semantic edges --
     _wire_semantic_edges(model, basename_to_path, file_includes, file_references)

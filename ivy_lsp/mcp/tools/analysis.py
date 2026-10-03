@@ -20,6 +20,7 @@ from ivy_lsp.mcp.tools import (
 )
 from ivy_lsp.mcp.tools._helpers import (
     existing_protocol_dir_or_error,
+    files_honouring_exclude_paths,
     resolve_scope,
     validated_path_or_error,
 )
@@ -432,11 +433,11 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         health["capabilities"] = _ivy_entry_capabilities()
 
         try:
-            ivy_files = ctx.find_ivy_files(ctx.root)
-            health["workspace_files"] = len(ivy_files)
+            health["workspace_files"] = len(files_honouring_exclude_paths(ctx))
         except Exception:
             logger.warning("workspace_files count failed", exc_info=True)
             health["workspace_files"] = -1
+        health["workspace_files_basis"] = "discovered, exclude_paths honoured"
 
         protocols = protocols_summary(ctx)
         if protocols is not None:
@@ -453,7 +454,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
 
         Modes:
         - capabilities: Ivy entry-module importability (cli_tools: ivy_check, ivyc, ivy_show booleans — importable by this server's interpreter, not on PATH), parsing tier, staging health → {cli_tools, mcp_tools, mcp_tool_count, workspace_index_loaded, parsing_tiers, staging_health}
-        - health: uptime, memory, cache status, tool call metrics → {server, model_status, verification_cache, tool_metrics, capabilities, workspace_files, workspace_context, ivy_install, protocols}
+        - health: uptime, memory, cache status, tool call metrics → {server, model_status, verification_cache, tool_metrics, capabilities, workspace_files, workspace_files_basis, workspace_context, ivy_install, protocols}
 
         Use capabilities to check prerequisites before ivy_verify or ivy_compile.
         """

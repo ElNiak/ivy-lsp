@@ -241,19 +241,37 @@ def _trivial_assertion_witness(
 
 
 def _index_freshness(ctx: Any, protocol: str | None) -> str:
-    """The cached staleness of *protocol*'s on-disk index, or ``"unknown"``.
+    """*protocol*'s index staleness, read from the on-disk manifest at call time.
 
-    Never reports ``"absent"`` from a missing entry: annotations come from the
-    semantic model, which a full rebuild can populate with no on-disk index at
-    all, so a dict miss says nothing about whether the number is right.
+    Reads through ``IndexBuilder.check_status`` -- the way ``protocols_summary``
+    does -- rather than from the ``WorkspaceContext`` the server loaded at start,
+    so a source edited since then reads stale and ``ivy_coverage``'s
+    ``index_stale`` fires honestly.
+
+    Args:
+        ctx: A tool context with ``root``.
+        protocol: The protocol name, or None.
+
+    Returns:
+        ``fresh``, ``stale_minor``, ``stale_major`` or ``empty``; ``"unknown"``
+        for no protocol, no directory, or a read that failed (a WARNING names
+        the cause). Never ``"absent"``: a missing manifest is ``stale_major``
+        when there is something to index, and that is ``check_status``'s call.
     """
-    wc = getattr(ctx, "workspace_context", None)
-    if wc is None or not protocol:
+    if not protocol:
         return "unknown"
-    idx = getattr(wc, "protocol_indexes", {}).get(protocol)
-    if idx is None:
+    try:
+        protocol_dir = os.path.join(ctx.root, "protocol-testing", protocol)
+        if not os.path.isdir(protocol_dir):
+            return "unknown"
+        from ivy_lsp.lsp.index_builder import IndexBuilder
+
+        return IndexBuilder(ctx.root, None).check_status(protocol_dir)["status"]
+    except Exception:
+        logger.warning(
+            "index freshness failed for protocol %s", protocol, exc_info=True
+        )
         return "unknown"
-    return getattr(getattr(idx, "staleness", None), "status", "unknown")
 
 
 def _model_state(ctx: Any) -> str | None:

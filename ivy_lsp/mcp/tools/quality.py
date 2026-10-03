@@ -9,7 +9,11 @@ from typing import Any, Literal
 from ivy_lsp.core.patterns import BRACKET_BLOCK_RE, EXPORT_RE, MONITOR_RE
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, safe_tool
-from ivy_lsp.mcp.tools._helpers import build_viz_params, validated_identifier_or_error
+from ivy_lsp.mcp.tools._helpers import (
+    build_viz_params,
+    protocol_files_or_no_match,
+    validated_identifier_or_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -62,11 +66,9 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
                 f"Protocol directory not found: protocol-testing/{protocol}"
             )
 
-        prot_files = [
-            f
-            for f in ctx.find_ivy_files(ctx.root)
-            if f.startswith(f"protocol-testing/{protocol}/")
-        ]
+        prot_files, no_match = protocol_files_or_no_match(ctx, "ivy_quality", protocol)
+        if no_match is not None:
+            return no_match
 
         checks: list[dict[str, Any]] = []
         skipped_files: list[str] = []

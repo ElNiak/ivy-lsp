@@ -1376,8 +1376,10 @@ class TestBulkTier3:
         fake_mgr = _FakeCompilerManager()
         notifications = []
 
-        def _on_notify(completed, total, filepath, success):
-            notifications.append((completed, total, filepath, success))
+        def _on_notify(
+            completed, total, filepath, success, *, succeeded, failed, final_counts
+        ):
+            notifications.append((completed, total, filepath, success, final_counts))
 
         pipeline = AnalysisPipeline(
             model=model,
@@ -1398,6 +1400,7 @@ class TestBulkTier3:
         last = notifications[-1]
         assert last[0] == 1  # completed
         assert last[1] == 1  # total
+        assert last[4] == {"attempted": 1, "succeeded": 1, "failed": 0}
 
 
 class TestGetPipelineStateCompilation:

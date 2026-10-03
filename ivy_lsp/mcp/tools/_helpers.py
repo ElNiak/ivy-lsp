@@ -7,6 +7,7 @@ import os
 import re
 from typing import Any
 
+from ivy_lsp.core.indexer.include_resolver import is_excluded_path
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response
 
@@ -88,6 +89,94 @@ def existing_protocol_dir_or_error(
             f"({protocol!r})."
         )
     return proto_dir, None
+
+
+def root_relative(root: str, path: str) -> str:
+    """Return *path* relative to *root*; a path that is already relative is untouched.
+
+    Standalone discovery returns workspace-relative paths and sidecar discovery
+    returns absolute ones, so a caller that compares against a
+    ``protocol-testing/...`` prefix normalises through this first.
+
+    Args:
+        root: The workspace root.
+        path: A discovered ``.ivy`` path, absolute or root-relative.
+
+    Returns:
+        The root-relative path.
+    """
+    return os.path.relpath(path, root) if os.path.isabs(path) else path
+
+
+def files_honouring_exclude_paths(ctx: Any) -> list[str]:
+    """List the discovered ``.ivy`` files, root-relative, minus ``exclude_paths``.
+
+    The one basis behind ``ivy_status(health).workspace_files`` and every
+    ``protocols[*].files`` count. Standalone discovery excludes by directory
+    basename only, so a path-shaped exclude (``protocol-testing/apt/x``) never
+    applies to it; this filters them with the resolver's own prefix rule.
+
+    Args:
+        ctx: A tool context with ``root``, ``find_ivy_files`` and, optionally,
+            ``get_exclude_paths`` (a context without it excludes nothing).
+
+    Returns:
+        Root-relative paths of the discovered files outside every excluded path.
+    """
+    getter = getattr(ctx, "get_exclude_paths", None)
+    excludes = tuple(getter()) if callable(getter) else ()
+    return [
+        rel
+        for rel in (root_relative(ctx.root, p) for p in ctx.find_ivy_files(ctx.root))
+        if not is_excluded_path(rel, excludes)
+    ]
+
+
+def protocol_files_or_no_match(
+    ctx: Any, tool: str, protocol: str
+) -> tuple[list[str], dict | None]:
+    """Discover *protocol*'s ``.ivy`` files, or refuse a set that is empty.
+
+    A set with zero matching files is ERROR ``no_files_matched``, never a
+    computed result: every check over zero files would pass vacuously.
+
+    Args:
+        ctx: A tool context with ``root``, ``find_ivy_files`` and, optionally,
+            ``discovery_filtered_to_active`` (a context without it is taken as
+            unfiltered).
+        tool: The calling tool's bare name, for the outcome.
+        protocol: A protocol identifier, already validated.
+
+    Returns:
+        ``(root_relative_files, None)``, or ``([], error_response)`` carrying an
+        explicit ERROR outcome naming the root, the pattern, discovery's count
+        and, when discovery was narrowed to the active workspace, that filter.
+    """
+    discovered = ctx.find_ivy_files(ctx.root)
+    pattern = f"protocol-testing/{protocol}/"
+    files = [
+        rel
+        for rel in (root_relative(ctx.root, f) for f in discovered)
+        if rel.startswith(pattern)
+    ]
+    if files:
+        return files, None
+    filtered = getattr(ctx, "discovery_filtered_to_active", None)
+    scope = (
+        ", filtered to the active workspace"
+        if callable(filtered) and filtered()
+        else ""
+    )
+    detail = (
+        f"no .ivy file under root {ctx.root} matches {pattern} "
+        f"(discovery returned {len(discovered)} files{scope})"
+    )
+    response = error_response(detail)
+    response["outcome"] = _outcome.make(
+        tool, _outcome.ERROR, reason="no_files_matched", detail=detail
+    )
+    _outcome.validate(response["outcome"])
+    return [], response
 
 
 def build_viz_params(

@@ -8,7 +8,7 @@ import os
 import shutil
 import threading
 from collections import deque
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
 
 from ivy_lsp.core.environment import ivy_stdlib_dir
 
@@ -51,6 +51,27 @@ _EXCLUDED_DIR_PATTERNS = [
 ]
 
 _STALE_THRESHOLD_SECS = 3600  # 1 hour
+
+
+def is_excluded_path(rel_path: str, exclude_paths: Iterable[str]) -> bool:
+    """Say whether *rel_path* is an excluded path or lies beneath one.
+
+    The one path-prefix rule for ``exclude_paths``: the resolver's walk prunes
+    with it and the ``ivy_status`` / ``ivy_workspace`` file counts filter with
+    it, so a count and the walk it describes cannot disagree. A sibling that
+    merely shares a name prefix (``dnsx`` beside ``dns``) is not excluded.
+
+    Args:
+        rel_path: A path relative to the workspace root.
+        exclude_paths: Workspace-relative excluded paths, without a trailing
+            separator.
+
+    Returns:
+        True when *rel_path* equals an excluded path or is a descendant of one.
+    """
+    return any(
+        rel_path == ep or rel_path.startswith(ep + os.sep) for ep in exclude_paths
+    )
 
 
 def discover_stdlib_modules(ivy_include_path: Optional[str] = None) -> frozenset:
@@ -505,10 +526,7 @@ class IncludeResolver:
         ]
         if self._exclude_paths:
             rel_dir = os.path.relpath(dirpath, self._workspace_root)
-            if any(
-                rel_dir == ep or rel_dir.startswith(ep + os.sep)
-                for ep in self._exclude_paths
-            ):
+            if is_excluded_path(rel_dir, self._exclude_paths):
                 dirnames.clear()
                 return True
         return False

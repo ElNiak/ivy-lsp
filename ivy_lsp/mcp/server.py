@@ -250,6 +250,9 @@ class McpServerState:
         self._resolver = resolver
         self._include_paths = include_paths or []
         self._effective_exclude_dirs = DEFAULT_EXCLUDE_DIRS | exclude_dirs
+        # Configured excludes only (DEFAULT_EXCLUDE_DIRS are basenames the walk
+        # already prunes); trailing separators stripped, as the resolver does.
+        self._exclude_paths = tuple(sorted(p.rstrip(os.sep) for p in exclude_dirs))
 
         # Executor (Docker-aware compilation)
         self.executor = executor
@@ -703,6 +706,7 @@ class McpServerState:
         )
         # Wire up callables backed by this state's methods
         ctx.find_ivy_files = self.find_ivy_files_cached
+        ctx.get_exclude_paths = lambda: self._exclude_paths
         ctx.get_model = self.get_model
         ctx.get_model_or_none = self.get_model_or_none
         ctx.get_model_status = self.get_model_status

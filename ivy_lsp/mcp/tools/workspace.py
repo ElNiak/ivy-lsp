@@ -11,6 +11,7 @@ import os
 from typing import Any, Literal
 
 from ivy_lsp.mcp.tools import error_response, safe_tool
+from ivy_lsp.mcp.tools._helpers import files_honouring_exclude_paths
 
 logger = logging.getLogger(__name__)
 
@@ -19,8 +20,8 @@ def protocols_summary(ctx: Any) -> dict[str, dict[str, Any]] | None:
     """Summarise every protocol directory for ``ivy_workspace`` and ``ivy_status``.
 
     One entry per non-hidden directory under ``protocol-testing/``: ``files``
-    counts the ``find_ivy_files`` results under it (0 when the context has no
-    ``find_ivy_files``), and ``status`` is a live
+    counts the ``find_ivy_files`` results under it with ``exclude_paths``
+    honoured (0 when the context has no ``find_ivy_files``), and ``status`` is a live
     ``IndexBuilder.check_status`` -- ``fresh``, ``stale_minor``,
     ``stale_major`` or ``empty``. A source-less directory is listed, never
     hidden.
@@ -41,7 +42,10 @@ def protocols_summary(ctx: Any) -> dict[str, dict[str, Any]] | None:
     discovered: list[str] = []
     try:
         if callable(finder):
-            discovered = [os.path.normpath(os.path.join(root, p)) for p in finder(root)]
+            discovered = [
+                os.path.normpath(os.path.join(root, p))
+                for p in files_honouring_exclude_paths(ctx)
+            ]
         directories = protocol_directories(root)
     except Exception:
         logger.warning("protocols summary failed for %s", root, exc_info=True)

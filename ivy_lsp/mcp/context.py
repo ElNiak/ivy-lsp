@@ -185,6 +185,12 @@ class ToolContext:
     include_resolver: Any = _IncludeResolverDescriptor()  # type: ignore[assignment]
     _basename_cache_invalidate: Callable[[], None] = field(default=lambda: None)
     invalidate_caches: Callable[[], None] = field(default=lambda: None)
+    # Workspace-relative ``exclude_paths`` behind the file counts (see
+    # ``files_honouring_exclude_paths``); read live so a resolver swap is seen.
+    get_exclude_paths: Callable[[], tuple[str, ...]] = field(default=lambda: ())
+    # Whether ``find_ivy_files`` returns only the active workspace's files, so a
+    # zero-file refusal can say its discovery was narrowed; read live.
+    discovery_filtered_to_active: Callable[[], bool] = field(default=lambda: False)
 
     # Dedicated thread pool for tool-originated blocking calls.
     # Isolates tool execution from the default pool used by model/graph builders,
@@ -298,6 +304,21 @@ class ToolContext:
                 base = base | frozenset(r._exclude_paths)
             return base
 
+        def _get_exclude_paths() -> tuple[str, ...]:
+            r = _get_live_resolver()
+            return tuple(getattr(r, "_exclude_paths", ())) if r is not None else ()
+
+        def _discovery_filtered_to_active() -> bool:
+            # find_all_ivy_files narrows to the active layers only when the
+            # resolver has a layer map as well; without one it ignores
+            # filter_active and returns every file.
+            r = _get_live_resolver()
+            return (
+                r is not None
+                and bool(getattr(r, "_file_to_layer", None))
+                and bool(getattr(r, "_active_layers", None))
+            )
+
         def _find_files(search_root: str) -> list[str]:
             r = _get_live_resolver()
             if r is not None:
@@ -335,6 +356,8 @@ class ToolContext:
 
         # Wire up callables backed by the LSP server's live state
         ctx.find_ivy_files = _find_files
+        ctx.get_exclude_paths = _get_exclude_paths
+        ctx.discovery_filtered_to_active = _discovery_filtered_to_active
         ctx._lsp_server_ref = server
         # Load workspace context from offline .ivy-index/ artifacts.
         # The standalone MCP path loads this via a background prewarm

@@ -9,14 +9,19 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import time
 from collections import Counter
+from dataclasses import replace
 from typing import Any, Callable
 
 from ivy_lsp.core.analysis.requirement_extractor import extract_requirements
 from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 from ivy_lsp.core.parsing.tiered_extractor import tier1_available
+from ivy_lsp.core.semantic.summaries import (
+    FileRecord,
+    classify_degradation,
+    emit_build_summary,
+)
 from ivy_lsp.infra.utils.name_utils import get_last_component
 
 logger = logging.getLogger(__name__)
@@ -26,21 +31,32 @@ logger = logging.getLogger(__name__)
 # wait up to 15s for get_or_wait().
 _PARSE_LOCK_TIMEOUT_S = 5.0
 
-# Pulls the module name out of the parser's "module <name>.ivy not found"
-# error so a build can report which includes went unresolved, rather than
-# only how many files degraded.
-#
-# ivy-pattern-exempt: out of charter (ticket 02 D12) — this matches the parser's
-# *error string*, not a declaration. The word `module` here is the tool's prose,
-# and the pattern would never match a real `module foo(...)` declaration line.
-_MISSING_MODULE_RE = re.compile(r"module ([A-Za-z0-9_.-]+)\.ivy not found")
-
 # Staleness statuses under which a cached offline index (semantic model OR
 # requirement graph) may be served as-is. A provenance-valid pickle whose
 # source files have all since changed (stale_major) must not be trusted
 # just because it was built the "right" way -- both offline routes read
 # this one constant so they can never drift apart on the threshold.
 _ACCEPTABLE_STALENESS = ("fresh", "stale_minor")
+
+# ``RequirementNode.extraction_tier`` in the numbering ``FileRecord`` shares
+# with ``TieredExtractor``: 1 parser (AST), 2 lexer, 3 regex.
+_EXTRACTION_TIER_NUMBER = {"ast": 1, "lexer": 2, "regex": 3}
+
+
+def _light_route_tier(reqs: list) -> int:
+    """Return the tier the light route extracted *reqs* at.
+
+    Only requirements carry the tier stamp, so a light pass that extracted no
+    requirement has none to report and reads ``0``.
+
+    Args:
+        reqs: The requirements ``extract_requirements`` returned for one file.
+
+    Returns:
+        The lowest-fidelity tier among *reqs* (they share one per file), or
+        ``0`` when *reqs* is empty.
+    """
+    return max((_EXTRACTION_TIER_NUMBER[r.extraction_tier] for r in reqs), default=0)
 
 
 def _protocol_files(all_files: list[str], root: str, protocol_dir: str) -> list[str]:
@@ -289,6 +305,7 @@ def build_requirement_graph(
     find_ivy_files_cached_fn: Any = None,
     populate_semantic_model_fn: Callable[[Any], None] | None = None,
     resolve_callback: Callable[..., Any] | None = None,
+    file_records: list[FileRecord] | None = None,
 ) -> Any:
     """Build a RequirementGraph from workspace .ivy files.
 
@@ -314,6 +331,9 @@ def build_requirement_graph(
             requirement graph and the symbol model resolve includes
             identically; a lint-oriented callback resolves by basename and
             would otherwise pull variants from other protocols.
+        file_records: Collector for the live build's per-file degradation
+            records, one per discovered file; the offline route adds none.
+            Held in memory only: nothing here persists them.
 
     Returns:
         A RequirementGraph instance, or None if the build failed.
@@ -427,12 +447,12 @@ def build_requirement_graph(
 
         files_scanned = 0
         # A parse that *returns* success=False degrades this file to the light
-        # tier just as surely as one that raises, but has no per-file log of
-        # its own (that would be thousands of lines).  Count them instead and
-        # report once, so a systemic include-resolution fault is visible at
-        # INFO without drowning the log.
-        parse_failures = 0
-        unresolved_includes: Counter = Counter()
+        # tier just as surely as one that raises, and a per-file WARNING for
+        # each would be thousands of lines.  Every file gets one record
+        # instead; the build's one summary counts them by cause, so a
+        # systemic include-resolution fault is visible at WARNING without
+        # drowning the log.
+        records: list[FileRecord] = []
         for rel_path in discovered:
             abs_path = os.path.join(root, rel_path)
             try:
@@ -440,12 +460,15 @@ def build_requirement_graph(
                     source = f.read()
             except OSError as exc:
                 logger.warning("Skipping unreadable file %s: %s", rel_path, exc)
+                records.append(classify_degradation(rel_path, 0, exc=exc))
                 continue
 
             files_scanned += 1
 
             ast = None
-            if parser_wrapper is not None:
+            if parser_wrapper is None:
+                record = FileRecord(rel_path, 0, "not_attempted", "parser_unavailable")
+            else:
                 # Nothing may escape from the parse step: TimeoutError (lock
                 # contention), RuntimeError (Z3/ivy missing), or anything
                 # else falls back to the light-mode tier for this one file
@@ -455,27 +478,28 @@ def build_requirement_graph(
                         source, filename=abs_path, timeout=_PARSE_LOCK_TIMEOUT_S
                     )
                     ast = pr.ast if pr.success else None
-                    if not pr.success:
-                        parse_failures += 1
-                        for err in pr.errors:
-                            match = _MISSING_MODULE_RE.search(str(err))
-                            if match:
-                                unresolved_includes[match.group(1)] += 1
+                    if pr.success:
+                        record = FileRecord(rel_path, 1, None, "")
+                    else:
+                        record = classify_degradation(rel_path, 0, errors=pr.errors)
                 except Exception as exc:
-                    # WARNING, not debug: the MCP server runs both
-                    # LazyAsyncBuilders (semantic model + requirement graph)
-                    # through the same process-global parser lock
-                    # (server.py), so a lock-contention timeout here is a
-                    # real, silent quality degradation for this file that
-                    # must be visible without turning on debug logging.
-                    logger.warning(
-                        "Parse failed for %s (%s); falling back to light tier",
-                        rel_path,
-                        type(exc).__name__,
-                    )
+                    # Lock contention here is a real quality degradation: the
+                    # MCP server runs both LazyAsyncBuilders (semantic model +
+                    # requirement graph) through the same process-global parser
+                    # lock (server.py).  It must be visible without debug
+                    # logging, and it is: the file's record reaches the build's
+                    # WARNING summary, counted by cause.  So the per-file line
+                    # is DEBUG, where it used to be a WARNING of its own.
+                    logger.debug("Parse raised for %s", rel_path, exc_info=True)
+                    record = classify_degradation(rel_path, 0, exc=exc)
                     ast = None
 
             reqs, writes = extract_requirements(source, abs_path, ast=ast)
+            if record.cause is not None:
+                # The light route served this file: record the tier it really
+                # extracted at, not 0.
+                record = replace(record, tier=_light_route_tier(reqs))
+            records.append(record)
             if not reqs and not writes:
                 continue
 
@@ -488,31 +512,17 @@ def build_requirement_graph(
             all_writes.extend(writes)
 
         t1 = time.monotonic()
-        logger.info(
-            "Requirement graph: file indexing done — %d of %d files parsed in %.1fs "
-            "(%d degraded to the light tier)",
-            files_scanned - parse_failures,
-            files_scanned,
-            t1 - t0,
-            parse_failures,
+        emit_build_summary(
+            logger,
+            phase="graph_build",
+            builder="Requirement graph",
+            records=records,
+            duration_s=t1 - t0,
         )
-        if parse_failures:
-            top_missing = ", ".join(
-                f"{name} ({count})"
-                for name, count in unresolved_includes.most_common(10)
-            )
-            logger.warning(
-                "Requirement graph: %d/%d files failed to parse and fell back to "
-                "the light extraction tier%s",
-                parse_failures,
-                files_scanned,
-                (
-                    f"; {len(unresolved_includes)} distinct unresolved include(s): "
-                    f"{top_missing}"
-                    if unresolved_includes
-                    else ""
-                ),
-            )
+        if file_records is not None:
+            file_records.extend(records)
+        # Requirements per extraction tier, not files per parse tier: the
+        # summary above does not carry it.
         tier_counts = Counter(r.extraction_tier for r in graph.requirements.values())
         logger.info("Requirement graph: extraction tiers — %s", dict(tier_counts))
 

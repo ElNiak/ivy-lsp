@@ -62,6 +62,10 @@ class ExtractionResult:
     errors: List[TierError] = field(default_factory=list)
     ast: Any = None
     """The parsed Ivy AST, set only when Tier 1 (parser) succeeded."""
+    parser_unavailable: bool = False
+    """True when Tier 1 was not attempted for this file because the parser is
+    unavailable to the extractor (its import failed, here or on an earlier
+    file, or ``skip_tier1`` was set)."""
 
     @property
     def symbol_count(self) -> int:
@@ -94,6 +98,11 @@ class ExtractionResult:
 # ---------------------------------------------------------------------------
 
 
+# Each distinct reason the probe's import failed (``"<type>: <message>"``),
+# kept so the process warns about it once rather than on every probe.
+_TIER1_PROBE_FAILURES_WARNED: set[str] = set()
+
+
 def tier1_available() -> bool:
     """Report whether Tier 1 (the real Ivy parser) is importable.
 
@@ -103,14 +112,39 @@ def tier1_available() -> bool:
     caching: Python's own import cache already makes repeated calls cheap,
     and a cache here would fight ``monkeypatch`` in tests.
 
+    Any exception from the import means unavailable, not only ``ImportError``:
+    a broken Z3 install raises its own (``Z3Exception`` when libz3 cannot load)
+    while ``ivy.ivy_parser`` imports it.  Each distinct failure is logged once,
+    at WARNING with its type.
+
     Returns:
         ``True`` iff ``import ivy.ivy_parser`` succeeds.
     """
     try:
         import ivy.ivy_parser  # noqa: F401
-    except ImportError:
+    except Exception as exc:
+        failure = f"{type(exc).__name__}: {exc}"
+        if failure not in _TIER1_PROBE_FAILURES_WARNED:
+            _TIER1_PROBE_FAILURES_WARNED.add(failure)
+            logger.warning(
+                "Tier 1 parser unavailable: import ivy.ivy_parser raised %s", failure
+            )
         return False
     return True
+
+
+def _is_wrapped_import_failure(exc: BaseException) -> bool:
+    """Report whether *exc* is a ``RuntimeError`` raised over a failed import.
+
+    ``IvyParserWrapper.parse`` re-raises a failed ``import ivy.ivy_parser`` (Z3
+    missing) as ``RuntimeError('Z3 is required but not available...')`` chained
+    to the ``ImportError``, so Tier 1 is as unavailable as after a bare
+    ``ImportError``.  Implicit chaining (``__context__``) counts too.
+    """
+    return isinstance(exc, RuntimeError) and (
+        isinstance(exc.__cause__, ImportError)
+        or isinstance(exc.__context__, ImportError)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -123,7 +157,10 @@ class TieredExtractor:
 
     Each tier is attempted in order.  On failure (ImportError, parse error,
     lexer error), the next tier is tried.  ImportErrors are cached per
-    instance so repeated import attempts are avoided.
+    instance so repeated import attempts are avoided; for Tier 1 that
+    includes the ``RuntimeError`` the parser session wraps a failed
+    ``import ivy.ivy_parser`` in, and any other exception that import raises
+    (a broken Z3 install), as :func:`tier1_available` confirms.
 
     Parameters
     ----------
@@ -221,6 +258,7 @@ class TieredExtractor:
             return ExtractionResult(tier_used=0, timing_ms=0.0)
 
         errors: List[TierError] = []
+        parser_unavailable = self._parser_available is False and force_tier in (0, 1)
 
         # -- Tier 1: Parser ------------------------------------------------
         if self._parser_available is not False and force_tier in (0, 1):
@@ -251,6 +289,7 @@ class TieredExtractor:
             except ImportError as exc:
                 elapsed = (time.monotonic() - t0) * 1000
                 self._parser_available = False
+                parser_unavailable = True
                 err = TierError(1, "ImportError", str(exc), elapsed)
                 errors.append(err)
                 logger.debug(
@@ -263,13 +302,28 @@ class TieredExtractor:
                 elapsed = (time.monotonic() - t0) * 1000
                 err = TierError(1, type(exc).__name__, str(exc), elapsed)
                 errors.append(err)
-                logger.debug(
-                    "%s: tier=1 failed (%s: %s) (%.1fms)",
-                    filepath,
-                    type(exc).__name__,
-                    exc,
-                    elapsed,
-                )
+                # A broken Z3 install raises its own exception, unwrapped,
+                # from the parser module's import; re-running that import
+                # (the probe) tells it apart from a failure while parsing.
+                if _is_wrapped_import_failure(exc) or not tier1_available():
+                    self._parser_available = False
+                    parser_unavailable = True
+                    logger.debug(
+                        "%s: tier=1 failed (%s: %s) (%.1fms) — parser module "
+                        "not importable, caching for this instance",
+                        filepath,
+                        type(exc).__name__,
+                        exc,
+                        elapsed,
+                    )
+                else:
+                    logger.debug(
+                        "%s: tier=1 failed (%s: %s) (%.1fms)",
+                        filepath,
+                        type(exc).__name__,
+                        exc,
+                        elapsed,
+                    )
 
         # -- Tier 2: Lexer -------------------------------------------------
         if self._lexer_available is not False and force_tier in (0, 2):
@@ -291,6 +345,7 @@ class TieredExtractor:
                     tier_used=2,
                     timing_ms=elapsed,
                     errors=errors,
+                    parser_unavailable=parser_unavailable,
                 )
                 self._trace_result(filepath, result)
                 return result
@@ -335,6 +390,7 @@ class TieredExtractor:
             tier_used=3,
             timing_ms=elapsed,
             errors=errors,
+            parser_unavailable=parser_unavailable,
         )
         self._trace_result(filepath, result)
         return result

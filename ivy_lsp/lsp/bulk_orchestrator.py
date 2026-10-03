@@ -9,7 +9,7 @@ import os
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Optional, Set
+from typing import TYPE_CHECKING, Dict, Optional, Set
 
 from lsprotocol import types as lsp
 
@@ -82,6 +82,10 @@ class BulkOrchestrationMixin(_BulkBase):
     """Background analysis and compilation orchestration for IvyLanguageServer."""
 
     _incremental_stats: Optional[dict] = None
+    # Latest {attempted, succeeded, failed} of each bulk stage in this
+    # process start; None until that stage has run.
+    _t1t2_counts: Optional[Dict[str, int]] = None
+    _t3_counts: Optional[Dict[str, int]] = None
 
     def _cleanup_staging(self) -> None:
         """Clean up the staging directory on shutdown."""
@@ -135,26 +139,48 @@ class BulkOrchestrationMixin(_BulkBase):
         return all_files
 
     def _send_model_ready_notification(self) -> None:
-        """Send ``ivy/modelReady`` notification so the client can refresh immediately."""
+        """Send ``ivy/modelReady`` notification so the client can refresh immediately.
+
+        Every send carries one stage-aware payload: the graph's action and
+        requirement counts plus the latest ``t1t2`` and ``t3`` stage counts,
+        each ``None`` while that stage has not run in this process start.
+        """
         if self._shutdown_event.is_set():
             return
         try:
             graph = self._indexer.requirement_graph if self._indexer else None
             action_count = len(graph.actions) if graph else 0
             req_count = len(graph.requirements) if graph else 0
+            t1t2, t3 = self._t1t2_counts, self._t3_counts
             self.protocol.notify(
                 "ivy/modelReady",
-                {"actionCount": action_count, "requirementCount": req_count},
+                {
+                    "actionCount": action_count,
+                    "requirementCount": req_count,
+                    "t1t2": t1t2,
+                    "t3": t3,
+                },
+            )
+            enriched = (
+                f"{t3['succeeded']} of {t3['attempted']}"
+                if t3 is not None
+                else "not attempted"
             )
             slog.info(
-                "Sent ivy/modelReady: %d actions, %d requirements",
+                "Sent ivy/modelReady: %d actions, %d requirements, enriched=%s",
                 action_count,
                 req_count,
+                enriched,
                 extra={
                     "event": LogEvent(
                         LogCategory.MILESTONE,
                         "model_ready",
-                        {"actions": action_count, "requirements": req_count},
+                        {
+                            "actions": action_count,
+                            "requirements": req_count,
+                            "t1t2": t1t2,
+                            "t3": t3,
+                        },
                     )
                 },
             )
@@ -534,31 +560,14 @@ class BulkOrchestrationMixin(_BulkBase):
                                 self._semantic_model.remove_file(filepath)
                             self._analysis_pipeline.invalidate_files(expanded)
 
+                # The pipeline logs the one bulk T1/T2 summary record.
                 result = self._analysis_pipeline.run_bulk_t1_t2(
                     filepaths=all_files,
                     progress_callback=progress_cb,
                     cancel_event=self._bulk_analysis_cancel,
                     include_t2=include_t2,
                 )
-                slog.info(
-                    "Bulk analysis complete: %d T1, %d T2, %d errors, cancelled=%s",
-                    result.t1_completed,
-                    result.t2_completed,
-                    len(result.errors),
-                    result.cancelled,
-                    extra={
-                        "event": LogEvent(
-                            LogCategory.MILESTONE,
-                            "bulk_t1t2",
-                            {
-                                "t1": result.t1_completed,
-                                "t2": result.t2_completed,
-                                "errors": len(result.errors),
-                                "cancelled": result.cancelled,
-                            },
-                        )
-                    },
-                )
+                self._t1t2_counts = result.stage_counts()
                 self._send_model_ready_notification()
                 self._write_shared_cache()
                 self._start_bulk_compilation_via_pipeline()
@@ -590,9 +599,29 @@ class BulkOrchestrationMixin(_BulkBase):
         thread.start()
 
     def _send_compilation_progress(
-        self, completed: int, total: int, filepath: str, success: bool
+        self,
+        completed: int,
+        total: int,
+        filepath: Optional[str],
+        success: Optional[bool],
+        *,
+        succeeded: int,
+        failed: int,
+        final_counts: Optional[Dict[str, int]],
     ) -> None:
-        """Send ``ivy/compilationProgress`` push notification to the client."""
+        """Send ``ivy/compilationProgress``; at the run's final, ``ivy/modelReady``.
+
+        Args:
+            completed: Files of this bulk T3 run completed so far.
+            total: Files the run was given.
+            filepath: The file this call reports, or None for a final reached
+                after the submission loop.
+            success: That file's outcome, or None when there is no file.
+            succeeded: Cumulative successful compiles in this run.
+            failed: Cumulative failed compiles in this run.
+            final_counts: The T3 stage counts ``{attempted, succeeded,
+                failed}`` when this call is the run's final, else None.
+        """
         if self._shutdown_event.is_set():
             return
         try:
@@ -601,8 +630,10 @@ class BulkOrchestrationMixin(_BulkBase):
                 {
                     "completed": completed,
                     "total": total,
-                    "currentFile": os.path.basename(filepath),
+                    "currentFile": os.path.basename(filepath) if filepath else None,
                     "success": success,
+                    "succeeded": succeeded,
+                    "failed": failed,
                 },
             )
         except Exception:
@@ -610,7 +641,8 @@ class BulkOrchestrationMixin(_BulkBase):
                 "Failed to send compilationProgress notification",
                 exc_info=True,
             )
-        if completed >= total:
+        if final_counts is not None:
+            self._t3_counts = final_counts
             self._send_model_ready_notification()
 
     def _start_bulk_compilation_via_pipeline(self) -> None:

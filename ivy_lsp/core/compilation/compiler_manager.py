@@ -17,7 +17,7 @@ import shutil
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, Optional
 
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
@@ -25,6 +25,15 @@ from ivy_lsp.core.compilation.worker import scratch_path_for
 from ivy_lsp.infra.observability import LogCategory, log_phase
 
 logger = logging.getLogger(__name__)
+
+# Cap on the ``reason=`` a failed ``Compilation completed`` record carries.
+_REASON_MAX_CHARS = 300
+
+
+def _failure_reason(ir: CompiledModuleIR) -> str:
+    """Return the first line of *ir*'s first error, capped; ``""`` if none."""
+    lines = ir.errors[0].splitlines() if ir.errors else []
+    return lines[0][:_REASON_MAX_CHARS] if lines else ""
 
 
 @dataclass
@@ -133,6 +142,7 @@ class CompilerManager:
                             filepath,
                             errors=["Compilation queue timeout after 60s"],
                             duration=60.0,
+                            cause="queue_timeout",
                         )
                     )
                     return
@@ -156,6 +166,8 @@ class CompilerManager:
                         raise
                     child_conn.close()
                     if parent_conn.poll(self._timeout):
+                        # The cause is set here, by the path taken, before
+                        # the result is cached -- never read from error text.
                         try:
                             ir = parent_conn.recv()
                         except EOFError:
@@ -165,6 +177,7 @@ class CompilerManager:
                                     "Compilation subprocess crashed without producing output"
                                 ],
                                 duration=self._timeout,
+                                cause="crashed",
                             )
                             logger.warning(
                                 "Compilation subprocess crashed for %s (EOFError on pipe)",
@@ -177,27 +190,43 @@ class CompilerManager:
                                     f"Failed to read compilation result: {type(recv_exc).__name__}: {recv_exc}"
                                 ],
                                 duration=self._timeout,
+                                cause="crashed",
                             )
                             logger.warning(
                                 "Failed to read compilation result for %s: %s",
                                 filepath,
                                 recv_exc,
                             )
-                        if not isinstance(ir, CompiledModuleIR):
-                            ir = CompiledModuleIR.empty(
-                                filepath,
-                                errors=[
-                                    "Invalid response type from compilation subprocess"
-                                ],
-                                duration=self._timeout,
-                            )
+                        else:
+                            if not isinstance(ir, CompiledModuleIR):
+                                ir = CompiledModuleIR.empty(
+                                    filepath,
+                                    errors=[
+                                        "Invalid response type from "
+                                        "compilation subprocess"
+                                    ],
+                                    duration=self._timeout,
+                                    cause="crashed",
+                                )
+                            elif not ir.success:
+                                # The child ran and sent a failed result.
+                                ir = replace(ir, cause="compile_error")
                         self._put_cache(filepath, content_hash, ir)
+                        data: Dict[str, Any] = {
+                            "filepath": filepath,
+                            "success": ir.success,
+                        }
+                        message = "Compilation completed"
+                        if not ir.success:
+                            reason = _failure_reason(ir)
+                            data.update(cause=ir.cause, reason=reason)
+                            message += f": cause={ir.cause} reason={reason}"
                         log_phase(
                             logger,
                             category=LogCategory.PERFORMANCE,
                             phase="compile",
-                            message="Compilation completed",
-                            data={"filepath": filepath, "success": ir.success},
+                            message=message,
+                            data=data,
                             level=logging.INFO,
                         )
                         callback(ir)
@@ -218,6 +247,7 @@ class CompilerManager:
                             filepath,
                             errors=[f"Compilation timed out after {self._timeout}s"],
                             duration=self._timeout,
+                            cause="timed_out",
                         )
                         log_phase(
                             logger,
@@ -239,9 +269,10 @@ class CompilerManager:
                         child_conn.close()
                     except OSError:
                         pass
+                    # Dispatch failed (e.g. the process never started).
                     callback(
                         CompiledModuleIR.empty(
-                            filepath, errors=[str(exc)], duration=0.0
+                            filepath, errors=[str(exc)], duration=0.0, cause="crashed"
                         )
                     )
                 finally:

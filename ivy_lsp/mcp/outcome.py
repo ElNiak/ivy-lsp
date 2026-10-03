@@ -41,7 +41,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "56ad381d547aae16849ea8879a08c6f33cd28058d54a522158482a3b2fd1a3dd"
+    "c48ee8a855850a71e183e6d92f09bc23f0136c3ba8108b71e936c1031b5bc62d"
 )
 
 PASS = "PASS"
@@ -90,6 +90,9 @@ REASONS_BY_STATUS: dict[str, frozenset[str]] = {
             # This process imported an Ivy outside the canonical root, and
             # ivy_install.refuse_on_mismatch is on (Engine Landing 19).
             "ivy_install_mismatch",
+            # A protocol filter matched zero discovered files; checking zero
+            # files would pass every check vacuously (Engine Landing 20).
+            "no_files_matched",
             "internal_error",
         }
     ),

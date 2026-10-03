@@ -11,7 +11,7 @@ import logging
 import re
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
@@ -24,10 +24,16 @@ from ivy_lsp.core.adapters.protocols import (
     ICompilerAdapter,
     IParserAdapter,
 )
+from ivy_lsp.core.compilation.ir import COMPILE_CAUSES
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import SymbolNode, TypeNode
 from ivy_lsp.core.semantic.rfc_annotations import parse_file_rfc_annotations
+from ivy_lsp.core.semantic.summaries import (
+    DEGRADATION_CAUSES,
+    format_by_cause,
+    summary_level,
+)
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
 
@@ -51,13 +57,124 @@ class Tier3FileResult:
 
 @dataclass
 class BulkAnalysisResult:
-    """Result of a bulk T1+T2 analysis run."""
+    """Result of a bulk T1+T2 analysis run.
+
+    Counting is per file: a file is *failed* when it did not complete every
+    requested stage, and carries exactly one cause from
+    :data:`DEGRADATION_CAUSES` plus the joined per-stage details.
+    """
 
     total: int = 0
+    attempted: int = 0
     t1_completed: int = 0
     t2_completed: int = 0
-    errors: List[Tuple[str, str]] = field(default_factory=list)
+    failures: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     cancelled: bool = False
+
+    def record_failure(self, filepath: str, cause: str, detail: str) -> None:
+        """Record a failure for *filepath*, keeping one entry per file.
+
+        A file that fails again keeps its first cause and gains the new stage
+        detail (``"T2-parse: ...; T2: ..."``).
+        """
+        if cause not in DEGRADATION_CAUSES:
+            raise ValueError(f"cause {cause!r} not in {DEGRADATION_CAUSES}")
+        previous = self.failures.get(filepath)
+        if previous is None:
+            self.failures[filepath] = (cause, detail)
+        else:
+            self.failures[filepath] = (previous[0], f"{previous[1]}; {detail}")
+
+    @property
+    def failed(self) -> int:
+        """Number of files that did not complete every requested stage."""
+        return len(self.failures)
+
+    @property
+    def by_cause(self) -> Dict[str, int]:
+        """Failure counts per cause, in vocabulary order, zeros omitted."""
+        counts = Counter(cause for cause, _ in self.failures.values())
+        return {c: counts[c] for c in DEGRADATION_CAUSES if counts[c]}
+
+    @property
+    def errors(self) -> List[Tuple[str, str]]:
+        """One ``(filepath, detail)`` entry per failed file."""
+        return [(fp, detail) for fp, (_, detail) in self.failures.items()]
+
+    def stage_counts(self) -> Dict[str, int]:
+        """Return ``{attempted, succeeded, failed}`` for the ``t1t2`` stage."""
+        return {
+            "attempted": self.attempted,
+            "succeeded": self.attempted - self.failed,
+            "failed": self.failed,
+        }
+
+
+def render_bulk_summary(data: Dict[str, Any]) -> str:
+    """Render the human line of the bulk T1/T2 record from its ``data``.
+
+    Args:
+        data: The record's data: ``total``, ``t1_completed``, ``t2_requested``,
+            ``t2_completed``, ``failed`` and ``cancelled``.
+
+    Returns:
+        The ``Bulk analysis finished: ...`` line.
+    """
+    total = data["total"]
+    t2 = (
+        f"T2 {data['t2_completed']}/{total}"
+        if data["t2_requested"]
+        else "T2 not attempted"
+    )
+    return (
+        f"Bulk analysis finished: T1 {data['t1_completed']}/{total}, {t2}, "
+        f"{data['failed']} errors, cancelled={data['cancelled']}"
+    )
+
+
+def render_bulk_t3_summary(data: Dict[str, Any]) -> str:
+    """Render the human line of the bulk T3 record from its ``data``.
+
+    Args:
+        data: The record's data: ``total``, ``attempted``, ``succeeded``,
+            ``failed``, ``by_cause`` (keys from :data:`COMPILE_CAUSES`),
+            ``duration_s`` and ``stale_final``.
+
+    Returns:
+        The ``Bulk T3 compilation finished: ...`` line; ``attempted`` reads
+        ``N of M`` only when fewer than ``total`` files were attempted.
+    """
+    marker = " (stale final)" if data["stale_final"] else ""
+    digest = format_by_cause(data["by_cause"], COMPILE_CAUSES)
+    failed = f"{data['failed']} failed" + (f" ({digest})" if digest else "")
+    attempted = (
+        f"{data['attempted']} of {data['total']}"
+        if data["attempted"] < data["total"]
+        else f"{data['attempted']}"
+    )
+    return (
+        f"Bulk T3 compilation finished{marker}: {data['succeeded']} ok, {failed} "
+        f"of {attempted} attempted in {data['duration_s']} s"
+    )
+
+
+def _compile_failure_cause(filepath: str, ir: Any) -> str:
+    """Return the compile cause of a failed bulk T3 result.
+
+    ``CompilerManager`` sets one on every failure path.  A failed result that
+    arrives without one is still a failed compile, so it counts as
+    ``compile_error`` -- at WARNING, since a producer skipped the rule.
+    """
+    cause = getattr(ir, "cause", None)
+    if isinstance(cause, str) and cause in COMPILE_CAUSES:
+        return cause
+    logger.warning(
+        "Bulk T3 result for %s failed without a compile cause (%r); "
+        "counted as compile_error",
+        filepath,
+        cause,
+    )
+    return "compile_error"
 
 
 @dataclass
@@ -72,6 +189,68 @@ class _TierState:
     last_file: Optional[str] = None
     last_completed_at: Optional[float] = None
     pending: int = 0
+
+
+@dataclass
+class _BulkCompileRun:
+    """Counters of one bulk T3 run, guarded by the pipeline's ``_state_lock``.
+
+    ``submitted`` is the run's *attempted*: files handed to the compiler.
+    Each completion is a success or exactly one cause from
+    :data:`COMPILE_CAUSES`, so ``failed == sum(by_cause.values())``.
+    """
+
+    total: int
+    started: float
+    submitted: int = 0
+    completed: int = 0
+    succeeded: int = 0
+    by_cause: Counter[str] = field(default_factory=Counter)
+    cancelled: bool = False
+    submission_done: bool = False
+    final_fired: bool = False
+    last_notify: float = 0.0
+
+    @property
+    def failed(self) -> int:
+        """Completions that did not succeed."""
+        return self.completed - self.succeeded
+
+    def count(self, cause: Optional[str]) -> None:
+        """Count one completion: a success when *cause* is None."""
+        self.completed += 1
+        if cause is None:
+            self.succeeded += 1
+        else:
+            self.by_cause[cause] += 1
+
+    def claim_final(self) -> bool:
+        """Return True exactly once: submission ended and every file completed.
+
+        The test and the claim are one call, made under ``_state_lock``, so a
+        callback and the after-loop check can never both finish the run.
+        """
+        if self.final_fired or not self.submission_done:
+            return False
+        if self.completed != self.submitted:
+            return False
+        self.final_fired = True
+        return True
+
+    def summary(self, stale_final: bool) -> Dict[str, Any]:
+        """Return the summary record's data, with the duration measured now."""
+        return {
+            "attempted": self.submitted,
+            "succeeded": self.succeeded,
+            "failed": self.failed,
+            "by_cause": {
+                c: self.by_cause[c] for c in COMPILE_CAUSES if self.by_cause[c]
+            },
+            "duration_s": round(time.monotonic() - self.started, 1),
+            "cancelled": self.cancelled,
+            "total": self.total,
+            "stale_final": stale_final,
+        }
 
 
 class AnalysisPipeline:
@@ -463,6 +642,7 @@ class AnalysisPipeline:
         Returns:
             A :class:`BulkAnalysisResult` summarising outcomes.
         """
+        started = time.monotonic()
         with timed_phase(
             logger,
             category=LogCategory.PERFORMANCE,
@@ -512,28 +692,23 @@ class AnalysisPipeline:
                 with self._state_lock:
                     self._bulk.running = False
 
+        data: Dict[str, Any] = {
+            **result.stage_counts(),
+            "by_cause": result.by_cause,
+            "duration_s": round(time.monotonic() - started, 1),
+            "cancelled": result.cancelled,
+            "total": result.total,
+            "t1_completed": result.t1_completed,
+            "t2_completed": result.t2_completed,
+            "t2_requested": include_t2,
+        }
         log_phase(
             logger,
             category=LogCategory.MILESTONE,
             phase="bulk",
-            message="Bulk T1/T2 analysis complete",
-            data={
-                "total": result.total,
-                "t1_completed": result.t1_completed,
-                "t2_completed": result.t2_completed,
-                "errors": len(result.errors),
-                "cancelled": result.cancelled,
-            },
-            level=logging.INFO,
-        )
-        logger.info(
-            "Bulk analysis: %d/%d T1, %d/%d T2, %d errors, cancelled=%s",
-            result.t1_completed,
-            result.total,
-            result.t2_completed,
-            result.total,
-            len(result.errors),
-            result.cancelled,
+            message=render_bulk_summary(data),
+            data=data,
+            level=summary_level(result.failed),
         )
         return result
 
@@ -567,11 +742,13 @@ class AnalysisPipeline:
                 result.cancelled = True
                 break
 
+            result.attempted += 1
             try:
                 with open(filepath) as f:
                     source = f.read()
             except OSError as exc:
-                result.errors.append((filepath, str(exc)))
+                logger.debug("Bulk T1/T2 failed for %s: unreadable (%s)", filepath, exc)
+                result.record_failure(filepath, "unreadable", str(exc))
                 self._bulk_progress_tick(i, len(remaining), filepath, progress_callback)
                 continue
 
@@ -580,29 +757,67 @@ class AnalysisPipeline:
                 t1_annotations = self.run_tier1(source, filepath)
                 result.t1_completed += 1
             except Exception as exc:
-                result.errors.append((filepath, f"T1: {exc}"))
+                logger.debug(
+                    "Bulk T1/T2 failed for %s: parse_error (T1: %s)", filepath, exc
+                )
+                result.record_failure(filepath, "parse_error", f"T1: {exc}")
                 self._bulk_progress_tick(i, len(remaining), filepath, progress_callback)
                 continue
 
             if include_t2:
-                parse_result = None
-                try:
-                    parse_result = self._parser.parse(source, filepath)
-                except Exception as exc:
-                    logger.debug("Bulk T2 parse failed for %s: %s", filepath, exc)
-                    result.errors.append((filepath, f"T2-parse: {exc}"))
-                try:
-                    self.run_tier2(
-                        source,
-                        filepath,
-                        parse_result=parse_result,
-                        rfc_annotations=t1_annotations,
-                    )
-                    result.t2_completed += 1
-                except Exception as exc:
-                    result.errors.append((filepath, f"T2: {exc}"))
+                self._run_bulk_t2(source, filepath, t1_annotations, result)
 
             self._bulk_progress_tick(i, len(remaining), filepath, progress_callback)
+
+    def _run_bulk_t2(
+        self,
+        source: str,
+        filepath: str,
+        t1_annotations: Optional[List[Any]],
+        result: BulkAnalysisResult,
+    ) -> None:
+        """Run T2 for one file and record its outcome on *result*.
+
+        A parse that raises or returns ``success=False`` is a ``parse_error``
+        and the file is not counted in ``t2_completed``; ``run_tier2`` still
+        runs so its RFC-only fallback populates the model.
+        """
+        parse_result = None
+        parse_ok = True
+        try:
+            parse_result = self._parser.parse(source, filepath)
+        except Exception as exc:
+            parse_ok = False
+            logger.debug(
+                "Bulk T1/T2 failed for %s: parse_error (T2-parse: %s)", filepath, exc
+            )
+            result.record_failure(filepath, "parse_error", f"T2-parse: {exc}")
+        else:
+            if not parse_result.success:
+                parse_ok = False
+                first = parse_result.errors[0] if parse_result.errors else None
+                detail = "T2-parse: parse returned success=False" + (
+                    f" ({first})" if first is not None else ""
+                )
+                logger.debug(
+                    "Bulk T1/T2 failed for %s: parse_error (%s)", filepath, detail
+                )
+                result.record_failure(filepath, "parse_error", detail)
+        try:
+            self.run_tier2(
+                source,
+                filepath,
+                parse_result=parse_result,
+                rfc_annotations=t1_annotations,
+            )
+        except Exception as exc:
+            parse_ok = False
+            logger.debug(
+                "Bulk T1/T2 failed for %s: parse_error (T2: %s)", filepath, exc
+            )
+            result.record_failure(filepath, "parse_error", f"T2: {exc}")
+        if parse_ok:
+            result.t2_completed += 1
 
     def _run_bulk_parallel_t1(
         self,
@@ -626,17 +841,24 @@ class AnalysisPipeline:
 
         def _t1_task(
             filepath: str,
-        ) -> Tuple[str, Optional[str], Optional[List[Any]], Optional[str]]:
-            """Return (filepath, source_or_None, annotations_or_None, error_or_None)."""
+        ) -> Tuple[str, Optional[str], Optional[List[Any]], Optional[Tuple[str, str]]]:
+            """Return (filepath, source, annotations, (cause, detail)).
+
+            Each element after the path is ``None`` when absent.
+            """
             try:
                 with open(filepath) as f:
                     src = f.read()
             except OSError as exc:
-                return filepath, None, None, str(exc)
+                logger.debug("Bulk T1/T2 failed for %s: unreadable (%s)", filepath, exc)
+                return filepath, None, None, ("unreadable", str(exc))
             try:
                 anns = self.run_tier1(src, filepath)
             except Exception as exc:
-                return filepath, src, None, f"T1: {exc}"
+                logger.debug(
+                    "Bulk T1/T2 failed for %s: parse_error (T1: %s)", filepath, exc
+                )
+                return filepath, src, None, ("parse_error", f"T1: {exc}")
             return filepath, src, anns, None
 
         if cancel_event is not None and cancel_event.is_set():
@@ -660,10 +882,11 @@ class AnalysisPipeline:
                 if anns is not None:
                     t1_annotations_map[filepath] = anns
                 if error is not None:
-                    result.errors.append((filepath, error))
+                    result.record_failure(filepath, *error)
                 else:
                     result.t1_completed += 1
                 completed += 1
+                result.attempted = completed
                 self._bulk_progress_tick(
                     completed - 1,
                     len(remaining),
@@ -681,24 +904,13 @@ class AnalysisPipeline:
                     result.cancelled = True
                     break
                 source = sources.get(filepath)
-                if source is None:
+                # A file whose read or T1 failed does not go on to T2 (same as
+                # the sequential path).
+                if source is None or filepath in result.failures:
                     continue
-                parse_result = None
-                try:
-                    parse_result = self._parser.parse(source, filepath)
-                except Exception as exc:
-                    logger.debug("Bulk T2 parse failed for %s: %s", filepath, exc)
-                    result.errors.append((filepath, f"T2-parse: {exc}"))
-                try:
-                    self.run_tier2(
-                        source,
-                        filepath,
-                        parse_result=parse_result,
-                        rfc_annotations=t1_annotations_map.get(filepath),
-                    )
-                    result.t2_completed += 1
-                except Exception as exc:
-                    result.errors.append((filepath, f"T2: {exc}"))
+                self._run_bulk_t2(
+                    source, filepath, t1_annotations_map.get(filepath), result
+                )
 
     # -- Bulk Tier 3 (workspace-wide compilation) ------------------------------
 
@@ -714,9 +926,17 @@ class AnalysisPipeline:
         and enriches both RequirementGraph and SemanticModel on completion.
         Tracks ``_bulk_compile`` state for monitoring endpoints.
 
+        The run finishes exactly once: when submission has ended and every
+        submitted file has completed.  That is checked in each callback and
+        once after the submission loop, since a compile-cache hit calls back
+        inside ``compile_async``.  The finish logs the one summary record,
+        sends the final notification, then clears ``running``.
+
         Args:
             test_files: Absolute paths to test ``.ivy`` files.
-            progress_callback: Called after each file with ``(completed, total, filepath)``.
+            progress_callback: Called with ``(completed, total, filepath)`` on
+                throttled progress and at the finish; *filepath* is None when
+                the finish comes after the submission loop.
             cancel_event: If set, no further compilations are submitted.
         """
         if self._compiler_manager is None:
@@ -737,10 +957,61 @@ class AnalysisPipeline:
                 self._bulk_compile.running = False
             return
 
-        completed_count = [0]
-        total = len(test_files)
-        last_notify_time = [0.0]
-        submitted_count = [0]
+        run = _BulkCompileRun(total=len(test_files), started=time.monotonic())
+
+        def _notify(
+            filepath: Optional[str],
+            success: Optional[bool],
+            counts: Tuple[int, int, int],
+            final_counts: Optional[Dict[str, int]],
+        ) -> None:
+            completed, succeeded, failed = counts
+            if progress_callback is not None:
+                try:
+                    progress_callback(completed, run.total, filepath)
+                except Exception:
+                    logger.debug("Bulk T3 progress callback failed", exc_info=True)
+
+            if self._notification_callback is not None:
+                try:
+                    self._notification_callback(
+                        completed,
+                        run.total,
+                        filepath,
+                        success,
+                        succeeded=succeeded,
+                        failed=failed,
+                        final_counts=final_counts,
+                    )
+                except Exception:
+                    logger.debug(
+                        "Bulk T3 notification callback failed",
+                        exc_info=True,
+                    )
+
+        def _finish(
+            filepath: Optional[str], success: Optional[bool], stale_final: bool
+        ) -> None:
+            try:
+                with self._state_lock:
+                    counts = (run.completed, run.succeeded, run.failed)
+                    data = run.summary(stale_final)
+                log_phase(
+                    logger,
+                    category=LogCategory.MILESTONE,
+                    phase="compile_bulk",
+                    message=render_bulk_t3_summary(data),
+                    data=data,
+                    level=summary_level(data["failed"]),
+                )
+                final_counts = {
+                    k: data[k] for k in ("attempted", "succeeded", "failed")
+                }
+                _notify(filepath, success, counts, final_counts)
+            finally:
+                # Last, so a new run cannot start before this one has finished.
+                with self._state_lock:
+                    self._bulk_compile.running = False
 
         def _make_callback(filepath: str):
             with self._state_lock:
@@ -749,40 +1020,34 @@ class AnalysisPipeline:
             def _on_compile(ir):
                 with self._state_lock:
                     current_gen = self._file_generation.get(filepath, 0)
-                if current_gen != gen_at_submit:
+                stale = current_gen != gen_at_submit
+                cause: Optional[str]
+                if stale:
                     logger.debug(
                         "Discarding stale bulk T3 result for %s (gen %d vs %d)",
                         filepath,
                         gen_at_submit,
                         current_gen,
                     )
-                    # Still count completion for progress so bulk compilation can finish
-                    with self._state_lock:
-                        completed_count[0] += 1
-                        self._bulk_compile.completed = completed_count[0]
-                        stale_is_final = completed_count[0] >= submitted_count[0]
-                    if stale_is_final:
-                        with self._state_lock:
-                            self._bulk_compile.running = False
-                        logger.info(
-                            "Bulk T3 compilation complete (stale final): %d/%d files",
-                            completed_count[0],
-                            total,
-                        )
-                    return
+                    cause = "stale"
+                elif ir.success:
+                    cause = None
+                else:
+                    cause = _compile_failure_cause(filepath, ir)
 
                 with self._state_lock:
-                    completed_count[0] += 1
-                    current = completed_count[0]
-                    self._bulk_compile.completed = current
-                    # Throttle check under lock to prevent bursts
+                    run.count(cause)
+                    self._bulk_compile.completed = run.completed
+                    is_final = run.claim_final()
+                    # Throttle check under lock to prevent bursts; a stale
+                    # result notifies only when it is the final.
                     now = time.time()
-                    is_final = current >= submitted_count[0]
-                    should_notify = is_final or (now - last_notify_time[0]) >= 1.0
+                    should_notify = not stale and (now - run.last_notify) >= 1.0
                     if should_notify:
-                        last_notify_time[0] = now
+                        run.last_notify = now
+                    counts = (run.completed, run.succeeded, run.failed)
 
-                if ir.success:
+                if cause is None:
                     try:
                         from ivy_lsp.core.compilation.graph_enrichment import (
                             enrich_requirement_graph,
@@ -799,63 +1064,64 @@ class AnalysisPipeline:
                             exc_info=True,
                         )
 
-                if should_notify:
-                    if progress_callback is not None:
-                        try:
-                            progress_callback(current, total, filepath)
-                        except Exception:
-                            logger.debug(
-                                "Bulk T3 progress callback failed", exc_info=True
-                            )
-
-                    if self._notification_callback is not None:
-                        try:
-                            self._notification_callback(
-                                current, total, filepath, ir.success
-                            )
-                        except Exception:
-                            logger.debug(
-                                "Bulk T3 notification callback failed",
-                                exc_info=True,
-                            )
-
                 if is_final:
-                    with self._state_lock:
-                        self._bulk_compile.running = False
-                    logger.info(
-                        "Bulk T3 compilation complete: %d/%d files",
-                        current,
-                        total,
-                    )
+                    _finish(filepath, cause is None, stale_final=stale)
+                elif should_notify:
+                    _notify(filepath, cause is None, counts, None)
 
             return _on_compile
 
-        for test_file in test_files:
-            if cancel_event is not None and cancel_event.is_set():
+        try:
+            for test_file in test_files:
+                if cancel_event is not None and cancel_event.is_set():
+                    with self._state_lock:
+                        run.cancelled = True
+                        self._bulk_compile.cancelled = True
+                    break
+
+                try:
+                    with open(test_file) as f:
+                        source = f.read()
+                except (OSError, UnicodeDecodeError):
+                    # Never submitted, so not attempted.
+                    logger.warning("Cannot read %s for bulk T3; skipping", test_file)
+                    if progress_callback is not None:
+                        try:
+                            progress_callback(run.completed, run.total, test_file)
+                        except Exception:
+                            logger.debug(
+                                "Bulk T3 progress callback failed in skip path",
+                                exc_info=True,
+                            )
+                    continue
+
+                self._compiler_manager.compile_async(
+                    source, test_file, _make_callback(test_file)
+                )
+                # Counted once compile_async returns: one that raises has
+                # submitted nothing.  Callbacks that already ran cannot
+                # finish the run early, since submission is not done.
                 with self._state_lock:
-                    self._bulk_compile.running = False
-                    self._bulk_compile.cancelled = True
-                break
-
-            try:
-                with open(test_file) as f:
-                    source = f.read()
-            except OSError:
-                logger.warning("Cannot read %s for bulk T3; skipping", test_file)
-                if progress_callback is not None:
-                    try:
-                        progress_callback(completed_count[0], total, test_file)
-                    except Exception:
-                        logger.debug(
-                            "Bulk T3 progress callback failed in skip path",
-                            exc_info=True,
-                        )
-                continue
-
-            submitted_count[0] += 1
-            self._compiler_manager.compile_async(
-                source, test_file, _make_callback(test_file)
+                    run.submitted += 1
+        except Exception:
+            logger.warning(
+                "Bulk T3 submission stopped by an error after %d of %d files; "
+                "the run finishes with the files already submitted",
+                run.submitted,
+                run.total,
+                exc_info=True,
             )
+            raise
+        finally:
+            # Every exit from the loop ends submission, so every run finishes
+            # once: here when nothing is in flight (all results arrived inside
+            # compile_async, nothing was submitted, a cancel, an error), else
+            # in the last callback.
+            with self._state_lock:
+                run.submission_done = True
+                is_final = run.claim_final()
+            if is_final:
+                _finish(None, None, stale_final=False)
 
     # -- T3 result management --------------------------------------------------
 

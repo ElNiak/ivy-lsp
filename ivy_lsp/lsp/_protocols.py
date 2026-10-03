@@ -9,7 +9,7 @@ mixin's TYPE_CHECKING block.
 from __future__ import annotations
 
 import threading
-from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Protocol
 
 if TYPE_CHECKING:
     from ivy_lsp.core.compilation.compiler_manager import CompilerManager
@@ -47,6 +47,14 @@ class IvyServerHost(Protocol):
     ) -> Callable[[int, int, Optional[str]], None]: ...
     def _start_bulk_analysis(self) -> None: ...
     def _send_compilation_progress(
-        self, completed: int, total: int, filepath: str, success: bool
+        self,
+        completed: int,
+        total: int,
+        filepath: Optional[str],
+        success: Optional[bool],
+        *,
+        succeeded: int,
+        failed: int,
+        final_counts: Optional[Dict[str, int]],
     ) -> None: ...
     def _send_model_ready_notification(self) -> None: ...

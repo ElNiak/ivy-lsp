@@ -89,13 +89,16 @@ class TestLiveRouteUsesAst:
             assert req.extraction_tier != "ast"
             assert req.extraction_tier != ""
 
-    def test_parse_exception_logs_at_warning_level(self, tmp_path, monkeypatch, caplog):
+    def test_parse_exception_is_visible_in_the_warning_summary(
+        self, tmp_path, monkeypatch, caplog
+    ):
         """F3: a degraded-tier fallback is visible without debug logging.
 
         Parser-lock contention (or any other per-file parse exception)
         silently demoted a file to the light tier at DEBUG level, so a
-        degraded run was invisible by default. It must log at WARNING,
-        naming the file and the exception class.
+        degraded run was invisible by default. The build's one WARNING
+        summary carries it by cause and names the file; the per-file line
+        is DEBUG.
         """
         import logging
 
@@ -108,7 +111,7 @@ class TestLiveRouteUsesAst:
         monkeypatch.setattr(IvyParserWrapper, "parse", _raise)
 
         rel = _write_workspace(tmp_path)
-        with caplog.at_level(logging.WARNING, logger="ivy_lsp.mcp.model_builder"):
+        with caplog.at_level(logging.DEBUG, logger="ivy_lsp.mcp.model_builder"):
             graph = build_requirement_graph(
                 root=str(tmp_path),
                 ivy_files=[rel],
@@ -120,12 +123,18 @@ class TestLiveRouteUsesAst:
         assert graph is not None
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         matching = [
-            r for r in warnings if rel in r.message and "TimeoutError" in r.message
+            r for r in warnings if rel in r.message and "lock_timeout 1" in r.message
         ]
         assert matching, (
-            f"expected a WARNING naming {rel!r} and TimeoutError; "
+            f"expected a WARNING naming {rel!r} and lock_timeout 1; "
             f"got: {[r.message for r in warnings]}"
         )
+        per_file = [
+            r
+            for r in caplog.records
+            if "degraded to tier" in r.message and "simulated" in r.message
+        ]
+        assert per_file and all(r.levelno == logging.DEBUG for r in per_file)
 
     def test_tier1_unavailable_skips_parse_entirely(self, tmp_path, monkeypatch):
         """(c) tier1_available() False means the parser is never invoked.

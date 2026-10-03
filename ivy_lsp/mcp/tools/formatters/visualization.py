@@ -219,7 +219,8 @@ def _format_ivy_health_check(data: dict) -> str:
     # File count
     wf = data.get("workspace_files")
     if wf is not None and wf >= 0:
-        parts.append(_kv("Workspace files", wf))
+        basis = data.get("workspace_files_basis")
+        parts.append(_kv("Workspace files", f"{wf} ({basis})" if basis else wf))
 
     # Verification cache
     vcache = data.get("verification_cache")

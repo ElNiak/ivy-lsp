@@ -11,6 +11,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, FrozenSet, Literal, Optional, Sequence, Tuple
 
+# Why a compile produced no usable result.  Closed set: never widened.  The
+# parent sets the first four on the path that produced the result; ``stale``
+# is the bulk run's, for a result discarded because its file changed since.
+COMPILE_CAUSES: tuple[str, ...] = (
+    "queue_timeout",
+    "compile_error",
+    "crashed",
+    "timed_out",
+    "stale",
+)
+
 
 @dataclass(frozen=True)
 class SortIR:
@@ -157,28 +168,55 @@ class CompiledModuleIR:
     success: bool = False
     source_file: str = ""
     compile_duration: float = 0.0
+    # One of COMPILE_CAUSES on a failed result, None on success.  The compile
+    # child never sets it (hence the default); the parent assigns it.
+    cause: Optional[str] = None
 
     def __post_init__(self) -> None:
-        """Validate that success and errors are not mutually contradictory."""
+        """Validate that success, errors and cause are not contradictory."""
         if self.success and self.errors:
             raise ValueError(
                 "CompiledModuleIR: success=True is incompatible with non-empty errors"
             )
+        if self.cause is not None:
+            if self.success:
+                raise ValueError(
+                    "CompiledModuleIR: success=True is incompatible with a cause"
+                )
+            if self.cause not in COMPILE_CAUSES:
+                raise ValueError(
+                    f"CompiledModuleIR: cause {self.cause!r} not in {COMPILE_CAUSES}"
+                )
 
     @staticmethod
     def empty(
         source_file: str,
         errors: Optional[Sequence[str]] = None,
         duration: float = 0.0,
+        cause: Optional[str] = None,
     ) -> "CompiledModuleIR":
         """Create a failed / empty IR with only metadata populated.
 
         Useful for returning a well-typed result when compilation fails
         or when a stub IR is needed for testing.
+
+        Args:
+            source_file: The file the compile was for.
+            errors: Error messages, first one first.
+            duration: Seconds the attempt took.
+            cause: One of :data:`COMPILE_CAUSES`, or None when the producer
+                does not know it (the parent assigns it).
+
+        Returns:
+            A ``success=False`` IR.
+
+        Raises:
+            ValueError: If *cause* is not in :data:`COMPILE_CAUSES`.
         """
         return CompiledModuleIR(
             source_file=source_file,
             errors=tuple(errors) if errors is not None else (),
             compile_duration=duration,
             success=False,
+            cause=cause,
         )

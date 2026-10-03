@@ -8,8 +8,8 @@ from unittest.mock import patch
 from ivy_lsp.core.adapters.null_adapter import (
     NullAstEnrichmentAdapter,
     NullCompilerAdapter,
-    NullParserAdapter,
 )
+from ivy_lsp.core.parsing.parser_session import ParseResult
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline, BulkAnalysisResult
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.infra.config import reset_config
@@ -19,12 +19,19 @@ from ivy_lsp.infra.config import reset_config
 # ---------------------------------------------------------------------------
 
 
+class _SucceedingParser:
+    """Parser stub whose parse succeeds (NullParserAdapter always fails)."""
+
+    def parse(self, source, filename):
+        return ParseResult(ast=None, errors=[], success=True, filename=filename)
+
+
 def _make_pipeline(model=None):
     m = model or SemanticModel()
     return (
         AnalysisPipeline(
             model=m,
-            parser_adapter=NullParserAdapter(),
+            parser_adapter=_SucceedingParser(),
             enrichment_adapter=NullAstEnrichmentAdapter(),
             compiler_adapter=NullCompilerAdapter(),
         ),
@@ -144,6 +151,7 @@ class TestRunBulkT1T2:
         assert result.t1_completed == 1  # only good.ivy
         assert len(result.errors) == 1
         assert result.errors[0][0] == bad
+        assert result.failures[bad][0] == "unreadable"
 
     def test_t1_only_mode(self):
         pipeline, _ = _make_pipeline()
