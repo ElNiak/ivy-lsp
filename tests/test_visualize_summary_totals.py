@@ -4,6 +4,10 @@ Pins engine-landing 42 R4b and 57 Q1, Q2, Q6, Q7, Q8 and Q13, plus the
 plan-time ruling P2. The scoped set (57 F8) is the actions left after the
 scope and protocol filters, before ``limit`` and ``_cap_response``.
 
+It also pins ticket 59's Q1-Q3 per-row credit: each row credits its own
+action's requirements by the totals' exact-match rule, and the rows' union is
+the totals' covered set.
+
 The fixture workspace, under ``tmp_path``::
 
     protocol-testing/p/p_requirements.yaml   p:1 p:2 p:3 p:4
@@ -59,11 +63,20 @@ def _write_manifest(root, protocol: str, ids) -> None:
     (proto_dir / f"{protocol}_requirements.yaml").write_text("\n".join(lines) + "\n")
 
 
-def _req(file: str, line: int, action: str, tags, kind: str = "require"):
+def _req(
+    file: str,
+    line: int,
+    action: str,
+    tags,
+    kind: str = "require",
+    formula_text: str | None = None,
+):
     return RequirementNode(
         id=f"{file}:{line}",
         kind=kind,
-        formula_text=f"{action}_holds({line})",
+        formula_text=(
+            formula_text if formula_text is not None else f"{action}_holds({line})"
+        ),
         line=line,
         col=0,
         file=file,
@@ -308,3 +321,123 @@ class TestNoWorkspaceRoot:
         assert len(warnings) == 1
         assert "workspace root" in warnings[0].getMessage()
         assert "'p'" in warnings[0].getMessage()
+
+
+# ---------------------------------------------------------------------------
+# 63 / 59 Q1-Q3: each row credits by the totals' rule
+# ---------------------------------------------------------------------------
+
+_P_PARAMS = {"protocolFilter": "protocol-testing/p/"}
+
+
+def _small_server(tmp_path, actions) -> _FakeServer:
+    """Return a server over a one-protocol graph built from *actions*.
+
+    Args:
+        tmp_path: The workspace root; also the server's ``workspace_root``.
+        actions: ``(name, [(tags, kind, formula_text), ...])`` pairs; each
+            action lives in ``protocol-testing/p/p_stack/<name>.ivy``.
+    """
+    graph = ScopedRequirementModel()
+    base = tmp_path / "protocol-testing" / "p" / "p_stack"
+    base.mkdir(parents=True, exist_ok=True)
+    for name, reqs in actions:
+        path = str(base / f"{name}.ivy")
+        nodes = [
+            _req(path, 10 + i, name, tags, kind=kind, formula_text=text)
+            for i, (tags, kind, text) in enumerate(reqs)
+        ]
+        graph.add_file_requirements(path, nodes)
+        graph.add_action(
+            ActionNode(
+                id=name,
+                name=name,
+                qualified_name=f"m.{name}",
+                file=path,
+                line=9,
+            )
+        )
+    server = _FakeServer(graph)
+    server.workspace_root = str(tmp_path)
+    return server
+
+
+def _rows(result) -> dict:
+    return {r["actionName"]: r for r in result["rows"]}
+
+
+def _union(result) -> set:
+    return {tag for row in result["rows"] for tag in row["rfcTagsCovered"]}
+
+
+class TestRowCreditsByTheTotalsRule:
+    def test_coarse_tag_is_not_credited(self, tmp_path):
+        """A tag that only prefixes manifest ids (p:6) is absent; p:6.1 stays."""
+        _write_manifest(tmp_path, "p", ("p:6.1", "p:6.2"))
+        server = _small_server(
+            tmp_path, [("act_x", [(["p:6", "p:6.1"], "require", None)])]
+        )
+        row = _rows(handle_model_summary_table(server, _P_PARAMS))["act_x"]
+        assert row["rfcTagsCovered"] == ["p:6.1"]
+        assert row["rfcCoverageCount"] == 1
+
+    def test_require_true_only_witness_is_demoted_per_row(self, tmp_path):
+        """X's only witness for p:1 is `require true`; Y checks it for real."""
+        _write_manifest(tmp_path, "p", ("p:1", "p:2"))
+        server = _small_server(
+            tmp_path,
+            [
+                ("act_x", [(["p:1"], "require", "true")]),
+                ("act_y", [(["p:1"], "require", None)]),
+            ],
+        )
+        result = handle_model_summary_table(server, _P_PARAMS)
+        rows = _rows(result)
+        assert rows["act_x"]["rfcTagsCovered"] == []
+        assert rows["act_x"]["rfcCoverageCount"] == 0
+        assert rows["act_y"]["rfcTagsCovered"] == ["p:1"]
+        assert result["totals"]["rfcTagsCovered"] == 1
+
+    def test_bare_tag_is_reconstructed_from_the_single_prefix(self, tmp_path):
+        """Protocol p alone in scope: the bare tag `2` credits p:2."""
+        _write_manifest(tmp_path, "p", ("p:1", "p:2"))
+        server = _small_server(tmp_path, [("act_x", [(["2"], "require", None)])])
+        row = _rows(handle_model_summary_table(server, _P_PARAMS))["act_x"]
+        assert row["rfcTagsCovered"] == ["p:2"]
+        assert row["rfcCoverageCount"] == 1
+
+    def test_no_manifest_found_credits_nothing(self, tmp_path):
+        """protocol-testing/p/ exists with no *_requirements.yaml: 0 everywhere."""
+        server = _small_server(tmp_path, [("act_x", [(["p:1"], "require", None)])])
+        result = handle_model_summary_table(server, _P_PARAMS)
+        row = _rows(result)["act_x"]
+        assert row["rfcTagsCovered"] == []
+        assert row["rfcCoverageCount"] == 0
+        assert result["totals"]["rfcTagsCovered"] == 0
+        assert result["totals"]["rfcTagsTotal"] == 0
+
+
+class TestRowUnionIsTheTotalsCoveredSet:
+    def _check(self, result, expected):
+        assert _union(result) == expected
+        assert len(_union(result)) == result["totals"]["rfcTagsCovered"]
+        for row in result["rows"]:
+            assert row["rfcCoverageCount"] == len(row["rfcTagsCovered"])
+
+    def test_scope_p(self, tmp_path):
+        """Scope p: the rows' union is {p:1, p:2}, the totals' covered set."""
+        server = _server(tmp_path)
+        result = handle_model_summary_table(server, _P_PARAMS)
+        self._check(result, {"p:1", "p:2"})
+
+    def test_no_protocol(self, tmp_path):
+        """No protocol: the union is the four exact ids the rows tag."""
+        server = _server(tmp_path)
+        result = handle_model_summary_table(server, {})
+        self._check(result, {"p:1", "q:1", "p:2", "q:2"})
+
+    def test_no_workspace_root(self, tmp_path):
+        """No root: the loaded ids stand in, and the union is {p:1, q:1, p:2}."""
+        server = _server(tmp_path, root=False)
+        result = handle_model_summary_table(server, _P_PARAMS)
+        self._check(result, {"p:1", "q:1", "p:2"})

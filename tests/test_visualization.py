@@ -241,6 +241,16 @@ class TestHandleModelSummaryTable:
 
     def test_rfc_coverage_in_row(self):
         graph = _build_graph()
+        # The row credits manifest ids only; _build_graph() loads none.
+        graph.add_rfc_requirement(
+            RfcRequirement(
+                id="rfc9000:4.1",
+                rfc="RFC9000",
+                section="4.1",
+                text="An endpoint MUST send a packet.",
+                level="MUST",
+            )
+        )
         server = _FakeServer(graph)
         result = handle_model_summary_table(server, {})
         send_row = next(r for r in result["rows"] if r["actionName"] == "send_pkt")

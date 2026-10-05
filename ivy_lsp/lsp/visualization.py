@@ -445,10 +445,7 @@ def _protocol_manifest_ids(
 
 
 def _scoped_rfc_pair(
-    server: IvyServerProtocol,
-    snap: GraphSnapshot,
-    params: dict,
-    scoped_actions: dict,
+    protocol_ids: Set[str],
     scoped_reqs: List[RequirementNode],
 ) -> Tuple[int, int]:
     """Return ``(rfcTagsCovered, rfcTagsTotal)`` for the scoped set.
@@ -458,20 +455,13 @@ def _scoped_rfc_pair(
     of those manifest ids.
 
     Args:
-        server: The LSP server or MCP proxy, for the workspace root.
-        snap: The graph snapshot.
-        params: The request params, for the protocol.
-        scoped_actions: The actions left after the scope and protocol filters.
-        scoped_reqs: Every requirement constraining one of those actions.
+        protocol_ids: The manifest ids the counts are against; empty when no
+            action is scoped.
+        scoped_reqs: Every requirement constraining one of the scoped actions.
 
     Returns:
         The covered and total counts; both 0 when no action is scoped.
     """
-    # Checked before any manifest read: find_manifests falls back to every
-    # manifest when protocol-testing/<p>/ does not exist.
-    if not scoped_actions:
-        return 0, 0
-    protocol_ids = _protocol_manifest_ids(server, snap, _summary_protocol(params))
     return len(_covered_exact_ids(scoped_reqs, protocol_ids)), len(protocol_ids)
 
 
@@ -482,6 +472,12 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
     totals for requirements, state variables, and RFC coverage. Every total
     counts the scoped set: the actions left after the scope and protocol
     filters, before ``limit`` and the response-size cap.
+
+    Each row credits its own action's requirements by the totals' rule: a
+    manifest id of the protocol that one of those requirements tags exactly,
+    ``require true`` demoted. Over the scoped set, before ``limit`` and the
+    size cap, the union of the rows' ``rfcTagsCovered`` is the totals' covered
+    set; rows never sum (an id two actions check counts once).
     """
     _not_ready = {
         "rows": [],
@@ -515,6 +511,14 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
             actions_to_iter, params.get("protocolFilter")
         )
 
+        # Checked before any manifest read: find_manifests falls back to every
+        # manifest when protocol-testing/<p>/ does not exist.
+        protocol_ids: Set[str] = (
+            _protocol_manifest_ids(server, snap, _summary_protocol(params))
+            if actions_to_iter
+            else set()
+        )
+
         for action_id, action_node in actions_to_iter.items():
             reqs = snap.get_requirements_for_action(action_id)
             scoped_reqs.extend(reqs)
@@ -528,9 +532,7 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
             assume_count = sum(1 for r in reqs if r.kind == "assume")
             assert_count = sum(1 for r in reqs if r.kind == "assert")
 
-            rfc_tags: Set[str] = set()
-            for r in reqs:
-                rfc_tags.update(r.bracket_tags)
+            credited = _covered_exact_ids(reqs, protocol_ids)
 
             vars_read_ids: Set[str] = set()
             for r in reqs:
@@ -559,14 +561,12 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
                     "totalRequirements": len(reqs),
                     "stateVarsRead": len(vars_read_ids),
                     "stateVarsWritten": len(vars_written),
-                    "rfcTagsCovered": sorted(rfc_tags),
-                    "rfcCoverageCount": len(rfc_tags),
+                    "rfcTagsCovered": sorted(credited),
+                    "rfcCoverageCount": len(credited),
                 }
             )
 
-        rfc_covered, rfc_total = _scoped_rfc_pair(
-            server, snap, params, actions_to_iter, scoped_reqs
-        )
+        rfc_covered, rfc_total = _scoped_rfc_pair(protocol_ids, scoped_reqs)
         result = {
             "rows": rows,
             "totals": {
