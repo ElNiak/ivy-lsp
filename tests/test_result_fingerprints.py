@@ -11,6 +11,9 @@ IVY_ROOT = Path(__file__).resolve().parent.parent
 if str(IVY_ROOT) not in sys.path:
     sys.path.insert(0, str(IVY_ROOT))
 
+from _silent_handlers import find_silent_broad_handlers  # noqa: E402
+
+from ivy_lsp.mcp.tools import verification_cache  # noqa: E402
 from ivy_lsp.mcp.tools.verification_cache import (  # noqa: E402
     RESULT_FINGERPRINTS_FILENAME,
     CacheEntry,
@@ -39,12 +42,12 @@ def _fingerprint(**overrides) -> CacheEntry:
 def test_an_appended_fingerprint_reloads(tmp_path):
     append_fingerprint(
         str(tmp_path),
-        ("/a/f.ivy", "this"),
+        ("/a/f.ivy", "this", None, 0),
         _fingerprint(),
         tool="ivy_verify",
         status="PASS",
     )
-    record = load_fingerprints(str(tmp_path))[("/a/f.ivy", "this")]
+    record = load_fingerprints(str(tmp_path))[("/a/f.ivy", "this", None, 0)]
     assert record["content_sha"] == "deadbeef"
     assert record["include_mtimes"] == {"/a/b.ivy": 7.0}
     assert record["closure_complete"] is True
@@ -79,12 +82,12 @@ def test_the_ledger_never_stores_a_result():
 def test_a_result_is_not_persisted(tmp_path):
     append_fingerprint(
         str(tmp_path),
-        ("/a/f.ivy", None),
+        ("/a/f.ivy", None, None, 0),
         _fingerprint(),
         tool="ivy_verify",
         status="PASS",
     )
-    assert "result" not in load_fingerprints(str(tmp_path))[("/a/f.ivy", None)]
+    assert "result" not in load_fingerprints(str(tmp_path))[("/a/f.ivy", None, None, 0)]
 
 
 @pytest.mark.unit
@@ -92,12 +95,12 @@ def test_a_whole_file_key_round_trips_as_none(tmp_path):
     """``isolate=None`` is the default ivy_verify key; it must not become "None"."""
     append_fingerprint(
         str(tmp_path),
-        ("/a/f.ivy", None),
+        ("/a/f.ivy", None, None, 0),
         _fingerprint(),
         tool="ivy_verify",
         status="FAIL",
     )
-    assert list(load_fingerprints(str(tmp_path))) == [("/a/f.ivy", None)]
+    assert list(load_fingerprints(str(tmp_path))) == [("/a/f.ivy", None, None, 0)]
 
 
 @pytest.mark.unit
@@ -106,7 +109,7 @@ def test_the_latest_record_for_a_key_wins(tmp_path):
     for status in ("INCOMPLETE", "FAIL", "PASS"):
         append_fingerprint(
             str(tmp_path),
-            ("/a/f.ivy", None),
+            ("/a/f.ivy", None, None, 0),
             _fingerprint(),
             tool="ivy_verify",
             status=status,
@@ -115,7 +118,10 @@ def test_the_latest_record_for_a_key_wins(tmp_path):
     assert (
         len(path.read_text().splitlines()) == 3
     ), "records were rewritten, not appended"
-    assert load_fingerprints(str(tmp_path))[("/a/f.ivy", None)]["status"] == "PASS"
+    assert (
+        load_fingerprints(str(tmp_path))[("/a/f.ivy", None, None, 0)]["status"]
+        == "PASS"
+    )
 
 
 @pytest.mark.unit
@@ -123,21 +129,21 @@ def test_isolate_slots_stay_separate(tmp_path):
     """A whole-file run and an isolate run are different verifications."""
     append_fingerprint(
         str(tmp_path),
-        ("/a/f.ivy", None),
+        ("/a/f.ivy", None, None, 0),
         _fingerprint(),
         tool="ivy_verify",
         status="PASS",
     )
     append_fingerprint(
         str(tmp_path),
-        ("/a/f.ivy", "this"),
+        ("/a/f.ivy", "this", None, 0),
         _fingerprint(),
         tool="ivy_compile",
         status="SUCCESS",
     )
     loaded = load_fingerprints(str(tmp_path))
-    assert loaded[("/a/f.ivy", None)]["status"] == "PASS"
-    assert loaded[("/a/f.ivy", "this")]["status"] == "SUCCESS"
+    assert loaded[("/a/f.ivy", None, None, 0)]["status"] == "PASS"
+    assert loaded[("/a/f.ivy", "this", None, 0)]["status"] == "SUCCESS"
 
 
 @pytest.mark.unit
@@ -150,13 +156,14 @@ def test_a_non_verdict_status_is_recorded_verbatim(tmp_path):
     """
     append_fingerprint(
         str(tmp_path),
-        ("/a/f.ivy", None),
+        ("/a/f.ivy", None, None, 0),
         _fingerprint(),
         tool="ivy_verify",
         status="INCOMPLETE",
     )
     assert (
-        load_fingerprints(str(tmp_path))[("/a/f.ivy", None)]["status"] == "INCOMPLETE"
+        load_fingerprints(str(tmp_path))[("/a/f.ivy", None, None, 0)]["status"]
+        == "INCOMPLETE"
     )
 
 
@@ -165,14 +172,14 @@ def test_a_torn_line_costs_one_record_not_the_ledger(tmp_path):
     """The reason the ledger is append-only rather than a whole-file replace."""
     append_fingerprint(
         str(tmp_path),
-        ("/a/f.ivy", None),
+        ("/a/f.ivy", None, None, 0),
         _fingerprint(),
         tool="ivy_verify",
         status="PASS",
     )
     append_fingerprint(
         str(tmp_path),
-        ("/a/g.ivy", None),
+        ("/a/g.ivy", None, None, 0),
         _fingerprint(),
         tool="ivy_verify",
         status="FAIL",
@@ -181,7 +188,7 @@ def test_a_torn_line_costs_one_record_not_the_ledger(tmp_path):
     with path.open("a", encoding="utf-8") as handle:
         handle.write('{"key": "/a/h.ivy\\u0000", "tru\n')
     loaded = load_fingerprints(str(tmp_path))
-    assert set(loaded) == {("/a/f.ivy", None), ("/a/g.ivy", None)}
+    assert set(loaded) == {("/a/f.ivy", None, None, 0), ("/a/g.ivy", None, None, 0)}
 
 
 @pytest.mark.unit
@@ -200,14 +207,17 @@ def test_compaction_collapses_superseded_records(tmp_path, monkeypatch):
     for status in ("INCOMPLETE", "FAIL", "PASS"):
         append_fingerprint(
             str(tmp_path),
-            ("/a/f.ivy", None),
+            ("/a/f.ivy", None, None, 0),
             _fingerprint(),
             tool="ivy_verify",
             status=status,
         )
     path = tmp_path / RESULT_FINGERPRINTS_FILENAME
     assert len(path.read_text().splitlines()) == 1
-    assert load_fingerprints(str(tmp_path))[("/a/f.ivy", None)]["status"] == "PASS"
+    assert (
+        load_fingerprints(str(tmp_path))[("/a/f.ivy", None, None, 0)]["status"]
+        == "PASS"
+    )
 
 
 @pytest.mark.unit
@@ -216,7 +226,7 @@ def test_the_ledger_directory_is_created(tmp_path):
     index_dir = tmp_path / "never-existed" / ".ivy-index"
     append_fingerprint(
         str(index_dir),
-        ("/a/f.ivy", None),
+        ("/a/f.ivy", None, None, 0),
         _fingerprint(),
         tool="ivy_verify",
         status="PASS",
@@ -290,3 +300,9 @@ def test_a_matching_hash_does_not_excuse_an_edited_include(tmp_path):
 @pytest.mark.unit
 def test_a_missing_file_has_no_hash(tmp_path):
     assert content_sha_for(str(tmp_path / "nope.ivy")) == ""
+
+
+@pytest.mark.unit
+def test_verification_cache_has_no_silent_broad_handlers():
+    """Map #9's 16 ruling 1: a file the per-action landing touched stays clean."""
+    assert find_silent_broad_handlers(verification_cache.__file__) == []

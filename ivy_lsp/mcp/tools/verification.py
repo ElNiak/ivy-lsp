@@ -8,7 +8,7 @@ import os
 import sys
 import time
 from collections.abc import Awaitable, Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
 from pydantic import Field
 
@@ -35,36 +35,57 @@ from ivy_lsp.mcp.tools._helpers import (
     validated_path_or_error,
 )
 from ivy_lsp.mcp.tools.verification_cache import (
+    ACTION_FAN_OUT_SLOT,
     FAN_OUT_CACHE_SLOT,
     INDEX_DIR_NAME,
     CacheEntry,
     IncludeClosure,
+    ProbeLookup,
+    VerifyKey,
     append_fingerprint,
     cache_is_fresh,
     cache_per_isolate_results,
+    cached_probe,
     content_sha_for,
     create_cache,
+    create_probe_cache,
     evict_oldest,
     get_cache_summary,
     get_file_mtime,
+    probe_and_cache,
     resolve_include_closure,
+    verify_cache_key,
 )
 from ivy_lsp.mcp.tools.workflow_state import _resolve_protocol_dir
 
 logger = logging.getLogger(__name__)
 
-#: Fold order for a fan-out's per-isolate outcomes, most severe first. A
-#: refutation outranks an unfinished neighbour: FAIL is a fact about the model
-#: that no amount of unfinished work elsewhere can undo, and collapsing it into
-#: the timeout would send the caller to ``retry_with_budget`` for a defect a
-#: longer budget cannot fix. The timed-out isolate is not lost either -- it is
-#: named in ``evidence.unevaluated``, the field built for exactly this.
+#: Fold order for a fan-out's outcomes, most severe first, in the isolate fold
+#: and the action fold alike (Engine Landing 67 R8). A refutation outranks an
+#: unfinished neighbour: FAIL is a fact about the model that no amount of
+#: unfinished work elsewhere can undo, and collapsing it into the timeout would
+#: send the caller to ``retry_with_budget`` for a defect a longer budget cannot
+#: fix. The timed-out isolate is not lost either -- it is named in
+#: ``evidence.unevaluated``, the field built for exactly this. ERROR comes
+#: next, so a refutation is never hidden by a neighbour's error, and an error
+#: is never hidden by a neighbour's timeout. Before R8 ERROR had no row: it
+#: ranked like FAIL when it arrived and like PASS once held, so any later
+#: neighbour overwrote it.
 _STATUS_RANK = {
     _outcome.FAIL: 0,
-    _outcome.INCOMPLETE: 1,
-    _outcome.VACUOUS: 2,
-    _outcome.PASS: 3,
+    _outcome.ERROR: 1,
+    _outcome.INCOMPLETE: 2,
+    _outcome.VACUOUS: 3,
+    _outcome.PASS: 4,
 }
+
+#: The ``mode`` of the per-action fan-out's verdict (map #9's 33 ruling 5),
+#: beside the isolate fan-out's ``"fan_out"`` and one action's ``"action"``.
+#: Every envelope that fan-out returns carries it, with the isolate as
+#: ``subject``, the outcomes it reaches with no run included (controller Ruling
+#: 21). It lives here, not in ``outcome.py``: the action fold is this module's,
+#: outside the contract's hash cycle (67's "What 22 inherits").
+_ACTION_FAN_OUT_MODE = "action_fan_out"
 
 #: Ivy's name for the top-level scope, the one a whole-file ``ivy_check``
 #: attempts and a fan-out never does. ``detect_isolates_for_file`` reads declared
@@ -93,7 +114,7 @@ def _fingerprint_status(result: dict) -> str:
 def _record_fingerprint(
     ctx: Any,
     relative_path: str,
-    key: tuple[str, str | None],
+    key: VerifyKey,
     entry: CacheEntry,
     *,
     tool: str,
@@ -110,13 +131,15 @@ def _record_fingerprint(
     Never raises. `append_fingerprint` is deliberate about telling "recorded"
     from "silently dropped", but a ledger is an observability artefact and a
     failure to write one must not cost a verification that may have taken ten
-    minutes.
+    minutes. That covers a key the ledger cannot encode (its ``ValueError``),
+    not only a write that fails (its ``OSError``): both are logged at WARNING.
 
     Args:
         ctx: The tool context, for ``root`` and ``workspace_context``.
         relative_path: The path the caller asked about, used to place the
             protocol.
-        key: The ``(abs_path, isolate)`` pair the result was cached under.
+        key: The `VerifyKey` the result was cached under,
+            ``(abs_path, isolate, action, seed)`` (Engine Landing 67 R5).
         entry: The cache entry holding the closure fingerprint.
         tool: Name of the tool that produced *result*.
         result: The result being dated, read only for its status.
@@ -147,11 +170,17 @@ def _record_fingerprint(
             tool=tool,
             status=_fingerprint_status(result),
         )
-    except OSError as exc:
+    except (OSError, ValueError, TypeError) as exc:
         logger.warning("[fingerprint] could not record %s: %s", relative_path, exc)
 
 
-def _with_verify_outcome(result: dict, isolate: str | None) -> dict:
+def _with_verify_outcome(
+    result: dict,
+    isolate: str | None,
+    *,
+    action: str | None = None,
+    known_actions: list[str] | None = None,
+) -> dict:
     """Attach ivy_verify's outcome to a result that carries check evidence.
 
     Every return path of the handler goes through here, the cache hits
@@ -170,15 +199,29 @@ def _with_verify_outcome(result: dict, isolate: str | None) -> dict:
     ``fix_environment`` when the model is what is wrong.
 
     A fan-out result is skipped for a third reason: its outcome is folded from
-    the per-isolate outcomes by `_fold_fan_out_outcome`, and recomputing one
+    the per-isolate outcomes by `_fold_fan_out_outcome` (or from the
+    per-action ones by `_fold_action_fan_out_outcome`), and recomputing one
     from the merged ``check_results`` would read the merged dict as a single
     run. ``compute_verify_outcome`` tests ``timed_out`` before it reads a
     single check, so one stalled isolate would erase a refutation another
     isolate proved.
 
+    An action-scoped call passes its action on **every** return path, the
+    fresh run, the cache hit and the in-flight wait's cache hit alike. The
+    cached dict carries no outcome of its own, so an omitted action here would
+    serve a per-action run as the isolate's verdict. A fresh run is passed here
+    before ``compact`` strips ``raw_output`` and before the raw-output cap
+    (controller Ruling 19): its last line can be the only place Ivy's refusal
+    of the action survives.
+
     Args:
         result: The dict the handler is about to return.
         isolate: The run's ``isolate=`` argument, if any.
+        action: Keyword-only. The run's bare ``action=`` name, or None for a
+            whole-isolate run; forwarded as ``requested_action``.
+        known_actions: Keyword-only. The isolate's public actions from a stale
+            cached probe, named in an ERROR ``unknown_action`` detail
+            (Engine Landing 67 R2); None when no stale entry knows any.
 
     Returns:
         The same dict, for use in a return expression.
@@ -186,8 +229,228 @@ def _with_verify_outcome(result: dict, isolate: str | None) -> dict:
     if result.get("fan_out"):
         return result
     if "check_results" in result:
-        result["outcome"] = _outcome.compute_verify_outcome(result, isolate)
+        result["outcome"] = _outcome.compute_verify_outcome(
+            result,
+            isolate,
+            requested_action=action,
+            known_actions=known_actions,
+        )
     return result
+
+
+#: The prefix Ivy prints on an exported action and also accepts on the
+#: command line (``ivy_check.py:174-183``). Stripped before the shape check, so
+#: ``ext:X`` and ``X`` are one action: the bare name is forwarded (the checker
+#: re-adds ``ext:``), keyed, journalled and used as ``subject`` (67 R4).
+_EXT_PREFIX = "ext:"
+
+
+def _bare_action(action: str | None, isolate: str | None, fan_out: bool) -> str | None:
+    """Validate ``action=`` against the call's other arguments; return its bare name.
+
+    Each refusal is an argument error naming the argument (map #9's 13 ruling
+    4), checked in this order: an action without an isolate (22's P1), an
+    action with ``fan_out=True`` (P2), then the action's shape once a leading
+    ``ext:`` is stripped (67 R4). An empty string is a name, and an invalid one.
+
+    Args:
+        action: The ``action=`` argument as passed.
+        isolate: The ``isolate=`` argument.
+        fan_out: The ``fan_out=`` argument.
+
+    Returns:
+        The bare action name, or None when no action was asked for.
+
+    Raises:
+        ValueError: The refusal, its message naming the argument.
+    """
+    if action is None:
+        return None
+    if not isolate:
+        raise ValueError(
+            "action= needs isolate=: a per-action check is the verdict on "
+            "'action X of isolate I', so name the isolate the action belongs to."
+        )
+    if fan_out:
+        raise ValueError(
+            "action= and fan_out=True cannot be combined: action= asks for one "
+            "action's check and fan_out=True for separate runs. Pass one of them."
+        )
+    bare = action.removeprefix(_EXT_PREFIX)
+    try:
+        _validate_ivy_param(bare)
+    except ValueError as exc:
+        raise ValueError(f"action={action!r} is not an action name: {exc}") from None
+    return bare
+
+
+def _seed_key(seed: object) -> int:
+    """Validate ``seed=``; return the seed the run is keyed under.
+
+    Args:
+        seed: The ``seed=`` argument as passed.
+
+    Returns:
+        The seed, 0 for none: Ivy's default seed is 0, so ``seed=0`` and no seed
+        are one run (map #9's 33 ruling 1). Forward ``seed_key or None``.
+
+    Raises:
+        ValueError: Naming ``seed=``, when it is not a non-negative int. A bool
+            is not one: ``True`` is not a seed of 1.
+    """
+    if seed is None:
+        return 0
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError(f"seed= must be a non-negative integer, got {seed!r}")
+    return seed
+
+
+class _ProbeVerdict(NamedTuple):
+    """What a cached public-action probe says about one ``action=`` call.
+
+    At most one of ``refusal`` and ``isolate_error`` is set; with neither, the
+    action passes on to the checker.
+
+    Attributes:
+        refusal: The argument error to return, naming the argument.
+        isolate_error: The ``IvyError`` the probe's ``create_isolate`` raised
+            for the requested isolate (22's P5: FAIL ``diagnostic_error``).
+        known_actions: The isolate's actions from a **stale** entry, for the
+            ERROR ``unknown_action`` detail (67 R2), or None.
+    """
+
+    refusal: str | None = None
+    isolate_error: str | None = None
+    known_actions: list[str] | None = None
+
+
+def _judge_against_cached_probe(
+    lookup: ProbeLookup, isolate: str, action: str
+) -> _ProbeVerdict:
+    """Check an action against the file's cached public-action probe (67 R2).
+
+    Only a cached result is read; the probe is never run on this path. A
+    fresh probe decides, in this order: an isolate it does not list is an
+    argument error naming ``isolate=`` and listing the file's isolates
+    (controller Ruling 17); an isolate ``ivy_check`` would skip is an argument
+    error naming ``isolate=`` and quoting why (67 R3's rule, with Ruling 6's
+    ``method``); an isolate whose ``create_isolate`` failed is P5's FAIL; an
+    action the isolate does not export is an argument error naming ``action=``
+    and listing the isolate's public actions (33 ruling 1). Another isolate's
+    entry never blocks this one (Ruling 7). A stale entry decides nothing and
+    only lends its action names. With no cached entry the action passes on,
+    and the checker's own end-of-run refusal becomes ERROR ``unknown_action``.
+
+    Args:
+        lookup: `cached_probe`'s answer for the file.
+        isolate: The requested isolate.
+        action: The bare action name.
+
+    Returns:
+        The verdict.
+    """
+    if lookup.result is None:
+        return _ProbeVerdict()
+    isolates = lookup.result.get("isolates") or {}
+    entry = isolates.get(isolate)
+    if not lookup.fresh:
+        known = list((entry or {}).get("actions") or [])
+        return _ProbeVerdict(known_actions=known or None)
+    if entry is None:
+        # A fresh probe walked every isolate of the file, so one it does not
+        # list is not an isolate of this file (controller Ruling 17, as Ruling
+        # 14 rules for the per-action fan-out).
+        listed = ", ".join(sorted(isolates)) if isolates else "none"
+        return _ProbeVerdict(
+            refusal=(
+                f"isolate={isolate!r} is not an isolate of this file, so "
+                f"action={action!r} cannot be checked in it; its isolates are: "
+                f"{listed}."
+            )
+        )
+    if entry.get("skipped"):
+        return _ProbeVerdict(
+            refusal=(
+                f"isolate={isolate!r} has no action ivy_check would check, so "
+                f"action={action!r} cannot be checked there: "
+                f"{entry.get('skip_detail')}"
+            )
+        )
+    if entry.get("error"):
+        return _ProbeVerdict(isolate_error=str(entry["error"]))
+    actions = list(entry.get("actions") or [])
+    if action not in actions:
+        listed = ", ".join(actions) if actions else "none"
+        return _ProbeVerdict(
+            refusal=(
+                f"action={action!r} is not a public action of isolate "
+                f"{isolate!r}; its public actions are: {listed}."
+            )
+        )
+    return _ProbeVerdict()
+
+
+def _isolate_failure_result(
+    relative_path: str,
+    message: str,
+    *,
+    diagnostics: list[dict] | None = None,
+    summary: str | None = None,
+) -> dict:
+    """A ``run_ivy_check``-shaped result for a file or isolate the probe failed on.
+
+    22's P5: an isolate whose ``create_isolate`` failed, or a file the probe
+    could not load at all, reads as FAIL ``diagnostic_error``, the word
+    ``ivy_verify`` gives when ``ivy_check`` fails to load, through
+    ``compute_verify_outcome``'s own route. That route needs an error
+    diagnostic, and a location-less ``IvyError`` parses to none (it would read
+    INCOMPLETE ``aborted``), so one is supplied for it, naming the requested
+    file; a located message keeps Ivy's own.
+
+    Args:
+        relative_path: The file the caller asked about.
+        message: The probe's ``error`` for the requested isolate, or its
+            ``message`` for a file that did not load.
+        diagnostics: Keyword-only. The probe's own parsed diagnostics, read
+            instead of parsing *message*: a ``load_failed`` probe's message
+            wraps Ivy's error in a sentence, which the unanchored patterns of
+            ``parse_ivy_output`` could misread. Their errors are kept; with
+            none, one is supplied as above.
+        summary: Keyword-only. The ``error_summary``, which becomes the FAIL's
+            detail; by default it says the probe could not create the isolate.
+
+    Returns:
+        A result with no check evaluated and the error as its diagnostics.
+    """
+    message = message.strip()
+    parsed = parse_ivy_output(message) if diagnostics is None else diagnostics
+    diagnostics = [d for d in parsed if d.get("severity") == "error"]
+    if not diagnostics:
+        diagnostics = [
+            {
+                "file": relative_path,
+                "line": 0,
+                "severity": "error",
+                "message": message,
+                "source": "public_action_probe",
+            }
+        ]
+    return {
+        "success": False,
+        "diagnostics": diagnostics,
+        "diagnostic_count": len(diagnostics),
+        "error_summary": summary
+        or f"the public-action probe could not create the isolate: {message}",
+        "check_results": {
+            "total": 0,
+            "passed": 0,
+            "failed": 0,
+            "isolate_summary": [],
+            "failed_checks": [],
+        },
+        "raw_output": "",
+        "duration_seconds": 0.0,
+    }
 
 
 def _enrich_counterexample(result: dict) -> None:
@@ -292,8 +555,14 @@ async def _run_isolates(
     run_one: Callable[[str, float], Awaitable[dict]],
     isolates: list[str],
     total_budget: float,
+    *,
+    unit: str = "isolate",
 ) -> tuple[list[tuple[str, float, dict]], list[str]]:
     """Run each isolate under its fair share of one total budget.
+
+    The per-action fan-out runs one isolate's public actions through this same
+    loop (``unit="action"``), so the two fan-outs split and enforce a budget
+    one way (map #9's 33 ruling 5). Everything below holds for its actions.
 
     The share is ``remaining / isolates_left``, recomputed before each run. The
     property that buys is the one this exists for: a stalling isolate cannot
@@ -318,6 +587,8 @@ async def _run_isolates(
         run_one: Coroutine function taking ``(isolate, budget_seconds)``.
         isolates: The isolates to verify, in order.
         total_budget: Seconds the whole fan-out may spend.
+        unit: Keyword-only. What one run checks, for the progress phase
+            ("isolate 4 of 16", "action 2 of 4").
 
     Returns:
         ``(runs, skipped)`` -- ``runs`` holds ``(isolate, budget, result)`` for
@@ -342,7 +613,7 @@ async def _run_isolates(
             # progress reading. It reaches the spinner only when this fan-out
             # runs in the same process as the beat -- `fan_out=True` and no
             # sidecar up. Its usual absence is by construction, not a defect.
-            tool_phase.set(f"isolate {index + 1} of {len(isolates)}")
+            tool_phase.set(f"{unit} {index + 1} of {len(isolates)}")
             runs.append((isolate, budget, await run_one(isolate, budget)))
         return runs, []
     finally:
@@ -372,11 +643,11 @@ def _fold_fan_out_outcome(
 ) -> dict:
     """Fold N per-isolate outcomes into the one outcome ivy_verify returns.
 
-    Severity follows `_STATUS_RANK`: FAIL, then INCOMPLETE, then VACUOUS, then
-    PASS. Every isolate that reached no verdict of its own -- timed out,
-    aborted, or never started because the budget ran out -- is named in
-    ``evidence.unevaluated``, so a PASS or a FAIL can never be read as a
-    statement about isolates nobody checked.
+    Severity follows `_STATUS_RANK`: FAIL, then ERROR, then INCOMPLETE, then
+    VACUOUS, then PASS (67 R8). Every isolate that reached no verdict of its
+    own -- timed out, aborted, or never started because the budget ran out
+    -- is named in ``evidence.unevaluated``, so a PASS or a FAIL can never be
+    read as a statement about isolates nobody checked.
 
     Args:
         per_isolate: ``(isolate, outcome)`` for each isolate that ran.
@@ -410,7 +681,11 @@ def _fold_fan_out_outcome(
             if name not in unevaluated:
                 unevaluated.append(name)
         sub_status = out.get("status")
-        if _STATUS_RANK.get(sub_status, 0) < _STATUS_RANK.get(status, 3):
+        # An unknown status ranks as the most severe, incoming or held, so it
+        # is never overwritten and `validate` refuses the fold below. The held
+        # one used to default to PASS's rank, which let any neighbour replace
+        # a status the table did not list.
+        if _STATUS_RANK.get(sub_status, 0) < _STATUS_RANK.get(status, 0):
             status, reason = sub_status, out.get("reason")
         if sub_status != _outcome.PASS:
             details.append(f"{_name}: {out.get('reason')}")
@@ -540,9 +815,506 @@ def _merge_fan_out(runs: list[tuple[str, float, dict]], skipped: list[str]) -> d
     }
 
 
+def _action_fold_scope(isolate: str) -> str:
+    """What an action fold speaks for: the phrase its ``detail`` opens with."""
+    return f"the public actions of isolate {isolate}"
+
+
+def _fold_action_fan_out_outcome(
+    isolate: str, per_action: list[tuple[str, dict]], skipped: list[str]
+) -> dict:
+    """Fold one isolate's per-action outcomes into the one outcome ivy_verify returns.
+
+    The per-action twin of `_fold_fan_out_outcome`, built the same way:
+    severity follows `_STATUS_RANK` (67 R8); every action that reached no
+    verdict of its own -- timed out, refused, or never started because the
+    budget ran out -- is named in ``evidence.unevaluated``; and a skipped tail
+    denies the fold a PASS. Three things differ, all because the unit is one
+    action of one isolate (controller Ruling 21):
+
+    * The envelope carries ``mode: "action_fan_out"`` and the isolate as
+      ``subject``.
+    * Each action is read from its sub-outcome's top-level ``subject``, where
+      ``label_action_scoped`` puts it, never from ``evidence.subjects``, which
+      names the isolate (Slice C's hand-off #5). An action counts as evaluated
+      exactly when its run's evidence names the isolate. So ``unevaluated``
+      lists actions only: neither the isolate names a sub-run lists there nor
+      the top-level scope the isolate fold appends, which the caveat covers.
+    * The detail opens with `_action_fold_scope`. A PASS's detail is the
+      caveat: per-action checks never make an isolate verdict, so even an
+      all-PASS fold says initialization and properties were not checked (map
+      #9's 33 ruling 5; the period is Ruling 11's).
+
+    Args:
+        isolate: The isolate whose actions were checked.
+        per_action: ``(action, outcome)`` for each action that ran, each
+            outcome action-scoped by ``compute_verify_outcome``.
+        skipped: Actions the budget never reached.
+
+    Returns:
+        A validated outcome envelope carrying ``mode: "action_fan_out"``.
+
+    Raises:
+        ContractViolation: If the fold produced an outcome that cannot be
+            true, as in `_fold_fan_out_outcome`.
+    """
+    evaluated = discharged = refuted = checks_skipped = 0
+    subjects: list[str] = []
+    unevaluated: list[str] = []
+    details: list[str] = []
+    status = _outcome.PASS
+    reason: str | None = None
+
+    for run_action, out in per_action:
+        ev = out.get("evidence") or {}
+        evaluated += ev.get("evaluated", 0)
+        discharged += ev.get("discharged", 0)
+        refuted += ev.get("refuted", 0)
+        checks_skipped += ev.get("skipped", 0)
+        action = out.get("subject") or run_action
+        if isolate in (ev.get("subjects") or []):
+            if action not in subjects:
+                subjects.append(action)
+        elif action not in unevaluated:
+            unevaluated.append(action)
+        # Ranked as in `_fold_fan_out_outcome`: an unknown status, here
+        # "None" for a missing one, is never overwritten and `validate`
+        # refuses it.
+        sub_status = str(out.get("status"))
+        if _STATUS_RANK.get(sub_status, 0) < _STATUS_RANK.get(status, 0):
+            status, reason = sub_status, out.get("reason")
+        if sub_status != _outcome.PASS:
+            details.append(f"{action}: {out.get('reason')}")
+
+    for action in skipped:
+        if action not in unevaluated:
+            unevaluated.append(action)
+    if skipped:
+        details.append(f"{len(skipped)} action(s) skipped: budget exhausted")
+
+    if not per_action:
+        # The budget was gone before the first action started.
+        status, reason = _outcome.INCOMPLETE, "timeout"
+    elif skipped and status == _outcome.PASS:
+        # Actions nobody checked cannot ride the PASS of the ones that ran.
+        status, reason = _outcome.INCOMPLETE, "timeout"
+
+    scope = _action_fold_scope(isolate)
+    if status == _outcome.PASS:
+        detail = (
+            f"{scope} preserve the invariants; "
+            "initialization and properties were not checked."
+        )
+    else:
+        detail = f"{scope}: " + ("; ".join(details) or str(reason))
+
+    out = _outcome.make(
+        "ivy_verify",
+        status,
+        reason=reason,
+        detail=detail,
+        evidence_=_outcome.evidence(
+            "checks",
+            evaluated=evaluated,
+            discharged=discharged,
+            refuted=refuted,
+            skipped=checks_skipped,
+            subjects=subjects,
+            unevaluated=unevaluated,
+        ),
+        mode=_ACTION_FAN_OUT_MODE,
+        subject=isolate,
+    )
+    out["partial"] = _outcome.is_partial(reason)
+    _outcome.validate(out)
+    return out
+
+
+def _merge_action_fan_out(
+    isolate: str,
+    runs: list[tuple[str, float, dict]],
+    skipped: list[str],
+    probe_seconds: float,
+) -> dict:
+    """Compose one ``ivy_verify`` result from N per-action runs of one isolate.
+
+    The per-action twin of `_merge_fan_out`. Each run's outcome is computed
+    from that run's own result, unstripped (controller Ruling 19), with the
+    action as ``requested_action``, so it is that action's verdict and not the
+    isolate's. An interrupted run contributes none of its check totals, for
+    `_merge_fan_out`'s reason. ``check_results.isolate_summary`` holds each
+    completed run's own entries, which name the isolate. An action that
+    reached no verdict adds no entry there, because an action name is not an
+    isolate's; ``actions_skipped`` and the outcome's ``evidence.unevaluated``
+    name it instead.
+
+    Args:
+        isolate: The isolate whose actions ran.
+        runs: ``(action, budget, result)`` for each action that ran.
+        skipped: Actions the budget never reached.
+        probe_seconds: What the public-action probe took out of the budget
+            before the fair share was split; 0 for a fresh cached probe.
+
+    Returns:
+        A ``run_ivy_check``-shaped dict with the fan-out's own fields added:
+        ``fan_out``, ``actions``, ``actions_skipped``, ``action_budgets``,
+        ``probe_seconds`` and the folded ``outcome``.
+    """
+    per_action: list[tuple[str, dict]] = []
+    diagnostics: list[dict] = []
+    summary: list[dict] = []
+    failed_checks: list[dict] = []
+    raw_parts: list[str] = []
+    error_bits: list[str] = []
+    budgets: dict[str, float] = {}
+    total = passed = failed = 0
+    duration = 0.0
+
+    for action, budget, sub in runs:
+        budgets[action] = round(budget, 2)
+        out = _outcome.compute_verify_outcome(sub, isolate, requested_action=action)
+        per_action.append((action, out))
+        duration += sub.get("duration_seconds") or 0.0
+        diagnostics.extend(sub.get("diagnostics") or [])
+        raw = sub.get("raw_output") or ""
+        if raw:
+            raw_parts.append(f"=== action {action} ===\n{raw}")
+        if out["status"] != _outcome.PASS:
+            # The per-action detail already names the action and the isolate.
+            error_bits.append(out.get("detail") or f"action {action}: {out['status']}")
+        if out["status"] == _outcome.INCOMPLETE:
+            continue
+        checks = sub.get("check_results") or {}
+        total += checks.get("total", 0)
+        passed += checks.get("passed", 0)
+        failed += checks.get("failed", 0)
+        summary.extend(checks.get("isolate_summary") or [])
+        failed_checks.extend(checks.get("failed_checks") or [])
+
+    outcome = _fold_action_fan_out_outcome(isolate, per_action, skipped)
+    return {
+        "success": outcome["status"] == _outcome.PASS,
+        "diagnostics": diagnostics,
+        "diagnostic_count": len(diagnostics),
+        "error_summary": "; ".join(error_bits),
+        "check_results": {
+            "total": total,
+            "passed": passed,
+            "failed": failed,
+            "isolate_summary": summary,
+            "failed_checks": failed_checks,
+        },
+        "raw_output": "\n".join(raw_parts),
+        "duration_seconds": round(duration, 2),
+        "fan_out": True,
+        "actions": [action for action, _b, _r in runs] + list(skipped),
+        "actions_skipped": list(skipped),
+        "action_budgets": budgets,
+        "probe_seconds": round(probe_seconds, 2),
+        "outcome": outcome,
+    }
+
+
+def _no_check_ran_warning(why: str) -> str:
+    """Ruling 10's warning on a per-action fan-out outcome reached with no run."""
+    from ivy_lsp.mcp.tools import verify_journal
+
+    return f"{verify_journal._NOT_JOURNALLED}no check ran: {why}"
+
+
+def _action_fan_out_without_runs(
+    isolate: str,
+    outcome: dict,
+    why: str,
+    *,
+    probe_seconds: float,
+    base: dict | None = None,
+    unevaluated: list[str] | None = None,
+) -> dict:
+    """The result of a per-action fan-out that ran no ``ivy_check``.
+
+    Every probe-level outcome ends here (67 R3, 22's P5, controller Rulings
+    13 and 21): the probe timed out, failed, or left nothing to run. No check
+    ran, so the caller caches, dates and journals nothing for it, and the
+    warnings say so (Ruling 10). It carries a truthy ``fan_out`` and the
+    per-action fields of `_merge_action_fan_out` with no run in them, so
+    `_with_verify_outcome` keeps its outcome as given.
+
+    Args:
+        isolate: The requested isolate.
+        outcome: The fold-level envelope, with ``mode: "action_fan_out"``.
+        why: What stopped the fan-out, for the warning.
+        probe_seconds: What the probe took; 0 for a fresh cached probe.
+        base: A ``run_ivy_check``-shaped result to build on (P5's
+            `_isolate_failure_result`), or None for an empty one.
+        unevaluated: The actions never run, when they are known.
+
+    Returns:
+        The result to return to the caller.
+    """
+    result = (
+        dict(base)
+        if base is not None
+        else {
+            "diagnostics": [],
+            "diagnostic_count": 0,
+            "check_results": {
+                "total": 0,
+                "passed": 0,
+                "failed": 0,
+                "isolate_summary": [],
+                "failed_checks": [],
+            },
+            "raw_output": "",
+            "duration_seconds": 0.0,
+        }
+    )
+    actions = list(unevaluated or [])
+    result.update(
+        success=False,
+        error_summary=outcome["detail"],
+        fan_out=True,
+        actions=actions,
+        actions_skipped=list(actions),
+        action_budgets={},
+        probe_seconds=round(probe_seconds, 2),
+        outcome=outcome,
+        cached=False,
+        warnings=[_no_check_ran_warning(why)],
+    )
+    logger.info(
+        "[ivy_verify] per-action fan-out of isolate %s ran no check: %s",
+        isolate,
+        why,
+    )
+    return result
+
+
+def _action_fold_envelope(
+    isolate: str,
+    status: str,
+    reason: str,
+    detail: str,
+    *,
+    unevaluated: list[str] | None = None,
+) -> dict:
+    """A fold-level envelope for a per-action fan-out that ran no check.
+
+    Args:
+        isolate: The requested isolate, the envelope's ``subject``.
+        status: An INCOMPLETE or ERROR status.
+        reason: A reason of that status.
+        detail: What happened, opening with `_action_fold_scope`.
+        unevaluated: The actions never run, when they are known.
+
+    Returns:
+        A validated envelope with ``mode: "action_fan_out"``.
+    """
+    out = _outcome.make(
+        "ivy_verify",
+        status,
+        reason=reason,
+        detail=detail,
+        evidence_=_outcome.evidence("checks", unevaluated=unevaluated),
+        mode=_ACTION_FAN_OUT_MODE,
+        subject=isolate,
+        partial=_outcome.is_partial(reason),
+    )
+    _outcome.validate(out)
+    return out
+
+
+def _action_fold_failure(isolate: str, failed: dict) -> dict:
+    """P5's FAIL ``diagnostic_error`` as a fold-level verdict on *isolate*.
+
+    The verdict is ``compute_verify_outcome``'s own for a model that fails to
+    load; it is then moded as the per-action fan-out's (controller Ruling 21).
+    ``label_action_scoped`` is not the route: a fold speaks for several
+    actions, never for one.
+
+    Args:
+        isolate: The requested isolate.
+        failed: `_isolate_failure_result`'s result for it.
+
+    Returns:
+        A validated envelope with ``mode: "action_fan_out"``.
+    """
+    out = dict(_outcome.compute_verify_outcome(failed, isolate))
+    out.update(mode=_ACTION_FAN_OUT_MODE, subject=isolate)
+    _outcome.validate(out)
+    return out
+
+
+class _ActionFanOutPlan(NamedTuple):
+    """What the public-action probe says about ``fan_out=True, isolate=I``.
+
+    Exactly one field is set: the actions to run, an argument error, or a
+    verdict reached with no run.
+
+    Attributes:
+        actions: The public actions to run, in the probe's (sorted) order.
+        refusal: An argument error's message. The handler returns it as its
+            bare ``error_response``, like every other argument error
+            (controller Ruling 23).
+        finished: A verdict reached with no run, returned as it is.
+    """
+
+    actions: tuple[str, ...] = ()
+    refusal: str | None = None
+    finished: dict | None = None
+
+
+def _plan_action_fan_out(
+    relative_path: str,
+    isolate: str,
+    probe: dict,
+    *,
+    budget: float,
+    probe_seconds: float,
+) -> _ActionFanOutPlan:
+    """Read the public-action probe for ``fan_out=True, isolate=I``.
+
+    The outcomes reached here run no ``ivy_check``, so none is cached or
+    journalled. Each verdict among them (1-3 and 6-8) says ``no check ran`` in
+    its warnings (controller Ruling 10). The two argument errors (4 and 5)
+    are only a message, which the handler returns as its bare
+    ``error_response``: no such warning and no scope metadata, like every
+    other argument error (controller Ruling 23). They are checked in this
+    order:
+
+    1. The probe timed out: INCOMPLETE ``timeout``, with every action
+       unevaluated (67 R3). The probe never listed the actions, so
+       ``evidence.unevaluated`` names none and the detail says why.
+    2. The probe could not load the file: FAIL ``diagnostic_error`` (22's P5).
+    3. Any other failed probe, an unparseable one: ERROR ``internal_error``,
+       carrying the probe's message (controller Ruling 13).
+    4. The probe does not list the isolate: an argument error naming
+       ``isolate=`` and listing the file's isolates (controller Ruling 14).
+    5. ``ivy_check`` skips the isolate: an argument error naming ``isolate=``
+       and quoting why (67 R3, with Ruling 6's ``method``).
+    6. The probe could not create the isolate: FAIL ``diagnostic_error`` (P5).
+       Another isolate's error never blocks this one (Ruling 7).
+    7. The isolate has no public action: ERROR ``model_unavailable`` (map
+       #9's 33 ruling 5, 67 R3).
+    8. The probe used the whole budget: INCOMPLETE ``timeout``, with every
+       action unevaluated (67 R3).
+
+    Args:
+        relative_path: The file the caller asked about.
+        isolate: The requested isolate.
+        probe: A ``probe_public_actions`` result, fresh from the cache or run.
+        budget: The caller's ``timeout``, which the probe's time came out of.
+        probe_seconds: What the probe took; 0 for a fresh cached probe.
+
+    Returns:
+        The plan: its ``actions`` when there are public actions to run and
+        budget left to run them, else its ``refusal`` (4 and 5) or its
+        ``finished`` result (every other case).
+    """
+    scope = _action_fold_scope(isolate)
+    status = probe.get("status")
+    message = str(probe.get("message") or f"the public-action probe ended {status}")
+
+    def _without_runs(outcome: dict, why: str, **kwargs: Any) -> _ActionFanOutPlan:
+        return _ActionFanOutPlan(
+            finished=_action_fan_out_without_runs(
+                isolate, outcome, why, probe_seconds=probe_seconds, **kwargs
+            )
+        )
+
+    if status == "timeout":
+        outcome = _action_fold_envelope(
+            isolate,
+            _outcome.INCOMPLETE,
+            "timeout",
+            f"{scope}: the public-action probe used the budget before any "
+            f"action could run, and the actions are unknown ({message})",
+        )
+        return _without_runs(outcome, "the public-action probe timed out")
+    if status == "load_failed":
+        failed = _isolate_failure_result(
+            relative_path,
+            message,
+            diagnostics=list(probe.get("diagnostics") or []),
+            summary=f"{scope}: {message}",
+        )
+        return _without_runs(
+            _action_fold_failure(isolate, failed),
+            "the public-action probe could not load the file",
+            base=failed,
+        )
+    if status != "ok":
+        outcome = _action_fold_envelope(
+            isolate, _outcome.ERROR, "internal_error", f"{scope}: {message}"
+        )
+        return _without_runs(
+            outcome, "the public-action probe's result could not be read"
+        )
+
+    isolates = probe.get("isolates") or {}
+    entry = isolates.get(isolate)
+    if entry is None:
+        listed = ", ".join(sorted(isolates)) if isolates else "none"
+        return _ActionFanOutPlan(
+            refusal=(
+                f"isolate={isolate!r} is not an isolate of this file, so "
+                "fan_out=True has no public actions of it to run; its isolates "
+                f"are: {listed}."
+            )
+        )
+    if entry.get("skipped"):
+        return _ActionFanOutPlan(
+            refusal=(
+                f"isolate={isolate!r} has no action ivy_check would check, so "
+                f"fan_out=True cannot run its actions: {entry.get('skip_detail')}"
+            )
+        )
+    if entry.get("error"):
+        error = str(entry["error"]).strip()
+        failed = _isolate_failure_result(
+            relative_path,
+            error,
+            summary=(
+                f"{scope}: the public-action probe could not create the "
+                f"isolate: {error}"
+            ),
+        )
+        return _without_runs(
+            _action_fold_failure(isolate, failed),
+            f"the public-action probe could not create isolate {isolate}",
+            base=failed,
+        )
+    actions = list(entry.get("actions") or [])
+    if not actions:
+        outcome = _action_fold_envelope(
+            isolate,
+            _outcome.ERROR,
+            "model_unavailable",
+            f"{scope}: the public-action probe lists none, so there is "
+            "nothing to check",
+        )
+        return _without_runs(outcome, f"isolate {isolate} has no public action")
+    if budget - probe_seconds <= 0:
+        outcome = _action_fold_envelope(
+            isolate,
+            _outcome.INCOMPLETE,
+            "timeout",
+            f"{scope}: the public-action probe used the budget "
+            f"({probe_seconds:.2f} of {budget:.2f} s) before any action could run",
+            unevaluated=actions,
+        )
+        return _without_runs(
+            outcome, "the public-action probe used the budget", unevaluated=actions
+        )
+    return _ActionFanOutPlan(actions=tuple(actions))
+
+
 def register_verification_tools(mcp: Any, ctx: Any) -> None:
     """Register verification-related MCP tools."""
     _verify_cache, _verify_cache_lock, _verify_in_flight = create_cache()
+    # The public-action probe's cache (controller Ruling 1): read with
+    # `cached_probe`, filled with `probe_and_cache`; bounded like _verify_cache.
+    _probe_cache = create_probe_cache()
 
     @mcp.tool()
     @safe_tool(ctx=ctx)
@@ -583,7 +1355,8 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 description="Maximum seconds to wait for ivy_check (default "
                 "120); models with many isolates may need longer. Under "
                 "fan_out it is the budget for the whole fan-out, shared "
-                "between the isolates. A value above the tool's effective "
+                "between its runs; a per-action fan-out first spends what "
+                "its public-action probe takes. A value above the tool's effective "
                 "budget (900 s by default; tool_timeouts.ivy_verify in "
                 ".ivy-lsp.yaml raises it) is refused."
             ),
@@ -591,10 +1364,10 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
         fan_out: Annotated[
             bool,
             Field(
-                description="When True and no isolate is named, verify each "
-                "declared isolate in its own run with a fair share of "
-                "timeout; the result names every isolate that reached no "
-                "verdict. Ignored with isolate=."
+                description="When True, verify in separate runs, each with a "
+                "fair share of timeout: every declared isolate with no "
+                "isolate=, or every public action of isolate=. The result "
+                "names each run that reached no verdict."
             ),
         ] = False,
         protocol: Annotated[
@@ -606,6 +1379,28 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 "and warnings say so."
             ),
         ] = None,
+        action: Annotated[
+            str | None,
+            Field(
+                description="Optional exported action of isolate= to check "
+                "alone (ext: prefix accepted). Needs isolate=; refused with "
+                "fan_out=True. Only that action's preservation of the "
+                "invariants is checked."
+            ),
+        ] = None,
+        seed: Annotated[
+            int | None,
+            Field(
+                # Strict (controller Ruling 18a): pydantic's lax mode ran
+                # seed=true as seed 1 and seed="5" as 5 before the handler's
+                # own check could refuse them. It leaves the JSON schema as is.
+                strict=True,
+                description="Optional solver seed (Ivy's seed=, Z3's random "
+                "seed): a non-negative integer. 0 is Ivy's default, the same "
+                "run as none; any other seed is its own run, cached apart and "
+                "journalled with it.",
+            ),
+        ] = None,
     ) -> dict:
         """Runs ivy_check on an Ivy file to verify formal properties.
 
@@ -613,8 +1408,17 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
 
         Run ivy_compile first to catch compilation errors. For fast structural lint, use ivy_diagnostics mode=structural.
 
+        A per-action check (action=) is not an isolate verdict: only that action's preservation of the invariants is checked; initialization and properties are not.
+
         IMPORTANT: verification takes 30s-10min depending on model complexity. Use compact=True (default) to reduce output size.
         """
+        # An empty isolate is no isolate, as the engine already reads it
+        # (controller Ruling 24). Normalised first, before validation and
+        # keying: `isolate is not None` would otherwise make fan_out=True with
+        # isolate="" run the public-action probe, up to the whole timeout,
+        # only to refuse an isolate named "".
+        isolate = isolate or None
+
         # Importability, not PATH: the runner launches `sys.executable -c
         # "from ivy.ivy_check import main"` (core/verification.py's
         # _ivy_entry_command), so a console script on PATH is never used. A
@@ -639,6 +1443,8 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 "isolate": isolate,
                 "use_cache": use_cache,
                 "scope": scope,
+                "action": action,
+                "seed": seed,
             },
         )
 
@@ -652,6 +1458,8 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 "use_cache": use_cache,
                 "scope": scope,
                 "fan_out": fan_out,
+                "action": action,
+                "seed": seed,
             },
         ) as _tt:
             abs_path, err = validated_path_or_error(ctx, relative_path)
@@ -670,6 +1478,49 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     _tt[0] = error_response(str(exc))
                     return _tt[0]
 
+            # action= and seed= (map #9's 33 ruling 1): argument errors that
+            # name the argument, in 22's order -- P1, P2, the ext: strip and
+            # shape (67 R4), then seed. None of them is journalled (Ruling 10):
+            # no check ran. `bare_action` is what is forwarded, keyed,
+            # journalled and labelled from here on; `seed_key` is 0 for none.
+            try:
+                bare_action = _bare_action(action, isolate, fan_out)
+                seed_key = _seed_key(seed)
+            except ValueError as exc:
+                _tt[0] = error_response(str(exc))
+                return _tt[0]
+            seed_arg = seed_key or None
+
+            # A per-action call reads the cached public-action probe, and only
+            # a cached one: it never runs the probe (67 R2).
+            known_actions: list[str] | None = None
+            if bare_action is not None:
+                assert isolate is not None  # _bare_action refused it otherwise
+                verdict = _judge_against_cached_probe(
+                    cached_probe(_probe_cache, abs_path), isolate, bare_action
+                )
+                if verdict.refusal is not None:
+                    _tt[0] = error_response(verdict.refusal)
+                    return _tt[0]
+                if verdict.isolate_error is not None:
+                    # P5: the word ivy_verify gives a model that fails to load.
+                    # No check ran, so nothing is cached, claimed, dated or
+                    # journalled (Ruling 10), and the warnings say so.
+                    from ivy_lsp.mcp.tools import verify_journal
+
+                    failed = _isolate_failure_result(
+                        relative_path, verdict.isolate_error
+                    )
+                    failed["cached"] = False
+                    failed["warnings"] = [
+                        f"{verify_journal._NOT_JOURNALLED}no check ran: the cached "
+                        f"public-action probe could not create isolate {isolate}"
+                    ]
+                    inject_scope_metadata(failed, scope, _resolved_scope)
+                    _tt[0] = _with_verify_outcome(failed, isolate, action=bare_action)
+                    return _tt[0]
+                known_actions = verdict.known_actions
+
             # A fan-out and a whole-file run over the same file are different
             # verifications over different scopes, so they get different keys.
             # Sharing ``(abs_path, None)`` let a plain request be answered from
@@ -682,8 +1533,21 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # that degrades to a whole-file run therefore stores that result in
             # the fan-out slot, where a later fan-out request finds a verdict
             # over a wider scope than it asked for -- never a narrower one.
+            #
+            # The action and the seed are key parts too (map #9's 33 ruling 3,
+            # 67 R5): a per-action run never answers a whole-isolate call or the
+            # reverse, and a different seed is a different run. One key serves
+            # the cache, the in-flight set and the fingerprint ledger.
+            #
+            # ``fan_out=True`` with ``isolate=I`` is the per-action fan-out (map
+            # #9's 33 ruling 5). Its fold speaks for I's public actions, never
+            # for I as a whole, so it takes the reserved action slot: a
+            # whole-isolate call is never served the fold, nor the reverse.
+            # Its sub-runs are ordinary per-action entries; see Phase 3.
+            action_fan_out = fan_out and isolate is not None
             entry_slot = FAN_OUT_CACHE_SLOT if fan_out and isolate is None else isolate
-            cache_key = (abs_path, entry_slot)
+            action_slot = ACTION_FAN_OUT_SLOT if action_fan_out else bare_action
+            cache_key = verify_cache_key(abs_path, entry_slot, action_slot, seed_key)
 
             # Phase 1: Acquire lock, check cache / in-flight
             async with _verify_cache_lock:
@@ -692,7 +1556,12 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     if cache_is_fresh(entry, abs_path):
                         cached_result = dict(entry.result)
                         cached_result["cached"] = True
-                        _tt[0] = _with_verify_outcome(cached_result, isolate)
+                        _tt[0] = _with_verify_outcome(
+                            cached_result,
+                            isolate,
+                            action=bare_action,
+                            known_actions=known_actions,
+                        )
                         return _tt[0]
                     else:
                         # Stale — remove from cache
@@ -700,8 +1569,8 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
 
                 # In-flight dedup: ALWAYS check, regardless of use_cache.
                 # Prevents spawning duplicate ivy_check for the same
-                # (file, isolate) pair.  use_cache=False callers still
-                # get a fresh run — just sequentially, not concurrently.
+                # (file, isolate, action, seed) key.  use_cache=False callers
+                # still get a fresh run — just sequentially, not concurrently.
                 if cache_key in _verify_in_flight:
                     need_wait = True
                 else:
@@ -721,7 +1590,10 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                                     cached_result = dict(entry.result)
                                     cached_result["cached"] = True
                                     _tt[0] = _with_verify_outcome(
-                                        cached_result, isolate
+                                        cached_result,
+                                        isolate,
+                                        action=bare_action,
+                                        known_actions=known_actions,
                                     )
                                     return _tt[0]
                             # use_cache=False or cache miss — claim slot for fresh run
@@ -755,35 +1627,85 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 closure = resolve_include_closure(abs_path, ctx.include_resolver)
 
                 fan_out_isolates: list[str] = []
+                fan_out_actions: list[str] = []
+                probe_seconds = 0.0
                 fan_out_skipped_reason: str | None = None
-                if fan_out:
-                    if isolate is not None:
+                if action_fan_out:
+                    assert isolate is not None  # action_fan_out says so
+                    # The action list is the public-action probe's (67 R1). A
+                    # fresh cached probe is its answer, so no subprocess runs
+                    # and it costs nothing (controller Ruling 20), whatever
+                    # use_cache says: that governs the verify cache. Otherwise
+                    # the probe is the budget's first consumer, and what it
+                    # takes comes out of timeout before the fair share is split
+                    # (R3). `probe_and_cache` caches only an ok probe.
+                    lookup = cached_probe(_probe_cache, abs_path)
+                    if lookup.fresh and lookup.result is not None:
+                        probe = lookup.result
+                    else:
+                        started = time.monotonic()
+                        probe = await probe_and_cache(
+                            _probe_cache,
+                            abs_path,
+                            closure=closure,
+                            content_sha=content_sha,
+                            staging_dir=ctx.staging_dir,
+                            resolver=ctx.include_resolver,
+                            timeout=timeout,
+                        )
+                        probe_seconds = max(0.0, time.monotonic() - started)
+                    plan = _plan_action_fan_out(
+                        relative_path,
+                        isolate,
+                        probe,
+                        budget=timeout,
+                        probe_seconds=probe_seconds,
+                    )
+                    finished = plan.finished
+                    if plan.refusal is not None or finished is not None:
+                        # No check ran (controller Ruling 10): nothing is
+                        # cached, dated or journalled. The slot this call
+                        # claimed is released here, since this return bypasses
+                        # Phase 3; a leaked one would hold the next caller in
+                        # the 60-second dedup poll.
+                        async with _verify_cache_lock:
+                            _verify_in_flight.discard(cache_key)
+                        if finished is None:
+                            # The bare argument error every other one is
+                            # (controller Ruling 23).
+                            _tt[0] = error_response(str(plan.refusal))
+                            return _tt[0]
+                        inject_scope_metadata(finished, scope, _resolved_scope)
+                        _tt[0] = finished
+                        return _tt[0]
+                    fan_out_actions = list(plan.actions)
+                elif fan_out:
+                    detected = await _detect_isolates(ctx, abs_path, closure)
+                    if detected is None:
+                        # Never say "this file declares none" on the
+                        # strength of a model nobody read. That is a claim
+                        # about the file, and no one checked it.
                         fan_out_skipped_reason = (
-                            "isolate= names one isolate already; fan-out "
-                            "divides a whole-file run"
+                            "the semantic model is not built, so this "
+                            "file's isolates could not be read"
+                        )
+                    elif not detected:
+                        fan_out_skipped_reason = (
+                            "no isolate is declared by this file or its includes"
                         )
                     else:
-                        detected = await _detect_isolates(ctx, abs_path, closure)
-                        if detected is None:
-                            # Never say "this file declares none" on the
-                            # strength of a model nobody read. That is a claim
-                            # about the file, and no one checked it.
-                            fan_out_skipped_reason = (
-                                "the semantic model is not built, so this "
-                                "file's isolates could not be read"
-                            )
-                        elif not detected:
-                            fan_out_skipped_reason = (
-                                "no isolate is declared by this file or its includes"
-                            )
-                        else:
-                            fan_out_isolates = detected
+                        fan_out_isolates = detected
 
-                def _store(key_isolate: str | None, payload: dict) -> CacheEntry:
+                def _store(key: VerifyKey, payload: dict) -> CacheEntry:
                     """Cache one result. Caller must hold ``_verify_cache_lock``.
 
-                    Returns the entry it stored, so the caller can persist its
-                    fingerprint without rebuilding one that might differ.
+                    Args:
+                        key: The result's `VerifyKey`, from `verify_cache_key`.
+                        payload: The result to cache (copied).
+
+                    Returns:
+                        The entry it stored, so the caller can persist its
+                        fingerprint without rebuilding one that might differ.
                     """
                     entry = CacheEntry(
                         result=dict(payload),
@@ -792,12 +1714,42 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                         content_sha=content_sha,
                         closure_complete=closure.complete,
                     )
-                    _verify_cache[(abs_path, key_isolate)] = entry
+                    _verify_cache[key] = entry
                     evict_oldest(_verify_cache)
                     return entry
 
-                # Phase 2: Run subprocess WITHOUT holding lock
-                if fan_out_isolates:
+                # Phase 2: Run subprocess WITHOUT holding lock. Every run of
+                # the call gets its seed (controller Ruling 16).
+                if fan_out_actions:
+                    assert isolate is not None  # only action_fan_out sets them
+
+                    async def _run_action(act: str, budget: float) -> dict:
+                        # One action of isolate=, through the runner the
+                        # single-action path uses (map #9's 33 ruling 5).
+                        sub = await shared_ivy_check(
+                            filepath=abs_path,
+                            isolate=isolate,
+                            staging_dir=ctx.staging_dir,
+                            resolver=ctx.include_resolver,
+                            timeout=budget,
+                            action=act,
+                            seed=seed_arg,
+                        )
+                        _enrich_counterexample(sub)
+                        return sub
+
+                    # The isolate fan-out's own schedule, over what the probe
+                    # left of the budget (67 R3): no second scheme.
+                    runs, skipped = await _run_isolates(
+                        _run_action,
+                        fan_out_actions,
+                        timeout - probe_seconds,
+                        unit="action",
+                    )
+                    result = _merge_action_fan_out(
+                        isolate, runs, skipped, probe_seconds
+                    )
+                elif fan_out_isolates:
 
                     async def _run_one(iso: str, budget: float) -> dict:
                         sub = await shared_ivy_check(
@@ -806,6 +1758,8 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                             staging_dir=ctx.staging_dir,
                             resolver=ctx.include_resolver,
                             timeout=budget,
+                            action=None,
+                            seed=seed_arg,
                         )
                         _enrich_counterexample(sub)
                         return sub
@@ -821,6 +1775,8 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                         staging_dir=ctx.staging_dir,
                         resolver=ctx.include_resolver,
                         timeout=timeout,
+                        action=bare_action,
+                        seed=seed_arg,
                     )
                     _enrich_counterexample(result)
                     if fan_out:
@@ -843,10 +1799,18 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     # A fan-out sub-run is a real (file, isolate) verification,
                     # so it is stored the way an explicit isolate= call stores
                     # one -- with its own check_results, which the synthesised
-                    # entries below never carry.
-                    for iso, _budget, sub in runs:
-                        _store(iso, sub)
-                    entry_stored = _store(entry_slot, result)
+                    # entries below never carry -- under the call's seed. A
+                    # per-action sub-run is stored the way an explicit action=
+                    # call stores one, so a later action= call is served it.
+                    for name, _budget, sub in runs:
+                        if action_fan_out:
+                            sub_key = verify_cache_key(
+                                abs_path, isolate, name, seed_key
+                            )
+                        else:
+                            sub_key = verify_cache_key(abs_path, name, None, seed_key)
+                        _store(sub_key, sub)
+                    entry_stored = _store(cache_key, result)
 
                     # Date the result the caller is about to receive. One
                     # record per call, for the entry slot only: a fan-out's
@@ -857,7 +1821,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     _record_fingerprint(
                         ctx,
                         relative_path,
-                        (abs_path, entry_slot),
+                        cache_key,
                         entry_stored,
                         tool="ivy_verify",
                         result=result,
@@ -875,6 +1839,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                             include_mtimes=closure.mtimes,
                             content_sha=content_sha,
                             closure_complete=closure.complete,
+                            seed=seed_key,
                         )
 
                     _verify_in_flight.discard(cache_key)
@@ -883,10 +1848,90 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     _verify_in_flight.discard(cache_key)
                 raise
 
+            # The verdict and the journal rows are read from the run as it
+            # ended, BEFORE the compact strip and the raw-output cap below
+            # (controller Ruling 19). Ivy's refusal of an unknown action can
+            # survive only as raw_output's last non-empty line (Ruling 12), so
+            # either cut turned ERROR unknown_action into INCOMPLETE aborted,
+            # on the fresh result and in its journal row, while the cache hit,
+            # which reads the stored unstripped copy, said unknown_action. The
+            # two steps sit together so they always read the same dict.
+            _with_verify_outcome(
+                result, isolate, action=bare_action, known_actions=known_actions
+            )
+
+            from ivy_lsp.mcp.tools import verify_journal
+
+            # Each fan-out sub-run is journalled on its own, never the merged
+            # dict. ``verify_result_events`` reads the merged shape as one run:
+            # a single unfinished isolate makes it INCOMPLETE, and an
+            # INCOMPLETE run with no isolate= requested yields one event under
+            # ALL_ISOLATES -- so journalling the merge would replace every
+            # verdict the other isolates did reach with one run-level word, on
+            # the surface the hooks read.
+            #
+            # A per-action fan-out's sub-run is journalled under its isolate
+            # with its action, from its own unstripped result (controller
+            # Ruling 19), and its merged fold never: with no sub-run at all,
+            # there is no row to write (Ruling 10), never one whole-isolate
+            # row for the fold.
+            journal_warnings: list[str] = []
+            if runs or action_fan_out:
+                for name, _budget, sub in runs:
+                    if action_fan_out:
+                        sub_warnings = verify_journal.journal_verify_result(
+                            ctx,
+                            relative_path,
+                            isolate,
+                            sub,
+                            protocol,
+                            action=name,
+                            seed=seed_arg,
+                        )
+                    else:
+                        sub_warnings = verify_journal.journal_verify_result(
+                            ctx, relative_path, name, sub, protocol, seed=seed_arg
+                        )
+                    journal_warnings.extend(sub_warnings)
+                    # The writer records what it wrote on the sub-run dict it
+                    # was handed; the merged result is what the caller (and the
+                    # stamping hook) sees, so lift the ids onto it.
+                    if sub.get("journal_event_ids"):
+                        result.setdefault("journal_event_ids", []).extend(
+                            sub["journal_event_ids"]
+                        )
+                        result["journal_protocol_dir"] = sub["journal_protocol_dir"]
+                if not runs:
+                    journal_warnings.append(
+                        _no_check_ran_warning(
+                            "the budget was spent before the first action started"
+                        )
+                    )
+                # One cause -- no active workflow, say -- yields the identical
+                # warning once per isolate. Saying it N times tells the caller
+                # nothing the first one did not.
+                journal_warnings = list(dict.fromkeys(journal_warnings))
+            else:
+                # With the call's protocol, action and seed (drift item (c)):
+                # every row of an action-scoped run carries its action, and a
+                # non-zero seed is carried too.
+                journal_warnings = verify_journal.journal_verify_result(
+                    ctx,
+                    relative_path,
+                    isolate,
+                    result,
+                    protocol,
+                    action=bare_action,
+                    seed=seed_arg,
+                )
+            if journal_warnings:
+                result.setdefault("warnings", []).extend(journal_warnings)
+
             # Strip verbose fields in compact mode. The structured
             # counterexample stays: it is the machine-addressable form
             # (assertion, assertion_line, per-step assignments) callers need to
             # locate a failure, and it is bounded in size unlike raw_output.
+            # Only what is returned is cut; the outcome above is already set.
             if compact:
                 result.pop("raw_output", None)
 
@@ -904,43 +1949,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
 
             inject_scope_metadata(result, scope, _resolved_scope)
 
-            from ivy_lsp.mcp.tools import verify_journal
-
-            # Each fan-out sub-run is journalled on its own, never the merged
-            # dict. ``verify_result_events`` reads the merged shape as one run:
-            # a single unfinished isolate makes it INCOMPLETE, and an
-            # INCOMPLETE run with no isolate= requested yields one event under
-            # ALL_ISOLATES -- so journalling the merge would replace every
-            # verdict the other isolates did reach with one run-level word, on
-            # the surface the hooks read.
-            journal_warnings: list[str] = []
-            if runs:
-                for iso, _budget, sub in runs:
-                    journal_warnings.extend(
-                        verify_journal.journal_verify_result(
-                            ctx, relative_path, iso, sub, protocol
-                        )
-                    )
-                    # The writer records what it wrote on the sub-run dict it
-                    # was handed; the merged result is what the caller (and the
-                    # stamping hook) sees, so lift the ids onto it.
-                    if sub.get("journal_event_ids"):
-                        result.setdefault("journal_event_ids", []).extend(
-                            sub["journal_event_ids"]
-                        )
-                        result["journal_protocol_dir"] = sub["journal_protocol_dir"]
-                # One cause -- no active workflow, say -- yields the identical
-                # warning once per isolate. Saying it N times tells the caller
-                # nothing the first one did not.
-                journal_warnings = list(dict.fromkeys(journal_warnings))
-            else:
-                journal_warnings = verify_journal.journal_verify_result(
-                    ctx, relative_path, isolate, result, protocol
-                )
-            if journal_warnings:
-                result.setdefault("warnings", []).extend(journal_warnings)
-
-            _tt[0] = _with_verify_outcome(result, isolate)
+            _tt[0] = result
             return _tt[0]
 
     @mcp.tool()
@@ -1031,10 +2040,11 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 only tool of the two that completes on a real target, so
                 without this the ledger would be empty wherever it matters.
                 """
+                # The ledger's one key shape (67 R5): no action, seed 0.
                 _record_fingerprint(
                     ctx,
                     relative_path,
-                    (abs_path, isolate),
+                    verify_cache_key(abs_path, isolate),
                     CacheEntry(
                         result={},
                         file_mtime=get_file_mtime(abs_path),

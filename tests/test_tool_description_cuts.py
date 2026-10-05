@@ -60,12 +60,15 @@ _TOUCHED_FILES = (
     "analysis.py",
 )
 
-# Ticket 41's row: the whole registered description of ivy_verify (458 chars).
+# Ticket 41's row: the whole registered description of ivy_verify (458 chars),
+# plus the one per-action sentence 41 keeps in the description for 22 (616).
 _VERIFY_DESCRIPTION = """Runs ivy_check on an Ivy file to verify formal properties.
 
 Returns: {success, diagnostics: [{file, line, severity, message}], check_results, cached, duration_seconds, warnings?, journal_event_ids?, journal_protocol_dir?}
 
 Run ivy_compile first to catch compilation errors. For fast structural lint, use ivy_diagnostics mode=structural.
+
+A per-action check (action=) is not an isolate verdict: only that action's preservation of the invariants is checked; initialization and properties are not.
 
 IMPORTANT: verification takes 30s-10min depending on model complexity. Use compact=True (default) to reduce output size."""
 
@@ -218,6 +221,17 @@ _STRIPPED_SCHEMAS = {
                 "anyOf": [{"type": "string"}, {"type": "null"}],
                 "default": None,
                 "title": "Protocol",
+            },
+            # Engine Landing 22: appended, so every earlier position is kept.
+            "action": {
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "default": None,
+                "title": "Action",
+            },
+            "seed": {
+                "anyOf": [{"type": "integer"}, {"type": "null"}],
+                "default": None,
+                "title": "Seed",
             },
         },
         "required": ["relative_path"],
@@ -462,7 +476,7 @@ class TestVerbatimTexts:
     async def test_ivy_verify_description_is_ticket_41s_text(self, app):
         tool = await _tool(app, "ivy_verify")
         assert tool.description == _VERIFY_DESCRIPTION
-        assert len(tool.description) == 458
+        assert len(tool.description) == 616
 
     @pytest.mark.asyncio
     async def test_ivy_verify_protocol_field_is_ticket_41_ruling_2s_text(self, app):

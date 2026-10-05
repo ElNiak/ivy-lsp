@@ -10,19 +10,21 @@ from __future__ import annotations
 
 import contextlib
 import glob
+import json
 import logging
 import os
 import shutil
 import sys
 from typing import Any
 
+from ivy_lsp.core import public_action_probe
 from ivy_lsp.core.environment import detect_z3_dir, ivy_stdlib_dir
 from ivy_lsp.core.workspace.detection import (
     _IVYWORKSPACE_FILENAME,
     detect_ivy_workspace,
 )
 from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
-from ivy_lsp.infra.utils.async_subprocess import run_ivy_subprocess
+from ivy_lsp.infra.utils.async_subprocess import SubprocessResult, run_ivy_subprocess
 from ivy_lsp.infra.utils.ivy_output import (
     extract_error_summary,
     parse_check_results,
@@ -145,11 +147,35 @@ async def run_ivy_check(
     staging_dir: str | None = None,
     timeout: float = 120.0,
     resolver: Any | None = None,
+    action: str | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     """Run ivy_check and return structured diagnostics.
 
     If staging_dir is provided, resolves the filepath through it
     so that include resolution works correctly.
+
+    The arguments are forwarded, not validated: the caller (the ``ivy_verify``
+    tool) owns validation. The command is ``isolate=``, ``action=``, ``seed=``
+    (each only when given), then the basename.
+
+    Args:
+        filepath: The ``.ivy`` file to check.
+        isolate: Ivy's ``isolate=``; None checks every isolate.
+        staging_dir: The flat staging root, or None.
+        timeout: Wall-clock seconds before the run is killed.
+        resolver: The workspace's ``IncludeResolver``, or None.
+        action: Ivy's ``action=`` (``ivy_check.py:43``): check only that
+            exported action's preservation of the invariants. None adds
+            nothing.
+        seed: Ivy's ``seed=`` (Z3's ``smt.random_seed``, ``ivy_solver.py:46``).
+            0 and None add nothing: Ivy's default seed is 0, so they are the
+            same run (map #9's 33 ruling 1).
+
+    Returns:
+        ``success``, ``diagnostics``, ``diagnostic_count``, ``error_summary``,
+        ``check_results``, ``raw_output`` and ``duration_seconds``, plus
+        ``timed_out: True`` when the run hit *timeout*.
     """
     with timed_phase(
         log,
@@ -157,13 +183,22 @@ async def run_ivy_check(
         phase="verification",
         name="ivy_check",
         channel="tool",
-        payload={"filepath": filepath, "isolate": isolate},
+        payload={
+            "filepath": filepath,
+            "isolate": isolate,
+            "action": action,
+            "seed": seed,
+        },
     ):
         resolved = resolve_staging_path(filepath, staging_dir, resolver=resolver)
         cwd = os.path.dirname(resolved)
         cmd = _ivy_entry_command("ivy_check", "main")
         if isolate:
             cmd.append(f"isolate={isolate}")
+        if action:
+            cmd.append(f"action={action}")
+        if seed:
+            cmd.append(f"seed={seed}")
         cmd.append(os.path.basename(resolved))
 
         result = await run_ivy_subprocess(
@@ -204,12 +239,231 @@ async def run_ivy_check(
         data={
             "filepath": filepath,
             "isolate": isolate,
+            "action": action,
+            "seed": seed,
             "success": response["success"],
             "diagnostic_count": response["diagnostic_count"],
         },
         level=logging.INFO,
     )
     return response
+
+
+#: The public-action probe's closed statuses (see :func:`probe_public_actions`).
+PROBE_STATUSES = frozenset({"ok", "timeout", "load_failed", "unparseable"})
+
+# Lines of the probe's output (the result line excluded) kept on every shape.
+_PROBE_TAIL_LINES = 40
+
+# One isolate's entry in an `ok` result: exactly these keys.
+_PROBE_ENTRY_KEYS = frozenset({"actions", "skipped", "skip_detail", "error"})
+
+
+async def probe_public_actions(
+    filepath: str,
+    staging_dir: str | None = None,
+    timeout: float = 120.0,
+    resolver: Any | None = None,
+) -> dict[str, Any]:
+    """Return every isolate's public actions, as ``ivy_check`` would check them.
+
+    The public-action probe (Engine Landing 67 R1). One subprocess loads the
+    file once under the canonical Ivy and walks ``ivy_check``'s own
+    per-isolate loop with no solver call; the child's code and its result
+    line are :mod:`ivy_lsp.core.public_action_probe`'s. It is staged and run
+    as :func:`run_ivy_check` is: the same :func:`resolve_staging_path`,
+    ``cwd`` the staged copy's directory, the basename as the argument,
+    ``sys.executable -c`` (never ``-m``), through :func:`run_ivy_subprocess`
+    with *timeout*.
+
+    Nothing is cached here. The cache, keyed by the closure fingerprint, is
+    the MCP layer's (67 R1, R2).
+
+    Args:
+        filepath: The ``.ivy`` file to probe.
+        staging_dir: The flat staging root, or None.
+        timeout: Wall-clock seconds before the probe is killed. The caller
+            takes it out of its own budget (67 R3).
+        resolver: The workspace's ``IncludeResolver``, or None.
+
+    Returns:
+        A dict with exactly these keys, whatever the status:
+
+        - ``status``, one of :data:`PROBE_STATUSES`:
+
+          - ``"ok"``: the file loaded, and ``isolates`` holds every isolate,
+            including any whose ``create_isolate`` failed (see ``error``).
+          - ``"timeout"``: the run hit *timeout*. This wins even over a result
+            line printed before the kill, by the predicate
+            :func:`run_ivy_check` uses for ``timed_out``. (67 R3: INCOMPLETE
+            ``timeout``.)
+          - ``"load_failed"``: the module itself did not load. (67 R3: the
+            check's own ERROR, ``compile_error``.)
+          - ``"unparseable"``: the run ended with no result line, or with one
+            that is not the probe's shape: a crash, Ivy's usage exit, a
+            missing file, or a child from another revision. Never an empty
+            success.
+        - ``isolates``: on ``ok``, ``{name: entry}``; otherwise ``{}``. Every
+          entry has exactly the keys ``actions``, ``skipped``, ``skip_detail``
+          and ``error``, and is one of three kinds:
+
+          - checkable: ``actions`` lists the isolate's public actions as
+            sorted bare names (``ext:`` stripped); the other three are None.
+          - skipped, because ``ivy_check`` never checks an action there:
+            ``actions`` is ``[]``, ``skipped`` is a key of
+            :data:`~ivy_lsp.core.public_action_probe.SKIP_REASONS`
+            (``extract``, ``trusted``, ``isolate_proof``, or ``method`` for a
+            non-``ic`` method such as ``mc``), and ``skip_detail`` is the
+            phrase to quote, naming the method for ``method``.
+          - failed: ``actions`` is ``[]`` and ``error`` is the ``IvyError``
+            message ``create_isolate`` raised for this isolate alone (the
+            controller's Ruling 7: B's ERROR ``compile_error`` when it is the
+            requested isolate, and nothing for any other). It is not in
+            ``diagnostics``; :func:`parse_ivy_output` reads it.
+
+          Under ``#lang ivy1.7`` the isolate ``this`` is always present and
+          never skipped.
+        - ``message``: None on ``ok``. Otherwise one sentence saying what
+          happened; on ``load_failed`` it carries Ivy's error.
+        - ``diagnostics``: :func:`parse_ivy_output` of the output with the
+          result line excluded (Ivy's warnings on ``ok``, its error on
+          ``load_failed``).
+        - ``duration_seconds``: the run's wall-clock seconds, to 0.01.
+        - ``raw_output_tail``: the output's last lines, result line excluded.
+    """
+    with timed_phase(
+        log,
+        category=LogCategory.PERFORMANCE,
+        phase="verification",
+        name="public_action_probe",
+        channel="tool",
+        payload={"filepath": filepath},
+    ):
+        resolved = resolve_staging_path(filepath, staging_dir, resolver=resolver)
+        cwd = os.path.dirname(resolved)
+        cmd = [
+            sys.executable,
+            "-c",
+            f"import sys; from {public_action_probe.__name__} import main; "
+            "sys.exit(main())",
+            os.path.basename(resolved),
+        ]
+        result = await run_ivy_subprocess(
+            cmd, name="public_action_probe", timeout=timeout, cwd=cwd
+        )
+
+    response = _probe_response(result)
+    log_phase(
+        log,
+        category=LogCategory.DIAGNOSTIC,
+        phase="verification",
+        message="public-action probe completed",
+        data={
+            "filepath": filepath,
+            "status": response["status"],
+            "isolate_count": len(response["isolates"]),
+        },
+        level=logging.INFO,
+    )
+    return response
+
+
+def _probe_response(result: SubprocessResult) -> dict[str, Any]:
+    """Read one probe run into :func:`probe_public_actions`'s closed shape."""
+    marker = public_action_probe.RESULT_MARKER
+    output = [line for line in result.output_lines if not line.startswith(marker)]
+    result_lines = [line for line in result.output_lines if line.startswith(marker)]
+
+    status: str = "unparseable"
+    isolates: dict[str, dict[str, Any]] = {}
+    message: str | None
+    if "Timed out" in result.message:
+        status = "timeout"
+        message = f"the public-action probe did not finish: {result.message}"
+    elif not result_lines:
+        message = f"the public-action probe printed no result line ({result.message})"
+    else:
+        try:
+            status, isolates, message = _decode_probe_line(result_lines[-1])
+        except ValueError as exc:
+            message = f"the public-action probe's result line is malformed: {exc}"
+
+    return {
+        "status": status,
+        "isolates": isolates,
+        "message": message,
+        # The result line stays out: its JSON can quote Ivy's error, which the
+        # unanchored diagnostic patterns would read with the marker as a file.
+        "diagnostics": parse_ivy_output("\n".join(output)),
+        "duration_seconds": round(result.duration, 2),
+        "raw_output_tail": "\n".join(output[-_PROBE_TAIL_LINES:]).strip(),
+    }
+
+
+def _decode_probe_line(
+    line: str,
+) -> tuple[str, dict[str, dict[str, Any]], str | None]:
+    """Decode the probe's result line into ``(status, isolates, message)``.
+
+    Args:
+        line: The last output line carrying the probe's result marker.
+
+    Returns:
+        ``("ok", isolates, None)`` or ``("load_failed", {}, message)``.
+
+    Raises:
+        ValueError: The line is not the probe's shape; the message names what
+            is wrong (``json.JSONDecodeError`` is a ``ValueError``).
+    """
+    payload = json.loads(line[len(public_action_probe.RESULT_MARKER) :])
+    if not isinstance(payload, dict):
+        raise ValueError("not a JSON object")
+    status = payload.get("status")
+    if status == "load_failed":
+        child_message = payload.get("message")
+        if not isinstance(child_message, str):
+            raise ValueError("load_failed carries no message")
+        return (
+            status,
+            {},
+            f"the public-action probe stopped on Ivy's error: {child_message}",
+        )
+    if status != "ok":
+        raise ValueError(f"unknown status {status!r}")
+
+    raw_isolates = payload.get("isolates")
+    if not isinstance(raw_isolates, dict):
+        raise ValueError("ok carries no isolates object")
+    isolates: dict[str, dict[str, Any]] = {}
+    for name, entry in raw_isolates.items():
+        if not isinstance(entry, dict) or set(entry) != _PROBE_ENTRY_KEYS:
+            raise ValueError(
+                f"isolate {name!r} is not {{actions, skipped, skip_detail, error}}"
+            )
+        actions, skipped = entry["actions"], entry["skipped"]
+        skip_detail, error = entry["skip_detail"], entry["error"]
+        if not isinstance(actions, list) or not all(
+            isinstance(action, str) for action in actions
+        ):
+            raise ValueError(f"isolate {name!r}: actions is not a list of names")
+        if skipped is not None and not (
+            isinstance(skipped, str) and skipped in public_action_probe.SKIP_REASONS
+        ):
+            raise ValueError(f"isolate {name!r}: unknown skip reason {skipped!r}")
+        if (skipped is None) != (skip_detail is None) or not isinstance(
+            skip_detail, (str, type(None))
+        ):
+            raise ValueError(f"isolate {name!r}: skip_detail does not match skipped")
+        if not isinstance(error, (str, type(None))):
+            raise ValueError(f"isolate {name!r}: error is not a message")
+        if (skipped is not None or error is not None) and actions:
+            raise ValueError(
+                f"isolate {name!r}: a skipped or failed isolate lists actions"
+            )
+        if skipped is not None and error is not None:
+            raise ValueError(f"isolate {name!r}: both skipped and failed")
+        isolates[name] = dict(entry)
+    return status, isolates, None
 
 
 def _nearest_marker_dir(start_dir: str) -> str | None:

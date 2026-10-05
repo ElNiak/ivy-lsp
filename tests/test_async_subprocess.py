@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -174,7 +175,13 @@ class TestRunIvySubprocessErrors:
         assert result.success is False
         assert "not found on PATH" in result.message
 
-    async def test_cwd(self, tmp_path):
+    async def test_cwd(self, tmp_path, monkeypatch):
+        # A real child in tmp_path that inherits COV_CORE_* finds no
+        # pyproject.toml there and writes statement coverage data, which
+        # breaks the suite's coverage combine (Engine Landing 22, Slice A).
+        for key in list(os.environ):
+            if key.startswith(("COV_CORE_", "COVERAGE_")):
+                monkeypatch.delenv(key)
         result = await run_ivy_subprocess(
             [sys.executable, "-c", "import os; print(os.getcwd())"],
             timeout=10.0,

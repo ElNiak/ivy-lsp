@@ -185,7 +185,9 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "verify_result": {
         "required": ("status", "isolate"),
-        "optional": ("cycle", "duration_s", "reason"),
+        # `action` on an action-scoped run, `seed` when non-zero (map #9's 33
+        # ruling 3; Engine Landing 41 ruling 3).
+        "optional": ("cycle", "duration_s", "reason", "action", "seed"),
     },
     "iut_result": {
         "required": ("iut", "verdict"),
@@ -246,6 +248,8 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
                 "lock_contended",
                 "ivy_install_mismatch",
                 "no_files_matched",
+                "unknown_action",
+                "model_unavailable",
                 "internal_error",
             }
         ),

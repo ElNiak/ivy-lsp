@@ -2,9 +2,12 @@
 
 Derives one event per isolate from a completed ``ivy_check`` run and
 appends them to the protocol's workflow journal under one lock. The
-plugin's journaling contract (§3) fixes the payload to ``status`` and
-``isolate`` plus an optional ``reason``; this module is the event's only
-code producer. Every word it writes is the one
+payload is ``status`` and ``isolate``, plus an optional ``reason``, an
+optional ``action`` on every event of an action-scoped run, and an optional
+``seed`` when the run's solver seed was non-zero (map #9's 33 ruling 3;
+``workflow_state._EVENT_PAYLOAD_SCHEMA`` is the engine's copy of the
+plugin's journaling contract §3). This module is the event's only code
+producer. Every word it writes is the one
 :func:`ivy_lsp.mcp.outcome.compute_verify_outcome` derived for the same run,
 so the journal and the tool result cannot describe one run differently. An
 isolate is PASS only when at least one of its checks was evaluated. A run
@@ -55,14 +58,23 @@ ALL_ISOLATES = "*"
 def _has_no_isolate_verdicts(status: str | None, reason: str | None) -> bool:
     """Whether the run's word describes the whole run rather than one isolate.
 
-    ``compute_verify_outcome`` reaches INCOMPLETE and the ``diagnostic_error``
-    FAIL before it reads a single ``isolate_summary`` entry, so there is
-    nothing to spread across isolates. ``check_failed`` is the other FAIL --
-    the one that did read them -- and it is derived per isolate instead.
-    ERROR is kept in the test defensively: ``compute_verify_outcome`` never
-    produces it (its ``make`` calls are PASS, FAIL and VACUOUS only, checked
-    2026-09-10), so no ``*`` event ever carries a status the PROJECT.md
-    renderer's ``verify_result`` enum does not list.
+    ``compute_verify_outcome`` reaches INCOMPLETE, ERROR and the
+    ``diagnostic_error`` FAIL before it reads a single ``isolate_summary``
+    entry, so there is nothing to spread across isolates. ``check_failed`` is
+    the other FAIL -- the one that did read them -- and it is derived per
+    isolate instead.
+
+    ERROR is no longer only defensive (Engine Landing 22, controller Ruling 9).
+    ``compute_verify_outcome`` derives exactly one ERROR, ``unknown_action``:
+    an action-scoped run whose output carries Ivy's own "X is not an exported
+    action of any isolate". So the journal writes that run's one word as the
+    tool reports it. ``model_unavailable`` is built by the tool and never
+    derived from a result. The ``unknown_action`` row is always written under
+    the requested isolate, never :data:`ALL_ISOLATES`, because
+    ``compute_verify_outcome`` refuses an action without an isolate. So no
+    ``*`` event ever carries ERROR. The PROJECT.md renderer's ``verify_result``
+    enum lists no ERROR, and ``render-project-md.py`` reads such a row as
+    NOT_RUN with a warning.
 
     Args:
         status: The outcome's status.
@@ -74,21 +86,51 @@ def _has_no_isolate_verdicts(status: str | None, reason: str | None) -> bool:
     return status in (INCOMPLETE, ERROR) or reason == "diagnostic_error"
 
 
-def _payload(status: str, isolate: str, reason: str | None) -> dict:
-    """One ``verify_result`` payload. ``reason`` is omitted when there is none."""
-    payload = {"status": status, "isolate": isolate}
+def _payload(
+    status: str,
+    isolate: str,
+    reason: str | None,
+    action: str | None = None,
+    seed: int | None = None,
+) -> dict:
+    """One ``verify_result`` payload.
+
+    ``reason`` is omitted when there is none, ``action`` when the run was not
+    action-scoped, and ``seed`` when it is None or 0 -- Ivy's default seed is
+    0, so ``seed=0`` and no seed are the same run (map #9's 33 ruling 1).
+    """
+    payload: dict[str, Any] = {"status": status, "isolate": isolate}
     if reason:
         payload["reason"] = reason
+    if action:
+        payload["action"] = action
+    if seed:
+        payload["seed"] = seed
     return payload
 
 
-def verify_result_events(result: dict, requested_isolate: str | None) -> list[dict]:
+def verify_result_events(
+    result: dict,
+    requested_isolate: str | None,
+    *,
+    action: str | None = None,
+    seed: int | None = None,
+) -> list[dict]:
     """Derive ``verify_result`` payloads from an ``ivy_verify`` result dict.
 
     Args:
         result: The dict ``ivy_verify`` returns before formatting
             (``ivy_lsp/core/verification.py::run_ivy_check`` shape).
         requested_isolate: The run's ``isolate=`` argument, if any.
+        action: Keyword-only. The run's bare ``action=`` name, or None for a
+            whole-isolate run. Every event of an action-scoped run carries
+            it. Each event's status is still computed against the isolate.
+            The action moves a status in one case only: a run Ivy refused
+            the action of is ERROR ``unknown_action`` (see
+            ``compute_verify_outcome``).
+        seed: Keyword-only. The run's solver seed. Carried on every event
+            when non-zero, whether or not the run was action-scoped (33
+            ruling 3 gates it on non-zero alone).
 
     Returns:
         One payload per isolate whose checks were evaluated, in
@@ -102,11 +144,19 @@ def verify_result_events(result: dict, requested_isolate: str | None) -> list[di
         would close an open counterexample falsely. An isolate whose checks
         never ran (``passed`` and ``failed`` both zero) yields no event for
         the same reason -- see ``unevaluated_isolates``.
+
+    Raises:
+        ContractViolation: When ``action`` is given without a
+            ``requested_isolate`` -- an action-scoped verdict reads "action X
+            of isolate I" (see ``compute_verify_outcome``). Through
+            :func:`journal_verify_result` it becomes a warning instead.
     """
-    outcome = _verify_outcome(result, requested_isolate)
+    outcome = _verify_outcome(result, requested_isolate, requested_action=action)
     status, reason = outcome.get("status"), outcome.get("reason")
     if _has_no_isolate_verdicts(status, reason):
-        return [_payload(status, requested_isolate or ALL_ISOLATES, reason)]
+        return [
+            _payload(status, requested_isolate or ALL_ISOLATES, reason, action, seed)
+        ]
     events: list[dict] = []
     for entry in _isolate_summary(result):
         name = entry.get("name")
@@ -115,14 +165,14 @@ def verify_result_events(result: dict, requested_isolate: str | None) -> list[di
         if not _evaluated(entry):
             continue
         if entry.get("failed", 0) > 0:
-            events.append(_payload(FAIL, name, "check_failed"))
+            events.append(_payload(FAIL, name, "check_failed", action, seed))
         else:
-            events.append(_payload(PASS, name, None))
+            events.append(_payload(PASS, name, None, action, seed))
     # The requested isolate was listed but never reached. Recording the scope
     # problem is the point: staying silent about it is how a run over the
     # wrong scope reads as "no news".
     if status == VACUOUS and reason == "empty_scope" and requested_isolate:
-        events.append(_payload(VACUOUS, requested_isolate, reason))
+        events.append(_payload(VACUOUS, requested_isolate, reason, action, seed))
     return events
 
 
@@ -165,6 +215,9 @@ def journal_verify_result(
     requested_isolate: str | None,
     result: dict,
     protocol: str | None = None,
+    *,
+    action: str | None = None,
+    seed: int | None = None,
 ) -> list[str]:
     """Append the run's ``verify_result`` events when a workflow is active.
 
@@ -180,6 +233,10 @@ def journal_verify_result(
             in minip that verifies a bgp file files the result in minip,
             beside the G4 ``gate_dispatched`` the hook writes there. Without
             it nothing is journalled and the warning says so.
+        action: Keyword-only, after ``protocol`` so every positional call
+            keeps its meaning. The run's bare ``action=`` name; every event
+            it writes carries it. See :func:`verify_result_events`.
+        seed: Keyword-only. The run's solver seed; carried when non-zero.
 
     Returns:
         Warnings explaining why nothing (or less) was journalled; empty when
@@ -188,7 +245,16 @@ def journal_verify_result(
     """
     warnings: list[str] = []
     try:
-        _journal(ctx, relative_path, requested_isolate, result, warnings, protocol)
+        _journal(
+            ctx,
+            relative_path,
+            requested_isolate,
+            result,
+            warnings,
+            protocol,
+            action=action,
+            seed=seed,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "%s%s: %s", _NOT_JOURNALLED, type(exc).__name__, exc, exc_info=True
@@ -204,8 +270,11 @@ def _journal(
     result: dict,
     warnings: list[str],
     protocol: str | None = None,
+    *,
+    action: str | None = None,
+    seed: int | None = None,
 ) -> None:
-    events = verify_result_events(result, requested_isolate)
+    events = verify_result_events(result, requested_isolate, action=action, seed=seed)
     unevaluated = unevaluated_isolates(result, requested_isolate)
     if unevaluated:
         warnings.append(

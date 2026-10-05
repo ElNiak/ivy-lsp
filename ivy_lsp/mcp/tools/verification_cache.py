@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import json
 import logging
 import os
@@ -11,9 +12,10 @@ import re
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 from ivy_lsp.core.patterns import INCLUDE_RE
+from ivy_lsp.core.verification import probe_public_actions
 from ivy_lsp.infra.utils.hashing import file_sha256
 from ivy_lsp.mcp import outcome as _outcome
 
@@ -35,12 +37,25 @@ RESULT_FINGERPRINTS_FILENAME = "result_fingerprints.jsonl"
 #: few KB per verification and is almost entirely superseded records.
 FINGERPRINT_LEDGER_MAX_BYTES = 2 * 1024 * 1024
 
-# JSON object keys are strings, so the ``(abs_path, isolate)`` tuple has to be
-# flattened to survive a save. NUL is the one character a POSIX path cannot
-# contain, and ``validate_ivy_param`` confines an isolate name to
-# ``[a-zA-Z0-9_.]`` -- so neither half can smuggle the separator in and split
-# a key at the wrong place.
+# JSON object keys are strings, so the ``(abs_path, isolate, action, seed)``
+# tuple has to be flattened to survive a save. NUL is the one character a POSIX
+# path cannot contain, ``validate_ivy_param`` confines an isolate or action name
+# to ``[a-zA-Z0-9_.]``, and a seed is written in decimal digits -- so no part can
+# smuggle the separator in and split a key at the wrong place.
 _KEY_SEP = "\x00"
+
+#: A decimal seed as `_encode_key` writes it: ASCII digits only, so a Unicode
+#: digit ``str.isdigit`` would admit can never decode to a seed.
+_SEED_DIGITS_RE = re.compile(r"[0-9]+")
+
+#: The one key ``ivy_verify``'s cache, its in-flight set and the fingerprint
+#: ledger share (Engine Landing 67 R5; map #9's 33 ruling 3):
+#: ``(abs_path, isolate_slot, action, seed)``. ``isolate_slot`` is the isolate
+#: name, None for a whole-file run, or `FAN_OUT_CACHE_SLOT`; ``action`` is the
+#: bare action name (``ext:`` stripped), None for a whole-isolate run, or
+#: `ACTION_FAN_OUT_SLOT`; ``seed`` is the solver seed, 0 for none. Build one with
+#: `verify_cache_key`, which normalises the defaults so equal runs get equal keys.
+VerifyKey = tuple[str, str | None, str | None, int]
 
 #: The isolate slot a fan-out's merged result is keyed under, so it can never be
 #: served to a caller who asked for the whole file -- or the reverse. The two are
@@ -56,6 +71,17 @@ _KEY_SEP = "\x00"
 #: `_encode_key` makes for the empty string.
 FAN_OUT_CACHE_SLOT = "*fan_out"
 
+#: The **action** slot a per-action fan-out's merged result is keyed under:
+#: ``(abs_path, isolate, ACTION_FAN_OUT_SLOT, seed)``. Reserved by Engine Landing
+#: 22's Slice B1 and written by its Slice B2: ``fan_out=True`` with ``isolate=``
+#: runs every public action of that isolate (map #9's 33 ruling 5), and its
+#: fold is stored here, never under the whole-isolate key ``(abs_path, isolate,
+#: None, seed)``. Its sub-runs are ordinary single-action entries,
+#: ``(abs_path, isolate, action, seed)``. Safe by the
+#: argument `FAN_OUT_CACHE_SLOT` makes: an action name passes
+#: ``validate_ivy_param`` after ``ext:`` is stripped, and that admits no ``*``.
+ACTION_FAN_OUT_SLOT = "*action_fan_out"
+
 # ivy-pattern-exempt: out of charter (ticket 02 D12) — a `PASS`/`FAIL` *result
 # line* from ivy_check's output, not an isolate declaration. This file is the
 # charter's working precedent: it imports INCLUDE_RE from canonical for the
@@ -69,7 +95,11 @@ ISOLATE_STATUS_RE = re.compile(
 
 @dataclass
 class CacheEntry:
-    """One cached verification result keyed by (abs_path, isolate).
+    """One cached result with the closure fingerprint that dates it.
+
+    ``ivy_verify``'s cache keys these by `VerifyKey`; the public-action probe
+    cache keys them by the file's absolute path, with the probe's result as
+    ``result`` (see `cached_probe`).
 
     ``content_sha`` is the SHA-256 of the entry file's bytes at the moment the
     verification was launched. It defaults to ``""`` -- meaning "no hash was
@@ -272,46 +302,104 @@ def cache_is_fresh(entry: CacheEntry, abs_path: str) -> bool:
     return True
 
 
-def _encode_key(key: tuple[str, str | None]) -> str:
-    """Flatten an ``(abs_path, isolate)`` cache key into one JSON object key.
+def verify_cache_key(
+    abs_path: str,
+    isolate_slot: str | None,
+    action: str | None = None,
+    seed: int | None = None,
+) -> VerifyKey:
+    """Build the `VerifyKey` one ``ivy_verify`` run is cached, claimed and dated under.
 
-    ``isolate=None`` -- the whole-file entry ``ivy_verify`` writes by default
-    -- is encoded as an empty string. That is injective on the legal domain
-    because ``validate_ivy_param`` rejects an empty isolate name, so no real
-    isolate can collide with the whole-file key.
+    The one constructor, so a cache write, an in-flight claim and a ledger
+    record can never spell the same run two ways: an empty or missing isolate
+    or action is None, and a missing seed is 0 (Ivy's default, so ``seed=0`` and
+    no seed are the same run, map #9's 33 ruling 1).
 
     Args:
-        key: The ``(abs_path, isolate)`` pair.
+        abs_path: Absolute path of the verified file.
+        isolate_slot: The isolate, None for a whole-file run, or
+            `FAN_OUT_CACHE_SLOT`.
+        action: The bare action name, None for a whole-isolate run, or
+            `ACTION_FAN_OUT_SLOT`.
+        seed: The solver seed; None means 0.
 
     Returns:
-        The two halves joined by NUL.
+        ``(abs_path, isolate_slot or None, action or None, seed or 0)``.
+    """
+    return (abs_path, isolate_slot or None, action or None, seed or 0)
+
+
+def _encode_key(key: VerifyKey) -> str:
+    r"""Flatten a `VerifyKey` into the one JSON object key the ledger stores.
+
+    **The on-disk encoding** (the plugin's ``freshness.py`` decodes it, Engine
+    Landing 67 R6): the four parts joined by NUL (``"\x00"``), in key order:
+
+        ``<abs_path> NUL <isolate> NUL <action> NUL <seed>``
+
+    - ``isolate`` is the isolate name, ``*fan_out`` (`FAN_OUT_CACHE_SLOT`), or
+      the empty string for a whole-file run (None);
+    - ``action`` is the bare action name, ``*action_fan_out``
+      (`ACTION_FAN_OUT_SLOT`), or the empty string for a whole-isolate run;
+    - ``seed`` is the seed in ASCII decimal digits, ``0`` for none.
+
+    So a whole-file run is ``/p/f.ivy\x00\x00\x000`` and action ``hit`` of
+    isolate ``c`` with seed 5 is ``/p/f.ivy\x00c\x00hit\x005``. A record written
+    before the widening has two parts, ``<abs_path> NUL <isolate>``, and reads
+    as that isolate with no action and seed 0 (see `_decode_key`).
+
+    Injective on the legal domain: a POSIX path holds no NUL, ``validate_ivy_param``
+    rejects an empty name and admits no ``*`` or NUL, and a seed is digits.
+
+    Args:
+        key: The four-part key, as `verify_cache_key` builds it.
+
+    Returns:
+        The four parts joined by NUL.
 
     Raises:
-        ValueError: If *key* is not a pair.
+        ValueError: If *key* does not have four parts or its seed is not a
+            non-negative int (a bool is not one). A caller on the verification
+            path suppresses this, as it does an ``OSError``.
     """
-    abs_path, isolate = key
-    return f"{abs_path}{_KEY_SEP}{isolate or ''}"
+    if not isinstance(key, tuple) or len(key) != 4:
+        raise ValueError(f"a ledger key has four parts, got {key!r}")
+    abs_path, isolate, action, seed = key
+    if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
+        raise ValueError(f"a ledger key's seed is a non-negative int, got {seed!r}")
+    return _KEY_SEP.join((abs_path, isolate or "", action or "", str(seed)))
 
 
-def _decode_key(encoded: str) -> tuple[str, str | None] | None:
-    """Split a stored key back into ``(abs_path, isolate)``.
+def _decode_key(encoded: object) -> VerifyKey | None:
+    """Split a stored key back into a `VerifyKey`.
+
+    Reads both shapes `_encode_key` documents: four parts, and a two-part
+    record from before the widening, which is that isolate with no action and
+    seed 0 (Engine Landing 67 R6: old records stay readable).
 
     Args:
-        encoded: One key as written by `_encode_key`.
+        encoded: One record's ``key`` as read from the ledger: a string written
+            by `_encode_key`, now or before, or whatever a damaged record holds.
 
     Returns:
-        The pair, with an empty isolate restored to ``None``; or ``None`` when
-        the separator is absent and the key cannot be trusted.
+        The key, with an empty isolate or action restored to ``None``; or
+        ``None`` when the key is not a string (a ``null`` or a number,
+        controller Ruling 30), has any other number of parts, or has a seed
+        that is not decimal digits, so it cannot be trusted.
     """
-    abs_path, sep, isolate = encoded.partition(_KEY_SEP)
-    if not sep:
+    if not isinstance(encoded, str):
         return None
-    return abs_path, isolate or None
+    parts = encoded.split(_KEY_SEP)
+    if len(parts) == 2:
+        return parts[0], parts[1] or None, None, 0
+    if len(parts) != 4 or not _SEED_DIGITS_RE.fullmatch(parts[3]):
+        return None
+    return parts[0], parts[1] or None, parts[2] or None, int(parts[3])
 
 
 def append_fingerprint(
     index_dir: str,
-    key: tuple[str, str | None],
+    key: VerifyKey,
     entry: CacheEntry,
     *,
     tool: str,
@@ -345,7 +433,8 @@ def append_fingerprint(
     Args:
         index_dir: Directory to append into, created if needed. Conventionally
             a protocol's ``.ivy-index/``.
-        key: The ``(abs_path, isolate)`` pair this result was keyed under.
+        key: The `VerifyKey` this result was keyed under, written as
+            `_encode_key` documents.
         entry: The cache entry whose fingerprint fields are recorded. Its
             ``result`` is deliberately not stored.
         tool: The tool that produced the result (``ivy_verify``, ``ivy_compile``).
@@ -362,6 +451,8 @@ def append_fingerprint(
             ledger that cannot be written must never cost a verification --
             but it is raised rather than hidden, so a caller that cares can
             tell "recorded" from "silently dropped".
+        ValueError: If *key* is not a `VerifyKey` (see `_encode_key`). Raised
+            before anything is written, and suppressed on the same path.
     """
     record = {
         "key": _encode_key(key),
@@ -432,7 +523,7 @@ def _compact_fingerprints(index_dir: str) -> None:
         raise
 
 
-def load_fingerprints(index_dir: str) -> dict[tuple[str, str | None], dict]:
+def load_fingerprints(index_dir: str) -> dict[VerifyKey, dict]:
     """Read the result-fingerprint ledger, keeping the latest record per key.
 
     Best-effort by design, and asymmetric with `append_fingerprint` for the
@@ -449,12 +540,14 @@ def load_fingerprints(index_dir: str) -> dict[tuple[str, str | None], dict]:
         index_dir: Directory containing the ledger.
 
     Returns:
-        Mapping of ``(abs_path, isolate)`` to the stored record; later lines
-        win. Empty when the file is absent or unreadable. Malformed lines and
-        keys that lost their separator are skipped rather than guessed at.
+        Mapping of `VerifyKey` to the stored record; later lines win, so a
+        record from before the widening is superseded by a new one for the
+        same run (its two-part key reads as no action, seed 0). Empty when the
+        file is absent or unreadable. Malformed lines, and keys of any other
+        shape (see `_decode_key`), are skipped rather than guessed at.
     """
     path = os.path.join(index_dir, RESULT_FINGERPRINTS_FILENAME)
-    out: dict[tuple[str, str | None], dict] = {}
+    out: dict[VerifyKey, dict] = {}
     try:
         with open(path, encoding="utf-8") as handle:
             for lineno, line in enumerate(handle, 1):
@@ -475,7 +568,8 @@ def load_fingerprints(index_dir: str) -> dict[tuple[str, str | None], dict]:
                 key = _decode_key(record.get("key", ""))
                 if key is None:
                     logger.warning(
-                        "%s:%d: skipping key with no separator: %r",
+                        "%s:%d: skipping key that is neither two nor four "
+                        "NUL-separated parts with a decimal seed: %r",
                         RESULT_FINGERPRINTS_FILENAME,
                         lineno,
                         record.get("key"),
@@ -556,8 +650,15 @@ def cache_per_isolate_results(
     include_mtimes: dict[str, float] | None = None,
     content_sha: str = "",
     closure_complete: bool = True,
+    seed: int = 0,
 ) -> None:
     """Extract per-isolate status from verification output and cache each.
+
+    Each entry is keyed ``(abs_path, isolate, None, seed)``: a whole-isolate
+    verdict under the run's own seed, so it answers a later ``isolate=`` call
+    with the same seed and never an action-scoped one or another seed's
+    (map #9's 33 ruling 3; controller Ruling 16). ``seed`` is the run's seed,
+    0 for none.
 
     ``include_mtimes`` is the entry file's include closure, shared with the
     whole-file cache entry. Omitting it leaves per-isolate entries with an
@@ -583,7 +684,7 @@ def cache_per_isolate_results(
     for m in ISOLATE_STATUS_RE.finditer(raw_output):
         iso_name = m.group(1)
         status = m.group(2)
-        iso_key = (abs_path, iso_name)
+        iso_key = verify_cache_key(abs_path, iso_name, None, seed)
         if iso_key not in cache:
             iso_success = status in ("PASS", "OK")
             iso_outcome = _isolate_outcome(iso_name, iso_success, full_result)
@@ -614,12 +715,37 @@ def cache_per_isolate_results(
 
 
 def get_cache_summary(cache: dict, max_size: int = CACHE_MAX_SIZE) -> dict[str, Any]:
-    """Return verification cache summary for dashboard."""
+    """Summarise the verification cache for ``ivy_diagnostics(mode="dashboard")``.
+
+    A file is classified by its whole-scope entries alone: every key whose
+    action part is None, which is a whole-file run, a whole-isolate run, or an
+    isolate fan-out's merge (`FAN_OUT_CACHE_SLOT`). A per-action entry, and the
+    per-action fan-out's fold (`ACTION_FAN_OUT_SLOT`), is skipped, because one
+    action's PASS is not the file's (controller Ruling 29; map #9's 33 ruling 2:
+    a consumer that folds outcomes treats ``mode: action`` as never a
+    whole-isolate word). So a file the cache holds only per-action entries for
+    is listed as neither verified nor failed, and the dashboard counts it as
+    pending. Among a file's whole-scope entries the first one met decides.
+
+    Args:
+        cache: ``ivy_verify``'s cache, keyed by `VerifyKey`.
+        max_size: The cache's bound, reported as ``cache_max``.
+
+    Returns:
+        ``verified_files`` and ``failed_files`` (absolute paths, in cache
+        order), ``cache_size`` (every entry, per-action ones included) and
+        ``cache_max``.
+    """
     verified: list[str] = []
     failed: list[str] = []
     seen: set[str] = set()
     for key, entry in cache.items():
-        path = key[0] if isinstance(key, tuple) else str(key)
+        if isinstance(key, tuple):
+            if len(key) == 4 and key[2] is not None:
+                continue
+            path = key[0]
+        else:
+            path = str(key)
         if path in seen:
             continue
         seen.add(path)
@@ -633,3 +759,131 @@ def get_cache_summary(cache: dict, max_size: int = CACHE_MAX_SIZE) -> dict[str, 
         "cache_size": len(cache),
         "cache_max": max_size,
     }
+
+
+# ---------------------------------------------------------------------------
+# The public-action probe's cache (Engine Landing 22, controller Ruling 1)
+#
+# The probe's runner is core's (`ivy_lsp.core.verification.probe_public_actions`);
+# its cache is this layer's, because freshness is the closure fingerprint above
+# and core must not import mcp. Two helpers, and only two, touch it:
+# `cached_probe` (no subprocess, ever) and `probe_and_cache` (runs the probe).
+# ---------------------------------------------------------------------------
+
+
+def create_probe_cache() -> dict[str, CacheEntry]:
+    """Create an empty public-action probe cache.
+
+    It maps a file's absolute path to a `CacheEntry` whose ``result`` is one
+    ``ok`` result of ``probe_public_actions``, dated by the same closure
+    fingerprint ``ivy_verify``'s own cache records, so `cache_is_fresh` judges
+    the two alike. ``register_verification_tools`` makes one, beside
+    ``_verify_cache``. Read it with `cached_probe` and fill it with
+    `probe_and_cache`, never directly.
+
+    Returns:
+        An empty dict.
+    """
+    return {}
+
+
+class ProbeLookup(NamedTuple):
+    """What `cached_probe` found for one file.
+
+    Attributes:
+        result: A copy of the cached probe result (an ``ok`` result of
+            ``probe_public_actions``), or None when nothing is cached.
+        fresh: True when ``result`` still describes the files on disk. A
+            stale ``result`` is handed back for its action names alone, the
+            ``known_actions`` an ERROR ``unknown_action`` detail names
+            (Engine Landing 67 R2), and never to refuse or admit anything.
+    """
+
+    result: dict[str, Any] | None
+    fresh: bool
+
+
+def cached_probe(cache: dict[str, CacheEntry], abs_path: str) -> ProbeLookup:
+    """Return the cached public-action probe of *abs_path*, running nothing.
+
+    This is the only lookup a single ``ivy_verify(action=)`` makes (Engine
+    Landing 67 R2: "a cached probe result only"). A stale entry is kept, not
+    evicted, so a later lookup can still name its actions; the next
+    `probe_and_cache` of the file replaces it.
+
+    Args:
+        cache: The probe cache, from `create_probe_cache`.
+        abs_path: Absolute path of the file.
+
+    Returns:
+        ``ProbeLookup(result, True)`` for a fresh entry, ``ProbeLookup(result,
+        False)`` for a stale one, and ``ProbeLookup(None, False)`` when nothing
+        is cached. ``result`` is a deep copy, so no caller can change the
+        cache through it.
+    """
+    entry = cache.get(abs_path)
+    if entry is None:
+        return ProbeLookup(None, False)
+    return ProbeLookup(copy.deepcopy(entry.result), cache_is_fresh(entry, abs_path))
+
+
+async def probe_and_cache(
+    cache: dict[str, CacheEntry],
+    abs_path: str,
+    *,
+    closure: IncludeClosure,
+    content_sha: str,
+    staging_dir: str | None,
+    resolver: Any,
+    timeout: float,
+) -> dict[str, Any]:
+    """Run the public-action probe of *abs_path*, and cache its result if ``ok``.
+
+    Runs ``probe_public_actions(abs_path, staging_dir=, timeout=, resolver=)``
+    -- looked up in this module, so a test patches
+    ``verification_cache.probe_public_actions``. Only an ``ok`` result is
+    stored: a ``timeout``, ``load_failed`` or ``unparseable`` probe is returned
+    and never cached, and leaves any entry already cached for the file as it
+    was. The stored entry replaces the file's previous one, moves to the young
+    end of the cache, and is bounded like ``_verify_cache`` (`evict_oldest`).
+
+    Args:
+        cache: The probe cache, from `create_probe_cache`.
+        abs_path: Absolute path of the file to probe.
+        closure: The file's include closure, sampled **before** the probe
+            runs, for the reason ``ivy_verify`` samples its own then: an
+            include edited mid-probe must read as a change, not be recorded as
+            the state the probe saw.
+        content_sha: The file's digest (`content_sha_for`), sampled before the
+            probe for the same reason.
+        staging_dir: The staging root the tool passes ``run_ivy_check``
+            (``ctx.staging_dir``).
+        resolver: The ``IncludeResolver`` the tool passes ``run_ivy_check``
+            (``ctx.include_resolver``).
+        timeout: Seconds the probe may take, out of the caller's own budget
+            (Engine Landing 67 R3).
+
+    Returns:
+        The probe's result exactly as ``probe_public_actions`` returned it,
+        whatever its status.
+    """
+    result = await probe_public_actions(
+        abs_path, staging_dir=staging_dir, timeout=timeout, resolver=resolver
+    )
+    if result.get("status") != "ok":
+        logger.debug(
+            "[probe-cache] %s not cached: the probe ended %s",
+            abs_path,
+            result.get("status"),
+        )
+        return result
+    cache.pop(abs_path, None)
+    cache[abs_path] = CacheEntry(
+        result=copy.deepcopy(result),
+        file_mtime=get_file_mtime(abs_path),
+        include_mtimes=dict(closure.mtimes),
+        content_sha=content_sha,
+        closure_complete=closure.complete,
+    )
+    evict_oldest(cache)
+    return result

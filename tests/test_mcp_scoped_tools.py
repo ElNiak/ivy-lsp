@@ -25,6 +25,22 @@ if str(IVY_ROOT) not in sys.path:
 
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
+
+@pytest.fixture(autouse=True)
+def _children_without_coverage(monkeypatch):
+    """Keep pytest-cov out of the real Ivy children these tests spawn.
+
+    ``ivy_verify`` and ``ivy_compile`` run Ivy with ``cwd`` in ``tmp_path`` or a
+    staging directory. A child that inherits ``COV_CORE_*`` searches that cwd
+    for its coverage config, finds no ``pyproject.toml``, and writes statement
+    data; the suite's coverage combine then raises INTERNALERROR (Engine
+    Landing 22, Slice A fix round 1).
+    """
+    for key in list(os.environ):
+        if key.startswith(("COV_CORE_", "COVERAGE_")):
+            monkeypatch.delenv(key)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

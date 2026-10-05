@@ -284,21 +284,48 @@ async def test_an_unbuilt_model_degrades_the_fan_out_to_whole_file(tmp_path):
     ), "the model was never read, so the file's isolates are unknown"
 
 
-async def test_an_explicit_isolate_wins_over_fan_out(tmp_path):
-    """fan_out only applies when the caller named no isolate."""
+async def test_an_explicit_isolate_with_fan_out_runs_its_public_actions(tmp_path):
+    """With isolate= named, fan_out divides that isolate by its public actions.
+
+    The isolate fan-out applies only when the caller named no isolate; with
+    one, map #9's 33 ruling 5 makes the same flag the per-action fan-out
+    (tests/test_action_fan_out.py), so the old skip is gone.
+    """
     ivy_verify, _ = _register(tmp_path, ["iso_a", "iso_b"])
     stub = _stub_checks({"iso_a": _check_run("iso_a")})
+    probe = {
+        "status": "ok",
+        "isolates": {
+            "iso_a": {
+                "actions": ["hit"],
+                "skipped": None,
+                "skip_detail": None,
+                "error": None,
+            }
+        },
+        "message": None,
+        "diagnostics": [],
+        "duration_seconds": 0.1,
+        "raw_output_tail": "",
+    }
     with (
         patch.object(verification, "shared_ivy_check", stub),
         patch.object(verification, "ivy_entry_importable", return_value=True),
+        patch(
+            "ivy_lsp.mcp.tools.verification_cache.probe_public_actions",
+            AsyncMock(return_value=probe),
+        ),
     ):
         data = _payload(
             await ivy_verify(relative_path="entry.ivy", isolate="iso_a", fan_out=True)
         )
 
     assert stub.await_count == 1
-    assert data.get("fan_out") is False
-    assert "isolate" in data["fan_out_skipped_reason"]
+    assert stub.await_args.kwargs["isolate"] == "iso_a"
+    assert stub.await_args.kwargs["action"] == "hit"
+    assert data.get("fan_out") is True
+    assert "fan_out_skipped_reason" not in data
+    assert data["outcome"]["mode"] == "action_fan_out"
 
 
 # ---------------------------------------------------------------------------

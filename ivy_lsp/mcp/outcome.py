@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +42,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "62710291ff616333e2cc662f92b98bd2cbd24a0fbb1a95d2021eda88775857f8"
+    "faaa9cc93b92fd42bb13654a239dd3cfc8c5491ebb28b389ad3cb3ebfe8f3864"
 )
 
 PASS = "PASS"
@@ -97,6 +98,16 @@ REASONS_BY_STATUS: dict[str, frozenset[str]] = {
             # A protocol filter matched zero discovered files; checking zero
             # files would pass every check vacuously (Engine Landing 20).
             "no_files_matched",
+            # ``action=X`` named no public action: the run ended with Ivy's own
+            # "X is not an exported action of any isolate" (ivy_check.py:949-950).
+            # compute_verify_outcome derives this reason from that message, so
+            # the tool and the journal give one word. A name a cached
+            # public-action probe refuses is an argument error at validation
+            # instead and never reaches the checker (Engine Landing 22).
+            "unknown_action",
+            # The per-action fan-out found no public actions to run for the
+            # isolate, so there is nothing to check (Engine Landing 22).
+            "model_unavailable",
             "internal_error",
         }
     ),
@@ -451,8 +462,222 @@ def run_aborted(result: dict) -> bool:
     return not any(e.get("failed", 0) > 0 for e in isolate_summary(result))
 
 
-def compute_verify_outcome(result: dict, requested_isolate: str | None) -> dict:
+def compute_verify_outcome(
+    result: dict,
+    requested_isolate: str | None,
+    *,
+    requested_action: str | None = None,
+    known_actions: Sequence[str] | None = None,
+) -> dict:
     """Derive ivy_verify's outcome, refusing to claim more than was checked.
+
+    A per-action run's ``check_results`` are keyed by the isolate, exactly like
+    a whole-isolate run's. So the verdict is computed against
+    ``requested_isolate``, and ``requested_action`` relabels it through
+    :func:`label_action_scoped`. Comparing the action against the evaluated
+    subjects instead would make every per-action run VACUOUS ``empty_scope``.
+
+    The action decides one verdict itself (controller Ruling 9). A run that
+    ended with Ivy's own error for it -- ``X is not an exported action of any
+    isolate`` (``ivy_check.py:949-950``), matched exactly, as an error
+    diagnostic's message, as the error summary, or as the last non-empty line
+    of ``raw_output`` (controller Ruling 12), with or without ``ext:`` on the
+    name -- is ERROR ``unknown_action``, never the INCOMPLETE ``aborted``
+    its non-zero exit would otherwise read as. It is derived here, from the
+    result, so the journal writes the same word as the tool. A timed-out run
+    stays INCOMPLETE ``timeout``: it never reached the end-of-run error.
+
+    Args:
+        result: The dict ``run_ivy_check`` returns before formatting.
+        requested_isolate: The run's ``isolate=`` argument, if any.
+        requested_action: Keyword-only. The run's bare ``action=`` name
+            (``ext:`` already stripped), or None for a whole-isolate run. None
+            returns exactly the outcome this function returned before the
+            parameter existed.
+        known_actions: Keyword-only. The isolate's public actions when a
+            cached public-action probe knows them. A non-empty one is named, in
+            the order given, in the ``unknown_action`` detail (67 R2); it
+            affects no other verdict, and nothing without
+            ``requested_action``.
+
+    Returns:
+        A validated outcome envelope; action-scoped, as
+        :func:`label_action_scoped` describes, when ``requested_action`` is
+        given.
+
+    Raises:
+        ContractViolation: When ``requested_action`` is given but empty, or
+            without a ``requested_isolate``.
+    """
+    if requested_action is None:
+        return _isolate_verify_outcome(result, requested_isolate)
+    if not requested_action or not requested_isolate:
+        raise ContractViolation(
+            "a per-action verdict reads 'action X of isolate I' and needs both, "
+            f"got requested_action={requested_action!r}, "
+            f"requested_isolate={requested_isolate!r}"
+        )
+    out = _unknown_action_outcome(result, requested_action, known_actions)
+    if out is None:
+        out = _isolate_verify_outcome(result, requested_isolate)
+    return label_action_scoped(out, action=requested_action, isolate=requested_isolate)
+
+
+#: The ``mode`` every per-action verdict carries (map #9's 33 ruling 2), beside
+#: the isolate fan-out's ``"fan_out"``. A consumer that folds outcomes never
+#: reads it as a whole-isolate word.
+ACTION_MODE = "action"
+
+
+def label_action_scoped(outcome: dict, *, action: str, isolate: str) -> dict:
+    """Relabel an outcome as one action's verdict: the one route for it (67 R7).
+
+    A per-action check runs only "external actions must preserve the
+    invariant" for ``action``; initialization and properties are skipped. The
+    relabel says so and changes nothing else. ``status``, ``reason``,
+    ``evidence`` and ``partial`` are the input's, so ``partial`` keeps its one
+    meaning, "the run started and was interrupted", and gains none.
+
+    * PASS: ``detail`` becomes exactly ``action X of isolate I preserves the
+      invariants; initialization and properties were not checked.``, period
+      included, as map #9's 33 quotes it (controller Ruling 11).
+    * Every other status, ERROR included: ``detail`` keeps its text behind
+      the prefix ``action X of isolate I: ``. An empty detail becomes the bare
+      ``action X of isolate I``.
+    * Every status: ``mode`` is :data:`ACTION_MODE` and ``subject`` is
+      ``action``, carried as the top-level ``make`` extras that ``fan_out``
+      and the isolate ``subject`` already use. VACUOUS ``empty_scope``'s
+      ``subject`` moves from the isolate to the action; the isolate stays
+      named in the prefix.
+
+    Relabelling an outcome that already carries ``mode: "action"`` and the
+    same ``subject`` returns an equal copy, so the prefix never doubles.
+
+    Args:
+        outcome: A valid envelope for one run on ``isolate``: from
+            :func:`compute_verify_outcome` or :func:`make`, or the ``outcome``
+            a tool's error path built. It is not modified. Its nested
+            ``evidence`` block is shared with the returned envelope.
+        action: Keyword-only. The bare action name (``ext:`` stripped).
+        isolate: Keyword-only. The isolate the action was checked in.
+
+    Returns:
+        A new, validated envelope.
+
+    Raises:
+        ContractViolation: When ``action`` or ``isolate`` is empty, when the
+            outcome is already labelled for a different action, when it
+            carries another ``mode`` (a fold speaks for several runs, never
+            for one action), or when the input itself is invalid.
+    """
+    if not action or not isolate:
+        raise ContractViolation(
+            "an action-scoped outcome needs both an action and an isolate, got "
+            f"action={action!r}, isolate={isolate!r}"
+        )
+    mode = outcome.get("mode")
+    if mode == ACTION_MODE:
+        if outcome.get("subject") != action:
+            raise ContractViolation(
+                f"outcome is already action {outcome.get('subject')!r}'s verdict; "
+                f"it cannot be relabelled as action {action!r}'s"
+            )
+        return _validated(dict(outcome))
+    if mode is not None:
+        raise ContractViolation(
+            f"a mode {mode!r} outcome speaks for several runs; it cannot be "
+            f"relabelled as action {action!r}'s verdict"
+        )
+
+    scope = f"action {action} of isolate {isolate}"
+    if outcome.get("status") == PASS:
+        detail = (
+            f"{scope} preserves the invariants; "
+            "initialization and properties were not checked."
+        )
+    elif outcome.get("detail"):
+        detail = f"{scope}: {outcome['detail']}"
+    else:
+        detail = scope
+    labelled = dict(outcome)
+    labelled.update(detail=detail, mode=ACTION_MODE, subject=action)
+    return _validated(labelled)
+
+
+#: The tail of Ivy's end-of-run error when ``action=`` named no public action
+#: (``ivy_check.py:949-950``): ``"{} is not an exported action of any
+#: isolate".format(checked_action.get())``, the name exactly as passed. Ivy's
+#: ``ErrorPrinter`` prints it through ``IvyError.__str__``, which has no
+#: location for it, as ``error: <message>``: ``parse_ivy_output`` reads no
+#: diagnostic from that, so it reaches the result as the error summary's
+#: last-line fallback, or as a diagnostic's message when a rendering carries a
+#: location, and as the last non-empty line of ``raw_output`` (controller
+#: Ruling 12).
+_UNKNOWN_ACTION_TAIL = " is not an exported action of any isolate"
+_IVY_ERROR_PREFIX = "error: "
+
+
+def _reports_unknown_action(result: dict, action: str) -> bool:
+    """Whether the run ended with Ivy's unknown-action error for *action*.
+
+    Matched in full, never as a substring: another action's name, a name that
+    merely contains this one, or a trailing word is not this error. An ``ext:``
+    on the name is tolerated, since Ivy echoes the argument as it was passed.
+    """
+    message = re.compile(
+        r"(?:ext:)?" + re.escape(action) + re.escape(_UNKNOWN_ACTION_TAIL)
+    )
+    for diag in error_diagnostics(result):
+        if message.fullmatch(str(diag.get("message") or "").strip()):
+            return True
+    if _printed_as_ivy_error(str(result.get("error_summary") or ""), message):
+        return True
+    # The last non-empty line of the raw output, and no other line (controller
+    # Ruling 12). A passed initializer check, which ``action=`` still runs,
+    # makes the summary report the passed count, so this line is then the only
+    # place Ivy's message survives. A sentence followed by later output is not
+    # the run's end.
+    raw = str(result.get("raw_output") or "")
+    last = next((line for line in reversed(raw.splitlines()) if line.strip()), "")
+    return _printed_as_ivy_error(last, message)
+
+
+def _printed_as_ivy_error(text: str, message: re.Pattern[str]) -> bool:
+    """Whether *text* is exactly ``error: <message>``, as ``IvyError`` prints."""
+    line = text.strip()
+    return line.startswith(_IVY_ERROR_PREFIX) and bool(
+        message.fullmatch(line[len(_IVY_ERROR_PREFIX) :])
+    )
+
+
+def _unknown_action_outcome(
+    result: dict, action: str, known_actions: Sequence[str] | None
+) -> dict | None:
+    """ERROR ``unknown_action`` for a run Ivy refused the action of, else None.
+
+    Not yet labelled: :func:`compute_verify_outcome` labels it like any other
+    per-action verdict. ``partial`` is False, as for every ERROR, and the
+    evidence names nothing evaluated: whatever initializer checks ran before
+    the error are not a verdict on the action.
+    """
+    if result.get("timed_out") or not _reports_unknown_action(result, action):
+        return None
+    detail = action + _UNKNOWN_ACTION_TAIL
+    if known_actions:
+        detail += "; known public actions: " + ", ".join(known_actions)
+    return _validated(
+        make(
+            "ivy_verify",
+            ERROR,
+            reason="unknown_action",
+            detail=detail,
+            evidence_=evidence("checks"),
+        )
+    )
+
+
+def _isolate_verify_outcome(result: dict, requested_isolate: str | None) -> dict:
+    """The isolate-scoped verdict :func:`compute_verify_outcome` returns.
 
     Args:
         result: The dict ``run_ivy_check`` returns before formatting.
@@ -489,7 +714,10 @@ def compute_verify_outcome(result: dict, requested_isolate: str | None) -> dict:
     # `subject` is carried only where `evidence` cannot answer "what did the
     # caller ask about". Past this branch the requested isolate is provably in
     # `subjects`, so repeating it on a PASS or FAIL would put one fact in two
-    # places -- the drift this contract exists to prevent.
+    # places -- the drift this contract exists to prevent. A per-action verdict
+    # is the one stated exception: `evidence.subjects` names the isolate, so it
+    # cannot say which action was asked about, and `label_action_scoped`
+    # carries the action as `subject` on every status (67 R7).
     if requested_isolate and requested_isolate not in subjects:
         return _validated(
             make(

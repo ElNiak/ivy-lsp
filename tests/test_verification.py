@@ -173,6 +173,114 @@ async def test_run_ivy_check_with_isolate():
         assert mock_run.call_args.kwargs["name"] == "ivy_check"
 
 
+# -- per-action arguments (Engine Landing 22; map #9's 33 ruling 1) -----------
+
+_CHECK_PRELUDE = "import sys; from ivy.ivy_check import main; sys.exit(main())"
+
+
+async def _check_argv(**kwargs) -> list[str]:
+    """Run ``run_ivy_check`` on a mocked subprocess and return its argv."""
+    mock_result = SubprocessResult(
+        success=True, message="OK", output_lines=["OK"], duration=1.0, returncode=0
+    )
+    with patch(
+        "ivy_lsp.core.verification.run_ivy_subprocess", new_callable=AsyncMock
+    ) as mock_run:
+        mock_run.return_value = mock_result
+        await run_ivy_check(filepath="/tmp/model.ivy", **kwargs)
+    return mock_run.call_args[0][0]
+
+
+@pytest.mark.asyncio
+async def test_run_ivy_check_forwards_action_and_seed_after_isolate():
+    """``action=`` then ``seed=`` follow ``isolate=`` and precede the basename."""
+    cmd = await _check_argv(isolate="iso", action="send", seed=7)
+    assert cmd == [
+        sys.executable,
+        "-c",
+        _CHECK_PRELUDE,
+        "isolate=iso",
+        "action=send",
+        "seed=7",
+        "model.ivy",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("seed", [0, None])
+async def test_run_ivy_check_seed_zero_and_none_add_nothing(seed):
+    """Ivy's default seed is 0, so ``seed=0`` and ``seed=None`` are one run."""
+    cmd = await _check_argv(isolate="iso", action="send", seed=seed)
+    assert cmd[3:] == ["isolate=iso", "action=send", "model.ivy"]
+    assert not any(arg.startswith("seed=") for arg in cmd)
+
+
+@pytest.mark.asyncio
+async def test_run_ivy_check_no_action_adds_no_action_argument():
+    cmd = await _check_argv(isolate="iso", seed=3)
+    assert cmd[3:] == ["isolate=iso", "seed=3", "model.ivy"]
+    assert not any(arg.startswith("action=") for arg in cmd)
+
+
+@pytest.mark.asyncio
+async def test_run_ivy_check_defaults_are_the_whole_isolate_run():
+    """Neither argument given: the argv is exactly the pre-22 command."""
+    cmd = await _check_argv(isolate="iso")
+    assert cmd == [sys.executable, "-c", _CHECK_PRELUDE, "isolate=iso", "model.ivy"]
+
+
+@pytest.mark.asyncio
+async def test_run_ivy_check_timed_phase_payload_carries_action_and_seed():
+    """The phase record names what was asked, beside ``isolate``."""
+    mock_result = SubprocessResult(
+        success=True, message="OK", output_lines=["OK"], duration=1.0, returncode=0
+    )
+    with (
+        patch(
+            "ivy_lsp.core.verification.run_ivy_subprocess", new_callable=AsyncMock
+        ) as mock_run,
+        patch.object(
+            verification, "timed_phase", wraps=verification.timed_phase
+        ) as phase,
+    ):
+        mock_run.return_value = mock_result
+        await run_ivy_check(
+            filepath="/tmp/model.ivy", isolate="iso", action="send", seed=7
+        )
+    assert phase.call_args.kwargs["payload"] == {
+        "filepath": "/tmp/model.ivy",
+        "isolate": "iso",
+        "action": "send",
+        "seed": 7,
+    }
+
+
+@pytest.mark.asyncio
+async def test_run_ivy_check_seed_banner_yields_no_diagnostic():
+    """``seed=N`` makes Ivy print ``setting seed to N`` (``ivy_solver.py:42-47``).
+
+    Neither ``parse_ivy_output`` nor ``parse_check_results`` may read the
+    banner as a diagnostic or a check.
+    """
+    mock_result = SubprocessResult(
+        success=True,
+        message="OK",
+        output_lines=["setting seed to 7", "starting ivy_check...", "", "OK"],
+        duration=1.0,
+        returncode=0,
+    )
+    with patch(
+        "ivy_lsp.core.verification.run_ivy_subprocess", new_callable=AsyncMock
+    ) as mock_run:
+        mock_run.return_value = mock_result
+        result = await run_ivy_check(filepath="/tmp/model.ivy", isolate="iso", seed=7)
+    assert "seed=7" in mock_run.call_args[0][0]
+    assert result["diagnostics"] == []
+    assert result["diagnostic_count"] == 0
+    assert result["check_results"]["total"] == 0
+    assert result["success"] is True
+
+
 @pytest.mark.asyncio
 async def test_run_ivy_compile_success(tmp_path):
     """ivy_compile returns structured result with diagnostics."""

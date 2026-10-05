@@ -510,5 +510,5 @@ class TestIncludeClosureInvalidation:
             include_mtimes=closure,
         )
 
-        entry = cache[(abs_path, "iso_a")]
+        entry = cache[(abs_path, "iso_a", None, 0)]
         assert entry.include_mtimes == closure, "per-isolate entry lost the closure"

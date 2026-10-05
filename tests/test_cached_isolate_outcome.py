@@ -13,7 +13,7 @@ from ivy_lsp.mcp.tools.verification_cache import cache_per_isolate_results
 
 
 def _cached(cache, path, iso):
-    return cache[(path, iso)].result
+    return cache[(path, iso, None, 0)].result
 
 
 @pytest.fixture
