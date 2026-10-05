@@ -970,6 +970,12 @@ class TestVisualizeFormatter:
     """Each graph formatter, fed real handler output (57 Q3)."""
 
     def test_dependencies(self):
+        """maxItems=2: the ranked view's top two nodes and the one edge between them.
+
+        Every node has degree 2, so the order is by id: conn_state, recv_pkt,
+        send_pkt (engine-landing 60 Q1/Q5). send_pkt is cut, and only the
+        ``reads`` edge joins the kept nodes.
+        """
         from ivy_lsp.lsp.viz_graphs import handle_action_dependency_graph
         from tests.test_visualization import _build_graph_with_shared_state, _FakeServer
 
@@ -980,8 +986,12 @@ class TestVisualizeFormatter:
         md = _render_visualize("dependencies", result)
         assert "## Action Dependencies" in md
         assert "**Nodes**: 2 of 3" in md
-        assert "**Edges**: 2 of 3" in md
-        assert "`send_pkt` (action)" in md
+        assert "**Edges**: 1 of 3" in md
+        assert "- `conn_state` (stateVar)" in md
+        assert "- `recv_pkt` (action)" in md
+        assert "- `conn_state` -> `recv_pkt` (reads)" in md
+        assert "`send_pkt`" not in md
+        assert "*(truncated)*" in md
 
     def test_dependencies_reads_label_not_id(self):
         from ivy_lsp.lsp.viz_graphs import handle_action_dependency_graph
@@ -1021,6 +1031,7 @@ class TestVisualizeFormatter:
         assert "**Transitions**: 1 of 2" in md
 
     def test_layers(self):
+        """A layer's actions render sorted by name (engine-landing 60 Q11)."""
         from ivy_lsp.lsp.viz_graphs import handle_layered_overview
         from tests.test_visualization import _build_graph, _FakeServer
 
@@ -1029,10 +1040,11 @@ class TestVisualizeFormatter:
         md = _render_visualize("layers", result)
         assert "## Layered Overview" in md
         assert "- **/test/quic.ivy**: 2 actions, 1 state vars, 2 requirements" in md
-        assert "actions: `send_pkt`, `recv_pkt`" in md
+        assert "actions: `recv_pkt`, `send_pkt`" in md
         assert "state vars: `sent`" in md
 
     def test_layers_by_module_renders_total(self):
+        """maxItems=1 keeps the first module key: ``other`` sorts before ``quic``."""
         from ivy_lsp.core.analysis.requirement_graph import ActionNode
         from ivy_lsp.lsp.viz_graphs import handle_layered_overview
         from tests.test_visualization import _build_graph, _FakeServer
@@ -1051,7 +1063,10 @@ class TestVisualizeFormatter:
         result = handle_layered_overview(server, {"groupBy": "module", "maxItems": 1})
         md = _render_visualize("layers", result)
         assert "**Layers**: 1 of 2" in md
-        assert "- **quic**: 2 actions, 1 state vars, 2 requirements" in md
+        assert "- **other**: 1 actions, 0 state vars, 0 requirements" in md
+        assert "  - actions: `close_conn`" in md
+        assert "**quic**" not in md
+        assert "*(truncated)*" in md
 
 
 # ---------------------------------------------------------------------------

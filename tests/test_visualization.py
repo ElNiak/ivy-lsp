@@ -1397,7 +1397,11 @@ class TestNumericParamValidation:
     """H4: String-type numeric params should be coerced safely."""
 
     def test_max_items_string_caps_dependency_lists(self):
-        """MaxItems as '1' (string) coerces to 1 and caps nodes and edges alike."""
+        """MaxItems as '1' (string) coerces to 1: one node and no edge.
+
+        Every node has degree 2, so the kept node is the lowest id, conn_state;
+        every edge names a cut node, so none is kept (engine-landing 60 Q1).
+        """
         graph = _build_graph_with_shared_state()
         server = _FakeServer(graph)
         baseline = handle_action_dependency_graph(server, {"includeStateVars": True})
@@ -1408,7 +1412,8 @@ class TestNumericParamValidation:
             server, {"includeStateVars": True, "maxItems": "1"}
         )
         assert len(result["nodes"]) == 1
-        assert len(result["edges"]) == 1
+        assert result["nodes"][0]["id"] == "conn_state"
+        assert len(result["edges"]) == 0
         assert result["total_nodes"] == len(baseline["nodes"])
         assert result["total_edges"] == len(baseline["edges"])
         assert result["truncated"] is True
