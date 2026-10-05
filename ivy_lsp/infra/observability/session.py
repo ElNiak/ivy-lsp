@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -39,6 +40,9 @@ from typing import Any
 
 #: The source :func:`get_session_id_with_source` reports when nothing resolved.
 UNRESOLVED = "unresolved"
+
+#: The source name of step 5, Claude Code's record of this process's parent.
+CLAUDE_SESSION_RECORD = "claude session record"
 
 _pinned_session_id: str | None = None
 _pinned_source: str = UNRESOLVED
@@ -82,6 +86,61 @@ def _read_session_file(
     return None
 
 
+def claude_sessions_dir() -> Path:
+    """Where Claude Code keeps one record per live process: ``<config dir>/sessions``.
+
+    The config dir is ``$CLAUDE_CONFIG_DIR`` when set, else ``~/.claude``. Mirrors the
+    plugin's ``lib.hook_utils.session.claude_sessions_dir`` (hooks never import the engine).
+    """
+    base = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    return (Path(base) if base else Path.home() / ".claude") / "sessions"
+
+
+def process_start_utc(pid: int) -> str | None:
+    """``ps -o lstart=`` of ``pid`` in UTC, whitespace-normalised; None when ``ps`` cannot say.
+
+    The form Claude Code records as ``procStart`` (measured on 2.1.289, Statusline Repair 61).
+    """
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            env={**os.environ, "TZ": "UTC"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    started = " ".join(result.stdout.split())
+    return started if result.returncode == 0 and started else None
+
+
+def read_claude_session_record(pid: int) -> str | None:
+    """The session id Claude Code's own record ``<config dir>/sessions/<pid>.json`` gives ``pid``.
+
+    Trusted only when the record names ``pid``, carries an id, and its ``procStart`` is the
+    live process's start time, so a record left for a reused PID names nobody. Mirrors the
+    plugin's ``read_claude_session_record``; the plugin's parity test pins the two.
+
+    Returns:
+        The bare id, or ``None``.
+    """
+    try:
+        data = json.loads((claude_sessions_dir() / f"{pid}.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("pid") != pid:
+        return None
+    session_id = str(data.get("sessionId") or "").strip()
+    recorded_start = " ".join(str(data.get("procStart") or "").split())
+    if session_id in ("", "None", "null", "unknown") or not recorded_start:
+        return None
+    live_start = process_start_utc(pid)
+    if live_start is None or " ".join(live_start.split()) != recorded_start:
+        return None
+    return session_id
+
+
 def _runtime_dir() -> str:
     """The configured ``runtime_dir``, where the session-id file lives.
 
@@ -109,24 +168,27 @@ def _session_file_root() -> str | None:
 
 
 def get_session_id_with_source(
-    *, session_dir: str | None = None
+    *, session_dir: str | None = None, claude_pid: int | None = None
 ) -> tuple[str | None, str]:
     """Resolve this process's session id and say which source supplied it.
 
-    The order (journal map ticket 11, ruling 2). The plugin's
+    The order (journal map ticket 11, ruling 2; step 5 added by Statusline
+    Repair 61). The plugin's
     ``lib.hook_utils.session.resolve_session_id_with_source`` carries the
-    same six lines, and the plugin's ``tests/test_session_id_order_parity.py``
+    same seven lines, and the plugin's ``tests/test_session_id_order_parity.py``
     pins the two copies equal::
 
         1. the hook payload's session_id      (explicit; hooks only)
         2. IVY_SESSION_ID                       (passed down by the launcher that spawned this process)
         3. CLAUDE_SESSION_ID
         4. CLAUDE_CODE_SESSION_ID               (Claude Code's own variables, this process's environment)
-        5. /tmp/ivy-session-<hash of the resolved workspace root>.id   (bootstrap hint; last fallback)
-        6. unresolved                           (never the string "unknown" as an id)
+        5. <Claude Code config dir>/sessions/<parent pid>.json   (Claude Code's own record of the process that spawned this one)
+        6. /tmp/ivy-session-<hash of the resolved workspace root>.id   (bootstrap hint; last fallback)
+        7. unresolved                           (never the string "unknown" as an id)
 
-    The directory in step 5 is the configured ``runtime_dir`` (default
-    ``/tmp``, so the path above is the default).
+    The directory in step 6 is the configured ``runtime_dir`` (default
+    ``/tmp``, so the path above is the default). Step 5 reads
+    :func:`read_claude_session_record` for this process's parent.
 
     Line 1 has no engine form: a server is handed no hook payload, so it
     starts at line 2. Explicit before ambient, this process's environment
@@ -138,10 +200,13 @@ def get_session_id_with_source(
     Args:
         session_dir: Where the session file lives (the configured
             ``runtime_dir`` when omitted; tests redirect it).
+        claude_pid: The Claude Code process whose record step 5 reads; this
+            process's parent when omitted.
 
     Returns:
-        ``(id, source)``: the bare id and the environment variable's name or
-        ``"session file"``; or ``(None, "unresolved")``.
+        ``(id, source)``: the bare id and the environment variable's name,
+        :data:`CLAUDE_SESSION_RECORD` or ``"session file"``; or
+        ``(None, "unresolved")``.
     """
     if _session_pinned:
         return _pinned_session_id, _pinned_source
@@ -149,6 +214,11 @@ def get_session_id_with_source(
         value = os.environ.get(var, "").strip()
         if value and value != "unknown":
             return value, var
+    recorded = read_claude_session_record(
+        os.getppid() if claude_pid is None else claude_pid
+    )
+    if recorded:
+        return recorded, CLAUDE_SESSION_RECORD
     root = _session_file_root()
     if root:
         from_file = _read_session_file(root, session_dir=session_dir)
@@ -547,6 +617,7 @@ def get_session_logger(*, session_dir: str | None = None) -> SessionEventLogger:
         logging.getLogger(__name__).warning(
             "session unresolved; observability disabled for this process "
             "(no IVY_SESSION_ID, CLAUDE_SESSION_ID or CLAUDE_CODE_SESSION_ID, "
+            "no Claude Code record of the parent process, "
             "and no session file for workspace root %s)",
             _session_file_root() or "(none configured)",
         )
