@@ -282,6 +282,7 @@ class CompilerAdapter:
                 result = CompileResult(
                     success=False,
                     errors=[CompileError(message=e, file=filename) for e in ir.errors],
+                    marker=ir.marker,
                 )
             else:
                 try:

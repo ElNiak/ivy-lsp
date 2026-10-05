@@ -129,7 +129,7 @@ class ServerSetupMixin(_SetupBase):
                     self._workspace_context.active_workspace.set_by,
                 )
         except Exception:
-            logger.debug(
+            logger.warning(
                 "load_active_workspace failed; proceeding with cleared state",
                 exc_info=True,
             )
@@ -174,7 +174,7 @@ class ServerSetupMixin(_SetupBase):
             else:
                 logger.warning("Parsing tier: 3 (regex) — Tier 1/2 unavailable")
         except Exception:
-            logger.debug("Tier probe failed", exc_info=True)
+            logger.warning("Tier probe failed", exc_info=True)
 
         # Signal parser readiness — documentSymbol can start serving symbols.
         self._parser_ready_event.set()
@@ -482,7 +482,7 @@ class ServerSetupMixin(_SetupBase):
                 try:
                     n_discovered = max(n_files, len(_resolver.find_all_ivy_files()))
                 except Exception:
-                    logger.debug("Could not count discoverable files", exc_info=True)
+                    logger.warning("Could not count discoverable files", exc_info=True)
             slog.info(
                 "Indexed %d of %d files, %d symbols",
                 n_files,
@@ -620,6 +620,7 @@ class ServerSetupMixin(_SetupBase):
                             resolver=(
                                 self._indexer.resolver if self._indexer else None
                             ),
+                            queue_timeout=_cfg.compile_queue_timeout,
                         )
                         compiler = CompilerAdapter(self._compiler_manager)
                     except Exception:

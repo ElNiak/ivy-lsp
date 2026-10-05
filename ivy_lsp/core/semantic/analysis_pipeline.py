@@ -14,6 +14,7 @@ import time
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from statistics import fmean
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
 
 if TYPE_CHECKING:
@@ -24,7 +25,7 @@ from ivy_lsp.core.adapters.protocols import (
     ICompilerAdapter,
     IParserAdapter,
 )
-from ivy_lsp.core.compilation.ir import COMPILE_CAUSES
+from ivy_lsp.core.compilation.ir import COMPILE_CAUSES, COMPILE_MARKERS
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import SymbolNode, TypeNode
@@ -42,6 +43,18 @@ logger = logging.getLogger(__name__)
 
 _T3_MAX_RESULTS = 100
 
+# Seconds per compile while no bulk T3 run has measured one: map #9 research
+# 02's ~3 s per real compile (served / time / slots), measured on compiles that
+# all failed on the flat staging root (30 r3).  It yields to the measured mean
+# after the first run with a real compile (69 Q1).
+_BULK_T3_SEED_S = 3.0
+
+# Why a bulk T3 run stops submitting when a submission stalls (30 r2).
+_BULK_T3_STALL_REASON = "queue stalled"
+
+# Longest wait between two reads of the cancel event while the window is full.
+_BULK_T3_WINDOW_POLL_S = 0.5
+
 
 @dataclass
 class Tier3FileResult:
@@ -53,6 +66,9 @@ class Tier3FileResult:
     completed_at: float
     duration: float
     error_message: Optional[str] = None
+    # Record-only: a value from COMPILE_MARKERS when the compile manager
+    # withdrew the result itself, else None.
+    marker: Optional[str] = None
 
 
 @dataclass
@@ -138,11 +154,13 @@ def render_bulk_t3_summary(data: Dict[str, Any]) -> str:
     Args:
         data: The record's data: ``total``, ``attempted``, ``succeeded``,
             ``failed``, ``by_cause`` (keys from :data:`COMPILE_CAUSES`),
-            ``duration_s`` and ``stale_final``.
+            ``duration_s``, ``stale_final`` and, optionally, ``aborted`` (the
+            reason submission stopped, or None).
 
     Returns:
         The ``Bulk T3 compilation finished: ...`` line; ``attempted`` reads
-        ``N of M`` only when fewer than ``total`` files were attempted.
+        ``N of M`` only when fewer than ``total`` files were attempted, and
+        ``, aborted: <reason>`` ends it when the run was aborted.
     """
     marker = " (stale final)" if data["stale_final"] else ""
     digest = format_by_cause(data["by_cause"], COMPILE_CAUSES)
@@ -152,9 +170,33 @@ def render_bulk_t3_summary(data: Dict[str, Any]) -> str:
         if data["attempted"] < data["total"]
         else f"{data['attempted']}"
     )
-    return (
+    line = (
         f"Bulk T3 compilation finished{marker}: {data['succeeded']} ok, {failed} "
         f"of {attempted} attempted in {data['duration_s']} s"
+    )
+    aborted = data.get("aborted")
+    if aborted:
+        line += f", aborted: {aborted}"
+    return line
+
+
+def format_estimate(files: int, workers: int, per_file_s: float) -> str:
+    """Render the bulk T3 estimate, e.g. ``est. 357 s at 2 workers × 3.0 s``.
+
+    Args:
+        files: The files expected to compile (those without a live cache
+            entry).
+        workers: Compiles that run at once.
+        per_file_s: Seconds per compile: the last measured mean, or the seed.
+
+    Returns:
+        ``est. <files × per_file_s ÷ workers, rounded> s at <workers>
+        worker(s) × <per_file_s, one decimal> s``.
+    """
+    unit = "worker" if workers == 1 else "workers"
+    return (
+        f"est. {round(files * per_file_s / workers)} s at {workers} {unit} "
+        f"× {per_file_s:.1f} s"
     )
 
 
@@ -207,9 +249,17 @@ class _BulkCompileRun:
     succeeded: int = 0
     by_cause: Counter[str] = field(default_factory=Counter)
     cancelled: bool = False
+    # A queue_timeout result arrived; submission stops at the next file.
+    stalled: bool = False
+    # Why submission stopped early on its own (not a cancel), else None.
+    aborted: Optional[str] = None
     submission_done: bool = False
     final_fired: bool = False
     last_notify: float = 0.0
+    # The start line's estimate payload, set before the first submission.
+    estimate: Optional[Dict[str, Any]] = None
+    # compile_duration of each real compile delivered to this run.
+    durations: List[float] = field(default_factory=list)
 
     @property
     def failed(self) -> int:
@@ -250,6 +300,7 @@ class _BulkCompileRun:
             "cancelled": self.cancelled,
             "total": self.total,
             "stale_final": stale_final,
+            "aborted": self.aborted,
         }
 
 
@@ -287,6 +338,9 @@ class AnalysisPipeline:
         self._bulk = _TierState()
         # Bulk compilation state (workspace-wide T3)
         self._bulk_compile = _TierState()
+        # Mean compile_duration of the real compiles of the last bulk T3 run
+        # that had any; None until then.  In memory only, never persisted.
+        self._compile_mean_s: Optional[float] = None
         self._file_generation: Dict[str, int] = {}
         self._scope_provider: Optional[ScopedRequirementModel] = None
 
@@ -529,6 +583,7 @@ class AnalysisPipeline:
                         error_message=(
                             "; ".join(error_msgs) if error_msgs else "Unknown error"
                         ),
+                        marker=result.marker,
                     )
                     return
                 enrichment_performed = False
@@ -726,7 +781,7 @@ class AnalysisPipeline:
             try:
                 progress_callback(idx + 1, total, filepath)
             except Exception:
-                logger.debug("Progress callback failed", exc_info=True)
+                logger.warning("Progress callback failed", exc_info=True)
 
     def _run_bulk_sequential(
         self,
@@ -926,6 +981,14 @@ class AnalysisPipeline:
         and enriches both RequirementGraph and SemanticModel on completion.
         Tracks ``_bulk_compile`` state for monitoring endpoints.
 
+        At most ``compile_bulk_window`` submissions are outstanding: the next
+        file is submitted as one completes, so this call blocks until
+        submission ends (both callers run it on a worker thread).  A
+        ``queue_timeout`` result stops submission: when a file is left
+        unsubmitted the run is aborted, and the outstanding submissions
+        drain.  A start line logs the run's estimate, and every notification
+        carries it.
+
         The run finishes exactly once: when submission has ended and every
         submitted file has completed.  That is checked in each callback and
         once after the submission loop, since a compile-cache hit calls back
@@ -937,7 +1000,9 @@ class AnalysisPipeline:
             progress_callback: Called with ``(completed, total, filepath)`` on
                 throttled progress and at the finish; *filepath* is None when
                 the finish comes after the submission loop.
-            cancel_event: If set, no further compilations are submitted.
+            cancel_event: If set, no further compilations are submitted.  It
+                is read before every submission, and at least every 0.5 s
+                while the window is full.
         """
         if self._compiler_manager is None:
             logger.info("Bulk T3 skipped: no CompilerManager available")
@@ -958,6 +1023,16 @@ class AnalysisPipeline:
             return
 
         run = _BulkCompileRun(total=len(test_files), started=time.monotonic())
+        # Typed Optional only until ServerConfig derives it (2 x compile_workers).
+        window = get_config().compile_bulk_window or 1
+        # Every completion notifies it, under the lock the counters share.
+        room = threading.Condition(self._state_lock)
+        # A callback running on this thread is a cache hit, made inside
+        # compile_async; every other result arrives on a waiter thread.
+        submitter = threading.current_thread()
+
+        def _cancelled() -> bool:
+            return cancel_event is not None and cancel_event.is_set()
 
         def _notify(
             filepath: Optional[str],
@@ -970,7 +1045,7 @@ class AnalysisPipeline:
                 try:
                     progress_callback(completed, run.total, filepath)
                 except Exception:
-                    logger.debug("Bulk T3 progress callback failed", exc_info=True)
+                    logger.warning("Bulk T3 progress callback failed", exc_info=True)
 
             if self._notification_callback is not None:
                 try:
@@ -982,9 +1057,10 @@ class AnalysisPipeline:
                         succeeded=succeeded,
                         failed=failed,
                         final_counts=final_counts,
+                        estimate=run.estimate,
                     )
                 except Exception:
-                    logger.debug(
+                    logger.warning(
                         "Bulk T3 notification callback failed",
                         exc_info=True,
                     )
@@ -996,6 +1072,10 @@ class AnalysisPipeline:
                 with self._state_lock:
                     counts = (run.completed, run.succeeded, run.failed)
                     data = run.summary(stale_final)
+                    # The next run's per-file cost; a run without a real
+                    # compile leaves the last mean in place (69 Q1).
+                    if run.durations:
+                        self._compile_mean_s = fmean(run.durations)
                 log_phase(
                     logger,
                     category=LogCategory.MILESTONE,
@@ -1020,9 +1100,18 @@ class AnalysisPipeline:
             def _on_compile(ir):
                 with self._state_lock:
                     current_gen = self._file_generation.get(filepath, 0)
-                stale = current_gen != gen_at_submit
+                marker = getattr(ir, "marker", None)
                 cause: Optional[str]
-                if stale:
+                if marker in COMPILE_MARKERS:
+                    # Withdrawn by the manager: the run's own stale, whatever
+                    # the generation says (69 Q3).
+                    logger.debug(
+                        "Bulk T3 result for %s was %s; counted stale",
+                        filepath,
+                        marker,
+                    )
+                    cause = "stale"
+                elif current_gen != gen_at_submit:
                     logger.debug(
                         "Discarding stale bulk T3 result for %s (gen %d vs %d)",
                         filepath,
@@ -1034,9 +1123,23 @@ class AnalysisPipeline:
                     cause = None
                 else:
                     cause = _compile_failure_cause(filepath, ir)
+                stale = cause == "stale"
+                # A real compile: the child ran to a result, the manager did
+                # not withdraw it, and the cache did not serve it (69 Q1).
+                real = (
+                    marker is None
+                    and threading.current_thread() is not submitter
+                    and (ir.success or getattr(ir, "cause", None) == "compile_error")
+                )
 
                 with self._state_lock:
                     run.count(cause)
+                    if real:
+                        run.durations.append(ir.compile_duration)
+                    # The result's own cause, even when counted stale: a
+                    # stall is a fact about the queue, not the file (30 r2).
+                    if getattr(ir, "cause", None) == "queue_timeout":
+                        run.stalled = True
                     self._bulk_compile.completed = run.completed
                     is_final = run.claim_final()
                     # Throttle check under lock to prevent bursts; a stale
@@ -1046,6 +1149,7 @@ class AnalysisPipeline:
                     if should_notify:
                         run.last_notify = now
                     counts = (run.completed, run.succeeded, run.failed)
+                    room.notify_all()
 
                 if cause is None:
                     try:
@@ -1072,11 +1176,32 @@ class AnalysisPipeline:
             return _on_compile
 
         try:
+            # Inside the try, so an error here still finishes the run.
+            run.estimate = self._log_bulk_t3_start(test_files)
             for test_file in test_files:
-                if cancel_event is not None and cancel_event.is_set():
+                with self._state_lock:
+                    # submitted - completed is exact here: submitted moves
+                    # only after compile_async returns, and that was last.
+                    while (
+                        run.submitted - run.completed >= window
+                        and not run.stalled
+                        and not _cancelled()
+                    ):
+                        room.wait(_BULK_T3_WINDOW_POLL_S)
+                    if run.stalled:
+                        # A file remains, so the stall stops a submission and
+                        # the run is aborted; a stall seen only after the last
+                        # submission aborts nothing.
+                        run.aborted = _BULK_T3_STALL_REASON
+                    aborted = run.aborted is not None
+                if _cancelled():
                     with self._state_lock:
                         run.cancelled = True
                         self._bulk_compile.cancelled = True
+                    break
+                if aborted:
+                    # The outstanding submissions drain; the last one
+                    # finishes the run.
                     break
 
                 try:
@@ -1089,7 +1214,7 @@ class AnalysisPipeline:
                         try:
                             progress_callback(run.completed, run.total, test_file)
                         except Exception:
-                            logger.debug(
+                            logger.warning(
                                 "Bulk T3 progress callback failed in skip path",
                                 exc_info=True,
                             )
@@ -1123,6 +1248,58 @@ class AnalysisPipeline:
             if is_final:
                 _finish(None, None, stale_final=False)
 
+    def _log_bulk_t3_start(self, test_files: List[str]) -> Dict[str, Any]:
+        """Log the bulk T3 start line and return the run's estimate payload.
+
+        Files with a live cache entry are left out of the estimate (69 Q5).
+        The per-file cost is the last measured mean, else the seed (69 Q1).
+
+        Args:
+            test_files: The run's files (non-empty).
+
+        Returns:
+            The ``ivy/compilationProgress`` estimate: ``files`` (to compile),
+            ``seconds``, ``workers``, ``perFileSeconds`` and ``basis``
+            (``"measured"`` or ``"seed"``).
+        """
+        manager = self._compiler_manager
+        files = len(test_files)
+        cached = sum(1 for f in test_files if manager.get_cached(f) is not None)
+        to_compile = files - cached
+        workers = manager.get_stats()["maxConcurrent"]
+        with self._state_lock:
+            mean_s = self._compile_mean_s
+        per_file_s = mean_s if mean_s is not None else _BULK_T3_SEED_S
+        basis = "measured" if mean_s is not None else "seed"
+        estimate_s = round(to_compile * per_file_s / workers)
+        cached_part = f" ({cached} cached)" if cached > 0 else ""
+        log_phase(
+            logger,
+            category=LogCategory.MILESTONE,
+            phase="compile_bulk",
+            message=(
+                f"Bulk T3 compilation started: {files} "
+                f"{'file' if files == 1 else 'files'}{cached_part}, "
+                f"{format_estimate(to_compile, workers, per_file_s)}"
+            ),
+            data={
+                "files": files,
+                "cached": cached,
+                "estimate_s": estimate_s,
+                "workers": workers,
+                "per_file_s": per_file_s,
+                "basis": basis,
+            },
+            level=logging.INFO,
+        )
+        return {
+            "files": to_compile,
+            "seconds": estimate_s,
+            "workers": workers,
+            "perFileSeconds": per_file_s,
+            "basis": basis,
+        }
+
     # -- T3 result management --------------------------------------------------
 
     def _record_tier3_result(
@@ -1134,6 +1311,7 @@ class AnalysisPipeline:
         completed_at: float,
         duration: float,
         error_message: Optional[str] = None,
+        marker: Optional[str] = None,
     ) -> None:
         """Store a Tier 3 file result, evicting oldest if over capacity.
 
@@ -1147,6 +1325,7 @@ class AnalysisPipeline:
                 completed_at=completed_at,
                 duration=duration,
                 error_message=error_message,
+                marker=marker,
             )
             self._tier3.last_file = filepath
             self._tier3.last_completed_at = completed_at
@@ -1166,6 +1345,7 @@ class AnalysisPipeline:
                 "success": r.success,
                 "duration": round(r.duration, 2),
                 "error": r.error_message,
+                "marker": r.marker,
             }
             for r in snapshot
         ]
@@ -1203,7 +1383,7 @@ class AnalysisPipeline:
             try:
                 mgr_stats = self._compiler_manager.get_stats()
             except Exception:
-                logger.debug("CompilerManager.get_stats() failed", exc_info=True)
+                logger.warning("CompilerManager.get_stats() failed", exc_info=True)
 
         return {
             "tier1FileCount": t1_count,

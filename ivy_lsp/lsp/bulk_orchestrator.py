@@ -9,7 +9,7 @@ import os
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Dict, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, Optional, Set
 
 from lsprotocol import types as lsp
 
@@ -301,7 +301,7 @@ class BulkOrchestrationMixin(_BulkBase):
                 server.work_done_progress.create(token)
             except Exception:
                 state["disabled"] = True
-                logger.debug(
+                logger.warning(
                     "Client does not support work-done progress", exc_info=True
                 )
 
@@ -342,7 +342,7 @@ class BulkOrchestrationMixin(_BulkBase):
                             ),
                         )
                     except Exception:
-                        logger.debug("Failed to end progress", exc_info=True)
+                        logger.warning("Failed to end progress", exc_info=True)
                     return
 
                 if throttle_seconds > 0:
@@ -362,7 +362,7 @@ class BulkOrchestrationMixin(_BulkBase):
                     ),
                 )
             except Exception:
-                logger.debug("Failed to report progress", exc_info=True)
+                logger.warning("Failed to report progress", exc_info=True)
 
         return _callback
 
@@ -608,6 +608,7 @@ class BulkOrchestrationMixin(_BulkBase):
         succeeded: int,
         failed: int,
         final_counts: Optional[Dict[str, int]],
+        estimate: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Send ``ivy/compilationProgress``; at the run's final, ``ivy/modelReady``.
 
@@ -621,21 +622,24 @@ class BulkOrchestrationMixin(_BulkBase):
             failed: Cumulative failed compiles in this run.
             final_counts: The T3 stage counts ``{attempted, succeeded,
                 failed}`` when this call is the run's final, else None.
+            estimate: The run's start-line estimate ``{files, seconds,
+                workers, perFileSeconds, basis}``, carried in the payload
+                when given.
         """
         if self._shutdown_event.is_set():
             return
+        payload: Dict[str, Any] = {
+            "completed": completed,
+            "total": total,
+            "currentFile": os.path.basename(filepath) if filepath else None,
+            "success": success,
+            "succeeded": succeeded,
+            "failed": failed,
+        }
+        if estimate is not None:
+            payload["estimate"] = estimate
         try:
-            self.protocol.notify(
-                "ivy/compilationProgress",
-                {
-                    "completed": completed,
-                    "total": total,
-                    "currentFile": os.path.basename(filepath) if filepath else None,
-                    "success": success,
-                    "succeeded": succeeded,
-                    "failed": failed,
-                },
-            )
+            self.protocol.notify("ivy/compilationProgress", payload)
         except Exception:
             logger.warning(
                 "Failed to send compilationProgress notification",
@@ -675,18 +679,6 @@ class BulkOrchestrationMixin(_BulkBase):
         if not test_files:
             logger.info("No test files found for bulk compilation")
             return
-
-        slog.info(
-            "Starting bulk compilation for %d test files",
-            len(test_files),
-            extra={
-                "event": LogEvent(
-                    LogCategory.MILESTONE,
-                    "compile_bulk",
-                    {"test_files": len(test_files)},
-                )
-            },
-        )
 
         progress_cb = self._make_progress_callback(
             "Ivy Compilation",

@@ -32,6 +32,7 @@ from ivy_lsp.core.compilation.ir import CompiledModuleIR
 from ivy_lsp.core.semantic import analysis_pipeline as ap
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
+from ivy_lsp.infra.config import reset_config
 from ivy_lsp.infra.observability import LogCategory
 from ivy_lsp.lsp import bulk_orchestrator as bo
 
@@ -127,9 +128,13 @@ class _RefusingSemaphore:
 @contextmanager
 def _fake_compiler(*, payload=None, ready=True, start_error=None, refuse_queue=False):
     """Yield ``(manager, log_phase records)`` with the subprocess faked out."""
-    mgr = CompilerManager(staging_dir=None, timeout=5.0)
     if refuse_queue:
+        # Under the stall clock a refused acquire inside the budget re-arms,
+        # so a 50 ms budget lets the stall fire quickly.
+        mgr = CompilerManager(staging_dir=None, timeout=5.0, queue_timeout=0.05)
         mgr._semaphore = _RefusingSemaphore()
+    else:
+        mgr = CompilerManager(staging_dir=None, timeout=5.0)
     records = []
     real = cm.log_phase
 
@@ -333,6 +338,9 @@ class _SyncManager:
             self.on_submit(filepath)
         callback(self.outcomes.get(os.path.basename(filepath), _ok)(filepath))
 
+    def get_cached(self, filepath):
+        return None
+
     def get_stats(self):
         return {"cachedFiles": 0, "activeProcesses": 0, "maxConcurrent": 1}
 
@@ -353,6 +361,9 @@ class _DeferredManager:
         filepath, callback = self.pending.pop(0)
         callback(make(filepath))
 
+    def get_cached(self, filepath):
+        return None
+
     def get_stats(self):
         return {"cachedFiles": 0, "activeProcesses": 0, "maxConcurrent": 1}
 
@@ -364,7 +375,16 @@ class _Notifications:
         self.calls = []
 
     def __call__(
-        self, completed, total, filepath, success, *, succeeded, failed, final_counts
+        self,
+        completed,
+        total,
+        filepath,
+        success,
+        *,
+        succeeded,
+        failed,
+        final_counts,
+        estimate=None,
     ):
         self.calls.append(
             SimpleNamespace(
@@ -375,6 +395,7 @@ class _Notifications:
                 succeeded=succeeded,
                 failed=failed,
                 final_counts=final_counts,
+                estimate=estimate,
             )
         )
 
@@ -401,7 +422,9 @@ def _t3_records():
     real = ap.log_phase
 
     def spy(logger, **kwargs):
-        if kwargs.get("phase") == "compile_bulk":
+        if kwargs.get("phase") == "compile_bulk" and kwargs["message"].startswith(
+            "Bulk T3 compilation finished"
+        ):
             records.append(kwargs)
         return real(logger, **kwargs)
 
@@ -624,6 +647,9 @@ class _RaisingOnFile:
             raise RuntimeError("cannot start compile process")
         self.inner.compile_async(source, filepath, callback)
 
+    def get_cached(self, filepath):
+        return self.inner.get_cached(filepath)
+
     def get_stats(self):
         return self.inner.get_stats()
 
@@ -762,7 +788,11 @@ def test_the_old_complete_wording_is_gone():
     assert "Bulk T3 compilation complete" not in inspect.getsource(ap)
 
 
-def test_notifications_carry_cumulative_counts(tmp_path):
+def test_notifications_carry_cumulative_counts(tmp_path, monkeypatch):
+    # Three callbacks are held while run_bulk_tier3 runs on this thread, so
+    # the window must hold three, or the run blocks before returning.
+    monkeypatch.setenv("IVY_LSP_COMPILE_BULK_WINDOW", "3")
+    reset_config()
     paths = [_write(tmp_path, n) for n in ("a.ivy", "b.ivy", "c.ivy")]
     manager = _DeferredManager()
     notes = _Notifications()
@@ -929,6 +959,14 @@ def test_t3_final_sends_one_model_ready_with_both_stages(tmp_path, caplog):
         }
     ]
     progress = _sent(server, "ivy/compilationProgress")
+    # Three files, none cached, one worker, the 3 s seed: 9 s.
+    estimate = {
+        "files": 3,
+        "seconds": 9,
+        "workers": 1,
+        "perFileSeconds": 3.0,
+        "basis": "seed",
+    }
     assert progress[0] == {
         "completed": 1,
         "total": 3,
@@ -936,6 +974,7 @@ def test_t3_final_sends_one_model_ready_with_both_stages(tmp_path, caplog):
         "success": True,
         "succeeded": 1,
         "failed": 0,
+        "estimate": estimate,
     }
     assert progress[-1] == {
         "completed": 3,
@@ -944,6 +983,7 @@ def test_t3_final_sends_one_model_ready_with_both_stages(tmp_path, caplog):
         "success": None,
         "succeeded": 2,
         "failed": 1,
+        "estimate": estimate,
     }
     assert any("enriched=2 of 3" in r.getMessage() for r in caplog.records)
 

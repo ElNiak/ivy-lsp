@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Set
 
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 from ivy_lsp.core.compilation.worker import scratch_path_for
@@ -29,6 +29,11 @@ logger = logging.getLogger(__name__)
 # Cap on the ``reason=`` a failed ``Compilation completed`` record carries.
 _REASON_MAX_CHARS = 300
 
+# Seconds past compile_timeout an occupant still counts as in budget: spawn's
+# start() runs before poll()'s budget clock, and _kill_timed_out's join waits
+# up to 5 s before the slot is released.
+_OCCUPANT_GRACE_S = 10.0
+
 
 def _failure_reason(ir: CompiledModuleIR) -> str:
     """Return the first line of *ir*'s first error, capped; ``""`` if none."""
@@ -36,11 +41,83 @@ def _failure_reason(ir: CompiledModuleIR) -> str:
     return lines[0][:_REASON_MAX_CHARS] if lines else ""
 
 
+def _log_completed(ir: CompiledModuleIR, filepath: str, staging: str) -> None:
+    """Log the ``Compilation completed`` record for a received or crashed result."""
+    data: Dict[str, Any] = {
+        "filepath": filepath,
+        "success": ir.success,
+    }
+    message = "Compilation completed:"
+    if not ir.success:
+        reason = _failure_reason(ir)
+        data.update(cause=ir.cause, reason=reason)
+        message += f" cause={ir.cause} reason={reason}"
+    # Which directory the child compiled in, on every outcome, after the
+    # cause and reason.
+    data["staging"] = staging
+    message += f" staging={staging}"
+    log_phase(
+        logger,
+        category=LogCategory.PERFORMANCE,
+        phase="compile",
+        message=message,
+        data=data,
+        level=logging.INFO,
+    )
+
+
+def _log_marked(filepath: str, marker: str, staging: str) -> None:
+    """Log a result the manager withdrew itself (never ``Compilation completed``)."""
+    log_phase(
+        logger,
+        category=LogCategory.PERFORMANCE,
+        phase="compile",
+        message=f"Compilation {marker}: staging={staging}",
+        data={"filepath": filepath, "marker": marker, "staging": staging},
+        level=logging.INFO,
+    )
+
+
+def _deliver_once(
+    callback: Callable[[CompiledModuleIR], None],
+    ir: CompiledModuleIR,
+    filepath: str,
+) -> None:
+    """Call *callback* with *ir*; one that raises is logged and never called again."""
+    try:
+        callback(ir)
+    except Exception:
+        logger.warning(
+            "Compile callback for %s raised; it is not called again",
+            filepath,
+            exc_info=True,
+        )
+
+
 @dataclass
 class _CacheEntry:
     ir: CompiledModuleIR
     content_hash: str
     timestamp: float
+
+
+@dataclass(eq=False)
+class _Submission:
+    """One ``compile_async`` submission, queued or running, and its clocks.
+
+    The fields after ``position`` are written under the manager's lock.
+    Records compare by identity, so a record can sit in a set.
+    """
+
+    filepath: str
+    proc: Any  # Process (spawn or fork)
+    staging: str
+    submitted_at: float  # time.time() at submission
+    position: int  # 1 + the submissions queued ahead, at registration
+    started_at: Optional[float] = None  # time.time() at proc.start()
+    started_mono: Optional[float] = None  # time.monotonic(), for the budget
+    queue_wait_ms: Optional[float] = None
+    marker: Optional[str] = None  # one of COMPILE_MARKERS, set before a kill
 
 
 class CompilerManager:
@@ -53,6 +130,7 @@ class CompilerManager:
         cache_ttl: float = 600.0,
         max_concurrent: int = 1,
         resolver: Optional[Any] = None,
+        queue_timeout: float = 60.0,
     ) -> None:
         """Initialize compiler manager with cache and concurrency settings.
 
@@ -66,16 +144,30 @@ class CompilerManager:
                 directory; it never crosses the spawn boundary. None keeps
                 the flat root (when it stages the basename) or the file's
                 own directory.
+            queue_timeout: Seconds the queue may go without releasing a slot,
+                with no live compile inside its budget, before a waiter fails
+                ``queue_timeout``.
         """
         self._staging_dir = staging_dir
         self._resolver = resolver
         self._timeout = timeout
         self._cache_ttl = cache_ttl
         self._max_concurrent = max_concurrent
+        self._queue_timeout = queue_timeout
         self._cache: Dict[str, _CacheEntry] = {}
         self._lock = threading.Lock()
-        self._active: Dict[str, Any] = {}  # Process (spawn or fork)
-        self._semaphore = threading.Semaphore(max(1, max_concurrent))
+        self._active: Dict[str, _Submission] = {}
+        # The started submissions holding a slot, superseded ones included
+        # (those leave _active): the stall clock's occupants.
+        self._slot_holders: Set[_Submission] = set()
+        # Bounded, so a release without an acquire raises instead of
+        # silently widening the pool.
+        self._semaphore = threading.BoundedSemaphore(max(1, max_concurrent))
+        # The stall clock's reference: the last slot release (or
+        # construction). Monotonic for the arithmetic, wall clock for the
+        # record; both written under self._lock.
+        self._last_slot_released_mono = time.monotonic()
+        self._last_slot_released_at = time.time()
         # Private per-manager scratch dir: each compile's source is written
         # here (never into staging_dir, which in production holds symlinks
         # to real protocol files) and unlinked once that compile finishes.
@@ -87,7 +179,22 @@ class CompilerManager:
         filepath: str,
         callback: Callable[[CompiledModuleIR], None],
     ) -> None:
-        """Start compilation in a subprocess, call back with result."""
+        """Start compilation in a subprocess, call back with result.
+
+        A cache hit calls *callback* on the calling thread. Every other
+        result -- success, compile error, crash, compile timeout, queue
+        stall, superseded -- is delivered once, on the submission's waiter
+        thread, after its slot (if it won one) is released.
+
+        Args:
+            source: The file's text, compiled from the scratch dir.
+            filepath: The file the compile is for; a newer submission of the
+                same path supersedes this one.
+            callback: Receives the one result. If it raises on the waiter
+                thread, the error is logged and it is not called again; on a
+                cache hit it runs on the calling thread and its exception
+                propagates to the caller.
+        """
         content_hash = hashlib.sha256(source.encode()).hexdigest()
 
         cached = self._get_cached_by_hash(filepath, content_hash)
@@ -145,197 +252,26 @@ class CompilerManager:
                 level=logging.DEBUG,
             )
 
-            def _wait():
-                wait_start = time.monotonic()
-                acquired = self._semaphore.acquire(timeout=60.0)
-                queue_wait_ms = (time.monotonic() - wait_start) * 1000
-                if not acquired:
-                    log_phase(
-                        logger,
-                        category=LogCategory.DIAGNOSTIC,
-                        phase="compile",
-                        message="Compiler semaphore timeout",
-                        data={"filepath": filepath, "wait_ms": round(queue_wait_ms, 2)},
-                        level=logging.WARNING,
-                    )
-                    with self._lock:
-                        self._active.pop(filepath, None)
-                    callback(
-                        CompiledModuleIR.empty(
-                            filepath,
-                            errors=["Compilation queue timeout after 60s"],
-                            duration=60.0,
-                            cause="queue_timeout",
-                        )
-                    )
-                    return
-                log_phase(
-                    logger,
-                    category=LogCategory.PERFORMANCE,
-                    phase="compile",
-                    message="Compiler semaphore acquired",
-                    data={"filepath": filepath, "wait_ms": round(queue_wait_ms, 2)},
-                    level=logging.DEBUG,
-                )
-                try:
-                    try:
-                        proc.start()
-                    except Exception as exc:
-                        logger.warning(
-                            "Failed to start compilation process for %s: %s",
-                            filepath,
-                            exc,
-                        )
-                        raise
-                    child_conn.close()
-                    if parent_conn.poll(self._timeout):
-                        # The cause is set here, by the path taken, before
-                        # the result is cached -- never read from error text.
-                        try:
-                            ir = parent_conn.recv()
-                        except EOFError:
-                            ir = CompiledModuleIR.empty(
-                                filepath,
-                                errors=[
-                                    "Compilation subprocess crashed without producing output"
-                                ],
-                                duration=self._timeout,
-                                cause="crashed",
-                            )
-                            logger.warning(
-                                "Compilation subprocess crashed for %s (EOFError on pipe)",
-                                filepath,
-                            )
-                        except Exception as recv_exc:
-                            ir = CompiledModuleIR.empty(
-                                filepath,
-                                errors=[
-                                    f"Failed to read compilation result: {type(recv_exc).__name__}: {recv_exc}"
-                                ],
-                                duration=self._timeout,
-                                cause="crashed",
-                            )
-                            logger.warning(
-                                "Failed to read compilation result for %s: %s",
-                                filepath,
-                                recv_exc,
-                            )
-                        else:
-                            if not isinstance(ir, CompiledModuleIR):
-                                ir = CompiledModuleIR.empty(
-                                    filepath,
-                                    errors=[
-                                        "Invalid response type from "
-                                        "compilation subprocess"
-                                    ],
-                                    duration=self._timeout,
-                                    cause="crashed",
-                                )
-                            elif not ir.success:
-                                # The child ran and sent a failed result.
-                                ir = replace(ir, cause="compile_error")
-                        self._put_cache(filepath, content_hash, ir)
-                        data: Dict[str, Any] = {
-                            "filepath": filepath,
-                            "success": ir.success,
-                        }
-                        message = "Compilation completed:"
-                        if not ir.success:
-                            reason = _failure_reason(ir)
-                            data.update(cause=ir.cause, reason=reason)
-                            message += f" cause={ir.cause} reason={reason}"
-                        # Which directory the child compiled in, on every
-                        # outcome, after the cause and reason.
-                        data["staging"] = staging
-                        message += f" staging={staging}"
-                        log_phase(
-                            logger,
-                            category=LogCategory.PERFORMANCE,
-                            phase="compile",
-                            message=message,
-                            data=data,
-                            level=logging.INFO,
-                        )
-                        callback(ir)
-                    else:
-                        proc.kill()
-                        try:
-                            while parent_conn.poll(0):
-                                parent_conn.recv()
-                        except (EOFError, OSError):
-                            pass
-                        proc.join(timeout=5)
-                        if proc.is_alive():
-                            logger.warning(
-                                "Compilation process for %s did not exit after kill+5s",
-                                filepath,
-                            )
-                        ir = CompiledModuleIR.empty(
-                            filepath,
-                            errors=[f"Compilation timed out after {self._timeout}s"],
-                            duration=self._timeout,
-                            cause="timed_out",
-                        )
-                        log_phase(
-                            logger,
-                            category=LogCategory.DIAGNOSTIC,
-                            phase="compile",
-                            message=f"Compilation timed out: staging={staging}",
-                            data={
-                                "filepath": filepath,
-                                "timeout_s": self._timeout,
-                                "staging": staging,
-                            },
-                            level=logging.WARNING,
-                        )
-                        callback(ir)
-                except Exception as exc:
-                    logger.warning(
-                        "Compilation dispatch failed for %s: %s",
-                        filepath,
-                        exc,
-                        exc_info=True,
-                    )
-                    try:
-                        child_conn.close()
-                    except OSError:
-                        pass
-                    # Dispatch failed (e.g. the process never started).
-                    callback(
-                        CompiledModuleIR.empty(
-                            filepath, errors=[str(exc)], duration=0.0, cause="crashed"
-                        )
-                    )
-                finally:
-                    # One scratch file per compile (worker.scratch_path_for
-                    # computes the same path the worker wrote to); this
-                    # runs on every path -- success, timeout (proc.kill()),
-                    # and dispatch failure alike.
-                    scratch_path = scratch_path_for(
-                        self._scratch_dir, filepath, content_hash
-                    )
-                    try:
-                        os.unlink(scratch_path)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as unlink_exc:
-                        logger.warning(
-                            "Could not remove scratch file %s for %s: %s",
-                            scratch_path,
-                            filepath,
-                            unlink_exc,
-                        )
-                    try:
-                        parent_conn.close()
-                    except OSError:
-                        logger.debug("Could not close parent_conn for %s", filepath)
-                    with self._lock:
-                        if self._active.get(filepath) is proc:
-                            self._active.pop(filepath, None)
-                    self._semaphore.release()
-
             with self._lock:
-                self._active[filepath] = proc
+                queued_ahead = sum(
+                    1 for record in self._active.values() if record.started_at is None
+                )
+                sub = _Submission(
+                    filepath=filepath,
+                    proc=proc,
+                    staging=staging,
+                    submitted_at=time.time(),
+                    position=queued_ahead + 1,
+                )
+                self._active[filepath] = sub
+
+            def _wait() -> None:
+                # A stall never won a slot, so it never reaches _dispatch
+                # and its release.
+                ir = self._await_slot(sub)
+                if ir is None:
+                    ir = self._dispatch(sub, parent_conn, child_conn, content_hash)
+                _deliver_once(callback, ir, filepath)
 
             t = threading.Thread(
                 target=_wait,
@@ -347,6 +283,306 @@ class CompilerManager:
             parent_conn.close()
             child_conn.close()
             raise
+
+    def _await_slot(self, sub: _Submission) -> Optional[CompiledModuleIR]:
+        """Wait for a compile slot under the stall clock.
+
+        Args:
+            sub: The waiting submission.
+
+        Returns:
+            None once a slot is won (the caller must release it), or the
+            ``queue_timeout`` result on a stall, which holds no slot.
+        """
+        filepath = sub.filepath
+        wait_start = time.monotonic()
+        wait: Optional[float] = self._queue_timeout
+        while not self._semaphore.acquire(timeout=wait):
+            with self._lock:
+                wait = self._rearm_wait(time.monotonic())
+                if wait is None and self._active.get(filepath) is sub:
+                    self._active.pop(filepath, None)
+            if wait is None:
+                waited = time.monotonic() - wait_start
+                log_phase(
+                    logger,
+                    category=LogCategory.DIAGNOSTIC,
+                    phase="compile",
+                    message="Compiler semaphore timeout",
+                    data={"filepath": filepath, "wait_ms": round(waited * 1000, 2)},
+                    level=logging.WARNING,
+                )
+                return CompiledModuleIR.empty(
+                    filepath,
+                    errors=[
+                        "Compilation queue stalled: no slot released for "
+                        f"{self._queue_timeout:g} s and no live compile inside "
+                        f"its {self._timeout:g} s budget"
+                    ],
+                    duration=waited,
+                    cause="queue_timeout",
+                )
+        queue_wait_ms = (time.monotonic() - wait_start) * 1000
+        with self._lock:
+            sub.queue_wait_ms = round(queue_wait_ms, 2)
+        log_phase(
+            logger,
+            category=LogCategory.PERFORMANCE,
+            phase="compile",
+            message="Compiler semaphore acquired",
+            data={"filepath": filepath, "wait_ms": round(queue_wait_ms, 2)},
+            level=logging.DEBUG,
+        )
+        return None
+
+    def _rearm_wait(self, now: float) -> Optional[float]:
+        """Return how much longer a waiter whose acquire timed out waits.
+
+        The caller holds ``self._lock``. A stall is no slot released for
+        ``queue_timeout`` **and** no slot held by a live process inside its
+        ``timeout`` plus ``_OCCUPANT_GRACE_S``. The occupants are the slot
+        holders, a superseded compile still running included; a queued
+        submission (never started) is never an occupant.
+
+        Args:
+            now: ``time.monotonic()`` read under the lock.
+
+        Returns:
+            The next ``acquire`` timeout in seconds, or None on a stall.
+        """
+        idle = now - self._last_slot_released_mono
+        if idle < self._queue_timeout:
+            # The queue moved inside the budget: wait out the rest of it.
+            return max(self._queue_timeout - idle, 0.01)
+        for record in self._slot_holders:
+            if (
+                record.started_mono is not None
+                and now - record.started_mono < self._timeout + _OCCUPANT_GRACE_S
+                and record.proc.is_alive()
+            ):
+                # Slow, not stuck: a live compile is inside its budget.
+                return self._queue_timeout
+        return None
+
+    def _dispatch(
+        self,
+        sub: _Submission,
+        parent_conn: Any,
+        child_conn: Any,
+        content_hash: str,
+    ) -> CompiledModuleIR:
+        """Run *sub* on the slot it won; free the slot on every exit.
+
+        Args:
+            sub: The submission, holding a slot.
+            parent_conn: The parent's end of the result pipe.
+            child_conn: The child's end, closed here once the child owns it.
+            content_hash: The source's hash, keying the cache entry.
+
+        Returns:
+            The submission's one result.
+        """
+        filepath = sub.filepath
+        try:
+            return self._run(sub, parent_conn, child_conn, content_hash)
+        except Exception as exc:
+            logger.warning(
+                "Compilation dispatch failed for %s: %s",
+                filepath,
+                exc,
+                exc_info=True,
+            )
+            try:
+                child_conn.close()
+            except OSError as close_exc:
+                logger.warning(
+                    "Could not close child_conn for %s: %s", filepath, close_exc
+                )
+            # Dispatch failed (e.g. the process never started).
+            return CompiledModuleIR.empty(
+                filepath, errors=[str(exc)], duration=0.0, cause="crashed"
+            )
+        finally:
+            # One scratch file per compile (worker.scratch_path_for
+            # computes the same path the worker wrote to); this
+            # runs on every path -- success, timeout (proc.kill()),
+            # and dispatch failure alike.
+            scratch_path = scratch_path_for(self._scratch_dir, filepath, content_hash)
+            try:
+                os.unlink(scratch_path)
+            except FileNotFoundError:
+                pass
+            except OSError as unlink_exc:
+                logger.warning(
+                    "Could not remove scratch file %s for %s: %s",
+                    scratch_path,
+                    filepath,
+                    unlink_exc,
+                )
+            try:
+                parent_conn.close()
+            except OSError:
+                logger.debug("Could not close parent_conn for %s", filepath)
+            with self._lock:
+                if self._active.get(filepath) is sub:
+                    self._active.pop(filepath, None)
+                self._slot_holders.discard(sub)
+                self._last_slot_released_mono = time.monotonic()
+                self._last_slot_released_at = time.time()
+                self._semaphore.release()
+
+    def _run(
+        self,
+        sub: _Submission,
+        parent_conn: Any,
+        child_conn: Any,
+        content_hash: str,
+    ) -> CompiledModuleIR:
+        """Start *sub*'s process unless it was superseded, and read its result."""
+        filepath, proc = sub.filepath, sub.proc
+        started_mono = time.monotonic()
+        with self._lock:
+            marker = sub.marker
+            if marker is None:
+                sub.started_at = time.time()
+                sub.started_mono = started_mono
+                self._slot_holders.add(sub)
+        if marker is not None:
+            # Superseded while still queued: the compile is skipped.
+            _log_marked(filepath, marker, sub.staging)
+            return CompiledModuleIR.empty(
+                filepath,
+                errors=[f"Compilation {marker} before it started"],
+                duration=0.0,
+                marker=marker,
+            )
+        try:
+            proc.start()
+        except Exception as exc:
+            logger.warning(
+                "Failed to start compilation process for %s: %s",
+                filepath,
+                exc,
+            )
+            raise
+        with self._lock:
+            marker = sub.marker
+        if marker is not None:
+            # Superseded while start() ran: _cancel_if_running found no live
+            # process to kill, so the kill is made here and the end of pipe
+            # reads as marked.
+            proc.kill()
+        child_conn.close()
+        if parent_conn.poll(self._timeout):
+            return self._receive(sub, parent_conn, content_hash, started_mono)
+        return self._kill_timed_out(sub, parent_conn)
+
+    def _receive(
+        self,
+        sub: _Submission,
+        parent_conn: Any,
+        content_hash: str,
+        started_mono: float,
+    ) -> CompiledModuleIR:
+        """Read the child's result; cache only a real IR of an unmarked submission."""
+        filepath, staging = sub.filepath, sub.staging
+        # The cause is set here, by the path taken, before the result is
+        # cached -- never read from error text.
+        crash: Optional[str] = None
+        end_of_pipe = False
+        try:
+            received = parent_conn.recv()
+        except EOFError:
+            # Logged below: a kill the manager made itself is not a crash.
+            crash = "Compilation subprocess crashed without producing output"
+            end_of_pipe = True
+        except Exception as recv_exc:
+            crash = (
+                "Failed to read compilation result: "
+                f"{type(recv_exc).__name__}: {recv_exc}"
+            )
+            logger.warning(
+                "Failed to read compilation result for %s: %s",
+                filepath,
+                recv_exc,
+            )
+        else:
+            if not isinstance(received, CompiledModuleIR):
+                crash = "Invalid response type from compilation subprocess"
+        with self._lock:
+            marker = sub.marker
+        if crash is None:
+            ir: CompiledModuleIR = received
+            if not ir.success:
+                # The child ran and sent a failed result.
+                ir = replace(ir, cause="compile_error")
+            if marker is None:
+                self._put_cache(filepath, content_hash, ir)
+            # A marked submission's real result is still delivered, unmarked,
+            # but never cached: a newer source owns the file.
+            _log_completed(ir, filepath, staging)
+            return ir
+        # A crash shape is never cached: it is delivered once and the next
+        # request compiles again.
+        if marker is not None:
+            _log_marked(filepath, marker, staging)
+            return CompiledModuleIR.empty(
+                filepath,
+                errors=[f"Compilation {marker} by a newer submission"],
+                duration=time.monotonic() - started_mono,
+                marker=marker,
+            )
+        if end_of_pipe:
+            logger.warning(
+                "Compilation subprocess crashed for %s (EOFError on pipe)",
+                filepath,
+            )
+        ir = CompiledModuleIR.empty(
+            filepath, errors=[crash], duration=self._timeout, cause="crashed"
+        )
+        _log_completed(ir, filepath, staging)
+        return ir
+
+    def _kill_timed_out(self, sub: _Submission, parent_conn: Any) -> CompiledModuleIR:
+        """Kill a compile that outran ``timeout``; its result is never cached."""
+        filepath, proc, staging = sub.filepath, sub.proc, sub.staging
+        proc.kill()
+        try:
+            while parent_conn.poll(0):
+                parent_conn.recv()
+        except EOFError:
+            logger.debug("Compilation pipe for %s ended after the kill", filepath)
+        except OSError as exc:
+            logger.warning(
+                "Could not drain the compilation pipe for %s after the kill: %s",
+                filepath,
+                exc,
+            )
+        proc.join(timeout=5)
+        if proc.is_alive():
+            logger.warning(
+                "Compilation process for %s did not exit after kill+5s",
+                filepath,
+            )
+        ir = CompiledModuleIR.empty(
+            filepath,
+            errors=[f"Compilation timed out after {self._timeout}s"],
+            duration=self._timeout,
+            cause="timed_out",
+        )
+        log_phase(
+            logger,
+            category=LogCategory.DIAGNOSTIC,
+            phase="compile",
+            message=f"Compilation timed out: staging={staging}",
+            data={
+                "filepath": filepath,
+                "timeout_s": self._timeout,
+                "staging": staging,
+            },
+            level=logging.WARNING,
+        )
+        return ir
 
     def compile_sync(self, source: str, filepath: str) -> CompiledModuleIR:
         """Blocking compilation. For use in custom commands."""
@@ -362,6 +598,38 @@ class CompilerManager:
         return result_holder[0] or CompiledModuleIR.empty(
             filepath, errors=["Compilation did not complete"], duration=0.0
         )
+
+    def submissions(self) -> List[Dict[str, Any]]:
+        """Return the per-submission record of every queued or running compile.
+
+        This is the record a later task registers as ``compile:<file>`` jobs
+        in the progress registry: the queue clock runs from ``submitted_at``,
+        the compile clock from ``started_at``.
+
+        Returns:
+            One dict per submission, with exactly the keys ``filepath``,
+            ``state`` (``"queued"`` until the process starts, then
+            ``"running"``), ``submitted_at`` and ``started_at`` (wall clock;
+            ``started_at`` is None while queued), ``position`` (1 + the
+            submissions queued ahead of it at registration),
+            ``queue_wait_ms`` (None until a slot is won), ``staging``, and
+            ``last_slot_released_at`` (the manager's wall-clock stamp of the
+            last slot release).
+        """
+        with self._lock:
+            return [
+                {
+                    "filepath": record.filepath,
+                    "state": "queued" if record.started_at is None else "running",
+                    "submitted_at": record.submitted_at,
+                    "started_at": record.started_at,
+                    "position": record.position,
+                    "queue_wait_ms": record.queue_wait_ms,
+                    "staging": record.staging,
+                    "last_slot_released_at": self._last_slot_released_at,
+                }
+                for record in self._active.values()
+            ]
 
     def get_stats(self) -> Dict[str, Any]:
         """Return cache/process statistics under the internal lock."""
@@ -399,7 +667,7 @@ class CompilerManager:
         """Kill all active compilation subprocesses and remove the scratch dir."""
         try:
             with self._lock:
-                procs = list(self._active.values())
+                procs = [record.proc for record in self._active.values()]
                 for proc in procs:
                     if proc.pid is None:
                         # Never started (e.g. still queued behind the
@@ -457,12 +725,17 @@ class CompilerManager:
 
     def _cancel_if_running(self, filepath: str) -> None:
         with self._lock:
-            proc = self._active.pop(filepath, None)
-        if proc is not None:
+            record = self._active.pop(filepath, None)
+            if record is not None:
+                # Marked before the kill, so the old waiter reads its end of
+                # pipe as superseded, never crashed -- and a queued one never
+                # starts.
+                record.marker = "superseded"
+        if record is not None:
             try:
-                if proc.is_alive():
-                    proc.kill()
-                    proc.join(timeout=2)
+                if record.proc.is_alive():
+                    record.proc.kill()
+                    record.proc.join(timeout=2)
             except (OSError, ProcessLookupError, ValueError):
                 logger.debug("Could not cancel process for %s", filepath)
 

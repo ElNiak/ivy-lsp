@@ -1377,7 +1377,15 @@ class TestBulkTier3:
         notifications = []
 
         def _on_notify(
-            completed, total, filepath, success, *, succeeded, failed, final_counts
+            completed,
+            total,
+            filepath,
+            success,
+            *,
+            succeeded,
+            failed,
+            final_counts,
+            estimate=None,
         ):
             notifications.append((completed, total, filepath, success, final_counts))
 

@@ -56,5 +56,6 @@ class IvyServerHost(Protocol):
         succeeded: int,
         failed: int,
         final_counts: Optional[Dict[str, int]],
+        estimate: Optional[Dict[str, Any]] = None,
     ) -> None: ...
     def _send_model_ready_notification(self) -> None: ...

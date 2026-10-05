@@ -22,6 +22,13 @@ COMPILE_CAUSES: tuple[str, ...] = (
     "stale",
 )
 
+# Why a result was withdrawn by the manager itself.  Record-only: a marker is
+# never a cause and COMPILE_CAUSES is never widened to hold one.  The bulk run
+# counts a marked result as its own ``stale``.  ``superseded`` is set when a
+# newer submission of the same file replaces this one; ``cancelled`` is set by
+# a later task's cancel path (nothing sets it yet).
+COMPILE_MARKERS: tuple[str, ...] = ("superseded", "cancelled")
+
 
 @dataclass(frozen=True)
 class SortIR:
@@ -171,9 +178,12 @@ class CompiledModuleIR:
     # One of COMPILE_CAUSES on a failed result, None on success.  The compile
     # child never sets it (hence the default); the parent assigns it.
     cause: Optional[str] = None
+    # One of COMPILE_MARKERS when the manager withdrew the result itself, else
+    # None.  A marked result is a failure and carries no cause.
+    marker: Optional[str] = None
 
     def __post_init__(self) -> None:
-        """Validate that success, errors and cause are not contradictory."""
+        """Validate that success, errors, cause and marker are not contradictory."""
         if self.success and self.errors:
             raise ValueError(
                 "CompiledModuleIR: success=True is incompatible with non-empty errors"
@@ -187,6 +197,17 @@ class CompiledModuleIR:
                 raise ValueError(
                     f"CompiledModuleIR: cause {self.cause!r} not in {COMPILE_CAUSES}"
                 )
+        if self.marker is not None:
+            if self.marker not in COMPILE_MARKERS:
+                raise ValueError(
+                    f"CompiledModuleIR: marker {self.marker!r} not in {COMPILE_MARKERS}"
+                )
+            if self.success:
+                raise ValueError(
+                    "CompiledModuleIR: success=True is incompatible with a marker"
+                )
+            if self.cause is not None:
+                raise ValueError("CompiledModuleIR: a marked result carries no cause")
 
     @staticmethod
     def empty(
@@ -194,6 +215,7 @@ class CompiledModuleIR:
         errors: Optional[Sequence[str]] = None,
         duration: float = 0.0,
         cause: Optional[str] = None,
+        marker: Optional[str] = None,
     ) -> "CompiledModuleIR":
         """Create a failed / empty IR with only metadata populated.
 
@@ -206,12 +228,15 @@ class CompiledModuleIR:
             duration: Seconds the attempt took.
             cause: One of :data:`COMPILE_CAUSES`, or None when the producer
                 does not know it (the parent assigns it).
+            marker: One of :data:`COMPILE_MARKERS` when the manager withdrew
+                the result itself (then *cause* must be None), else None.
 
         Returns:
             A ``success=False`` IR.
 
         Raises:
-            ValueError: If *cause* is not in :data:`COMPILE_CAUSES`.
+            ValueError: If *cause* is not in :data:`COMPILE_CAUSES`, *marker*
+                is not in :data:`COMPILE_MARKERS`, or both are given.
         """
         return CompiledModuleIR(
             source_file=source_file,
@@ -219,4 +244,5 @@ class CompiledModuleIR:
             compile_duration=duration,
             success=False,
             cause=cause,
+            marker=marker,
         )

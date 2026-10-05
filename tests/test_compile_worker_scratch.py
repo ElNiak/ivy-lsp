@@ -32,7 +32,7 @@ from _silent_handlers import (
     find_silent_broad_handlers_in_source,
 )
 
-from ivy_lsp.core.compilation.compiler_manager import CompilerManager
+from ivy_lsp.core.compilation.compiler_manager import CompilerManager, _Submission
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 
 pytestmark = pytest.mark.unit
@@ -184,7 +184,13 @@ class TestCompileWorkerScratch:
         scratch_dir = mgr._scratch_dir
         ctx = multiprocessing.get_context("spawn")
         unstarted_proc = ctx.Process(daemon=True)  # never .start()ed
-        mgr._active["queued.ivy"] = unstarted_proc
+        mgr._active["queued.ivy"] = _Submission(
+            filepath="queued.ivy",
+            proc=unstarted_proc,
+            staging="flat",
+            submitted_at=time.time(),
+            position=1,
+        )
 
         mgr.shutdown()  # must not raise
 

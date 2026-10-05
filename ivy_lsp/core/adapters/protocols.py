@@ -64,6 +64,9 @@ class CompileResult:
     errors: List[CompileError] = field(default_factory=list)
     module_snapshot: Optional["ModuleSnapshot"] = None
     signature_snapshot: Optional["SignatureSnapshot"] = None
+    # Record-only: a value from ``ir.COMPILE_MARKERS`` when the compile manager
+    # withdrew the result itself (``superseded``, ``cancelled``), else None.
+    marker: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
