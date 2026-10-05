@@ -262,7 +262,7 @@ def test_graph_counts_unreadable_and_raised_parses(
     files = _write(tmp_path, ["ok.ivy", "boom.ivy", "slow.ivy", "gone.ivy"])
     os.remove(tmp_path / "gone.ivy")
 
-    def _parse(self, source, filename="<string>", timeout=None):
+    def _parse(self, source, filename="<string>", timeout=None, holder=None):
         if filename.endswith("boom.ivy"):
             raise RuntimeError("Z3 missing")
         if filename.endswith("slow.ivy"):
@@ -295,7 +295,7 @@ def test_graph_lock_timeout_per_file_line_is_debug_only(
 ):
     files = _write(tmp_path, ["slow.ivy"])
 
-    def _parse(self, source, filename="<string>", timeout=None):
+    def _parse(self, source, filename="<string>", timeout=None, holder=None):
         raise TimeoutError("lock busy")
 
     monkeypatch.setattr(IvyParserWrapper, "parse", _parse)
@@ -313,7 +313,7 @@ def test_graph_lock_timeout_per_file_line_is_debug_only(
 def test_graph_files_named_only_when_ten_or_fewer(
     tmp_path, monkeypatch, caplog, parser_on
 ):
-    def _parse(self, source, filename="<string>", timeout=None):
+    def _parse(self, source, filename="<string>", timeout=None, holder=None):
         return ParseResult(ast=None, errors=["boom"], success=False)
 
     monkeypatch.setattr(IvyParserWrapper, "parse", _parse)
@@ -332,7 +332,7 @@ def test_graph_files_named_only_when_ten_or_fewer(
 def test_graph_top_unresolved_names_survive(tmp_path, monkeypatch, caplog, parser_on):
     files = _write(tmp_path, ["a.ivy", "b.ivy"])
 
-    def _parse(self, source, filename="<string>", timeout=None):
+    def _parse(self, source, filename="<string>", timeout=None, holder=None):
         return ParseResult(
             ast=None, errors=["module random_value.ivy not found"], success=False
         )
@@ -356,11 +356,11 @@ def test_graph_without_a_parser_records_not_attempted(tmp_path, monkeypatch, cap
     ]
 
 
-def _failed_parse(self, source, filename="<string>", timeout=None):
+def _failed_parse(self, source, filename="<string>", timeout=None, holder=None):
     return ParseResult(ast=None, errors=["boom"], success=False)
 
 
-def _raised_parse(self, source, filename="<string>", timeout=None):
+def _raised_parse(self, source, filename="<string>", timeout=None, holder=None):
     raise TimeoutError("lock busy")
 
 
@@ -428,7 +428,7 @@ def test_graph_requirement_free_file_is_one_record_at_tier_0(
 def test_graph_old_summary_lines_are_gone(tmp_path, monkeypatch, caplog, parser_on):
     files = _write(tmp_path, ["a.ivy"])
 
-    def _parse(self, source, filename="<string>", timeout=None):
+    def _parse(self, source, filename="<string>", timeout=None, holder=None):
         return ParseResult(ast=None, errors=["boom"], success=False)
 
     monkeypatch.setattr(IvyParserWrapper, "parse", _parse)
@@ -447,7 +447,7 @@ class _FakeExtractor:
 
     results: dict = {}
 
-    def __init__(self, resolve_callback=None, skip_tier1=False):
+    def __init__(self, resolve_callback=None, skip_tier1=False, holder=None):
         pass
 
     def extract(self, source, filepath, *, force_tier=0):

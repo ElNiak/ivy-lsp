@@ -240,14 +240,40 @@ def get_tool_metadata(tool_name: str | None = None) -> dict[str, Any]:
     return {k: dict(v) for k, v in _TOOL_METADATA.items()}
 
 
-def _model_not_ready_response(tool_name: str) -> dict:
-    """Return a structured dict when the semantic model is still building."""
+def queued_waiting_for(status: dict) -> str:
+    """Name what a ``queued`` model build waits for, for a tool's answer (68 Q2).
+
+    Args:
+        status: A ``get_model_status()`` dict whose state is ``queued``.
+
+    Returns:
+        ``"the <behind> build"``, or ``"the build lock"`` when no holder is
+        named.
+    """
+    behind = status.get("behind")
+    return f"the {behind} build" if behind else "the build lock"
+
+
+def _model_not_ready_response(tool_name: str, status: dict | None = None) -> dict:
+    """Return a structured dict when the semantic model is still building or queued.
+
+    Args:
+        tool_name: The tool being refused.
+        status: The model's ``get_model_status()``; a ``queued`` one is
+            worded as waiting for the build it is queued behind.
+    """
+    if status is not None and status.get("state") == "queued":
+        state_line = (
+            f"Model build is queued, waiting for {queued_waiting_for(status)}. "
+        )
+    else:
+        state_line = "Model is still building (~30s remaining). "
     return {
         "success": False,
         "tool": tool_name,
         "message": (
-            "Model is still building (~30s remaining). "
-            "Use ivy_diagnostics(mode='structural') for immediate results, "
+            state_line
+            + "Use ivy_diagnostics(mode='structural') for immediate results, "
             "or retry this tool in 30 seconds."
         ),
         "retry_after_seconds": 30,
@@ -663,18 +689,19 @@ def _check_model_readiness(ctx: Any, tool_name: str) -> dict | None:
         return None
     if ctx.semantic_model is None:
         status = ctx.get_model_status()
-        if status.get("state") in ("pending", "building"):
+        if status.get("state") in ("pending", "building", "queued"):
             logger.info(
                 "[TOOL-SKIP] %s: model not ready (state=%s)",
                 tool_name,
                 status.get("state"),
             )
-            # The model is building, and the response says so: "retry this
-            # tool in 30 seconds". Waiting is the action, so this is
-            # INCOMPLETE, not an environment fault to go repair. ERROR belongs
-            # to a build that already failed -- see model_unavailable_response.
+            # The model is building, or queued behind another build, and the
+            # response says so: "retry this tool in 30 seconds". Waiting is the
+            # action, so this is INCOMPLETE, not an environment fault to go
+            # repair. ERROR belongs to a build that already failed -- see
+            # model_unavailable_response.
             return _error_result(
-                _model_not_ready_response(tool_name),
+                _model_not_ready_response(tool_name, status),
                 status=_outcome.INCOMPLETE,
                 reason="still_computing",
             )

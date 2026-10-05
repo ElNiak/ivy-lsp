@@ -27,7 +27,9 @@ def _compile_snapshot(abs_path: str, ctx: Any):
     except OSError as exc:
         return None, error_response(f"Could not read {abs_path}: {exc}")
 
-    adapter = CompilerAdapter(staging_dir=getattr(ctx, "staging_dir", None))
+    adapter = CompilerAdapter(
+        staging_dir=getattr(ctx, "staging_dir", None), holder="ivy_assumptions"
+    )
     result = adapter.compile(source, os.path.basename(abs_path))
     snapshot = getattr(result, "module_snapshot", None)
     if snapshot is None:

@@ -38,17 +38,22 @@ class CompilerSession:
     Args:
         timeout: Seconds to wait for the parser lock.  Passed through to
             :class:`ParserSession`.
+        holder: Label the parser lock carries while this session holds it.
+            Passed through to :class:`ParserSession`.
     """
 
-    def __init__(self, timeout: Optional[float] = None) -> None:
-        """Store the lock timeout for use when entering the session."""
+    def __init__(
+        self, timeout: Optional[float] = None, holder: Optional[str] = None
+    ) -> None:
+        """Store the lock timeout and holder label for use on entry."""
         self._timeout = timeout
+        self._holder = holder
 
     def __enter__(self) -> CompilerSession:
         """Enter the compiler session, saving and resetting compiler globals."""
         from ivy_lsp.core.parsing.parser_session import ParserSession
 
-        self._parser_session = ParserSession(timeout=self._timeout)
+        self._parser_session = ParserSession(timeout=self._timeout, holder=self._holder)
         self._parser_session.__enter__()
 
         try:
@@ -96,10 +101,20 @@ class CompilerAdapter:
         self,
         compiler_manager: Any = None,
         staging_dir: Optional[str] = None,
+        holder: Optional[str] = None,
     ) -> None:
-        """Initialize with optional compiler manager and staging dir."""
+        """Initialize with optional compiler manager, staging dir and holder.
+
+        Args:
+            compiler_manager: Subprocess compiler manager; ``None`` selects
+                the legacy in-process path.
+            staging_dir: Directory the in-process compile runs in.
+            holder: Label the parser lock carries during an in-process
+                compile.  ``None`` uses the current thread's name.
+        """
         self._manager = compiler_manager
         self._staging_dir = staging_dir
+        self._holder = holder
 
     def compile(self, source: str, filename: str) -> CompileResult:  # type: ignore[return-value]
         """Compile *source* through the full Ivy compiler pipeline.
@@ -118,7 +133,7 @@ class CompilerAdapter:
                 errors=[CompileError(message="ivy.ivy_compiler not available")],
             )
 
-        with CompilerSession():
+        with CompilerSession(holder=self._holder):
             saved_cwd = os.getcwd()
             if self._staging_dir:
                 os.chdir(self._staging_dir)
@@ -154,6 +169,9 @@ class CompilerAdapter:
                         signature_snapshot=sig_snap,
                     )
             except Exception as e:
+                logger.warning(
+                    "In-process compile of %s failed: %s", filename, e, exc_info=True
+                )
                 error = CompileError(
                     message=str(e),
                     file=filename,

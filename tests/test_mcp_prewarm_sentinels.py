@@ -26,6 +26,7 @@ import inspect
 import logging
 import re
 import threading
+import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -370,6 +371,13 @@ def _start_model_build_from_another_caller(state, budget: float):
 
     state._build_model = _slow_build
     assert asyncio.run(state._model_builder.get_or_wait(0.0)) is None
+    # The build is queued until its thread acquires the build lock (68 Q2); wait for that.
+    end = time.monotonic() + 5
+    while (
+        state._model_builder.get_status() != {"state": "building"}
+        and time.monotonic() < end
+    ):
+        time.sleep(0.01)
     assert state._model_builder.get_status() == {"state": "building"}
     return release
 

@@ -74,7 +74,12 @@ def _extraction_record(
     err = next((e for e in result.errors if e.tier == _FULL_TIER), None)
     if err is not None:
         return classify_degradation(
-            rel_path, tier, error_type=err.error_type, errors=[err.message]
+            rel_path,
+            tier,
+            error_type=err.error_type,
+            errors=[err.message],
+            holder=err.holder,
+            held_s=err.held_s,
         )
     if tier == 0:
         detail = "no extraction tier produced a result"
@@ -90,6 +95,7 @@ def build_semantic_model(
     stdlib_modules: frozenset[str] | None = None,
     precomputed_extractions: dict[str, "PrecomputedFileData"] | None = None,
     file_records: list[FileRecord] | None = None,
+    holder: Optional[str] = None,
 ) -> Optional[Any]:
     """Build a SemanticModel from workspace files.
 
@@ -119,6 +125,9 @@ def build_semantic_model(
         Collector for the build's per-file degradation records, one per
         file in ``find_files_fn``'s list.  Held in memory only: nothing
         here persists them.
+    holder:
+        Label the parser lock carries during each file's tier-1 parse
+        (``semantic_model``, ``index``, ...).  ``None`` uses the thread name.
 
     Returns:
         SemanticModel or ``None`` when required dependencies are missing
@@ -181,6 +190,7 @@ def build_semantic_model(
         return TieredExtractor(
             resolve_callback=include_resolver,
             skip_tier1=not tier1_probe or include_resolver is None,
+            holder=holder,
         )
 
     if precomputed_extractions is None:

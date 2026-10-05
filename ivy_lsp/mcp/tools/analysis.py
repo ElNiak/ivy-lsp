@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import logging
 import os
@@ -31,7 +32,10 @@ from ivy_lsp.mcp.tools.workspace import protocols_summary
 
 logger = logging.getLogger(__name__)
 
-_extractor = TieredExtractor()
+# Lexer tier only, so an include list never takes the parser lock (32 r4, 68 Q5);
+# the semantic model's per-file list replaces it with ticket 30. probe_tiers reads
+# no tier flag, so ivy_status's parsing_tiers is unaffected.
+_extractor = TieredExtractor(parser_timeout=0.0, skip_tier1=True)
 
 
 def _ivy_entry_capabilities() -> dict[str, bool]:
@@ -615,29 +619,47 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         )
         loop = asyncio.get_running_loop()
 
+        # Invalidated before the build as well as after it (68 Q3): a model
+        # build running now is superseded, and the index build waits on the
+        # build lock for its thread to exit.
+        ctx.invalidate_caches()
+        logger.info("Invalidated model caches before index rebuild")
+
+        def _on_complete() -> None:
+            # IndexBuilder runs this on the build's thread before it releases
+            # the build lock (68 Q11), so a build queued behind the index build
+            # reads the rebuilt index instead of being discarded by this
+            # invalidation. It holds the build lock: never wait on a builder here.
+
+            # Reload workspace context after build
+            ws_ctx = getattr(ctx, "workspace_context", None)
+            if ws_ctx is not None:
+                try:
+                    from ivy_lsp.core.workspace.context import WorkspaceContext
+
+                    ctx.workspace_context = WorkspaceContext.load(ctx.root)
+                    logger.info("Reloaded WorkspaceContext after index build")
+                except Exception:
+                    logger.debug("WorkspaceContext reload failed", exc_info=True)
+
+            # Invalidate semantic model and requirement graph caches so
+            # ivy_coverage and other tools pick up the rebuilt index.
+            ctx.invalidate_caches()
+            logger.info("Invalidated model caches after index rebuild")
+
         if protocol == "all":
-            summaries = await loop.run_in_executor(ctx.tool_executor, builder.build_all)
+            summaries = await loop.run_in_executor(
+                ctx.tool_executor,
+                functools.partial(builder.build_all, on_complete=_on_complete),
+            )
         else:
             summary = await loop.run_in_executor(
-                ctx.tool_executor, builder.build_protocol, named_dir
+                ctx.tool_executor,
+                functools.partial(
+                    builder.build_protocol, named_dir, on_complete=_on_complete
+                ),
             )
             summaries = [summary]
-
-        # Reload workspace context after build
-        ws_ctx = getattr(ctx, "workspace_context", None)
-        if ws_ctx is not None:
-            try:
-                from ivy_lsp.core.workspace.context import WorkspaceContext
-
-                ctx.workspace_context = WorkspaceContext.load(ctx.root)
-                logger.info("Reloaded WorkspaceContext after index build")
-            except Exception:
-                logger.debug("WorkspaceContext reload failed", exc_info=True)
-
-        # Invalidate semantic model and requirement graph caches so
-        # ivy_coverage and other tools pick up the rebuilt index.
-        ctx.invalidate_caches()
-        logger.info("Invalidated model caches after index rebuild")
 
         # Refresh staging directory so ivy_verify/ivy_compile pick up
         # renamed or newly added .ivy files without a server restart.

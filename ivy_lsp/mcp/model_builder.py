@@ -26,11 +26,6 @@ from ivy_lsp.infra.utils.name_utils import get_last_component
 
 logger = logging.getLogger(__name__)
 
-# Matches the index builder's default (index_builder.py's parser_timeout);
-# bounds how long one file's parse can block a lazy build whose callers
-# wait up to 15s for get_or_wait().
-_PARSE_LOCK_TIMEOUT_S = 5.0
-
 # Staleness statuses under which a cached offline index (semantic model OR
 # requirement graph) may be served as-is. A provenance-valid pickle whose
 # source files have all since changed (stale_major) must not be trusted
@@ -116,6 +111,7 @@ def _rebuild_protocol_model(
         find_files_fn=lambda _root: files,
         include_resolver=resolver.resolve if resolver is not None else None,
         stdlib_modules=stdlib_modules,
+        holder="semantic_model",
     )
 
 
@@ -229,7 +225,7 @@ def build_mcp_model(
                     f"; rebuild failed for {', '.join(failed)}" if failed else "",
                 )
     except Exception:
-        logger.debug(
+        logger.warning(
             "Offline index merge failed, falling back to full build",
             exc_info=True,
         )
@@ -242,6 +238,7 @@ def build_mcp_model(
         find_files_fn=find_ivy_files_fn,
         include_resolver=resolver.resolve if resolver is not None else None,
         stdlib_modules=stdlib_modules,
+        holder="semantic_model",
     )
 
     # Write rebuilt model to .ivy-index/ so next startup uses Strategy 1
@@ -384,7 +381,7 @@ def build_requirement_graph(
                     ", ".join(skipped),
                 )
     except Exception:
-        logger.debug(
+        logger.warning(
             "Offline index lookup failed for requirement graph",
             exc_info=True,
         )
@@ -470,7 +467,7 @@ def build_requirement_graph(
                 # rather than aborting the whole build.
                 try:
                     pr = parser_wrapper.parse(
-                        source, filename=abs_path, timeout=_PARSE_LOCK_TIMEOUT_S
+                        source, filename=abs_path, holder="requirement_graph"
                     )
                     ast = pr.ast if pr.success else None
                     if pr.success:
@@ -769,4 +766,4 @@ def write_model_to_index(
                 written,
             )
     except Exception:
-        logger.debug("Failed to write model to .ivy-index/", exc_info=True)
+        logger.warning("Failed to write model to .ivy-index/", exc_info=True)

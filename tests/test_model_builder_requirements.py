@@ -76,7 +76,7 @@ class TestLiveRouteUsesAst:
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
         from ivy_lsp.mcp.model_builder import build_requirement_graph
 
-        def _raise(self, source, filename="<string>", timeout=None):
+        def _raise(self, source, filename="<string>", timeout=None, holder=None):
             raise TimeoutError("simulated parser lock timeout")
 
         monkeypatch.setattr(IvyParserWrapper, "parse", _raise)
@@ -112,7 +112,7 @@ class TestLiveRouteUsesAst:
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
         from ivy_lsp.mcp.model_builder import build_requirement_graph
 
-        def _raise(self, source, filename="<string>", timeout=None):
+        def _raise(self, source, filename="<string>", timeout=None, holder=None):
             raise TimeoutError("simulated parser lock timeout")
 
         monkeypatch.setattr(IvyParserWrapper, "parse", _raise)
@@ -151,7 +151,9 @@ class TestLiveRouteUsesAst:
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
         from ivy_lsp.mcp import model_builder
 
-        def _must_not_be_called(self, source, filename="<string>", timeout=None):
+        def _must_not_be_called(
+            self, source, filename="<string>", timeout=None, holder=None
+        ):
             raise AssertionError("must not be called")
 
         monkeypatch.setattr(IvyParserWrapper, "parse", _must_not_be_called)

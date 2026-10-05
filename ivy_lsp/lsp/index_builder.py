@@ -30,7 +30,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, TypeVar
 
 import ivy_lsp
 from ivy_lsp.core.environment import canonical_root_for_workers
@@ -43,6 +43,8 @@ from ivy_lsp.core.workspace.detection import detect_ivy_workspace
 from ivy_lsp.infra.utils.hashing import content_unchanged
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -162,8 +164,9 @@ def _extract_one_file(
     protocol_dir: str,
     resolver_config: dict,
     fast: bool,
-    parser_timeout: float,
+    parser_timeout: Optional[float],
     precomputed_sha: str = "",
+    holder: str = "index",
 ) -> FileExtractionResult:
     """Extract symbols, includes, exports, requirements, and manifest data for one file.
 
@@ -181,7 +184,10 @@ def _extract_one_file(
             passed across the process boundary.
         fast: If ``True``, skip Tier 1 (AST parser) and use Tier 2/3 only.
         parser_timeout: Seconds to allow the parser lock to be acquired (Tier 1).
+            ``None`` waits the configured ``lock_timeout``.
         precomputed_sha: If non-empty, reuse this SHA-256 instead of recomputing.
+        holder: Label the parser lock carries during this file's Tier 1 parse.
+            A plain string, so it pickles to pool workers.
 
     Returns:
         :class:`FileExtractionResult` populated with all extracted data.
@@ -224,6 +230,7 @@ def _extract_one_file(
         parser_timeout=0.0 if fast else parser_timeout,
         skip_tier1=fast,
         stdlib_resolve_callback=resolver.resolve_stdlib,
+        holder=holder,
     )
 
     try:
@@ -346,7 +353,9 @@ class IndexBuilder:
     """Offline index builder for ``.ivy-index/`` directories.
 
     Builds a complete pre-computed index for one or more protocol
-    directories under a workspace root.
+    directories under a workspace root.  Each build holds the process-wide
+    build lock from its outermost entry to its end, so it never runs beside a
+    semantic-model or requirement-graph build (see :meth:`_under_build_lock`).
     """
 
     def __init__(
@@ -496,9 +505,10 @@ class IndexBuilder:
                 find_files_fn=_find_files,
                 include_resolver=resolver.resolve,
                 precomputed_extractions=precomputed,
+                holder="index",
             )
         except Exception as exc:
-            logger.debug("Semantic model build failed for %s: %s", protocol, exc)
+            logger.warning("Semantic model build failed for %s: %s", protocol, exc)
 
         requirement_graph = None
         try:
@@ -523,18 +533,92 @@ class IndexBuilder:
                 req_graph.register_test_scope(scope)
             requirement_graph = req_graph
         except Exception as exc:
-            logger.debug("Requirement graph build failed for %s: %s", protocol, exc)
+            logger.warning("Requirement graph build failed for %s: %s", protocol, exc)
 
         return semantic_model, requirement_graph
 
+    # -- The build lock -----------------------------------------------------
+
+    @staticmethod
+    def _under_build_lock(
+        build: Callable[[], _T],
+        on_complete: Optional[Callable[[], None]],
+        what: str,
+    ) -> _T:
+        """Run *build*, then *on_complete*, holding the process-wide build lock.
+
+        Taken once per build, at its outermost entry, with holder ``index``
+        (68 Q11).  The lock is not re-entrant: *build* must never reach
+        :meth:`build_protocol` or :meth:`build_all`.  Released on every path.
+
+        Args:
+            build: The unlocked build body.
+            on_complete: Called after *build* returns and before the lock is
+                released, so a build queued behind this one sees what it did
+                (``ivy_index`` reloads its workspace context and invalidates
+                the model caches here).  Not called when *build* raises.  It
+                runs holding the build lock, so it must never wait on a gated
+                builder (``get``, ``get_or_wait``, ``wait_for_active``): that
+                builder is queued behind this build.  A raise from it is logged
+                at WARNING and the build's result is still returned.
+            what: Names the build in that WARNING.
+
+        Returns:
+            What *build* returned.
+        """
+        from ivy_lsp.core.parsing.parser_session import (
+            acquire_build_lock,
+            release_build_lock,
+        )
+
+        acquire_build_lock("index")
+        try:
+            result = build()
+            if on_complete is not None:
+                try:
+                    on_complete()
+                except Exception:
+                    logger.warning(
+                        "Index build of %s: its on_complete callback raised; "
+                        "the build's result stands and the build lock is released",
+                        what,
+                        exc_info=True,
+                    )
+            return result
+        finally:
+            release_build_lock()
+
     # -- Public API ---------------------------------------------------------
 
-    def build_protocol(self, protocol_dir: str) -> dict:
+    def build_protocol(
+        self,
+        protocol_dir: str,
+        *,
+        on_complete: Optional[Callable[[], None]] = None,
+    ) -> dict:
         """Build ``.ivy-index/`` for a single protocol directory.
+
+        Holds the build lock for the whole build (:meth:`_under_build_lock`).
+
+        Args:
+            protocol_dir: The protocol directory to index.
+            on_complete: Called inside the build lock after the build returns.
 
         Returns:
             Summary dict with protocol name, file count, test count,
             timing, and any errors encountered.
+        """
+        return self._under_build_lock(
+            lambda: self._build_protocol_unlocked(protocol_dir),
+            on_complete,
+            os.path.basename(os.path.abspath(protocol_dir)),
+        )
+
+    def _build_protocol_unlocked(self, protocol_dir: str) -> dict:
+        """Build one protocol's ``.ivy-index/``; the caller holds the build lock.
+
+        Returns:
+            The summary dict :meth:`build_protocol` returns.
         """
         protocol_dir = os.path.abspath(protocol_dir)
         protocol = os.path.basename(protocol_dir)
@@ -641,8 +725,6 @@ class IndexBuilder:
         cache_misses = cr.cache_misses
 
         # -- Phase B: extract cache misses (parallel or sequential) --------
-        parser_timeout = 5.0
-
         if self.workers > 1 and len(files_to_extract) > 3:
             # Claimed before the attempt; _extract_parallel downgrades it again
             # if the pool is refused.
@@ -652,7 +734,7 @@ class IndexBuilder:
                 protocol_dir=protocol_dir,
                 resolver_config=resolver_config,
                 fast=self.fast,
-                parser_timeout=parser_timeout,
+                parser_timeout=None,
                 sha_for_file=sha_for_file,
             )
         else:
@@ -662,7 +744,7 @@ class IndexBuilder:
                     protocol_dir=protocol_dir,
                     resolver_config=resolver_config,
                     fast=self.fast,
-                    parser_timeout=parser_timeout,
+                    parser_timeout=None,
                     precomputed_sha=sha_for_file.get(filepath, ""),
                 )
                 for filepath in files_to_extract
@@ -946,7 +1028,7 @@ class IndexBuilder:
         protocol_dir: str,
         resolver_config: dict,
         fast: bool,
-        parser_timeout: float,
+        parser_timeout: Optional[float],
         sha_for_file: Optional[Dict[str, str]] = None,
     ) -> List[FileExtractionResult]:
         """Extract multiple files in parallel using a process pool.
@@ -956,7 +1038,8 @@ class IndexBuilder:
             protocol_dir: Protocol directory for relative path computation.
             resolver_config: Serialised resolver config (picklable).
             fast: If ``True``, skip Tier 1 (AST parser) and use Tier 2/3 only.
-            parser_timeout: Timeout for the Tier 1 parser lock.
+            parser_timeout: Timeout for the Tier 1 parser lock; ``None`` waits
+                the configured ``lock_timeout``.
             sha_for_file: Pre-computed SHA-256 per filepath (avoids double hash).
 
         Returns:
@@ -1036,11 +1119,30 @@ class IndexBuilder:
 
         return results
 
-    def build_all(self) -> List[dict]:
+    def build_all(
+        self, *, on_complete: Optional[Callable[[], None]] = None
+    ) -> List[dict]:
         """Build every protocol directory that has ``.ivy`` sources.
+
+        Holds the build lock once for every protocol (:meth:`_under_build_lock`);
+        each protocol runs the unlocked body, never the locking
+        :meth:`build_protocol`.
+
+        Args:
+            on_complete: Called inside the build lock after the last protocol.
 
         Returns:
             List of summary dicts (one per protocol).
+        """
+        return self._under_build_lock(
+            self._build_all_unlocked, on_complete, "all protocols"
+        )
+
+    def _build_all_unlocked(self) -> List[dict]:
+        """Build every protocol with sources; the caller holds the build lock.
+
+        Returns:
+            The summary dicts :meth:`build_all` returns.
         """
         summaries: List[dict] = []
         for candidate in protocol_directories(self.workspace_root):
@@ -1069,7 +1171,7 @@ class IndexBuilder:
                     )
                     continue
 
-            summary = self.build_protocol(candidate)
+            summary = self._build_protocol_unlocked(candidate)
             summaries.append(summary)
 
         return summaries

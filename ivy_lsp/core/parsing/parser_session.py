@@ -3,8 +3,9 @@
 import logging
 import os
 import threading
+import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 from ivy_lsp.core.environment import ivy_stdlib_dir
 from ivy_lsp.infra.config import get_config
@@ -15,7 +16,93 @@ logger = logging.getLogger(__name__)
 # Without this, a background CompilerSession can clobber state mid-parse.
 _ivy_state_lock = threading.Lock()
 
+# Lets one build run at a time in this process: the semantic-model build, the
+# requirement-graph build and an index build.  Not ticket 13's per-directory
+# ``.build.lock`` file lock (``infra/utils/serialization.py``), and not the
+# per-file parser lock above: a build holds this for its whole run and takes
+# the parser lock inside it, file by file.  Interactive parses never take it.
+_ivy_build_lock = threading.Lock()
+
+# ``(name, since)`` of whoever holds each lock, with ``since`` from
+# ``time.monotonic()``.  Written right after a successful acquire and cleared
+# right before every release, so a reader sees a holder only while the lock is
+# held (a read can still race a release, hence the ``unknown`` fallback below).
+_parser_lock_holder: Optional[Tuple[str, float]] = None
+_build_lock_holder: Optional[Tuple[str, float]] = None
+
 _DEFAULT_LOCK_TIMEOUT = get_config().lock_timeout
+
+
+def _held_for(record: Optional[Tuple[str, float]]) -> Optional[Tuple[str, float]]:
+    """Turn a ``(name, since)`` record into ``(name, held_seconds)``."""
+    if record is None:
+        return None
+    name, since = record
+    return name, max(0.0, time.monotonic() - since)
+
+
+def parser_lock_holder() -> Optional[Tuple[str, float]]:
+    """Report who holds the parser lock.
+
+    Returns:
+        ``(holder_name, held_seconds)``, or ``None`` when nobody holds it.
+    """
+    return _held_for(_parser_lock_holder)
+
+
+def build_lock_holder() -> Optional[Tuple[str, float]]:
+    """Report who holds the process-wide build lock.
+
+    Returns:
+        ``(holder_name, held_seconds)``, or ``None`` when nobody holds it.
+    """
+    return _held_for(_build_lock_holder)
+
+
+def acquire_build_lock(holder: str) -> None:
+    """Block until the build lock is acquired, then stamp *holder* on it.
+
+    There is no timeout: a queued build waits for the running one (cancel is
+    a separate mechanism).
+
+    Args:
+        holder: Label of the build taking the lock, e.g. ``semantic_model``.
+    """
+    global _build_lock_holder
+    _ivy_build_lock.acquire()
+    _build_lock_holder = (holder, time.monotonic())
+
+
+def release_build_lock() -> None:
+    """Clear the build lock's holder stamp, then release the lock."""
+    global _build_lock_holder
+    _build_lock_holder = None
+    _ivy_build_lock.release()
+
+
+class _IvyBuildGate:
+    """The build lock as a ``LazyAsyncBuilder`` gate (``lazy_builder.BuildGate``).
+
+    Delegates to :func:`acquire_build_lock`, :func:`release_build_lock` and
+    :func:`build_lock_holder`: a builder's thread holds the lock under its
+    holder label for its whole build, and a queued builder names who holds it.
+    """
+
+    def acquire(self, holder: str) -> None:
+        """Block until the build lock is acquired, then stamp *holder* on it."""
+        acquire_build_lock(holder)
+
+    def release(self) -> None:
+        """Clear the holder stamp and release the build lock."""
+        release_build_lock()
+
+    def holder(self) -> Optional[Tuple[str, float]]:
+        """Return ``(holder_name, held_seconds)``, or ``None`` when it is free."""
+        return build_lock_holder()
+
+
+# The gate the MCP server's semantic-model and requirement-graph builders queue on.
+ivy_build_gate = _IvyBuildGate()
 
 
 @dataclass
@@ -41,20 +128,38 @@ class ParserSession:
     Args:
         timeout: Seconds to wait for the lock.  ``None`` uses the default
             from ``IVY_LSP_LOCK_TIMEOUT`` (30 s).
+        holder: Label stamped on the lock while this session holds it.
+            ``None`` uses the current thread's name.
+
+    Raises:
+        TimeoutError: On entry, if the lock is not acquired in time.  The
+            instance carries ``holder`` (the label of the session holding
+            the lock, ``unknown`` if it was released meanwhile) and
+            ``held_s`` (how long it had held it).
     """
 
-    def __init__(self, timeout: Optional[float] = None) -> None:
-        """Store the lock acquisition timeout."""
+    def __init__(
+        self, timeout: Optional[float] = None, holder: Optional[str] = None
+    ) -> None:
+        """Store the lock acquisition timeout and the holder label."""
         self._timeout = timeout if timeout is not None else _DEFAULT_LOCK_TIMEOUT
+        self._holder = holder or threading.current_thread().name
 
     def __enter__(self):
         """Acquire the parser lock and save all Ivy parser globals."""
+        global _parser_lock_holder
         self._lock_acquired = _ivy_state_lock.acquire(timeout=self._timeout)
         if not self._lock_acquired:
-            raise TimeoutError(
+            current = parser_lock_holder()
+            holder, held_s = current if current is not None else ("unknown", 0.0)
+            exc = TimeoutError(
                 f"Failed to acquire Ivy parser state lock within "
-                f"{self._timeout}s; another parse may be stuck"
+                f"{self._timeout}s; held by {holder} for {held_s:.1f}s"
             )
+            exc.holder = holder  # type: ignore[attr-defined]
+            exc.held_s = held_s  # type: ignore[attr-defined]
+            raise exc
+        _parser_lock_holder = (self._holder, time.monotonic())
 
         # __exit__ never runs when __enter__ raises, so the lock would otherwise
         # stay held for the process lifetime (map #9 ticket 02, defect 2).
@@ -103,6 +208,7 @@ class ParserSession:
             ia.always_clone_with_fresh_id = False
         except BaseException:
             self._lock_acquired = False
+            _parser_lock_holder = None
             _ivy_state_lock.release()
             raise
 
@@ -110,6 +216,7 @@ class ParserSession:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Restore saved Ivy parser globals and release the parser lock."""
+        global _parser_lock_holder
         try:
             import ivy.ivy_ast as ia
             import ivy.ivy_parser as ip
@@ -135,6 +242,7 @@ class ParserSession:
             )
         finally:
             if self._lock_acquired:
+                _parser_lock_holder = None
                 _ivy_state_lock.release()
         return False  # don't suppress exceptions
 
@@ -198,6 +306,7 @@ class IvyParserWrapper:
         source: str,
         filename: str = "<string>",
         timeout: Optional[float] = None,
+        holder: Optional[str] = None,
     ) -> ParseResult:
         """Parse Ivy source with full global state isolation.
 
@@ -207,6 +316,8 @@ class IvyParserWrapper:
             timeout: Seconds to wait for the parser lock.  ``None`` uses
                 the default.  Use a short value (e.g. 0.5) for UI features
                 that can fall back to cached data.
+            holder: Label stamped on the parser lock while this parse holds
+                it.  ``None`` uses the current thread's name.
 
         Raises:
             TimeoutError: If the lock cannot be acquired within *timeout*.
@@ -222,7 +333,7 @@ class IvyParserWrapper:
                 "Install via 'pip install z3-solver'."
             ) from exc
 
-        with ParserSession(timeout=timeout):
+        with ParserSession(timeout=timeout, holder=holder):
             iu.filename = filename
 
             def _lsp_importer(name: str):

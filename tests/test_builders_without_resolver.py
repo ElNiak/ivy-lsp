@@ -40,7 +40,7 @@ class _SpyWrapper:
             {"callback": resolve_callback, "stdlib": stdlib_resolve_callback}
         )
 
-    def parse(self, source, filename="<string>", timeout=None):
+    def parse(self, source, filename="<string>", timeout=None, holder=None):
         raise AssertionError("tier 1 must not be attempted")
 
 
@@ -56,11 +56,13 @@ class _SpyExtractor(tiered_extractor.TieredExtractor):
 
     built: list[dict] = []
 
-    def __init__(self, resolve_callback=None, skip_tier1=False):
+    def __init__(self, resolve_callback=None, skip_tier1=False, holder=None):
         type(self).built.append(
             {"resolve_callback": resolve_callback, "skip_tier1": skip_tier1}
         )
-        super().__init__(resolve_callback=resolve_callback, skip_tier1=skip_tier1)
+        super().__init__(
+            resolve_callback=resolve_callback, skip_tier1=skip_tier1, holder=holder
+        )
 
 
 @pytest.fixture

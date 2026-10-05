@@ -10,7 +10,7 @@ from typing import Any
 from ivy_lsp.core.indexer.include_resolver import is_excluded_path
 from ivy_lsp.core.patterns import INCLUDE_RE
 from ivy_lsp.mcp import outcome as _outcome
-from ivy_lsp.mcp.tools import error_response
+from ivy_lsp.mcp.tools import error_response, queued_waiting_for
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +259,8 @@ def model_unavailable_response(ctx: Any, tool: str = "unknown") -> dict:
 
     The verdict comes from ``get_model_status()["state"]``, never from the
     message text. Matching on the prose is the drift this contract replaces.
+    A ``queued`` build -- waiting on the build lock behind another build --
+    is INCOMPLETE like a building one and names the build it waits for.
 
     Args:
         ctx: Workspace context exposing ``get_model_status()``.
@@ -278,6 +280,21 @@ def model_unavailable_response(ctx: Any, tool: str = "unknown") -> dict:
                 "note": (
                     "LSP is still indexing. Results may be incomplete. "
                     "Try again shortly."
+                ),
+            },
+            tool,
+            _outcome.INCOMPLETE,
+            "still_computing",
+        )
+    if state == "queued":
+        waiting_for = queued_waiting_for(status)
+        return _typed(
+            {
+                "success": False,
+                "message": f"Semantic model build is queued, waiting for {waiting_for}",
+                "note": (
+                    "Only one build runs at a time; this one starts after "
+                    f"{waiting_for}. Try again shortly."
                 ),
             },
             tool,

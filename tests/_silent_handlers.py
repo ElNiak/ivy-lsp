@@ -23,7 +23,7 @@ against any file they touch.
 from __future__ import annotations
 
 import ast
-from typing import List, Tuple
+from typing import Collection, List, Tuple
 
 _BROAD_NAMES = {"Exception", "BaseException"}
 _WARNING_PLUS_METHODS = {"warning", "error", "exception", "critical"}
@@ -86,6 +86,19 @@ def _log_call_level(call: ast.Call) -> str | None:
     return None
 
 
+def _first_string_arg(call: ast.Call) -> List[str]:
+    """Return the call's first positional argument when it is a string literal.
+
+    For ``.log(level, msg, ...)`` the message is the second positional argument.
+    """
+    index = 1 if call.func.attr == "log" else 0  # type: ignore[union-attr]
+    if len(call.args) > index:
+        node = call.args[index]
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [node.value]
+    return []
+
+
 class _HandlerBodyVisitor(ast.NodeVisitor):
     """Walks a handler body for logging calls and raises.
 
@@ -96,6 +109,7 @@ class _HandlerBodyVisitor(ast.NodeVisitor):
     def __init__(self) -> None:
         self.logs_warning_plus = False
         self.logs_debug = False
+        self.debug_messages: List[str] = []
         self.raises = False
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -104,6 +118,7 @@ class _HandlerBodyVisitor(ast.NodeVisitor):
             self.logs_warning_plus = True
         elif level == "debug":
             self.logs_debug = True
+            self.debug_messages.extend(_first_string_arg(node))
         self.generic_visit(node)
 
     def visit_Raise(self, node: ast.Raise) -> None:
@@ -126,15 +141,30 @@ class _HandlerBodyVisitor(ast.NodeVisitor):
         pass
 
 
-def _handler_reason_if_silent(handler: ast.ExceptHandler) -> str | None:
-    """Return a reason string if *handler* is silent, else None."""
+def _handler_reason_if_silent(
+    handler: ast.ExceptHandler,
+    strict_debug: bool = False,
+    exempt_debug_messages: Collection[str] = (),
+) -> str | None:
+    """Return a reason string if *handler* is silent, else None.
+
+    Args:
+        handler: The ``except`` clause to classify.
+        strict_debug: When True, a DEBUG-only handler counts as silent unless
+            one of its DEBUG calls logs an exempt message.
+        exempt_debug_messages: First string arguments that exempt a DEBUG-only
+            handler under *strict_debug*.
+    """
     visitor = _HandlerBodyVisitor()
     for stmt in handler.body:
         visitor.visit(stmt)
     if visitor.raises or visitor.logs_warning_plus:
         return None
     if visitor.logs_debug:
-        return None  # DEBUG-only handler — exempted by the ruling.
+        if not strict_debug:
+            return None  # DEBUG-only handler — exempted by the ruling.
+        if any(m in exempt_debug_messages for m in visitor.debug_messages):
+            return None
     type_desc = (
         "bare except"
         if handler.type is None
@@ -143,11 +173,21 @@ def _handler_reason_if_silent(handler: ast.ExceptHandler) -> str | None:
     return f"silent broad handler ({type_desc}): neither logs WARNING+ nor raises"
 
 
-def find_silent_broad_handlers(path: str) -> List[Tuple[int, str]]:
+def find_silent_broad_handlers(
+    path: str,
+    *,
+    strict_debug: bool = False,
+    exempt_debug_messages: Collection[str] = (),
+) -> List[Tuple[int, str]]:
     """Find silent broad ``except`` handlers in a Python source file.
 
     Args:
         path: Path to the ``.py`` file to scan.
+        strict_debug: Opt-in. When True, a DEBUG-only broad handler is also
+            reported (68 Q10), except those exempted below.
+        exempt_debug_messages: Under *strict_debug*, handlers one of whose
+            DEBUG calls has a first string argument equal to one of these
+            messages are not reported.
 
     Returns:
         A list of ``(lineno, reason)`` pairs, one per silent broad handler
@@ -155,17 +195,29 @@ def find_silent_broad_handlers(path: str) -> List[Tuple[int, str]]:
     """
     with open(path, "r") as fh:
         source = fh.read()
-    return find_silent_broad_handlers_in_source(source, filename=path)
+    return find_silent_broad_handlers_in_source(
+        source,
+        filename=path,
+        strict_debug=strict_debug,
+        exempt_debug_messages=exempt_debug_messages,
+    )
 
 
 def find_silent_broad_handlers_in_source(
-    source: str, filename: str = "<string>"
+    source: str,
+    filename: str = "<string>",
+    *,
+    strict_debug: bool = False,
+    exempt_debug_messages: Collection[str] = (),
 ) -> List[Tuple[int, str]]:
     """Same as :func:`find_silent_broad_handlers` but on an in-memory source string.
 
     Args:
         source: Python source text to scan.
         filename: Name attached to AST parse errors, for diagnostics only.
+        strict_debug: Opt-in; also report DEBUG-only broad handlers.
+        exempt_debug_messages: Under *strict_debug*, DEBUG messages (first
+            string argument) whose handlers stay unreported.
 
     Returns:
         A list of ``(lineno, reason)`` pairs, one per silent broad handler.
@@ -174,7 +226,9 @@ def find_silent_broad_handlers_in_source(
     findings: List[Tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ExceptHandler) and _is_broad_handler(node):
-            reason = _handler_reason_if_silent(node)
+            reason = _handler_reason_if_silent(
+                node, strict_debug, exempt_debug_messages
+            )
             if reason is not None:
                 findings.append((node.lineno, reason))
     return findings

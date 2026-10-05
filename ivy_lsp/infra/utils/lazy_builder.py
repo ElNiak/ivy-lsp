@@ -11,6 +11,12 @@ WARNING is logged, the build runs on, and its result -- when it lands -- is
 stored.  Because the build thread stores the result itself, nothing travels
 through a caller's event loop, and a caller whose loop has closed (the MCP
 pre-warm closes its private loop right after each stage) loses nothing.
+
+A builder may also be given a *build gate*: a lock several builders share so
+that one build of any of them runs at a time (the MCP server passes the
+process-wide build lock).  A gated build that waits for the gate is *queued*:
+it has no deadline clock and no generation yet.  Both start when its thread
+acquires the gate, so waiting is never counted as building.
 """
 
 from __future__ import annotations
@@ -20,7 +26,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Generic, TypeVar
+from typing import Callable, Generic, Protocol, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -32,13 +38,39 @@ T = TypeVar("T")
 _POLL_SECONDS = 0.01
 
 
+class BuildGate(Protocol):
+    """A lock several builders share so that one build of any of them runs at a time.
+
+    A gated ``LazyAsyncBuilder`` takes it on its build thread, before
+    ``build_fn``, and releases it when that thread ends.  The MCP server passes
+    the process-wide build lock (``core.parsing.parser_session.ivy_build_gate``);
+    this module never imports it.
+    """
+
+    def acquire(self, holder: str) -> None:
+        """Block, with no timeout, until the gate is free; then hold it as *holder*."""
+
+    def release(self) -> None:
+        """Release the gate this thread acquired."""
+
+    def holder(self) -> tuple[str, float] | None:
+        """Return the holder as ``(label, held_seconds)``, or ``None`` if free."""
+
+
 @dataclass
 class _Build:
-    """One build attempt: its generation, clock, deadline flag and wake event."""
+    """One build attempt: its generation, clock, deadline flag and wake event.
 
-    generation: int
-    started: float
+    ``queued_at`` is when the build was requested.  A gated build is *queued*
+    until its thread acquires the gate: ``generation`` and ``started`` (the
+    deadline clock) stay ``None`` until then.  A gate-less build stamps both
+    when it is requested.
+    """
+
+    queued_at: float
     budget: float | None
+    generation: int | None = None
+    started: float | None = None
     wake: threading.Event = field(default_factory=threading.Event)
     deadline_passed: bool = False
     landed: bool = False
@@ -65,6 +97,12 @@ class LazyAsyncBuilder(Generic[T]):
       and never counts as a failure.  A late result is stored and announced.
     - **Supersession**: ``invalidate()`` while a build runs discards that
       build's landing without touching any state.
+    - **Build gate** (optional): with a *gate*, a requested build is
+      *queued* -- busy, but with no clock and no generation -- until its
+      thread acquires the gate.  At acquisition it stamps the current
+      generation, starts its deadline clock and logs one INFO line naming the
+      holder it waited behind.  ``get_status()`` reads ``"queued"`` meanwhile.
+      Without a gate a build's clock and generation start when it is requested.
     """
 
     def __init__(
@@ -82,6 +120,8 @@ class LazyAsyncBuilder(Generic[T]):
         failed_token: str = "",
         on_disk: bool = False,
         log: logging.Logger | None = None,
+        gate: BuildGate | None = None,
+        holder: str | None = None,
     ) -> None:
         """Initialise the lazy builder.
 
@@ -89,7 +129,8 @@ class LazyAsyncBuilder(Generic[T]):
             build_fn: Synchronous callable that produces the object.  It runs
                 on the builder's own thread, never on the caller's loop.
             timeout: Reporting deadline in seconds for a build attempt
-                (``None`` = no deadline).  Read when a build starts.
+                (``None`` = no deadline).  Read when a build is requested;
+                its clock starts then, or at gate acquisition with a *gate*.
             retry_cooldown: Seconds to wait before retrying after a
                 transient failure.
             permanent_failure_check: Optional predicate; if it returns
@@ -106,6 +147,11 @@ class LazyAsyncBuilder(Generic[T]):
                 build itself; only changes the wording of the LATE line and
                 of the superseded warning.
             log: Logger the builder writes through (default: this module's).
+            gate: Optional lock shared with other builders; each build's
+                thread acquires it before ``build_fn`` and releases it when
+                the thread ends.  ``None`` = no queue.
+            holder: Label the build stamps on *gate* while holding it
+                (default *name*).
         """
         self._build_fn = build_fn
         self._timeout = timeout
@@ -119,6 +165,8 @@ class LazyAsyncBuilder(Generic[T]):
         self._failed_token = failed_token
         self._stored_where = "memory and on disk" if on_disk else "memory"
         self._log = log or logger
+        self._gate = gate
+        self._holder = holder or name
 
         # Cached value
         self._value: T | None = None
@@ -155,7 +203,9 @@ class LazyAsyncBuilder(Generic[T]):
         """Start a build if none is needed-and-blocked; return it, else ``None``.
 
         ``None`` means a value exists, the failure is permanent, a cooldown is
-        running, or a build (possibly past its deadline) is already running.
+        running, or a build (queued, or running and possibly past its
+        deadline) already exists.  A gate-less build's clock starts here; a
+        gated build's thread starts it at acquisition.
         """
         with self._lock:
             if self._value is not None or self._permanent_failed or self._building:
@@ -164,20 +214,11 @@ class LazyAsyncBuilder(Generic[T]):
                 time.monotonic() - self._last_failure < self._retry_cooldown
             ):
                 return None
-            build = _Build(
-                generation=self._generation,
-                started=time.monotonic(),
-                budget=self._timeout,
-            )
+            build = _Build(queued_at=time.monotonic(), budget=self._timeout)
             self._building = True
             self._active = build
-            if build.budget is not None:
-                build.timer = threading.Timer(
-                    build.budget, self._on_deadline, args=(build,)
-                )
-                build.timer.name = f"{self._name}-deadline"
-                build.timer.daemon = True
-                build.timer.start()
+            if self._gate is None:
+                self._start_clock(build)
             threading.Thread(
                 target=self._run,
                 args=(build,),
@@ -185,6 +226,50 @@ class LazyAsyncBuilder(Generic[T]):
                 daemon=True,
             ).start()
             return build
+
+    def _start_clock(self, build: _Build) -> None:
+        """Stamp *build*'s generation and clock, and start its deadline timer.
+
+        Called with ``self._lock`` held: from ``_try_start`` for a gate-less
+        build, at gate acquisition for a gated one (68 Q8).
+        """
+        build.generation = self._generation
+        build.started = time.monotonic()
+        if build.budget is not None:
+            build.timer = threading.Timer(
+                build.budget, self._on_deadline, args=(build,)
+            )
+            build.timer.name = f"{self._name}-deadline"
+            build.timer.daemon = True
+            build.timer.start()
+
+    def _on_acquired(
+        self, build: _Build, behind: tuple[str, float] | None, waited: float
+    ) -> None:
+        """Start a gated *build*'s clock at acquisition and log the acquisition line.
+
+        Args:
+            build: The build whose thread has just acquired the gate.
+            behind: The gate's holder as sampled just before the thread
+                blocked on it, ``None`` when nobody held it.
+            waited: Seconds the thread spent blocked on the gate.
+        """
+        with self._lock:
+            self._start_clock(build)
+            if behind is not None:
+                after = f"after waiting {waited:.1f} s behind {behind[0]}"
+            else:
+                after = f"after waiting {waited:.1f} s (no other build held it)"
+            if build.budget is not None:
+                clock = f"its {build.budget:g} s reporting deadline starts now"
+            else:
+                clock = "it has no reporting deadline"
+            # Logged under the lock that started the timer: it always precedes DEADLINE.
+            self._say(
+                logging.INFO,
+                "",
+                f"{self._subject} build acquired the build lock {after}; {clock}",
+            )
 
     def _on_deadline(self, build: _Build) -> None:
         """Log the deadline once for *build*, then wake its waiters."""
@@ -205,8 +290,21 @@ class LazyAsyncBuilder(Generic[T]):
     # --- The build thread ---
 
     def _run(self, build: _Build) -> None:
-        """Build thread body: build, land, clear ``_building``, then wake waiters."""
+        """Build thread body: build, land, clear ``_building``, then wake waiters.
+
+        With a gate, the thread first blocks on it (the build is queued), then
+        starts the build's clock; it releases the gate only if it acquired it,
+        after the landing and before ``_building`` clears.
+        """
+        gate = self._gate
+        acquired = False
         try:
+            if gate is not None:
+                behind = gate.holder()
+                blocked_at = time.monotonic()
+                gate.acquire(self._holder)
+                acquired = True
+                self._on_acquired(build, behind, time.monotonic() - blocked_at)
             try:
                 value = self._build_fn()
             except Exception as exc:
@@ -218,6 +316,8 @@ class LazyAsyncBuilder(Generic[T]):
         finally:
             if build.timer is not None:
                 build.timer.cancel()
+            if acquired and gate is not None:
+                gate.release()
             with self._lock:
                 self._building = False
                 self._active = None
@@ -225,6 +325,8 @@ class LazyAsyncBuilder(Generic[T]):
 
     def _land(self, build: _Build, value: T | None, exc: Exception | None) -> None:
         """Apply a finished build's outcome, unless ``invalidate()`` superseded it."""
+        # Only a build whose clock started reaches build_fn, hence its landing.
+        assert build.started is not None and build.generation is not None
         with self._lock:
             build.landed = True
             if build.timer is not None:
@@ -282,22 +384,31 @@ class LazyAsyncBuilder(Generic[T]):
 
         Meant to be called only from inside a builder run (from ``build_fn``'s
         thread), to decide whether to write to disk or mutate shared state.
-        With no build running it answers ``True``.
+        With no build running it answers ``True``, and so it does for a queued
+        build: it has no generation yet and adopts the current one when it
+        acquires the gate (68 Q8).
 
         Returns:
             ``False`` only while a build runs that ``invalidate()`` superseded.
         """
         with self._lock:
-            return self._active is None or self._active.generation == self._generation
+            build = self._active
+            return (
+                build is None
+                or build.generation is None
+                or build.generation == self._generation
+            )
 
     # --- Core async get ---
 
     async def get(self) -> T | None:
         """Return the cached value, or build it if needed.
 
-        Starts a build and waits for it up to its reporting deadline.  Returns
-        ``None`` if the build fails, is on cooldown, another build is already
-        running, or the deadline passes first (the build is not cancelled).
+        Starts a build and waits for it up to its reporting deadline -- with a
+        gate, through its queue first, the deadline counting from acquisition.
+        Returns ``None`` if the build fails, is on cooldown, another build of
+        this builder is already queued or running, or the deadline passes
+        first (the build is not cancelled).
         """
         if self._value is not None:
             return self._value
@@ -315,8 +426,9 @@ class LazyAsyncBuilder(Generic[T]):
         """Wait until the running build (if any) lands or its DEADLINE has been logged.
 
         The same event a starting :meth:`get` waits on, for a caller that found a
-        build another caller started.  Returns at once when no build runs.  Afterwards
-        ``get_status()`` reading ``"building"`` means the build passed its deadline.
+        build another caller started; a queued build is waited on through its
+        queue.  Returns at once when no build runs.  Afterwards ``get_status()``
+        reading ``"building"`` means the build passed its deadline.
         """
         with self._lock:
             build = self._active
@@ -331,10 +443,11 @@ class LazyAsyncBuilder(Generic[T]):
         """Return the value if ready, wait briefly if building, else start a build.
 
         Unlike :meth:`get`, this never waits for a full build.  If no build
-        is running it starts one on its thread and returns ``None`` at once.
+        is queued or running it starts one on its thread and returns ``None``
+        at once.  A queued build counts as busy.
 
         Args:
-            timeout: Seconds to wait for a build that is already running.
+            timeout: Seconds to wait for a build that is already queued or running.
 
         Returns:
             The value, or ``None`` if it is still not ready.
@@ -355,14 +468,28 @@ class LazyAsyncBuilder(Generic[T]):
     def get_status(self) -> dict:
         """Return a status dict describing the current builder state.
 
-        Returns a dict with key ``"state"`` being one of
-        ``"ready"``, ``"building"``, ``"failed"``, or ``"not_built"``.
-        A build running past its deadline reads ``"building"``.
-        On failure, includes ``"error"`` and ``"retry_in_seconds"`` keys.
+        Returns a dict with key ``"state"`` being one of ``"ready"``,
+        ``"queued"``, ``"building"``, ``"failed"``, or ``"not_built"``.
+        A gated build waiting for the gate reads ``"queued"``, with
+        ``"behind"`` (the gate's current holder label, read live; ``None``
+        when nobody holds it) and ``"waited_s"`` (seconds since the build was
+        requested, one decimal).  A build running past its deadline reads
+        ``"building"``.  On failure, includes ``"error"`` and
+        ``"retry_in_seconds"`` keys.
         """
         if self._value is not None:
             return {"state": "ready"}
-        if self._building:
+        with self._lock:
+            building, build = self._building, self._active
+            queued = build is not None and build.started is None
+        if building:
+            if queued and build is not None:
+                current = self._gate.holder() if self._gate is not None else None
+                return {
+                    "state": "queued",
+                    "behind": current[0] if current is not None else None,
+                    "waited_s": round(time.monotonic() - build.queued_at, 1),
+                }
             return {"state": "building"}
         if self._last_error:
             if self._permanent_failed:
@@ -385,7 +512,9 @@ class LazyAsyncBuilder(Generic[T]):
 
         A build running now is *superseded*: it keeps running (``_building``
         stays true, so no second build overlaps it) but its landing changes no
-        state.  The next ``get()`` after it exits starts a fresh build.
+        state.  The next ``get()`` after it exits starts a fresh build.  A
+        queued build is not superseded: it has read nothing yet, and it adopts
+        the generation current when it acquires the gate (68 Q8).
         """
         with self._lock:
             self._value = None

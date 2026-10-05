@@ -48,6 +48,9 @@ class TierError:
     error_type: str  # e.g. "ImportError", "ParseError", "LexerError"
     message: str
     timing_ms: float
+    # Set only for a parser-lock miss: who held the lock, and for how long.
+    holder: Optional[str] = None
+    held_s: Optional[float] = None
 
 
 @dataclass
@@ -168,30 +171,38 @@ class TieredExtractor:
         Optional include-resolution callback for the parser tier.
         Signature: ``(include_name: str, from_file: str) -> Optional[str]``.
     parser_timeout:
-        Seconds to wait for the parser lock (Tier 1).
+        Seconds to wait for the parser lock (Tier 1).  ``None`` waits the
+        configured ``lock_timeout``.
+    holder:
+        Label the parser lock carries while this extractor's Tier 1 parse
+        holds it.  ``None`` uses the current thread's name.
     """
 
     def __init__(
         self,
         resolve_callback: Optional[Callable[[str, str], Optional[str]]] = None,
-        parser_timeout: float = 5.0,
+        parser_timeout: Optional[float] = None,
         skip_tier1: bool = False,
         stdlib_resolve_callback: Optional[Callable[[str], Optional[str]]] = None,
+        holder: Optional[str] = None,
     ) -> None:
         """Initialize with optional resolve callbacks and parser timeout.
 
         Args:
             resolve_callback: Resolve include names to file paths.
             parser_timeout: Seconds to wait for the parser lock (Tier 1).
+                ``None`` waits the configured ``lock_timeout``.
             skip_tier1: If ``True``, disable Tier 1 (AST parser) entirely.
             stdlib_resolve_callback: Resolve a stdlib include name to a path,
                 typically ``IncludeResolver.resolve_stdlib``. Without it the
                 parser's fallback reads the installed ivy package's stdlib,
                 which can differ from the workspace's.
+            holder: Label stamped on the parser lock during a Tier 1 parse.
         """
         self._resolve_callback = resolve_callback
         self._stdlib_resolve_callback = stdlib_resolve_callback
         self._parser_timeout = parser_timeout
+        self._holder = holder
         # Cached import-availability flags (None = not checked yet)
         self._parser_available: Optional[bool] = False if skip_tier1 else None
         self._lexer_available: Optional[bool] = None
@@ -300,7 +311,14 @@ class TieredExtractor:
                 )
             except Exception as exc:
                 elapsed = (time.monotonic() - t0) * 1000
-                err = TierError(1, type(exc).__name__, str(exc), elapsed)
+                err = TierError(
+                    1,
+                    type(exc).__name__,
+                    str(exc),
+                    elapsed,
+                    holder=getattr(exc, "holder", None),
+                    held_s=getattr(exc, "held_s", None),
+                )
                 errors.append(err)
                 # A broken Z3 install raises its own exception, unwrapped,
                 # from the parser module's import; re-running that import
@@ -308,7 +326,7 @@ class TieredExtractor:
                 if _is_wrapped_import_failure(exc) or not tier1_available():
                     self._parser_available = False
                     parser_unavailable = True
-                    logger.debug(
+                    logger.warning(
                         "%s: tier=1 failed (%s: %s) (%.1fms) — parser module "
                         "not importable, caching for this instance",
                         filepath,
@@ -317,7 +335,7 @@ class TieredExtractor:
                         elapsed,
                     )
                 else:
-                    logger.debug(
+                    logger.warning(
                         "%s: tier=1 failed (%s: %s) (%.1fms)",
                         filepath,
                         type(exc).__name__,
@@ -364,7 +382,7 @@ class TieredExtractor:
                 elapsed = (time.monotonic() - t0) * 1000
                 err = TierError(2, type(exc).__name__, str(exc), elapsed)
                 errors.append(err)
-                logger.debug(
+                logger.warning(
                     "%s: tier=2 failed (%s: %s) (%.1fms)",
                     filepath,
                     type(exc).__name__,
@@ -424,7 +442,12 @@ class TieredExtractor:
             resolve_callback=self._resolve_callback,
             stdlib_resolve_callback=self._stdlib_resolve_callback,
         )
-        result = wrapper.parse(source, filename=filepath, timeout=self._parser_timeout)
+        result = wrapper.parse(
+            source,
+            filename=filepath,
+            timeout=self._parser_timeout,
+            holder=self._holder,
+        )
 
         if not result.success or result.ast is None:
             from ivy_lsp.infra.utils.ivy_output import format_ivy_errors
@@ -443,7 +466,7 @@ class TieredExtractor:
         try:
             references = extract_references_from_ast(result.ast, filepath, source)
         except Exception:
-            logger.debug(
+            logger.warning(
                 "AST reference extraction failed for %s", filepath, exc_info=True
             )
             references = []

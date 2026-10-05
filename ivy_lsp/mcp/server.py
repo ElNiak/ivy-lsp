@@ -19,6 +19,8 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
+from ivy_lsp.core.parsing.parser_session import ivy_build_gate
+
 # Re-export so that tests patching ``ivy_lsp.mcp.server.shared_ivy_check``
 # continue to work after tool handlers moved to ``ivy_lsp.mcp.tools.*``.
 from ivy_lsp.core.verification import run_ivy_check as shared_ivy_check  # noqa: F401
@@ -200,6 +202,8 @@ class McpServerState:
         # The builder owns the build thread; the timeout is a reporting deadline. The token
         # strings are literals HERE because the plugin's TestReadinessTokensMatchTheEngine
         # requires them verbatim in this file. ``lambda`` keeps ``self._build_model`` late-bound.
+        # Both builders queue on the process-wide build lock (``gate``), so one build runs at a
+        # time; a build's deadline clock and generation start when it gets the lock (32 r3, 68).
         self._model_builder: LazyAsyncBuilder[Any] = LazyAsyncBuilder(
             lambda: self._build_model(),
             timeout=self._MODEL_BUILD_TIMEOUT,
@@ -212,6 +216,8 @@ class McpServerState:
             failed_token="[INDEX-MODEL-FAILED]",
             on_disk=True,
             log=logger,
+            gate=ivy_build_gate,
+            holder="semantic_model",
         )
         if semantic_model is not None:
             self._model_builder.value = semantic_model
@@ -229,6 +235,8 @@ class McpServerState:
             ready_token="[INDEX-GRAPH-READY]",
             failed_token="[INDEX-GRAPH-FAILED]",
             log=logger,
+            gate=ivy_build_gate,
+            holder="requirement_graph",
         )
         if requirement_graph is not None:
             self._graph_builder.value = requirement_graph

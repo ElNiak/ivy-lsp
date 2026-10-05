@@ -107,7 +107,9 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
         # 2. Includes resolve
         from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
 
-        _inc_extractor = TieredExtractor()
+        # Lexer tier only, so an include list never takes the parser lock
+        # (32 r4, 68 Q5).
+        _inc_extractor = TieredExtractor(parser_timeout=0.0, skip_tier1=True)
         basenames = {os.path.splitext(os.path.basename(f))[0] for f in prot_files}
         unresolved = []
         for f in prot_files:

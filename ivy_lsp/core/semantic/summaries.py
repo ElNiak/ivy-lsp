@@ -133,6 +133,8 @@ def classify_degradation(
     exc: Optional[BaseException] = None,
     error_type: str = "",
     errors: Sequence[Any] = (),
+    holder: Optional[str] = None,
+    held_s: Optional[float] = None,
 ) -> FileRecord:
     """Classify why a file did not reach its full tier.
 
@@ -147,10 +149,15 @@ def classify_degradation(
         error_type: Name of the recorded exception type, when ``exc`` is
             not at hand.
         errors: The recorded error messages, when ``exc`` is not at hand.
+        holder: The parser-lock holder a recorded timeout named, when
+            ``exc`` is not at hand.
+        held_s: How long that holder had held the lock.
 
     Returns:
         A degraded :class:`FileRecord`.  An ``OSError`` is ``unreadable``, a
-        ``TimeoutError`` (the parser lock) is ``lock_timeout``, messages
+        ``TimeoutError`` (the parser lock) is ``lock_timeout`` (detail
+        ``holder=<name> held=<seconds>s`` when the exception names its
+        holder, else the exception text), messages
         naming ``module X.ivy not found`` are ``unresolved_include`` (detail:
         the missing names), and anything else is ``parse_error``.
     """
@@ -165,6 +172,12 @@ def classify_degradation(
 
     # TimeoutError is an OSError, so it is checked first.
     if issubclass(cls, TimeoutError):
+        if exc is not None:
+            holder = getattr(exc, "holder", None)
+            held_s = getattr(exc, "held_s", None)
+        if holder is not None and held_s is not None:
+            detail = f"holder={holder} held={float(held_s):.1f}s"
+            return FileRecord(file, tier, "lock_timeout", detail[:_DETAIL_CAP])
         return FileRecord(file, tier, "lock_timeout", joined[:_DETAIL_CAP])
     if issubclass(cls, OSError):
         return FileRecord(file, tier, "unreadable", joined[:_DETAIL_CAP])

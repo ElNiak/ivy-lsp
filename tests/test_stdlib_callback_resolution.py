@@ -164,12 +164,14 @@ class TestBothBuildersResolveIncludesIdentically:
                 )
 
         class _SpyExtractor(tiered_extractor.TieredExtractor):
-            def __init__(self, resolve_callback=None, skip_tier1=False):
+            def __init__(self, resolve_callback=None, skip_tier1=False, holder=None):
                 built["extractor"].append(
                     {"callback": resolve_callback, "skip_tier1": skip_tier1}
                 )
                 super().__init__(
-                    resolve_callback=resolve_callback, skip_tier1=skip_tier1
+                    resolve_callback=resolve_callback,
+                    skip_tier1=skip_tier1,
+                    holder=holder,
                 )
 
         monkeypatch.setattr(model_builder, "IvyParserWrapper", _SpyWrapper)
