@@ -942,6 +942,22 @@ class TestReindexBeforeDiagnostics:
         assert call_order == ["reindex", "compute_diagnostics"]
 
     @pytest.mark.asyncio
+    async def test_reindex_failure_does_not_block_diagnostics_first(self):
+        """Kept beside the retry cases below: any failure still publishes."""
+        server = _make_server_mock()
+        server.indexer = MagicMock()
+        server.indexer.reindex_file_with_dependents = MagicMock(
+            side_effect=TimeoutError("lock busy")
+        )
+        handlers, _ = _register_handlers(server)
+
+        params = MagicMock()
+        params.text_document.uri = "file:///busy.ivy"
+        await handlers[lsp.TEXT_DOCUMENT_DID_SAVE](params)
+
+        server.text_document_publish_diagnostics.assert_called()
+
+    @pytest.mark.asyncio
     async def test_reindex_failure_does_not_block_diagnostics(self):
         server = _make_server_mock()
         server.indexer = MagicMock()
@@ -969,3 +985,112 @@ class TestReindexBeforeDiagnostics:
         await handlers[lsp.TEXT_DOCUMENT_DID_CHANGE](params)
 
         server.indexer.reindex_file_with_dependents.assert_not_called()
+
+
+# ===========================================================================
+# 8. A re-index that loses the parser lock is retried, not dropped
+# ===========================================================================
+
+
+class TestReindexRetriesAfterALockTimeout:
+    """A save's re-index waits ``lock_timeout`` for the parser lock and used to give up.
+
+    Measured 2026-10-05 (LSP 88376): a peer session opened eight BGP test files in 20 s, each open
+    queued a Tier 2 analysis holding the parser lock about 12 s (``bgp_speaker_test_update_replace
+    .ivy``: 12:10:53.6 to 12:11:05.8), and every save's ``reindex_file_with_dependents`` raised
+    ``TimeoutError`` after 30 s -- eight times in three seconds -- so the workspace index missed the
+    save. Diagnostics still published. The re-index is now retried in the background, a few times,
+    and a newer save of the same file supersedes the pending retry.
+    """
+
+    @staticmethod
+    async def _until(predicate, timeout_s: float = 2.0) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        while not predicate() and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+
+    @staticmethod
+    def _save(handlers, uri: str):
+        params = MagicMock()
+        params.text_document.uri = uri
+        return handlers[lsp.TEXT_DOCUMENT_DID_SAVE](params)
+
+    @pytest.mark.asyncio
+    async def test_a_lock_timeout_is_retried_until_the_reindex_lands(self, monkeypatch):
+        from ivy_lsp.lsp.diagnostics import publisher as pub_module
+
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0, 0.0, 0.0))
+        server = _make_server_mock()
+        server.indexer = MagicMock()
+        reindex = server.indexer.reindex_file_with_dependents = MagicMock(
+            side_effect=[TimeoutError("busy"), TimeoutError("busy"), None]
+        )
+        handlers, _ = _register_handlers(server)
+
+        await self._save(handlers, "file:///busy.ivy")
+        server.text_document_publish_diagnostics.assert_called()
+        await self._until(lambda: reindex.call_count == 3)
+        await asyncio.sleep(0.05)  # a landed retry is the last one
+
+        assert reindex.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_the_retry_gives_up_after_its_attempts_and_says_so(
+        self, monkeypatch, caplog
+    ):
+        from ivy_lsp.lsp.diagnostics import publisher as pub_module
+
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0, 0.0))
+        server = _make_server_mock()
+        server.indexer = MagicMock()
+        reindex = server.indexer.reindex_file_with_dependents = MagicMock(
+            side_effect=TimeoutError("busy")
+        )
+        handlers, _ = _register_handlers(server)
+
+        with caplog.at_level("WARNING"):
+            await self._save(handlers, "file:///stuck.ivy")
+            await self._until(lambda: "abandoned" in caplog.text)
+
+        assert reindex.call_count == 3  # the save's own attempt, then two retries
+        assert "abandoned after 2 retries" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_newer_save_supersedes_the_pending_retry(self, monkeypatch):
+        from ivy_lsp.lsp.diagnostics import publisher as pub_module
+
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.2,))
+        server = _make_server_mock()
+        server.indexer = MagicMock()
+        reindex = server.indexer.reindex_file_with_dependents = MagicMock(
+            side_effect=[TimeoutError("busy"), None, None]
+        )
+        handlers, _ = _register_handlers(server)
+
+        await self._save(handlers, "file:///edited.ivy")
+        await self._save(handlers, "file:///edited.ivy")
+        await asyncio.sleep(0.4)
+
+        assert (
+            reindex.call_count == 2
+        ), "the pending retry ran after a newer save had re-indexed"
+
+    @pytest.mark.asyncio
+    async def test_a_failure_that_is_not_a_lock_timeout_is_not_retried(
+        self, monkeypatch
+    ):
+        from ivy_lsp.lsp.diagnostics import publisher as pub_module
+
+        monkeypatch.setattr(pub_module, "_REINDEX_RETRY_DELAYS_S", (0.0,))
+        server = _make_server_mock()
+        server.indexer = MagicMock()
+        reindex = server.indexer.reindex_file_with_dependents = MagicMock(
+            side_effect=RuntimeError("indexer exploded")
+        )
+        handlers, _ = _register_handlers(server)
+
+        await self._save(handlers, "file:///broken.ivy")
+        await asyncio.sleep(0.1)
+
+        assert reindex.call_count == 1

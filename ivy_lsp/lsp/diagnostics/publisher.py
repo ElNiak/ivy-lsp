@@ -28,6 +28,11 @@ from ivy_lsp.lsp.diagnostics.compute import (
 
 logger = logging.getLogger(__name__)
 
+#: Delays before each background retry of a save's re-index that lost the parser lock. Each
+#: attempt waits ``lock_timeout`` for the lock again. Measured 2026-10-05: a burst of opens queued
+#: Tier 2 analyses of about 12 s each, and the save's re-index gave up after 30 s.
+_REINDEX_RETRY_DELAYS_S: Tuple[float, ...] = (5.0, 15.0, 30.0)
+
 
 def _cancel_task(tasks: dict[str, asyncio.Task], key: str) -> None:
     """Cancel and remove an existing task if it's still running."""
@@ -191,6 +196,7 @@ def register(server) -> None:
     _debounce_tasks: Dict[str, asyncio.Task] = {}
     _deep_tasks: Dict[str, asyncio.Task] = {}
     _reindex_locks: Dict[str, asyncio.Lock] = {}
+    _reindex_retries: Dict[str, asyncio.Task] = {}
 
     def _get_semantic_model():
         return getattr(server, "semantic_model", None)
@@ -225,21 +231,78 @@ def register(server) -> None:
         """
         if not filepath.endswith(".ivy") or server.indexer is None:
             return
-        lock = _reindex_locks.get(filepath)
-        if lock is None:
-            lock = asyncio.Lock()
-            _reindex_locks[filepath] = lock
-        async with lock:
+        # This re-index supersedes a retry still pending from an earlier event.
+        _cancel_task(_reindex_retries, filepath)
+        async with _reindex_lock(filepath):
             try:
                 await loop.run_in_executor(
                     None, server.indexer.reindex_file_with_dependents, filepath
                 )
+            except TimeoutError as exc:
+                # The parser lock stayed busy for ``lock_timeout``; publishing goes on, and
+                # the re-index is retried in the background instead of being dropped.
+                logger.warning(
+                    "reindex_file_with_dependents for %s lost the parser lock (%s); "
+                    "retrying in the background",
+                    filepath,
+                    exc,
+                )
+                _register_task(_reindex_retries, filepath, _retry_reindex(filepath))
             except Exception:
                 logger.warning(
                     "reindex_file_with_dependents failed for %s",
                     filepath,
                     exc_info=True,
                 )
+
+    def _reindex_lock(filepath: str) -> asyncio.Lock:
+        """The per-file lock that serializes this file's re-index sequences."""
+        lock = _reindex_locks.get(filepath)
+        if lock is None:
+            lock = asyncio.Lock()
+            _reindex_locks[filepath] = lock
+        return lock
+
+    async def _retry_reindex(filepath: str) -> None:
+        """Retry a re-index that lost the parser lock, after each of the retry delays.
+
+        Stops at the first attempt that lands or fails for another reason, and logs a
+        WARNING when every attempt lost the lock again. A newer re-index of the same
+        file cancels this task (``_reindex_before_publish``).
+        """
+        loop = asyncio.get_running_loop()
+        retries = len(_REINDEX_RETRY_DELAYS_S)
+        for attempt, delay in enumerate(_REINDEX_RETRY_DELAYS_S, start=1):
+            await asyncio.sleep(delay)
+            async with _reindex_lock(filepath):
+                try:
+                    await loop.run_in_executor(
+                        None, server.indexer.reindex_file_with_dependents, filepath
+                    )
+                except TimeoutError:
+                    continue
+                except Exception:
+                    logger.warning(
+                        "reindex_file_with_dependents retry %d/%d failed for %s",
+                        attempt,
+                        retries,
+                        filepath,
+                        exc_info=True,
+                    )
+                    return
+            logger.info(
+                "reindex_file_with_dependents for %s landed on retry %d/%d",
+                filepath,
+                attempt,
+                retries,
+            )
+            return
+        logger.warning(
+            "reindex_file_with_dependents for %s abandoned after %d retries: "
+            "the parser lock stayed busy",
+            filepath,
+            retries,
+        )
 
     @server.feature(lsp.TEXT_DOCUMENT_DID_OPEN)
     async def did_open(params: lsp.DidOpenTextDocumentParams) -> None:
