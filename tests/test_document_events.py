@@ -873,3 +873,91 @@ class TestAnUnchangedOpenTakesNoParserLock:
         await self._open_counting(opened, opened.base)
 
         assert await self._open_counting(opened, opened.top) > 0
+
+
+# ===========================================================================
+# 7. A save's deep diagnostics and a background republish compose
+# ===========================================================================
+
+
+class TestDeepDiagnosticsAndARepublishCompose:
+    """Whichever of the two publishes last, the document ends with both lists.
+
+    After a save the fast list is published, then two things land in either
+    order: the deep diagnostics of the save, and the republish that follows the
+    includer pass. The last publish must carry the refreshed fast list and the
+    deep diagnostics together.
+    """
+
+    @staticmethod
+    def _saved_document(monkeypatch, includers_gate: bool):
+        """Return a server whose save runs a scripted deep check and republishes.
+
+        The fast diagnostics read ``first`` for the save and ``fresh`` for the
+        republish; the deep check returns ``deep`` once ``deep_may_land`` is set.
+        """
+        deep_may_land = asyncio.Event()
+
+        async def run_deep(_path, cwd=None):
+            await deep_may_land.wait()
+            return [_make_diag("deep")]
+
+        def compute(_parser, _source, _filepath, _indexer, _model, parse_result):
+            return [_make_diag("fresh" if parse_result is not None else "first")]
+
+        from ivy_lsp.lsp import commands_helpers
+
+        monkeypatch.setattr(pub_module, "run_deep_diagnostics", run_deep)
+        monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
+        monkeypatch.setattr(commands_helpers, "_find_enclosing_test", lambda *a: None)
+        monkeypatch.setattr(commands_helpers, "_resolve_via_staging", lambda *a: PATH)
+
+        indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
+        indexer.indexed_parse.return_value = MagicMock(success=True)
+        gate = script.gate("includers") if includers_gate else None
+        server, handlers = _server_with(indexer)
+        doc = server.workspace.get_text_document.return_value
+        doc.source = "#lang ivy1.7\nexport action send\n"
+        server.workspace.text_documents = {URI: doc}
+        return server, handlers, deep_may_land, gate
+
+    @staticmethod
+    def _published(server) -> list[list[str]]:
+        calls = server.text_document_publish_diagnostics.call_args_list
+        return [[d.message for d in call.args[0].diagnostics] for call in calls]
+
+    @pytest.mark.asyncio
+    async def test_deep_diagnostics_that_land_after_a_republish_keep_its_list(
+        self, monkeypatch
+    ):
+        server, handlers, deep_may_land, _gate = self._saved_document(
+            monkeypatch, includers_gate=False
+        )
+
+        await _save(handlers)
+        await _until(lambda: len(self._published(server)) == 2)
+        deep_may_land.set()
+        await _until(lambda: len(self._published(server)) == 3)
+
+        assert self._published(server) == [["first"], ["fresh"], ["fresh", "deep"]]
+
+    @pytest.mark.asyncio
+    async def test_a_republish_that_lands_after_deep_diagnostics_keeps_them(
+        self, monkeypatch
+    ):
+        server, handlers, deep_may_land, gate = self._saved_document(
+            monkeypatch, includers_gate=True
+        )
+        assert gate is not None
+        deep_may_land.set()
+
+        await _save(handlers)
+        await _until(lambda: len(self._published(server)) == 2)
+        gate[1].set()
+        await _until(lambda: len(self._published(server)) == 3)
+
+        assert self._published(server) == [
+            ["first"],
+            ["first", "deep"],
+            ["fresh", "deep"],
+        ]

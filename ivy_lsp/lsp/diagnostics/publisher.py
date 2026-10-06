@@ -305,6 +305,30 @@ def register(server) -> None:
             _reindex_locks[filepath] = lock
         return lock
 
+    def _publish_cached(uri: str, version: Any, fallback: List[lsp.Diagnostic]) -> None:
+        """Publish what the diagnostic cache holds for *uri*: fast and deep together.
+
+        After a save two things land in either order, the save's deep
+        diagnostics and the republish that follows its includer pass. Each
+        updates its own half of the cache entry and publishes through here, so
+        whichever lands last leaves the document with the refreshed fast list
+        and the deep diagnostics, never with a list one of them captured
+        earlier.
+
+        Args:
+            uri: The document's URI.
+            version: The document version the diagnostics belong to.
+            fallback: What to publish when the cache holds no entry for *uri*.
+        """
+        merged = server.diagnostic_cache.get_merged(uri)
+        server.text_document_publish_diagnostics(
+            lsp.PublishDiagnosticsParams(
+                uri=uri,
+                version=version,
+                diagnostics=fallback if merged is None else merged[1],
+            )
+        )
+
     async def _republish(paths: Iterable[str]) -> None:
         """Publish diagnostics again for the open documents among *paths*.
 
@@ -338,11 +362,7 @@ def register(server) -> None:
                 if doc.version != version:
                     continue
                 server.diagnostic_cache.update_fast(uri, source, diags)
-                server.text_document_publish_diagnostics(
-                    lsp.PublishDiagnosticsParams(
-                        uri=uri, version=version, diagnostics=diags
-                    )
-                )
+                _publish_cached(uri, version, diags)
             except Exception:
                 logger.warning(
                     "Republishing diagnostics failed for %s", uri, exc_info=True
@@ -776,11 +796,7 @@ def register(server) -> None:
                     cwd=os.path.dirname(deep_filepath),
                 )
                 server.diagnostic_cache.update_deep(uri, deep)
-                server.text_document_publish_diagnostics(
-                    lsp.PublishDiagnosticsParams(
-                        uri=uri, version=doc_version, diagnostics=diags + deep
-                    )
-                )
+                _publish_cached(uri, doc_version, diags + deep)
                 # Notify pull-mode clients to re-request diagnostics
                 try:
                     server.workspace_diagnostic_refresh(None)
