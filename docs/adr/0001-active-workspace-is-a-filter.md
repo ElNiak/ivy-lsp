@@ -30,3 +30,35 @@ rebuilding. Index shapes change once (`INDEX_FORMAT_VERSION`), together with the
 guard and edge changes decided on tickets 03 and 28. The plugin's prose (`apt_quic`, the
 675-file count, the `/set-workspace` narrowing) is corrected on the plugin's side once
 the engine lands.
+
+## Addendum, 2026-10-06 — the Language Server's start-up passes
+
+**Context.** The decision above was first applied in the MCP server. A Language Server
+restored the selection into its workspace context and never gave it to its include
+resolver, so its own start-up passes (the lexer scan, the deep index, the bulk analysis
+and the bulk compile) still covered the whole workspace. With one 51-file protocol
+selected, a start analysed all 646 files, held the parser lock for over an hour, and a
+save waited behind it.
+
+**Decision.** At set-up, before any pass starts, the Language Server gives its resolver
+the selection it restored, wherever that selection is kept. The passes then cover the
+active entry points and what they include:
+
+- An entry point is a file with exports whose own layer is active. A file that is only
+  included is never an entry point, even when it has exports.
+- An entry point's include closure is covered whichever layer its files live in. A group
+  whose layers depend on a layer outside it therefore gets the files it includes from
+  that layer, and nothing else of it.
+- The first scan discovers that same set: the active layers' files, then the workspace
+  files the active entry points include. The standard library is not part of it.
+- With no workspace set, every pass covers every file, as before.
+- A selection that matches no file is honoured: the passes cover nothing and the server
+  logs a warning. It is not treated as "no workspace".
+
+**Consequences.** `WorkspaceIndexer.active_entry_points()` and `covered_files()` are the
+one place the passes take their lists from: the deep index, the bulk analysis, the bulk
+compile and the "Indexed N of M files" milestone all read them. Tools delegated to a
+Language Server see its filtered discovery from the start. This addendum does not cover
+what a running server does when the selection changes, the editor's navigation lists
+(references, rename, completion, call hierarchy), a flag on an opened file outside the
+workspace, or which stored indexes are loaded; those still behave as before.
