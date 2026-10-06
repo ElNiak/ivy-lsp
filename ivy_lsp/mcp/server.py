@@ -33,7 +33,7 @@ from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.model_builder import (
     build_mcp_model,
     build_requirement_graph,
-    write_model_to_index,
+    write_protocol_models,
 )
 
 logger = logging.getLogger(__name__)
@@ -376,8 +376,8 @@ class McpServerState:
         if self._basename_cache_obj is not None:
             self._basename_cache_obj.invalidate()
 
-    def _write_model_to_index(self, model):
-        # Runs on the model build's thread, from both build_mcp_model write sites. One generation
+    def _write_protocol_models(self, models):
+        # Runs on the model build's thread, from build_mcp_model's one write site. One generation
         # check per call, before the per-protocol loop. The window between this check and the
         # write is accepted: an invalidate() landing inside it still writes one stale model.
         if not self._model_builder.is_current_build():
@@ -386,10 +386,9 @@ class McpServerState:
                 "not written to .ivy-index"
             )
             return
-        write_model_to_index(
+        write_protocol_models(
             root=self.root,
-            model=model,
-            workspace_context=self.workspace_context,
+            models=models,
             find_ivy_files_fn=self.find_ivy_files,
         )
 
@@ -402,7 +401,7 @@ class McpServerState:
             resolver=self._resolver,
             find_ivy_files_fn=self.find_ivy_files_cached,
             stdlib_modules=self.discovered_stdlib,
-            write_model_fn=self._write_model_to_index,
+            write_model_fn=self._write_protocol_models,
         )
 
     # --- Lazy RequirementGraph (delegated to LazyAsyncBuilder) ---

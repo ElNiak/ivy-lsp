@@ -441,11 +441,11 @@ def test_a_superseded_build_changes_no_state_and_logs_one_warning(
 
 
 def test_the_model_disk_write_follows_the_generation(make_state, monkeypatch, caplog):
-    """``_write_model_to_index`` writes for a current build -- late included -- not a superseded one."""
+    """``_write_protocol_models`` writes for a current build -- late included -- not a superseded one."""
     writes: list[object] = []
     monkeypatch.setattr(
-        "ivy_lsp.mcp.server.write_model_to_index",
-        lambda **kwargs: writes.append(kwargs["model"]),
+        "ivy_lsp.mcp.server.write_protocol_models",
+        lambda **kwargs: writes.append(kwargs["models"]),
     )
 
     state = make_state(budget=_BUDGET)
@@ -456,7 +456,7 @@ def test_the_model_disk_write_follows_the_generation(make_state, monkeypatch, ca
     def _build():
         seen["calls"] += 1
         assert gate.wait(30)
-        state._write_model_to_index(model)
+        state._write_protocol_models(model)
         return model
 
     state._build_model = _build

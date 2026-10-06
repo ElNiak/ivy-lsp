@@ -5,8 +5,8 @@ A protocol directory with no ``.ivy`` source (``patterns/``, ``http/``,
 skipped protocol made ``build_mcp_model`` discard the whole offline merge and
 rebuild 645 files), quarantines a leftover ``.ivy-index/`` whole, once, and logs
 one INFO line per empty directory per load. Both staleness surfaces say
-``empty``, ``build_all`` neither builds nor reports it, and both writers that
-used to re-create the leftover skip it.
+``empty``, ``build_all`` neither builds nor reports it, and the model write-back
+that used to re-create the leftover skips it.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ import logging
 import os
 import re
 import shutil
-from types import SimpleNamespace
 
 import pytest
 from _protocol_tree import IVY_SOURCE, build_protocol_tree
@@ -316,9 +315,11 @@ async def test_ivy_index_status_all_reports_them_empty(tree):
 
 class TestWritersSkipSourceLessDirectories:
     def test_the_model_bootstrap_creates_no_index_in_a_source_less_directory(
-        self, tmp_path
+        self, tmp_path, monkeypatch
     ):
-        from ivy_lsp.mcp.model_builder import write_model_to_index
+        from ivy_lsp.core.semantic.model import SemanticModel
+        from ivy_lsp.core.semantic.nodes import RfcRequirement
+        from ivy_lsp.mcp import model_builder
 
         root = build_protocol_tree(tmp_path)
         pt = root / "protocol-testing"
@@ -329,35 +330,42 @@ class TestWritersSkipSourceLessDirectories:
         def _find(search_root):
             found = []
             for dirpath, _dirs, files in os.walk(search_root):
-                found += [os.path.join(dirpath, f) for f in files if f.endswith(".ivy")]
+                found += [
+                    os.path.relpath(os.path.join(dirpath, f), search_root)
+                    for f in files
+                    if f.endswith(".ivy")
+                ]
             return found
 
-        write_model_to_index(str(root), {"model": 1}, None, _find)
+        def _fake_build(root, find_files_fn, **kwargs):
+            model = SemanticModel()
+            model.add_node(
+                RfcRequirement(
+                    id=root, rfc="RFC9000", section="4.1", text="...", level="MUST"
+                )
+            )
+            return model
+
+        monkeypatch.setattr(
+            "ivy_lsp.core.semantic.model_builder.build_semantic_model", _fake_build
+        )
+
+        model_builder.build_mcp_model(
+            workspace_context=None,
+            root=str(root),
+            include_paths=[],
+            exclude_dirs=frozenset(),
+            resolver=None,
+            find_ivy_files_fn=_find,
+            write_model_fn=lambda models: model_builder.write_protocol_models(
+                str(root), models, _find
+            ),
+        )
 
         assert not (pt / "patterns" / ".ivy-index").exists()
         assert not (pt / "http" / ".ivy-index").exists()
         assert (pt / "quic" / ".ivy-index" / "manifest.json").is_file()
         assert (pt / "quic" / ".ivy-index" / "semantic_model.pickle.gz").is_file()
-
-    def test_the_shared_cache_writes_no_pickle_into_a_source_less_index(self, tmp_path):
-        from ivy_lsp.lsp.bulk_orchestrator import BulkOrchestrationMixin
-
-        root = build_protocol_tree(tmp_path)
-        pt = root / "protocol-testing"
-        (pt / "quic" / ".ivy-index").mkdir()
-        (pt / "patterns" / ".ivy-index" / "semantic_model.pickle.gz").unlink()
-        fake = SimpleNamespace(
-            _indexer=SimpleNamespace(_workspace_root=str(root)),
-            _semantic_model={"model": 1},
-        )
-
-        BulkOrchestrationMixin._write_shared_cache(fake)
-
-        assert (pt / "quic" / ".ivy-index" / "semantic_model.pickle.gz").is_file()
-        assert (pt / "bgp" / ".ivy-index" / "semantic_model.pickle.gz").is_file()
-        assert not (
-            pt / "patterns" / ".ivy-index" / "semantic_model.pickle.gz"
-        ).exists()
 
 
 def test_fixture_sources_are_what_the_tests_assume(tree):

@@ -115,6 +115,171 @@ def _rebuild_protocol_model(
     )
 
 
+def _manifest_fault(idx: Any) -> str | None:
+    """Say why a loaded protocol index's manifest cannot vouch for a model.
+
+    Args:
+        idx: The protocol's loaded ``ProtocolIndex``.
+
+    Returns:
+        ``"version mismatch"`` when another ivy-lsp version built the index,
+        the staleness status when it is outside ``_ACCEPTABLE_STALENESS``,
+        and ``None`` when the manifest is usable.
+    """
+    from ivy_lsp import __version__
+
+    # Version fingerprint: reject index built by different ivy-lsp
+    manifest_version = idx.manifest.get("builder_version")
+    if manifest_version and manifest_version != __version__:
+        return "version mismatch"
+    if idx.staleness.status not in _ACCEPTABLE_STALENESS:
+        return idx.staleness.status
+    return None
+
+
+def _index_can_vouch(protocol_dir: str, idx: Any, fault: str | None) -> bool:
+    """Decide whether a rebuilt model may be written into a protocol's index.
+
+    The manifest is what the next start reads to trust the pickle beside it,
+    and a model-only write does not refresh it: it also vouches for the
+    symbols, includes and requirements artefacts, which a model rebuild does
+    not produce. So the write is sound in two cases only -- the manifest is
+    usable as it stands and the pickle alone was missing, or there is no
+    manifest and the writer bootstraps one from the sources the model was just
+    built from. A model written under a stale manifest would be rejected at
+    the next start, and served as fresh if the sources were ever reverted.
+
+    Args:
+        protocol_dir: Absolute path of the protocol directory.
+        idx: The protocol's loaded ``ProtocolIndex``, or None when none was
+            loaded.
+        fault: :func:`_manifest_fault` of *idx*; ignored when *idx* is None.
+
+    Returns:
+        True if the rebuilt model may be persisted.
+    """
+    if idx is not None:
+        return fault is None
+    # No index was loaded. A manifest that exists anyway was never read, so it
+    # vouches for nothing.
+    return not os.path.isfile(os.path.join(protocol_dir, ".ivy-index", "manifest.json"))
+
+
+def _merge_protocol_models(
+    workspace_context: Any,
+    root: str,
+    resolver: Any,
+    find_ivy_files_fn: Any,
+    stdlib_modules: frozenset[str],
+    write_model_fn: Callable[[dict[str, Any]], None] | None,
+) -> Any:
+    """Build the workspace model one protocol directory at a time.
+
+    Each protocol contributes its own model: the one cached in its
+    ``.ivy-index/`` when that is usable, otherwise one rebuilt from that
+    directory's sources alone. Nothing is ever split out of a merged model, so
+    what is written back for a protocol is what its own build produced.
+
+    Args:
+        workspace_context: Loaded WorkspaceContext, or None.
+        root: Workspace root directory.
+        resolver: Include resolver instance, or None.
+        find_ivy_files_fn: Callable used for cached file discovery.
+        stdlib_modules: Set of known stdlib module names.
+        write_model_fn: Optional callback given ``{protocol_dir: model}`` for
+            the rebuilt protocols whose index can vouch for the new model.
+
+    Returns:
+        The merged SemanticModel, or None when the workspace has to be built
+        whole: it has no protocol directories, a protocol's rebuild failed, or
+        nothing was loaded or built.
+    """
+    from ivy_lsp.core.semantic.model import SemanticModel
+    from ivy_lsp.core.workspace.context import has_ivy_sources, protocol_directories
+
+    proto_dirs = protocol_directories(root)
+    if not proto_dirs:
+        return None
+
+    indexes: dict[str, Any] = {}
+    if workspace_context is not None and workspace_context.has_index():
+        indexes = workspace_context.protocol_indexes
+
+    all_files = find_ivy_files_fn(root)
+    merged = SemanticModel()
+    loaded: list[str] = []
+    rebuilt: list[str] = []
+    unwritten: list[str] = []
+    to_write: dict[str, Any] = {}
+    for proto_dir in proto_dirs:
+        proto = os.path.basename(proto_dir)
+        idx = indexes.get(proto)
+        fault = "no index" if idx is None else _manifest_fault(idx)
+        if fault is None and idx.semantic_model is not None:
+            merged.merge_from(idx.semantic_model)
+            loaded.append(proto)
+            continue
+
+        # Rebuild only what the cache could not supply, rather than
+        # discarding a valid merge because one protocol of seven went stale.
+        files = _protocol_files(all_files, root, proto_dir)
+        if not files:
+            # A protocol with no sources contributes nothing; it is not a
+            # failure (`patterns` is permanently empty). One whose sources
+            # the finder returned none of is absent from the model, and reads
+            # exactly like the empty case unless it is said out loud.
+            if has_ivy_sources(proto_dir):
+                logger.warning(
+                    "Protocol %s has .ivy sources but file discovery returned "
+                    "none of them; it is absent from the semantic model",
+                    proto,
+                )
+            continue
+        sub_model = _rebuild_protocol_model(proto_dir, files, resolver, stdlib_modules)
+        if sub_model is None:
+            logger.info(
+                "Rebuild failed for protocol %s, falling back to full build", proto
+            )
+            return None
+        merged.merge_from(sub_model)
+        rebuilt.append(f"{proto}({fault or 'no model'})")
+        if _index_can_vouch(proto_dir, idx, fault):
+            to_write[proto_dir] = sub_model
+        else:
+            unwritten.append(proto)
+
+    # Files under no protocol directory belong to no index: built as one more
+    # model so the workspace model stays whole, and never written.
+    prefixes = tuple(os.path.relpath(d, root) + os.sep for d in proto_dirs)
+    outside = [f for f in all_files if not f.startswith(prefixes)]
+    if outside:
+        extra = _rebuild_protocol_model(root, outside, resolver, stdlib_modules)
+        if extra is None:
+            return None
+        merged.merge_from(extra)
+        rebuilt.append(f"{len(outside)} file(s) outside every protocol")
+
+    if merged.node_count() == 0:
+        return None
+
+    logger.info(
+        "Loaded semantic model from offline index: %d nodes from %s%s",
+        merged.node_count(),
+        ", ".join(loaded) or "no protocol",
+        f" (rebuilt {', '.join(rebuilt)})" if rebuilt else "",
+    )
+    if unwritten:
+        logger.info(
+            "Rebuilt in memory only, and again at every start until re-indexed: "
+            "%s. Run `ivy_lsp index <protocol dir>` or ivy_index to refresh.",
+            ", ".join(unwritten),
+        )
+    # Persist so the rebuilt protocols load from cache next time.
+    if to_write and write_model_fn is not None:
+        write_model_fn(to_write)
+    return merged
+
+
 def build_mcp_model(
     workspace_context: Any,
     root: str,
@@ -124,16 +289,15 @@ def build_mcp_model(
     find_ivy_files_fn: Any,
     *,
     stdlib_modules: frozenset[str] = frozenset(),
-    write_model_fn: Callable[[Any], None] | None = None,
+    write_model_fn: Callable[[dict[str, Any]], None] | None = None,
 ) -> Any:
     """Build a lightweight semantic model from workspace files.
 
     Tries two strategies in order:
-    1. Offline index merge (per-protocol models from .ivy-index/)
-    2. Full rebuild via TieredExtractor
-
-    After a successful build, calls *write_model_fn* (if provided) so the
-    caller can persist the model back to .ivy-index/.
+    1. One protocol directory at a time (:func:`_merge_protocol_models`):
+       each protocol's model is loaded from its ``.ivy-index/`` when usable
+       and rebuilt from that protocol's sources otherwise
+    2. Full rebuild of the whole workspace via TieredExtractor
 
     Args:
         workspace_context: Loaded WorkspaceContext, or None.
@@ -144,108 +308,45 @@ def build_mcp_model(
             files are recorded ``not_attempted`` / ``resolver_unavailable``.
         find_ivy_files_fn: Callable used for cached file discovery.
         stdlib_modules: Set of known stdlib module names.
-        write_model_fn: Optional callback ``(model) -> None`` called after a
-            successful full rebuild so the caller can persist the model.
+        write_model_fn: Optional callback ``(models) -> None`` given
+            ``{protocol_dir: model}`` for the protocols strategy 1 rebuilt and
+            whose index can vouch for the new model, so the caller can persist
+            each one in its own ``.ivy-index/``. Never called with a
+            whole-workspace model.
 
     Returns:
         A SemanticModel instance, or None if the build failed entirely.
     """
-    # --- Strategy 1: Merge per-protocol models from offline index ---
+    # --- Strategy 1: Merge per-protocol models, cached or rebuilt ---
     try:
-        if workspace_context is not None and workspace_context.has_index():
-            from ivy_lsp import __version__
-            from ivy_lsp.core.semantic.model import SemanticModel
-
-            merged = SemanticModel()
-            used_protos: list[str] = []
-            skipped_protos: list[str] = []
-            stale: list[tuple[str, str]] = []  # (protocol, protocol_dir)
-            for proto, idx in workspace_context.protocol_indexes.items():
-                # Version fingerprint: reject index built by different ivy-lsp
-                manifest_version = idx.manifest.get("builder_version")
-                reason = None
-                if manifest_version and manifest_version != __version__:
-                    reason = "version mismatch"
-                elif idx.semantic_model is None:
-                    reason = "no model"
-                elif idx.staleness.status not in _ACCEPTABLE_STALENESS:
-                    reason = idx.staleness.status
-                if reason is not None:
-                    skipped_protos.append(f"{proto}({reason})")
-                    # Every reason means "the cache is unusable", never "the
-                    # source is unusable", so each one is rebuildable.
-                    stale.append((proto, os.path.dirname(idx.index_dir)))
-                    continue
-                merged.merge_from(idx.semantic_model)
-                used_protos.append(proto)
-
-            # Rebuild only what the cache could not supply, rather than
-            # discarding a valid merge because one protocol of seven went
-            # stale. Requires something worth keeping: with nothing usable
-            # this is just a full rebuild spelled the long way.
-            rebuilt: list[str] = []
-            failed: list[str] = []
-            if stale and used_protos:
-                all_files = find_ivy_files_fn(root)
-                for proto, proto_dir in stale:
-                    files = _protocol_files(all_files, root, proto_dir)
-                    if not files:
-                        # A protocol with no sources contributes nothing; it
-                        # is not a failure (`patterns` is permanently empty).
-                        continue
-                    sub_model = _rebuild_protocol_model(
-                        proto_dir,
-                        files,
-                        resolver,
-                        stdlib_modules,
-                    )
-                    if sub_model is None:
-                        failed.append(proto)
-                        continue
-                    merged.merge_from(sub_model)
-                    rebuilt.append(proto)
-
-            if used_protos and merged.node_count() > 0 and not failed:
-                logger.info(
-                    "Loaded semantic model from offline index: %d nodes " "from %s%s",
-                    merged.node_count(),
-                    ", ".join(used_protos),
-                    f" (rebuilt {', '.join(rebuilt)})" if rebuilt else "",
-                )
-                # Persist so the rebuilt protocols load from cache next
-                # time; write_model_to_index splits per protocol already.
-                if rebuilt and write_model_fn is not None:
-                    write_model_fn(merged)
-                return merged
-            if skipped_protos:
-                logger.info(
-                    "Offline index incomplete, falling back to full build "
-                    "(skipped: %s%s)",
-                    ", ".join(skipped_protos),
-                    f"; rebuild failed for {', '.join(failed)}" if failed else "",
-                )
+        merged = _merge_protocol_models(
+            workspace_context,
+            root,
+            resolver,
+            find_ivy_files_fn,
+            stdlib_modules,
+            write_model_fn,
+        )
+        if merged is not None:
+            return merged
     except Exception:
         logger.warning(
-            "Offline index merge failed, falling back to full build",
+            "Per-protocol model build failed, falling back to full build",
             exc_info=True,
         )
 
     # --- Strategy 2: Full rebuild from scratch ---
     from ivy_lsp.core.semantic.model_builder import build_semantic_model
 
-    model = build_semantic_model(
+    # Written to no .ivy-index/: a whole-workspace model belongs to no one
+    # protocol, and putting it in each of them is what per-protocol storage ended.
+    return build_semantic_model(
         root=root,
         find_files_fn=find_ivy_files_fn,
         include_resolver=resolver.resolve if resolver is not None else None,
         stdlib_modules=stdlib_modules,
         holder="semantic_model",
     )
-
-    # Write rebuilt model to .ivy-index/ so next startup uses Strategy 1
-    if model is not None and write_model_fn is not None:
-        write_model_fn(model)
-
-    return model
 
 
 def _offline_graph_is_acceptable(
@@ -617,31 +718,35 @@ def build_requirement_graph(
         return None
 
 
-def write_model_to_index(
+def write_protocol_models(
     root: str,
-    model: Any,
-    workspace_context: Any,
+    models: dict[str, Any],
     find_ivy_files_fn: Any,
 ) -> None:
-    """Write a SemanticModel to .ivy-index/ per-protocol directories.
+    """Write each protocol's own SemanticModel into its ``.ivy-index/``.
+
+    *models* maps a protocol directory to the model built from that directory
+    alone, so no index ever holds another protocol's nodes. The caller passes
+    a protocol only when its index can vouch for the model
+    (:func:`_index_can_vouch`): an existing manifest is never rewritten here,
+    and one is bootstrapped only where none exists.
 
     The model goes through :func:`write_locked_pickle` (lock-guarded) and
     ``manifest.json`` / ``.gitignore`` through :func:`write_atomic`, so every
-    write here is a temp-file-plus-rename. Source-less protocol directories
-    are skipped.
+    write here is a temp-file-plus-rename.
     Bootstraps the index directories if they don't exist yet — this
     breaks the original deadlock where ``_write_model_to_index`` required
     pre-existing ``.ivy-index/`` dirs that only ``WorkspaceContext.load()``
     created (which in turn required ``manifest.json`` to exist).
 
     After this function runs, the next ``WorkspaceContext.load()`` will find
-    ``manifest.json`` files and populate ``protocol_indexes``, enabling
-    Strategy 1 (instant model load from pickle) on subsequent startups.
+    ``manifest.json`` files and populate ``protocol_indexes``, so each written
+    protocol loads from its own pickle on subsequent startups.
 
     Args:
         root: Workspace root directory.
-        model: SemanticModel instance to persist.
-        workspace_context: Loaded WorkspaceContext, or None.
+        models: ``{protocol_dir: SemanticModel}``, one entry per protocol to
+            persist.
         find_ivy_files_fn: Callable ``(dir) -> list[str]`` used to enumerate
             .ivy files within each protocol directory for manifest generation.
     """
@@ -649,33 +754,12 @@ def write_model_to_index(
     import json as _json
 
     from ivy_lsp import __version__
-    from ivy_lsp.core.workspace.context import has_ivy_sources, protocol_directories
     from ivy_lsp.infra.utils.serialization import write_atomic, write_locked_pickle
 
+    if not models:
+        return
+
     try:
-        # --- Discover protocol directories ---
-        # If workspace_context has protocol_indexes, use those.
-        # Otherwise, walk protocol-testing/*/ to bootstrap.
-        proto_dirs: dict[str, str] = {}  # protocol_name -> protocol_dir
-
-        if workspace_context is not None and workspace_context.protocol_indexes:
-            for proto, idx in workspace_context.protocol_indexes.items():
-                if idx.index_dir:
-                    proto_dirs[proto] = os.path.dirname(idx.index_dir)
-        else:
-            # Bootstrap: discover protocol dirs from filesystem
-            # A source-less directory is skipped: creating an index there
-            # would re-create the leftover the loader quarantines.
-            for candidate in protocol_directories(root):
-                if has_ivy_sources(candidate):
-                    proto_dirs[os.path.basename(candidate)] = candidate
-                else:
-                    logger.debug("Skipping empty protocol directory %s", candidate)
-
-        if not proto_dirs:
-            logger.debug("No protocol directories found for index bootstrap")
-            return
-
         # find_ivy_files() honours workspace-relative include_paths and returns
         # paths relative to the root it is handed, so it must be called once
         # with the workspace root and the results bucketed per protocol.
@@ -689,9 +773,39 @@ def write_model_to_index(
             logger.debug("File discovery failed during index bootstrap", exc_info=True)
             discovered = []
 
-        written = 0
-        for proto, proto_dir in proto_dirs.items():
+        written: list[str] = []
+        for proto_dir, model in models.items():
+            proto = os.path.basename(proto_dir)
             index_dir = os.path.join(proto_dir, ".ivy-index")
+            manifest_path = os.path.join(index_dir, "manifest.json")
+            has_manifest = os.path.exists(manifest_path)
+
+            # Build manifest.json with file mtimes for staleness tracking
+            files_meta: dict[str, dict] = {}
+            if not has_manifest:
+                prefix = os.path.normpath(proto_dir) + os.sep
+                for ivy_path in discovered:
+                    if not ivy_path.startswith(prefix):
+                        continue
+                    try:
+                        stat = os.stat(ivy_path)
+                        with open(ivy_path, "rb") as fh:
+                            sha = hashlib.sha256(fh.read()).hexdigest()
+                        files_meta[os.path.relpath(ivy_path, proto_dir)] = {
+                            "mtime": stat.st_mtime,
+                            "size": stat.st_size,
+                            "sha256": sha,
+                        }
+                    except OSError:
+                        continue
+                # An empty file map is never worth writing, and a pickle with
+                # no manifest beside it is never loaded.
+                if not files_meta:
+                    logger.debug(
+                        "No .ivy files discovered under %s; nothing written", proto
+                    )
+                    continue
+
             os.makedirs(index_dir, exist_ok=True)
 
             # Write .gitignore to prevent pickle commits
@@ -702,36 +816,11 @@ def write_model_to_index(
                 except OSError:
                     logger.warning("Failed to write %s", gitignore_path, exc_info=True)
 
-            # Build manifest.json with file mtimes for staleness tracking
-            prefix = os.path.normpath(proto_dir) + os.sep
-            files_meta: dict[str, dict] = {}
-            for ivy_path in discovered:
-                if not ivy_path.startswith(prefix):
-                    continue
-                try:
-                    stat = os.stat(ivy_path)
-                    with open(ivy_path, "rb") as fh:
-                        sha = hashlib.sha256(fh.read()).hexdigest()
-                    files_meta[os.path.relpath(ivy_path, proto_dir)] = {
-                        "mtime": stat.st_mtime,
-                        "size": stat.st_size,
-                        "sha256": sha,
-                    }
-                except OSError:
-                    continue
-
-            manifest_path = os.path.join(index_dir, "manifest.json")
-
             # This is a bootstrap, not a rebuild: an IndexBuilder manifest is
             # always richer (format v2, per-file parse tiers) and replacing it
             # with this stub both destroys the index and downgrades the format
-            # version, which invalidates every cached entry. An empty file map
-            # is likewise never worth writing.
-            if not files_meta:
-                logger.debug(
-                    "No .ivy files discovered under %s; leaving manifest alone", proto
-                )
-            elif os.path.exists(manifest_path):
+            # version, which invalidates every cached entry.
+            if has_manifest:
                 logger.debug(
                     "manifest.json already exists for %s; not overwriting", proto
                 )
@@ -757,13 +846,14 @@ def write_model_to_index(
             if write_locked_pickle(
                 index_dir, "semantic_model.pickle.gz", model, logger
             ):
-                written += 1
+                written.append(proto)
 
         if written:
             logger.info(
-                "[INDEX-BOOTSTRAP] Persisted model to %d protocol index(es). "
-                "Next startup will use Strategy 1 (instant load).",
-                written,
+                "[INDEX-BOOTSTRAP] Persisted the semantic model of %d protocol(s) "
+                "to .ivy-index/, each its own: %s",
+                len(written),
+                ", ".join(written),
             )
     except Exception:
         logger.warning("Failed to write model to .ivy-index/", exc_info=True)

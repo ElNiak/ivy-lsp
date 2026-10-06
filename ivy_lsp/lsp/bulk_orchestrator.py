@@ -187,54 +187,6 @@ class BulkOrchestrationMixin(_BulkBase):
         except Exception:
             logger.warning("Failed to send ivy/modelReady notification", exc_info=True)
 
-    def _write_shared_cache(self) -> None:
-        """Persist SemanticModel to .ivy-index/ per-protocol directories.
-
-        Called after bulk T1+T2 analysis completes so the MCP process can
-        load the model from .ivy-index/ instead of rebuilding from scratch.
-
-        Each write goes through ``write_locked_pickle`` (atomic, guarded by the
-        directory's ``.build.lock``). A protocol directory with no ``.ivy``
-        sources is skipped: it is ``empty``, and writing into its leftover
-        index would re-create what the loader quarantines.
-        """
-        from ivy_lsp.core.workspace.context import has_ivy_sources, protocol_directories
-        from ivy_lsp.infra.utils.serialization import write_locked_pickle
-
-        try:
-            indexer = self._indexer
-            if indexer is None or self._semantic_model is None:
-                return
-            root = indexer._workspace_root
-
-            # Every existing .ivy-index/ under protocol-testing/*/ whose
-            # protocol has sources.
-            index_dirs = []
-            for protocol_dir in protocol_directories(root):
-                index_dir = os.path.join(protocol_dir, ".ivy-index")
-                if not os.path.isdir(index_dir):
-                    continue
-                if not has_ivy_sources(protocol_dir):
-                    logger.debug("Skipping empty protocol directory %s", protocol_dir)
-                    continue
-                index_dirs.append(index_dir)
-
-            # Also include workspace-level .ivy-index/ if it exists
-            ws_index = os.path.join(root, ".ivy-index")
-            if os.path.isdir(ws_index):
-                index_dirs.append(ws_index)
-
-            if not index_dirs:
-                logger.debug("No .ivy-index/ directories found, skipping write")
-                return
-
-            for index_dir in index_dirs:
-                write_locked_pickle(
-                    index_dir, "semantic_model.pickle.gz", self._semantic_model, logger
-                )
-        except Exception:
-            logger.warning("Model write to .ivy-index/ skipped", exc_info=True)
-
     def _send_server_ready_notification(self, init_start: float) -> None:
         """Send ``ivy/serverReady`` notification after initialization completes."""
         if self._shutdown_event.is_set():
@@ -419,8 +371,6 @@ class BulkOrchestrationMixin(_BulkBase):
                                 )
                             },
                         )
-                        # Skip _write_shared_cache() — data hasn't changed,
-                        # avoids unnecessary 113MB serialize + file lock.
                         self._send_model_ready_notification()
                         if progress_cb:
                             progress_cb(len(all_files), len(all_files), None)
@@ -569,7 +519,9 @@ class BulkOrchestrationMixin(_BulkBase):
                 )
                 self._t1t2_counts = result.stage_counts()
                 self._send_model_ready_notification()
-                self._write_shared_cache()
+                # The live model is not written to .ivy-index/: it is one
+                # workspace-wide, layer-filtered model, and each protocol's
+                # index holds only the model its own build produced.
                 self._start_bulk_compilation_via_pipeline()
             except RuntimeError as exc:
                 msg = str(exc).lower()
