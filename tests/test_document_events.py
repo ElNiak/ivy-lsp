@@ -11,15 +11,23 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from lsprotocol import types as lsp
 
-from ivy_lsp.core.indexer.scope_manager import ReindexPass
+from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+from ivy_lsp.core.indexer.scope_manager import OpenCheck, ReindexPass
+from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+from ivy_lsp.core.parsing import parser_session
+from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+from ivy_lsp.core.parsing.tiered_extractor import tier1_available
 from ivy_lsp.infra.observability.core import call_context, get_call_id
 from ivy_lsp.lsp.diagnostics import publisher as pub_module
+from tests.test_index_build_lock import _CountingLock
 from tests.test_pull_diagnostics import (
     _make_diag,
     _make_server_mock,
@@ -28,6 +36,8 @@ from tests.test_pull_diagnostics import (
 
 URI = "file:///ws/saved.ivy"
 PATH = "/ws/saved.ivy"
+#: The buffer text of every document the server mock hands out.
+SOURCE = "#lang ivy1.7\ntype cid\n"
 
 
 class _IndexerScript:
@@ -120,6 +130,9 @@ def _make_indexer(includers: tuple[str, ...] = ()) -> tuple[MagicMock, _IndexerS
     indexer.reindex_includers.side_effect = script.includers_step
     indexer.reindex_file_with_dependents.side_effect = script.whole
     indexer.indexed_parse.return_value = None
+    indexer.check_unchanged_open.return_value = OpenCheck(None, "not indexed")
+    indexer.matches_indexed_content.return_value = False
+    indexer.reindex_clock.return_value = 0
     return indexer, script
 
 
@@ -604,3 +617,259 @@ class TestTheEventsRecords:
         await _until(lambda: script.steps("includers") == [1])
 
         assert script.call_ids == ["notif-test-open", "notif-test-open"]
+
+
+# ===========================================================================
+# 6. An unchanged open publishes from what the index already holds
+# ===========================================================================
+
+
+class TestAnUnchangedOpenCostsNoParse:
+    """An open the index recognises as unchanged skips the re-index and the analysis."""
+
+    @pytest.mark.asyncio
+    async def test_an_unchanged_open_publishes_from_the_cached_parse(
+        self, monkeypatch, caplog
+    ):
+        seen: dict = {}
+
+        def compute(parser, _source, _filepath, _indexer, _model, parse_result):
+            seen.update(parser=parser, parse_result=parse_result)
+            return [_make_diag("from the cached parse")]
+
+        monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
+        indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
+        cached_parse = MagicMock(success=True)
+        indexer.check_unchanged_open.return_value = OpenCheck(cached_parse)
+        server, handlers = _server_with(indexer)
+
+        with caplog.at_level(logging.INFO):
+            with call_context("notif-test-open"):
+                await _open(handlers)
+        await asyncio.sleep(0.05)
+
+        assert script.calls == [], "an unchanged open re-indexed"
+        indexer.next_reindex_generation.assert_not_called()
+        assert seen == {"parser": None, "parse_result": cached_parse}
+        server.text_document_publish_diagnostics.assert_called_once()
+        ((message, data),) = _records(caplog, "open_unchanged")
+        assert message == "Unchanged open: no re-index, no analysis"
+        assert data["call_id"] == "notif-test-open"
+        assert data["filepath"] == PATH
+
+    @pytest.mark.asyncio
+    async def test_an_unchanged_open_runs_no_analysis(self):
+        indexer, _script = _make_indexer()
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        server, handlers = _server_with(indexer)
+        server.analysis_pipeline = MagicMock()
+
+        await _open(handlers)
+
+        server.analysis_pipeline.analyze.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_an_open_that_fails_a_condition_takes_the_full_path(self, caplog):
+        indexer, script = _make_indexer()
+        indexer.check_unchanged_open.return_value = OpenCheck(None, "disk changed")
+        _server, handlers = _server_with(indexer)
+
+        with caplog.at_level(logging.DEBUG):
+            await _open(handlers)
+
+        assert script.steps("own") == [1]
+        ((_message, data),) = _records(caplog, "open_full")
+        assert data["failed"] == "disk changed"
+
+    @pytest.mark.asyncio
+    async def test_a_save_never_asks_whether_it_is_unchanged(self):
+        indexer, script = _make_indexer()
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        _server, handlers = _server_with(indexer)
+
+        await _save(handlers)
+
+        indexer.check_unchanged_open.assert_not_called()
+        assert script.steps("own") == [1]
+
+    @pytest.mark.asyncio
+    async def test_an_unchanged_open_does_not_stop_a_pass_in_flight(self, caplog):
+        indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
+        _server, handlers = _server_with(indexer)
+        entered, release = script.gate("includers")
+
+        with caplog.at_level(logging.INFO):
+            await _save(handlers)
+            await _until(entered.is_set)
+            indexer.check_unchanged_open.return_value = OpenCheck(
+                MagicMock(success=True)
+            )
+            await _open(handlers)
+            release.set()
+            await _until(lambda: len(_records(caplog, "includers")) == 2)
+
+        assert indexer.next_reindex_generation.call_count == 1
+        assert _records(caplog, "superseded") == []
+        assert _records(caplog, "includers")[1][0] == "Includer pass completed"
+
+    @pytest.mark.asyncio
+    async def test_the_check_is_handed_the_reading_the_last_analysis_followed(self):
+        indexer, _script = _make_indexer()
+        indexer.reindex_clock.return_value = 41
+        indexer.matches_indexed_content.return_value = True
+        _server, handlers = _server_with(indexer)
+
+        await _save(handlers)
+        await _open(handlers)
+
+        assert indexer.check_unchanged_open.call_args[0] == (PATH, SOURCE, 41)
+
+    @pytest.mark.asyncio
+    async def test_an_analysis_of_a_buffer_the_index_does_not_hold_is_not_on_record(
+        self,
+    ):
+        indexer, _script = _make_indexer()
+        indexer.reindex_clock.return_value = 41
+        indexer.matches_indexed_content.return_value = False
+        _server, handlers = _server_with(indexer)
+
+        await _save(handlers)
+        await _open(handlers)
+
+        assert indexer.check_unchanged_open.call_args[0] == (PATH, SOURCE, None)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_analysis_is_not_on_record(self):
+        indexer, _script = _make_indexer()
+        indexer.reindex_clock.return_value = 41
+        indexer.matches_indexed_content.return_value = True
+        server, handlers = _server_with(indexer)
+        server.analysis_pipeline = MagicMock()
+        server.analysis_pipeline.analyze.side_effect = RuntimeError("tier 2 exploded")
+
+        await _save(handlers)
+        await _open(handlers)
+
+        assert indexer.check_unchanged_open.call_args[0] == (PATH, SOURCE, None)
+
+    @pytest.mark.asyncio
+    async def test_a_file_the_pipeline_no_longer_counts_as_analysed_is_not_on_record(
+        self,
+    ):
+        indexer, _script = _make_indexer()
+        indexer.reindex_clock.return_value = 41
+        indexer.matches_indexed_content.return_value = True
+        server, handlers = _server_with(indexer)
+        server.analysis_pipeline = MagicMock()
+
+        await _save(handlers)
+        server.analysis_pipeline.is_file_analyzed.return_value = False
+        await _open(handlers)
+
+        assert indexer.check_unchanged_open.call_args[0] == (PATH, SOURCE, None)
+        server.analysis_pipeline.is_file_analyzed.assert_called_with(PATH)
+
+
+_needs_the_ivy_parser = pytest.mark.skipif(
+    not tier1_available(),
+    reason="without the Ivy parser no open takes the parser lock, so a zero count "
+    "proves nothing",
+)
+
+
+@_needs_the_ivy_parser
+class TestAnUnchangedOpenTakesNoParserLock:
+    """With the real parser and a real index: how often an open takes the parser lock."""
+
+    @pytest.fixture
+    def opened(self, tmp_path, monkeypatch):
+        """A server over two real files, ``top`` including ``base``, with the lock counted."""
+        root = os.path.realpath(tmp_path)
+        base = os.path.join(root, "base.ivy")
+        top = os.path.join(root, "top.ivy")
+        with open(base, "w") as f:
+            f.write("#lang ivy1.7\n\ntype cid\n")
+        with open(top, "w") as f:
+            f.write("#lang ivy1.7\n\ninclude base\n\ntype pkt\n")
+        parser = IvyParserWrapper()
+        indexer = WorkspaceIndexer(root, parser, IncludeResolver(root))
+        indexer._fast_index_all_files()
+        server = _make_server_mock()
+        server.parser = parser
+        server.indexer = indexer
+        handlers, _ = _register_handlers(server)
+        lock = _CountingLock(parser_session._ivy_state_lock)
+        monkeypatch.setattr(parser_session, "_ivy_state_lock", lock)
+        return SimpleNamespace(
+            server=server,
+            handlers=handlers,
+            indexer=indexer,
+            lock=lock,
+            base=base,
+            top=top,
+        )
+
+    @staticmethod
+    async def _open_counting(opened, path: str, text: str | None = None) -> int:
+        """Open *path* and return how often the parser lock was taken for it.
+
+        The count includes the background pass the open starts. The buffer is
+        the file's disk content unless *text* is given.
+        """
+        if text is None:
+            with open(path) as f:
+                text = f.read()
+        opened.server.workspace.get_text_document.return_value.source = text
+        before = len(opened.lock.acquires)
+        await _open(opened.handlers, "file://" + path)
+        background = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        await asyncio.gather(*background)
+        return len(opened.lock.acquires) - before
+
+    @pytest.mark.asyncio
+    async def test_the_first_open_takes_the_parser_lock(self, opened):
+        """The control: an open that must parse is seen by the counter."""
+        assert await self._open_counting(opened, opened.top) > 0
+
+    @pytest.mark.asyncio
+    async def test_the_second_open_of_an_unchanged_file_takes_it_zero_times(
+        self, opened
+    ):
+        await self._open_counting(opened, opened.top)
+
+        assert await self._open_counting(opened, opened.top) == 0
+        assert opened.server.text_document_publish_diagnostics.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_file_whose_cached_parse_is_gone_takes_the_full_path(self, opened):
+        await self._open_counting(opened, opened.top)
+        opened.indexer._cache.invalidate(opened.top)
+
+        assert await self._open_counting(opened, opened.top) > 0
+
+    @pytest.mark.asyncio
+    async def test_a_changed_disk_takes_the_full_path(self, opened):
+        await self._open_counting(opened, opened.top)
+        kept = os.stat(opened.top)
+        with open(opened.top, "w") as f:
+            f.write("#lang ivy1.7\n\ninclude base\n\ntype frame\n")
+        os.utime(opened.top, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+
+        assert await self._open_counting(opened, opened.top) > 0
+
+    @pytest.mark.asyncio
+    async def test_a_buffer_that_differs_from_disk_takes_the_full_path(self, opened):
+        await self._open_counting(opened, opened.top)
+        with open(opened.top) as f:
+            typed = f.read() + "\ntype frame\n"
+
+        assert await self._open_counting(opened, opened.top, typed) > 0
+
+    @pytest.mark.asyncio
+    async def test_an_include_reindexed_since_the_analysis_takes_the_full_path(
+        self, opened
+    ):
+        await self._open_counting(opened, opened.top)
+        await self._open_counting(opened, opened.base)
+
+        assert await self._open_counting(opened, opened.top) > 0

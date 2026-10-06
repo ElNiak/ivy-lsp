@@ -1688,3 +1688,46 @@ class TestStaleGenerationDiscard:
         assert pipeline._bulk_compile.completed == 1
         # Stale result not stored
         assert str(test_file) not in pipeline._tier3_results
+
+
+# ---------------------------------------------------------------------------
+# Which files count as analysed
+# ---------------------------------------------------------------------------
+
+
+class TestWhichFilesCountAsAnalysed:
+    """The pipeline says whether a file is still marked as analysed."""
+
+    @staticmethod
+    def _pipeline() -> AnalysisPipeline:
+        return AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+
+    def test_a_file_never_analysed_does_not_count(self):
+        assert not self._pipeline().is_file_analyzed("a.ivy")
+
+    def test_a_marked_file_counts(self):
+        pipeline = self._pipeline()
+        pipeline.mark_files_analyzed({"a.ivy"})
+
+        assert pipeline.is_file_analyzed("a.ivy")
+        assert not pipeline.is_file_analyzed("b.ivy")
+
+    def test_an_invalidated_file_no_longer_counts(self):
+        pipeline = self._pipeline()
+        pipeline.mark_files_analyzed({"a.ivy", "b.ivy"})
+        pipeline.invalidate_files({"a.ivy"})
+
+        assert not pipeline.is_file_analyzed("a.ivy")
+        assert pipeline.is_file_analyzed("b.ivy")
+
+    def test_a_reset_forgets_every_file(self):
+        pipeline = self._pipeline()
+        pipeline.mark_files_analyzed({"a.ivy"})
+        pipeline.reset_tracking()
+
+        assert not pipeline.is_file_analyzed("a.ivy")

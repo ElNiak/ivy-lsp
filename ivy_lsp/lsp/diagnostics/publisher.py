@@ -213,6 +213,9 @@ def register(server) -> None:
     _reindex_locks: Dict[str, asyncio.Lock] = {}
     _reindex_retries: Dict[str, asyncio.Task] = {}
     _includer_passes: Set[asyncio.Task] = set()
+    # For each file, the index clock reading noted before its last analysis by
+    # an open or a save whose buffer was the content the index holds.
+    _analysed_at: Dict[str, int] = {}
 
     def _run_in_worker(
         loop: asyncio.AbstractEventLoop, fn: Callable[..., Any], *args: Any
@@ -462,6 +465,90 @@ def register(server) -> None:
         _includer_passes.add(task)
         task.add_done_callback(_includer_passes.discard)
 
+    def _note_analysis(
+        filepath: str, source: str, reading: int, pipeline_result: Any
+    ) -> None:
+        """Put an event's analysis on record, or take the file's record away.
+
+        The record is what lets a later open of the file skip its analysis. It
+        stands only when the analysis completed and the text it analysed is the
+        content the index holds: rows made from any other text say nothing
+        about that content.
+        """
+        analysed = (
+            getattr(server, "analysis_pipeline", None) is None
+            or pipeline_result is not None
+        )
+        if analysed and server.indexer.matches_indexed_content(filepath, source):
+            _analysed_at[filepath] = reading
+        else:
+            _analysed_at.pop(filepath, None)
+
+    def _analysis_on_record(filepath: str) -> Optional[int]:
+        """Return the reading *filepath*'s last analysis followed, if it still stands.
+
+        None when no analysis is on record, and also when the pipeline no
+        longer counts the file as analysed, because its next analysis is owed.
+        """
+        pipeline = getattr(server, "analysis_pipeline", None)
+        if pipeline is not None and not pipeline.is_file_analyzed(filepath):
+            return None
+        return _analysed_at.get(filepath)
+
+    async def _publish_unchanged_open(uri: str, filepath: str, source: str) -> bool:
+        """Publish for an open the index recognises as unchanged, if it is one.
+
+        Such an open re-indexes nothing and analyses nothing: its diagnostics
+        come from the parse the index already holds, so the parser lock is not
+        taken. It starts no generation either, so it never stops a pass in
+        flight for the same file.
+
+        Returns:
+            True when the open was handled here; False when it must take the
+            full path.
+        """
+        check = server.indexer.check_unchanged_open(
+            filepath, source, _analysis_on_record(filepath)
+        )
+        if check.parse is None:
+            log_phase(
+                logger,
+                category=LogCategory.DIAGNOSTIC,
+                phase="open_full",
+                message="Open takes the full path",
+                data={"filepath": filepath, "failed": check.failed},
+                level=logging.DEBUG,
+            )
+            return False
+        log_phase(
+            logger,
+            category=LogCategory.DIAGNOSTIC,
+            phase="open_unchanged",
+            message="Unchanged open: no re-index, no analysis",
+            data={
+                "filepath": filepath,
+                "checked": ["indexed", "disk", "buffer", "re-indexed since analysis"],
+            },
+        )
+        version = server.workspace.get_text_document(uri).version
+        diags = await _run_in_worker(
+            asyncio.get_running_loop(),
+            compute_diagnostics,
+            None,
+            source,
+            filepath,
+            server.indexer,
+            _get_semantic_model(),
+            check.parse,
+        )
+        if server.workspace.get_text_document(uri).version != version:
+            return True
+        server.diagnostic_cache.update_fast(uri, source, diags)
+        server.text_document_publish_diagnostics(
+            lsp.PublishDiagnosticsParams(uri=uri, version=version, diagnostics=diags)
+        )
+        return True
+
     async def _publish_for_event(
         uri: str, filepath: str, source: str, trigger: str
     ) -> Optional[List[lsp.Diagnostic]]:
@@ -515,9 +602,12 @@ def register(server) -> None:
             if _overtaken():
                 _record_superseded(filepath, generation, "analysis")
                 return None
+            reading = indexer.reindex_clock() if indexer is not None else None
             pipeline_result = await _run_in_worker(
                 loop, _run_pipeline, source, filepath, trigger
             )
+            if indexer is not None and reading is not None:
+                _note_analysis(filepath, source, reading, pipeline_result)
             if _overtaken():
                 _record_superseded(filepath, generation, "diagnostics")
                 return None
@@ -566,6 +656,12 @@ def register(server) -> None:
                 ws_ctx.overlay.notify_file_change(filepath, source)
             except Exception:
                 logger.debug("Overlay notification failed on open", exc_info=True)
+        if (
+            filepath.endswith(".ivy")
+            and server.indexer is not None
+            and await _publish_unchanged_open(uri, filepath, source)
+        ):
+            return
         await _publish_for_event(uri, filepath, source, "change")
 
     @server.feature(lsp.TEXT_DOCUMENT_DID_CHANGE)

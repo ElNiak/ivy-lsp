@@ -359,3 +359,112 @@ class TestTheIndexedContentIsRecorded:
         assert indexer.indexed_parse(a, text + "\n") is None, "another content"
         with open(b) as f:
             assert indexer.indexed_parse(b, f.read()) is None, "only lexer-scanned"
+
+
+class TestAnUnchangedOpenIsRecognised:
+    """An open may publish from the index only when four conditions hold.
+
+    The file is indexed with a parse in the cache; its disk content is the
+    content it was indexed from; the buffer is the disk content; and neither
+    the file nor anything it includes was re-indexed after its last analysis.
+    """
+
+    @staticmethod
+    def _reindex_then_analyse(indexer, path: str) -> int:
+        """Re-index *path* as an event does and return the reading its analysis follows."""
+        indexer.reindex_own_file(path, indexer.next_reindex_generation(path))
+        return indexer.reindex_clock()
+
+    @staticmethod
+    def _text(path: str) -> str:
+        with open(path) as f:
+            return f.read()
+
+    def test_all_four_conditions_hold(self, workspace):
+        indexer, parser, _a, b, _c = workspace
+        analysed_at = self._reindex_then_analyse(indexer, b)
+        parsed_so_far = list(parser.parsed)
+
+        check = indexer.check_unchanged_open(b, self._text(b), analysed_at)
+
+        assert check.parse is not None
+        assert check.failed == ""
+        assert parser.parsed == parsed_so_far, "the check itself parsed"
+
+    def test_a_file_no_event_has_reindexed_is_not_indexed(self, workspace):
+        indexer, _parser, _a, b, _c = workspace
+
+        check = indexer.check_unchanged_open(b, self._text(b), indexer.reindex_clock())
+
+        assert check.parse is None
+        assert check.failed == "not indexed"
+
+    def test_a_file_whose_modification_time_moved_is_not_indexed(self, workspace):
+        indexer, _parser, _a, b, _c = workspace
+        analysed_at = self._reindex_then_analyse(indexer, b)
+        kept = os.stat(b)
+        os.utime(b, ns=(kept.st_atime_ns, kept.st_mtime_ns + 10**9))
+
+        check = indexer.check_unchanged_open(b, self._text(b), analysed_at)
+
+        assert check.parse is None
+        assert check.failed == "not indexed", "the cached parse outlived the touch"
+
+    def test_a_changed_disk_is_told_by_its_content_not_its_time(self, workspace):
+        indexer, _parser, _a, b, _c = workspace
+        analysed_at = self._reindex_then_analyse(indexer, b)
+        kept = os.stat(b)
+        _write(b, "b_new", include="a")
+        os.utime(b, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+
+        check = indexer.check_unchanged_open(b, self._text(b), analysed_at)
+
+        assert check.parse is None
+        assert check.failed == "disk changed"
+
+    def test_a_buffer_that_differs_from_disk_fails(self, workspace):
+        indexer, _parser, _a, b, _c = workspace
+        analysed_at = self._reindex_then_analyse(indexer, b)
+
+        check = indexer.check_unchanged_open(b, self._text(b) + "\n", analysed_at)
+
+        assert check.parse is None
+        assert check.failed == "buffer differs from disk"
+
+    def test_a_file_with_no_analysis_on_record_fails(self, workspace):
+        indexer, _parser, _a, b, _c = workspace
+        self._reindex_then_analyse(indexer, b)
+
+        check = indexer.check_unchanged_open(b, self._text(b), None)
+
+        assert check.parse is None
+        assert check.failed == "not analysed"
+
+    def test_an_include_reindexed_since_the_analysis_fails(self, workspace):
+        indexer, _parser, a, b, _c = workspace
+        analysed_at = self._reindex_then_analyse(indexer, b)
+        indexer.reindex_own_file(a, indexer.next_reindex_generation(a))
+
+        check = indexer.check_unchanged_open(b, self._text(b), analysed_at)
+
+        assert check.parse is None
+        assert check.failed == "re-indexed since its analysis"
+
+    def test_the_file_itself_reindexed_since_the_analysis_fails(self, workspace):
+        indexer, _parser, _a, b, _c = workspace
+        analysed_at = self._reindex_then_analyse(indexer, b)
+        indexer.reindex_own_file(b, indexer.next_reindex_generation(b))
+
+        check = indexer.check_unchanged_open(b, self._text(b), analysed_at)
+
+        assert check.parse is None
+        assert check.failed == "re-indexed since its analysis"
+
+    def test_an_includer_reindexed_since_the_analysis_does_not_matter(self, workspace):
+        indexer, _parser, _a, b, c = workspace
+        analysed_at = self._reindex_then_analyse(indexer, b)
+        indexer.reindex_own_file(c, indexer.next_reindex_generation(c))
+
+        check = indexer.check_unchanged_open(b, self._text(b), analysed_at)
+
+        assert check.parse is not None

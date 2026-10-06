@@ -61,6 +61,20 @@ class ReindexPass:
     written: Tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class OpenCheck:
+    """Whether an open may publish from what the index already holds.
+
+    Attributes:
+        parse: The cached parse to publish from, or None when the open must
+            re-index and analyse the file.
+        failed: The first condition that did not hold; empty when all hold.
+    """
+
+    parse: Optional[Any]
+    failed: str = ""
+
+
 class _FileOutcome(enum.Enum):
     """What a re-index pass did with one file."""
 
@@ -155,6 +169,60 @@ class ScopeManagerMixin(_ScopeManagerBase):
             return None
         cached = self._cache.get(abs_path)
         return None if cached is None else cached.parse_result
+
+    def reindex_clock(self) -> int:
+        """Return the reading the index's clock shows now.
+
+        The clock advances each time a re-index pass reads a file. A caller
+        that notes the reading before it analyses a file can later ask
+        :meth:`check_unchanged_open` whether anything the analysis depended on
+        was re-indexed since.
+        """
+        with self._reindex_lock:
+            return self._read_clock
+
+    def check_unchanged_open(
+        self, filepath: str, text: str, analysed_at: Optional[int]
+    ) -> OpenCheck:
+        """Decide whether an open of *filepath* may publish without parsing.
+
+        It may when four conditions hold: the file is indexed with a parse in
+        the cache; its disk content is the content it was indexed from; the
+        buffer is the disk content; and neither the file nor anything it
+        includes was re-indexed after its last analysis. Changed content is
+        told by hash, never by modification time. The check parses nothing.
+
+        Args:
+            filepath: The file being opened.
+            text: The buffer text the open arrived with.
+            analysed_at: The clock reading (:meth:`reindex_clock`) noted before
+                the file's last analysis, or None when none is on record.
+
+        Returns:
+            The cached parse when every condition holds; otherwise the first
+            condition that failed.
+        """
+        abs_path = os.path.abspath(filepath)
+        cached = self._cache.get(abs_path)
+        with self._reindex_lock:
+            recorded = self._indexed_content_hash.get(abs_path)
+        if cached is None or cached.parse_result is None or recorded is None:
+            return OpenCheck(None, "not indexed")
+
+        on_disk = self._read_for_index(abs_path)
+        if on_disk is None or content_hash(on_disk) != recorded:
+            return OpenCheck(None, "disk changed")
+        if text != on_disk:
+            return OpenCheck(None, "buffer differs from disk")
+        if analysed_at is None:
+            return OpenCheck(None, "not analysed")
+
+        closure = {abs_path} | self._include_graph.get_transitive_includes(abs_path)
+        with self._reindex_lock:
+            reindexed = any(self._indexed_read.get(f, 0) > analysed_at for f in closure)
+        if reindexed:
+            return OpenCheck(None, "re-indexed since its analysis")
+        return OpenCheck(cached.parse_result)
 
     def reindex_own_file(self, filepath: str, generation: int) -> ReindexPass:
         """Re-index the file an event named, and nothing that includes it.

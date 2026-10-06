@@ -366,6 +366,15 @@ class AnalysisPipeline:
             self._tier1_files.clear()
             self._tier2_files.clear()
 
+    def is_file_analyzed(self, filepath: str) -> bool:
+        """Return whether *filepath* is still marked as analysed through Tier 2.
+
+        False once the file has been invalidated or the tracking reset: its
+        next analysis is then owed, and nothing should stand in for it.
+        """
+        with self._state_lock:
+            return filepath in self._tier2_files
+
     def _files_in_any_scope(self, filepaths: List[str]) -> List[str]:
         """Filter to files in at least one test scope's include_closure.
 
