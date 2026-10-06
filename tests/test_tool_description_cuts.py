@@ -422,12 +422,21 @@ class TestEveryParameterIsDescribed:
         assert "Args:" not in tool.description
 
     @pytest.mark.asyncio
-    async def test_workflow_field_names_the_seven_canonical_workflows(self, app):
+    async def test_workflow_field_names_the_six_canonical_workflows(self, app):
         tool = await _tool(app, "ivy_workflow_state")
         text = tool.inputSchema["properties"]["workflow"]["description"]
-        assert len(_KNOWN_WORKFLOWS) == 7
+        assert _KNOWN_WORKFLOWS == {
+            "build",
+            "refine",
+            "experiment",
+            "review",
+            "triage",
+            "meta",
+        }
         for name in _KNOWN_WORKFLOWS:
-            assert name in text
+            assert f'"{name}"' in text
+        for retired in ("scaffold", "navigate"):
+            assert retired not in text
 
     @pytest.mark.asyncio
     async def test_outcome_field_names_the_four_closed_values(self, app):

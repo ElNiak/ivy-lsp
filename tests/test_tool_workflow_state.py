@@ -186,7 +186,7 @@ async def test_set_warns_on_a_workflow_name_outside_the_canonical_seven(
 
 @pytest.mark.asyncio
 async def test_set_does_not_warn_for_a_canonical_workflow_name(workflow_tool):
-    """The seven canonical names pass silently.
+    """A canonical name passes silently.
 
     Without this, a check that warned on *every* set would look identical to a
     working one in the test above.
@@ -194,12 +194,32 @@ async def test_set_does_not_warn_for_a_canonical_workflow_name(workflow_tool):
     tool_fn, ctx, tmp_path = workflow_tool
 
     result = await tool_fn(
-        action="set", workflow="scaffold", phase="modeling", protocol="bgp"
+        action="set", workflow="build", phase="modeling", protocol="bgp"
     )
 
     assert result["success"] is True
     warnings = result.get("warnings") or []
     assert not any("not a known workflow" in w for w in warnings), warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retired", ["scaffold", "navigate"])
+async def test_set_warns_for_a_name_that_is_no_longer_a_workflow(
+    workflow_tool, retired
+):
+    """A retired name is written and warned about, like any unknown name.
+
+    No alias maps ``scaffold`` or ``navigate`` to a workflow.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="set", workflow=retired, phase="modeling", protocol="bgp"
+    )
+
+    assert result["success"] is True
+    warnings = result.get("warnings") or []
+    assert any("not a known workflow" in w and retired in w for w in warnings), warnings
 
 
 @pytest.mark.asyncio

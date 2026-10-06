@@ -46,8 +46,7 @@ _JOURNAL_ARCHIVE_DIR = "journal-archive"
 # failing louder than the drift it is guarding against.
 _KNOWN_WORKFLOWS = frozenset(
     {
-        "navigate",
-        "scaffold",
+        "build",
         "refine",
         "experiment",
         "review",
@@ -648,10 +647,9 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         workflow: Annotated[
             str | None,
             Field(
-                description='For action="set": one of the seven canonical '
-                'workflow names -- "navigate", "scaffold", "refine", '
-                '"experiment", "review", "triage", "meta". Anything else is '
-                "written but warned about."
+                description='For action="set": one of the six canonical '
+                'workflow names -- "build", "refine", "experiment", "review", '
+                '"triage", "meta". Anything else is written but warned about.'
             ),
         ] = None,
         phase: Annotated[
