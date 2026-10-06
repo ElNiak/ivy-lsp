@@ -36,7 +36,6 @@ class WorkspaceIndexerHost(Protocol):
     _requirement_graph: "ScopedRequirementModel"
     _include_graph: "IncludeGraph"
     _file_export_imports: Dict[str, "ExportImportInfo"]
-    _file_export_hashes: Dict[str, str]
     _mirror_scope_cache: Dict[str, List["IvySymbol"]]
     _mirror_registry: "MirrorRegistry"
     _index_errors: List[Dict[str, str]]

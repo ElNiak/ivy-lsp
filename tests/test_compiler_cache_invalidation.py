@@ -1,11 +1,11 @@
 """Test that compiler cache is invalidated when files change.
 
-Task 4: reindex_file() should call compiler_manager.invalidate_dependents()
-so that stale compilation artifacts are purged when a source file changes.
+A re-index purges the compilation results of the changed file and of every
+file that includes it, so no stale artifact is served afterwards.
 """
 
 import os
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 
@@ -21,50 +21,26 @@ def _make_indexer(workspace_root="/fake/workspace"):
 
 
 class TestCompilerCacheInvalidation:
-    """reindex_file should call compiler_manager.invalidate_dependents."""
+    """A re-index invalidates the compiler cache of every dirty file."""
 
-    def test_reindex_file_invalidates_compiler_cache(self):
-        """When an analysis pipeline with a compiler manager is set, invalidate dependents.
-
-        reindex_file must call invalidate_dependents on the compiler manager.
-        """
-        indexer, _, _ = _make_indexer()
-
-        # Set up a mock analysis pipeline with a mock compiler manager
-        mock_compiler_manager = MagicMock()
-        mock_pipeline = MagicMock()
-        mock_pipeline._compiler_manager = mock_compiler_manager
-        indexer.set_analysis_pipeline(mock_pipeline)
-
-        abs_path = os.path.abspath("/fake/workspace/file.ivy")
-
-        with patch.object(indexer, "_index_single_file", return_value=[]):
-            indexer.reindex_file("/fake/workspace/file.ivy")
-
-        mock_compiler_manager.invalidate_dependents.assert_called_once_with(
-            abs_path, indexer.include_graph
-        )
-
-    def test_reindex_file_skips_when_no_pipeline(self):
-        """When no analysis pipeline is set, reindex_file should not crash."""
+    def test_reindex_skips_when_no_pipeline(self):
+        """When no analysis pipeline is set, a re-index should not crash."""
         indexer, _, _ = _make_indexer()
         # _analysis_pipeline is None by default
 
-        with patch.object(indexer, "_index_single_file", return_value=[]):
-            # Should not raise
-            indexer.reindex_file("/fake/workspace/file.ivy")
+        # Should not raise
+        indexer.reindex_file_with_dependents("/fake/workspace/file.ivy")
 
-    def test_reindex_file_skips_when_no_compiler_manager(self):
-        """When the pipeline has no compiler manager, reindex_file should not crash."""
+    def test_reindex_skips_when_no_compiler_manager(self):
+        """When the pipeline has no compiler manager, a re-index should not crash."""
         indexer, _, _ = _make_indexer()
 
         mock_pipeline = MagicMock()
         mock_pipeline._compiler_manager = None
         indexer.set_analysis_pipeline(mock_pipeline)
 
-        with patch.object(indexer, "_index_single_file", return_value=[]):
-            # Should not raise
-            indexer.reindex_file("/fake/workspace/file.ivy")
+        # Should not raise
+        indexer.reindex_file_with_dependents("/fake/workspace/file.ivy")
 
     def test_reindex_file_with_dependents_invalidates_compiler_cache(self):
         """reindex_file_with_dependents should also invalidate the compiler cache.
@@ -86,8 +62,7 @@ class TestCompilerCacheInvalidation:
             side_effect=lambda f: [dep] if f == base else []
         )
 
-        with patch.object(indexer, "_index_single_file", return_value=[]):
-            indexer.reindex_file_with_dependents("/fake/workspace/base.ivy")
+        indexer.reindex_file_with_dependents("/fake/workspace/base.ivy")
 
         # Should be called for each dirty file
         calls = mock_compiler_manager.invalidate.call_args_list

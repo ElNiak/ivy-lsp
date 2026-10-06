@@ -62,7 +62,7 @@ class TestReindexFile:
 
         time.sleep(0.05)
         f.write_text("#lang ivy1.7\ntype new_type\n")
-        indexer.reindex_file(str(f))
+        indexer.reindex_file_with_dependents(str(f))
         names = [s.name for s in indexer.get_symbols(str(f))]
         assert "new_type" in names
 

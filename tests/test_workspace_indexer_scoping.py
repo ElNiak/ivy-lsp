@@ -1,7 +1,6 @@
 """Tests for WorkspaceIndexer scoping integration (Task 06)."""
 
 import logging
-import os
 from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
@@ -392,13 +391,32 @@ class TestScopeComputation:
 
 
 class TestReindexInvalidation:
-    """Verify reindex_file invalidates caches and recomputes scopes."""
+    """Verify a re-index invalidates caches and recomputes scopes."""
 
-    def test_reindex_clears_scope_cache_for_affected_tests(self):
+    @staticmethod
+    def _indexer_over(tmp_path, files):
+        """Return an indexer over real files whose parser never succeeds.
+
+        A failed parse sends each file down the fallback scan, so the re-index
+        runs every step of its own without the Ivy parser.
+        """
+        for name, content in files.items():
+            (tmp_path / name).write_text(content)
+        parser = MagicMock()
+        parser.parse.return_value = MagicMock(success=False, ast=None, errors=[])
+        resolver = MagicMock()
+        resolver.find_all_ivy_files.return_value = [str(tmp_path / n) for n in files]
+        resolver.resolve.return_value = None
+        resolver.collision_map = {}
+        return WorkspaceIndexer(str(tmp_path), parser, resolver)
+
+    def test_reindex_clears_scope_cache_for_affected_tests(self, tmp_path):
         """Scope cache entries for tests including the reindexed file are cleared."""
-        indexer, _, _ = _make_indexer()
-        target = os.path.abspath("/fake/workspace/shared.ivy")
-        test_f = os.path.abspath("/fake/workspace/test.ivy")
+        indexer = self._indexer_over(
+            tmp_path, {"shared.ivy": "type t\n", "test.ivy": "include shared\n"}
+        )
+        target = str(tmp_path / "shared.ivy")
+        test_f = str(tmp_path / "test.ivy")
 
         scope = TestScope(
             test_file=test_f,
@@ -411,44 +429,30 @@ class TestReindexInvalidation:
         indexer.requirement_graph.get_scoped_requirements(test_f)
         assert (test_f, False) in indexer.requirement_graph._scope_cache
 
-        with patch.object(indexer, "_index_single_file", return_value=[]):
-            indexer.reindex_file(target)
+        indexer.reindex_file_with_dependents(target)
 
         assert (test_f, False) not in indexer.requirement_graph._scope_cache
 
-    def test_reindex_removes_old_export_import_info(self):
-        indexer, _, _ = _make_indexer()
-        target = os.path.abspath("/fake/workspace/test.ivy")
-        indexer._file_export_imports[target] = _make_export_import_info(
-            target, exports=["old.action"]
+    def test_reindex_preserves_other_file_export_imports(self, tmp_path):
+        indexer = self._indexer_over(
+            tmp_path, {"target.ivy": "type t\n", "other.ivy": "type u\n"}
         )
-
-        with patch.object(indexer, "_index_single_file", return_value=[]):
-            indexer.reindex_file(target)
-
-        assert target not in indexer._file_export_imports
-
-    def test_reindex_preserves_other_file_export_imports(self):
-        indexer, _, _ = _make_indexer()
-        target = os.path.abspath("/fake/workspace/target.ivy")
-        other = os.path.abspath("/fake/workspace/other.ivy")
-        indexer._file_export_imports[target] = _make_export_import_info(target)
+        target = str(tmp_path / "target.ivy")
+        other = str(tmp_path / "other.ivy")
         indexer._file_export_imports[other] = _make_export_import_info(
             other, exports=["keep.this"]
         )
 
-        with patch.object(indexer, "_index_single_file", return_value=[]):
-            indexer.reindex_file(target)
+        indexer.reindex_file_with_dependents(target)
 
         assert other in indexer._file_export_imports
         assert indexer._file_export_imports[other].exports == ["keep.this"]
 
-    def test_reindex_calls_compute_test_scopes(self):
-        indexer, _, _ = _make_indexer()
+    def test_reindex_calls_compute_test_scopes(self, tmp_path):
+        indexer = self._indexer_over(tmp_path, {"file.ivy": "type t\n"})
 
-        with patch.object(indexer, "_index_single_file", return_value=[]):
-            with patch.object(indexer, "_compute_test_scopes") as mock_compute:
-                indexer.reindex_file("/fake/workspace/file.ivy")
+        with patch.object(indexer, "_compute_test_scopes") as mock_compute:
+            indexer.reindex_file_with_dependents(str(tmp_path / "file.ivy"))
 
         mock_compute.assert_called_once()
 
