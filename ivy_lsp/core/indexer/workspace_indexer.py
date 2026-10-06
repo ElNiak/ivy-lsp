@@ -22,7 +22,7 @@ from ivy_lsp.core.analysis.test_scope import ExportImportInfo, ScopedRequirement
 from ivy_lsp.core.indexer.deep_indexer import DeepIndexMixin
 from ivy_lsp.core.indexer.file_cache import FileCache
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
-from ivy_lsp.core.indexer.scope_manager import ScopeManagerMixin
+from ivy_lsp.core.indexer.scope_manager import ScopeManagerMixin, content_hash
 from ivy_lsp.core.parsing.symbols import IncludeGraph, IvySymbol, SymbolTable
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
@@ -141,6 +141,26 @@ class DeepIndexProgress:
     file_statuses: Dict[str, FileIndexStatus] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class ParsedFile:
+    """One file's text parsed for the index, with nothing written yet.
+
+    Attributes:
+        source: The text read from disk.
+        content_hash: The hash of *source*, as :func:`content_hash` gives it.
+        result: The parser's result for *source*.
+        symbols: The symbols built from *result*, or from the lexer scan when
+            the parse did not succeed.
+        includes: The bare names the text includes.
+    """
+
+    source: str
+    content_hash: str
+    result: Any
+    symbols: List[IvySymbol]
+    includes: List[str]
+
+
 class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
     """Central cross-file index for the Ivy workspace.
 
@@ -203,6 +223,18 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         # _compute_test_scopes; fully cleared on initial/full rebuilds.
         self._mirror_scope_cache: Dict[str, List[IvySymbol]] = {}
         self._mirror_registry = MirrorRegistry()
+        # Re-index bookkeeping. One lock makes "check, then write" a single
+        # step for a re-index pass. A pass holds it to read a file and to
+        # write one, never while it parses.
+        self._reindex_lock = threading.Lock()
+        # The newest re-index generation started for each file.
+        self._reindex_generations: Dict[str, int] = {}
+        # A clock that advances each time a pass reads a file from disk, and
+        # for each file the reading whose parse the index holds.
+        self._read_clock = 0
+        self._indexed_read: Dict[str, int] = {}
+        # Hash of the disk content each file was last re-indexed from.
+        self._indexed_content_hash: Dict[str, str] = {}
 
     # -- Public accessors (Phase 3.2) ----------------------------------------
 
@@ -336,6 +368,11 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         self._requirement_graph = ScopedRequirementModel()
         self._file_export_imports = {}
         self._mirror_scope_cache = {}
+        # The rebuilt tables come from the lexer scan, so no file's indexed
+        # content is on record until a re-index pass writes it again.
+        with self._reindex_lock:
+            self._indexed_read = {}
+            self._indexed_content_hash = {}
         with self._progress_lock:
             self._deep_index_running = False
 
@@ -679,21 +716,34 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
     # Single-file indexing (used by the incremental re-index)
     # ------------------------------------------------------------------
 
-    def _index_single_file(self, filepath: str) -> List[IvySymbol]:
-        """Parse and index one file, using the cache when possible."""
-        from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols
-        from ivy_lsp.core.parsing.fallback_scanner import fallback_scan
+    def _read_for_index(self, filepath: str) -> Optional[str]:
+        """Return the text of *filepath* as the re-index reads it from disk.
 
-        cached = self._cache.get(filepath)
-        if cached is not None:
-            return cached.symbols
-
+        Returns:
+            The text, or None when the file cannot be read.
+        """
         try:
             with open(filepath) as f:
-                source = f.read()
+                return f.read()
         except OSError:
             logger.warning("Cannot read %s; file will not be indexed", filepath)
-            return []
+            return None
+
+    def _parse_for_index(self, filepath: str, source: str) -> ParsedFile:
+        """Parse one file's text for the index without writing anything.
+
+        Args:
+            filepath: Absolute path of the file.
+            source: The text read from it.
+
+        Returns:
+            The parse, with the symbols and includes built from it.
+
+        Raises:
+            TimeoutError: The parser lock stayed busy for the whole wait.
+        """
+        from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols
+        from ivy_lsp.core.parsing.fallback_scanner import fallback_scan
 
         result = self._parser.parse(source, filepath)
         if result.success:
@@ -701,25 +751,46 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         else:
             symbols, _error_info = fallback_scan(source, filepath)
 
-        includes = self._extract_includes(source)
-        self._cache.put(filepath, result, symbols, includes)
+        return ParsedFile(
+            source=source,
+            content_hash=content_hash(source),
+            result=result,
+            symbols=symbols,
+            includes=self._extract_includes(source),
+        )
 
-        for sym in symbols:
+    def _write_parsed_file(self, filepath: str, parsed: Optional[ParsedFile]) -> None:
+        """Replace one file's rows in the index with those of *parsed*.
+
+        The file's previous symbols go here and nowhere earlier, so they stay
+        in place until the new parse has returned.
+
+        Args:
+            filepath: Absolute path of the file.
+            parsed: The file's new parse, or None for a file that could not
+                be read, which is left with no symbols and no cache entry.
+        """
+        self._remove_file_symbols(filepath)
+        if parsed is None:
+            self._cache.invalidate(filepath)
+            return
+
+        self._cache.put(filepath, parsed.result, parsed.symbols, parsed.includes)
+
+        for sym in parsed.symbols:
             if sym.detail != "include":
                 self._symbol_table.add_symbol(sym)
 
-        for inc_name in includes:
+        for inc_name in parsed.includes:
             resolved = self._resolver.resolve(inc_name, filepath)
             if resolved:
                 self._include_graph.add_edge(filepath, resolved)
 
         # Requirement extraction
-        self._extract_file_requirements(filepath, result, source)
+        self._extract_file_requirements(filepath, parsed.result, parsed.source)
 
         # Export/import extraction
-        self._extract_file_exports_imports(filepath, result, source)
-
-        return symbols
+        self._extract_file_exports_imports(filepath, parsed.result, parsed.source)
 
     # ------------------------------------------------------------------
     # Querying

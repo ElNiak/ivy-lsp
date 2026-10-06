@@ -27,9 +27,12 @@ class TestCompilerCacheInvalidation:
         """When no analysis pipeline is set, a re-index should not crash."""
         indexer, _, _ = _make_indexer()
         # _analysis_pipeline is None by default
+        path = "/fake/workspace/file.ivy"
 
         # Should not raise
-        indexer.reindex_file_with_dependents("/fake/workspace/file.ivy")
+        indexer.reindex_file_with_dependents(
+            path, indexer.next_reindex_generation(path)
+        )
 
     def test_reindex_skips_when_no_compiler_manager(self):
         """When the pipeline has no compiler manager, a re-index should not crash."""
@@ -38,9 +41,12 @@ class TestCompilerCacheInvalidation:
         mock_pipeline = MagicMock()
         mock_pipeline._compiler_manager = None
         indexer.set_analysis_pipeline(mock_pipeline)
+        path = "/fake/workspace/file.ivy"
 
         # Should not raise
-        indexer.reindex_file_with_dependents("/fake/workspace/file.ivy")
+        indexer.reindex_file_with_dependents(
+            path, indexer.next_reindex_generation(path)
+        )
 
     def test_reindex_file_with_dependents_invalidates_compiler_cache(self):
         """reindex_file_with_dependents should also invalidate the compiler cache.
@@ -62,7 +68,9 @@ class TestCompilerCacheInvalidation:
             side_effect=lambda f: [dep] if f == base else []
         )
 
-        indexer.reindex_file_with_dependents("/fake/workspace/base.ivy")
+        indexer.reindex_file_with_dependents(
+            base, indexer.next_reindex_generation(base)
+        )
 
         # Should be called for each dirty file
         calls = mock_compiler_manager.invalidate.call_args_list

@@ -224,7 +224,7 @@ def register(server) -> None:
         concurrent didOpen / didSave for the same URI, which share the
         non-atomic reindex sequence in ``ScopeManager``.
 
-        Note: ``_index_single_file`` reads source from disk. For LSP clients
+        Note: the re-index reads source from disk. For LSP clients
         that publish didOpen / didSave while the buffer is dirty relative to
         disk, the indexer snapshots an older source than ``compute_diagnostics``
         sees; this is a pre-existing asymmetry tracked separately.
@@ -233,10 +233,14 @@ def register(server) -> None:
             return
         # This re-index supersedes a retry still pending from an earlier event.
         _cancel_task(_reindex_retries, filepath)
+        generation = server.indexer.next_reindex_generation(filepath)
         async with _reindex_lock(filepath):
             try:
                 await loop.run_in_executor(
-                    None, server.indexer.reindex_file_with_dependents, filepath
+                    None,
+                    server.indexer.reindex_file_with_dependents,
+                    filepath,
+                    generation,
                 )
             except TimeoutError as exc:
                 # The parser lock stayed busy for ``lock_timeout``; publishing goes on, and
@@ -247,7 +251,9 @@ def register(server) -> None:
                     filepath,
                     exc,
                 )
-                _register_task(_reindex_retries, filepath, _retry_reindex(filepath))
+                _register_task(
+                    _reindex_retries, filepath, _retry_reindex(filepath, generation)
+                )
             except Exception:
                 logger.warning(
                     "reindex_file_with_dependents failed for %s",
@@ -263,12 +269,13 @@ def register(server) -> None:
             _reindex_locks[filepath] = lock
         return lock
 
-    async def _retry_reindex(filepath: str) -> None:
+    async def _retry_reindex(filepath: str, generation: int) -> None:
         """Retry a re-index that lost the parser lock, after each of the retry delays.
 
         Stops at the first attempt that lands or fails for another reason, and logs a
         WARNING when every attempt lost the lock again. A newer re-index of the same
-        file cancels this task (``_reindex_before_publish``).
+        file cancels this task (``_reindex_before_publish``), and its newer
+        generation keeps a retry already running in its worker thread from writing.
         """
         loop = asyncio.get_running_loop()
         retries = len(_REINDEX_RETRY_DELAYS_S)
@@ -277,7 +284,10 @@ def register(server) -> None:
             async with _reindex_lock(filepath):
                 try:
                     await loop.run_in_executor(
-                        None, server.indexer.reindex_file_with_dependents, filepath
+                        None,
+                        server.indexer.reindex_file_with_dependents,
+                        filepath,
+                        generation,
                     )
                 except TimeoutError:
                     continue
@@ -344,8 +354,8 @@ def register(server) -> None:
     @server.feature(lsp.TEXT_DOCUMENT_DID_CHANGE)
     async def did_change(params: lsp.DidChangeTextDocumentParams) -> None:
         # did_change intentionally skips _reindex_before_publish: the buffer
-        # diverges from disk during editing, and reindex reads from disk
-        # (see _index_single_file). Indexer freshness is restored on didSave.
+        # diverges from disk during editing, and reindex reads from disk.
+        # Indexer freshness is restored on didSave.
         uri = params.text_document.uri
         server._last_active_uri = uri
 

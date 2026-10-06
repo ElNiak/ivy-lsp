@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     )
     from ivy_lsp.core.indexer.file_cache import FileCache, PersistentFileCache
     from ivy_lsp.core.indexer.include_resolver import IncludeResolver
-    from ivy_lsp.core.indexer.workspace_indexer import DeepIndexProgress
+    from ivy_lsp.core.indexer.workspace_indexer import DeepIndexProgress, ParsedFile
     from ivy_lsp.core.parsing.symbols import IncludeGraph, IvySymbol, SymbolTable
 
 
@@ -28,7 +28,14 @@ class WorkspaceIndexerHost(Protocol):
     _progress_lock: threading.Lock
     _table_lock: threading.Lock
     _exports_lock: threading.Lock
+    _reindex_lock: threading.Lock
     _stop_requested: threading.Event
+
+    # -- Re-index bookkeeping (guarded by _reindex_lock) --
+    _reindex_generations: Dict[str, int]
+    _read_clock: int
+    _indexed_read: Dict[str, int]
+    _indexed_content_hash: Dict[str, str]
 
     # -- Data stores --
     _symbol_table: "SymbolTable"
@@ -65,6 +72,10 @@ class WorkspaceIndexerHost(Protocol):
         self, filepath: str, result: Any, source: str
     ) -> None: ...
     def _extract_includes(self, source: str) -> List[str]: ...
-    def _index_single_file(self, filepath: str) -> List["IvySymbol"]: ...
+    def _read_for_index(self, filepath: str) -> Optional[str]: ...
+    def _parse_for_index(self, filepath: str, source: str) -> "ParsedFile": ...
+    def _write_parsed_file(
+        self, filepath: str, parsed: Optional["ParsedFile"]
+    ) -> None: ...
     def _remove_file_symbols(self, filepath: str) -> None: ...
     def active_entry_points(self) -> List[str]: ...

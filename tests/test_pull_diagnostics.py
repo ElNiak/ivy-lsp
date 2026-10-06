@@ -891,7 +891,7 @@ class TestReindexBeforeDiagnostics:
 
         call_order: list[str] = []
 
-        def fake_reindex(path: str) -> None:
+        def fake_reindex(path: str, generation: int) -> None:
             call_order.append("reindex")
 
         def fake_compute(*args, **kwargs):
@@ -919,7 +919,7 @@ class TestReindexBeforeDiagnostics:
 
         call_order: list[str] = []
 
-        def fake_reindex(path: str) -> None:
+        def fake_reindex(path: str, generation: int) -> None:
             call_order.append("reindex")
 
         def fake_compute(*args, **kwargs):

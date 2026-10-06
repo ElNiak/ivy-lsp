@@ -9,10 +9,13 @@ runtime.
 
 from __future__ import annotations
 
+import enum
+import hashlib
 import logging
 import os
 import re
-from typing import TYPE_CHECKING, Any, List, Optional
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 from ivy_lsp.core.analysis.light_mode_extractor import extract_exports_imports_light
 from ivy_lsp.core.analysis.mirror import Mirror, MirrorId, MirrorRole
@@ -31,6 +34,41 @@ else:
     _ScopeManagerBase = object
 
 logger = logging.getLogger(__name__)
+
+
+def content_hash(text: str) -> str:
+    """Return the hash the index records for a file's text.
+
+    Args:
+        text: A file's text, from disk or from an editor buffer.
+
+    Returns:
+        A hex digest. Two texts are the same content when theirs are equal.
+    """
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class ReindexPass:
+    """What one re-index pass did.
+
+    Attributes:
+        superseded: True when a newer event of the same file stopped the pass.
+        written: The files whose rows the pass replaced, in the order written.
+    """
+
+    superseded: bool
+    written: Tuple[str, ...] = ()
+
+
+class _FileOutcome(enum.Enum):
+    """What a re-index pass did with one file."""
+
+    WRITTEN = "written"
+    #: The index already holds a later read of the file; it was left alone.
+    KEPT = "kept"
+    #: A newer event of the pass's own file exists; the pass stops here.
+    SUPERSEDED = "superseded"
 
 
 class ScopeManagerMixin(_ScopeManagerBase):
@@ -56,33 +94,217 @@ class ScopeManagerMixin(_ScopeManagerBase):
             return mgr
         return None
 
-    def reindex_file_with_dependents(self, filepath: str) -> None:
-        """Re-index a file and all files that transitively depend on it."""
+    def next_reindex_generation(self, filepath: str) -> int:
+        """Start a new re-index generation for *filepath*.
+
+        From this call on, every pass still holding an older generation of
+        the same file is superseded: it stops at its next file and writes
+        nothing more, not even the parse it has in flight.
+
+        Args:
+            filepath: The file an open or a save named.
+
+        Returns:
+            The generation to hand to the re-index routines.
+        """
         abs_path = os.path.abspath(filepath)
-        # BFS to collect all transitive dependents
-        dirty = {abs_path}
-        queue = [abs_path]
-        while queue:
-            current = queue.pop(0)
-            for dep in self._include_graph.get_included_by(current):
-                if dep not in dirty:
-                    dirty.add(dep)
-                    queue.append(dep)
+        with self._reindex_lock:
+            generation = self._reindex_generations.get(abs_path, 0) + 1
+            self._reindex_generations[abs_path] = generation
+            return generation
+
+    def is_current_generation(self, filepath: str, generation: int) -> bool:
+        """Return whether *generation* is still the newest started for *filepath*."""
+        abs_path = os.path.abspath(filepath)
+        with self._reindex_lock:
+            return self._reindex_generations.get(abs_path) == generation
+
+    def matches_indexed_content(self, filepath: str, text: str) -> bool:
+        """Return whether *text* is the content *filepath* was last re-indexed from.
+
+        Args:
+            filepath: The file to ask about.
+            text: A candidate text, from disk or from an editor buffer.
+
+        Returns:
+            False when the texts differ, and also for a file no re-index pass
+            has written since the last full rebuild, whose indexed content is
+            not on record.
+        """
+        abs_path = os.path.abspath(filepath)
+        with self._reindex_lock:
+            recorded = self._indexed_content_hash.get(abs_path)
+        return recorded is not None and recorded == content_hash(text)
+
+    def reindex_own_file(self, filepath: str, generation: int) -> ReindexPass:
+        """Re-index the file an event named, and nothing that includes it.
+
+        Invalidates the compile cache of the file and of every file that
+        includes it, re-indexes the file, then wires the requirement graph and
+        recomputes the test scopes, so the index is whole for this file when
+        the call returns. :meth:`reindex_includers` does the rest.
+
+        Args:
+            filepath: The file the event named.
+            generation: The generation :meth:`next_reindex_generation` gave
+                the event.
+
+        Returns:
+            What the pass did. A superseded pass wrote nothing.
+
+        Raises:
+            TimeoutError: The parser lock stayed busy for the whole wait. The
+                file's previous rows are still in place.
+        """
+        abs_path = os.path.abspath(filepath)
+        if not self.is_current_generation(abs_path, generation):
+            return ReindexPass(superseded=True)
 
         # Invalidate compiler cache for all dirty files
         compiler_mgr = self._get_compiler_manager()
         if compiler_mgr is not None:
-            for f in dirty:
+            for f in (abs_path, *self._transitive_includers(abs_path)):
                 compiler_mgr.invalidate(f)
 
-        # Re-index each dirty file
-        for f in dirty:
-            self._remove_file_symbols(f)
-            self._cache.invalidate(f)
-            self._index_single_file(f)
+        outcome = self._reindex_one(abs_path, abs_path, generation)
+        if outcome is _FileOutcome.SUPERSEDED:
+            return ReindexPass(superseded=True)
 
         self._wire_requirement_graph()
-        self._compute_test_scopes(dirty_files=dirty)
+        self._compute_test_scopes(dirty_files={abs_path})
+        written = (abs_path,) if outcome is _FileOutcome.WRITTEN else ()
+        return ReindexPass(superseded=False, written=written)
+
+    def reindex_includers(self, filepath: str, generation: int) -> ReindexPass:
+        """Re-index every file that includes *filepath*, directly or not.
+
+        The files are taken breadth-first from *filepath*. The pass stops
+        between two files once a newer event of *filepath* exists. A pass that
+        wrote at least one file wires the requirement graph and recomputes the
+        test scopes before it returns or raises, unless it was superseded, in
+        which case the newer event's pass does so.
+
+        Args:
+            filepath: The file the event named. It is not re-indexed here.
+            generation: The generation :meth:`next_reindex_generation` gave
+                the event.
+
+        Returns:
+            What the pass did, with the includers it wrote.
+
+        Raises:
+            TimeoutError: The parser lock stayed busy for the whole wait. The
+                file that lost it, and every file after it, keep their
+                previous rows.
+        """
+        abs_path = os.path.abspath(filepath)
+        includers = self._transitive_includers(abs_path)
+        written: List[str] = []
+        superseded = False
+        try:
+            for f in includers:
+                outcome = self._reindex_one(f, abs_path, generation)
+                if outcome is _FileOutcome.SUPERSEDED:
+                    superseded = True
+                    break
+                if outcome is _FileOutcome.WRITTEN:
+                    written.append(f)
+        finally:
+            if written and not superseded:
+                self._wire_requirement_graph()
+                self._compute_test_scopes(dirty_files={abs_path, *includers})
+        return ReindexPass(superseded=superseded, written=tuple(written))
+
+    def reindex_file_with_dependents(
+        self, filepath: str, generation: int
+    ) -> ReindexPass:
+        """Re-index a file and all files that transitively depend on it.
+
+        The file's own step, then its includers' step, as one pass.
+
+        Args:
+            filepath: The file the event named.
+            generation: The generation :meth:`next_reindex_generation` gave
+                the event.
+
+        Returns:
+            What the pass did, with every file it wrote.
+
+        Raises:
+            TimeoutError: The parser lock stayed busy for the whole wait.
+        """
+        own = self.reindex_own_file(filepath, generation)
+        if own.superseded:
+            return own
+        rest = self.reindex_includers(filepath, generation)
+        return ReindexPass(
+            superseded=rest.superseded, written=own.written + rest.written
+        )
+
+    def _transitive_includers(self, abs_path: str) -> List[str]:
+        """Return every file that includes *abs_path*, nearest first.
+
+        Breadth-first over the include graph, each level in sorted order, so
+        a pass visits the same files in the same order every time.
+        """
+        ordered: List[str] = []
+        seen = {abs_path}
+        queue = [abs_path]
+        while queue:
+            current = queue.pop(0)
+            for dep in sorted(self._include_graph.get_included_by(current)):
+                if dep not in seen:
+                    seen.add(dep)
+                    ordered.append(dep)
+                    queue.append(dep)
+        return ordered
+
+    def _reindex_one(
+        self, filepath: str, event_file: str, generation: int
+    ) -> _FileOutcome:
+        """Re-index one file of a pass, unless the pass may no longer write it.
+
+        The file is parsed before any of its rows is touched, so a parse that
+        loses the parser lock leaves the previous rows in place. Two things
+        are checked in the same step as the write. One is that *generation* is
+        still the newest for *event_file*. The other is that the index does
+        not already hold a later read of this file: another file's pass can
+        re-index the same file, and of two parses the one that read the disk
+        later is the one to keep, whichever is written first. Reading the file
+        and taking its place in that order are one step for the same reason.
+
+        Args:
+            filepath: The file to re-index.
+            event_file: The file whose event started the pass.
+            generation: That event's generation.
+
+        Returns:
+            What happened to the file.
+
+        Raises:
+            TimeoutError: The parser lock stayed busy for the whole wait.
+        """
+        with self._reindex_lock:
+            if self._reindex_generations.get(event_file) != generation:
+                return _FileOutcome.SUPERSEDED
+            self._read_clock += 1
+            reading = self._read_clock
+            source = self._read_for_index(filepath)
+
+        parsed = None if source is None else self._parse_for_index(filepath, source)
+
+        with self._reindex_lock:
+            if self._reindex_generations.get(event_file) != generation:
+                return _FileOutcome.SUPERSEDED
+            if self._indexed_read.get(filepath, 0) > reading:
+                return _FileOutcome.KEPT
+            self._write_parsed_file(filepath, parsed)
+            self._indexed_read[filepath] = reading
+            if parsed is None:
+                self._indexed_content_hash.pop(filepath, None)
+            else:
+                self._indexed_content_hash[filepath] = parsed.content_hash
+        return _FileOutcome.WRITTEN
 
     def _remove_file_symbols(self, filepath: str) -> None:
         """Remove all symbols from *filepath* from the symbol table."""

@@ -166,8 +166,8 @@ class TestExportImportExtraction:
         assert "/bad.ivy" not in indexer._file_export_imports
         assert "Export/import extraction failed" in caplog.text
 
-    def test_called_during_index_single_file(self, tmp_path):
-        """After _index_single_file, the file's ExportImportInfo is stored."""
+    def test_called_when_a_parsed_file_is_written(self, tmp_path):
+        """After a file's parse is written, its ExportImportInfo is stored."""
         source = "export quic_send_event\ntype t\n"
         f = tmp_path / "test.ivy"
         f.write_text(source)
@@ -176,7 +176,7 @@ class TestExportImportExtraction:
         indexer, parser, _ = _make_indexer(str(tmp_path))
         parser.parse.return_value = _make_parse_result(success=False)
 
-        indexer._index_single_file(filepath)
+        indexer._write_parsed_file(filepath, indexer._parse_for_index(filepath, source))
 
         assert filepath in indexer._file_export_imports
         info = indexer._file_export_imports[filepath]
@@ -429,7 +429,9 @@ class TestReindexInvalidation:
         indexer.requirement_graph.get_scoped_requirements(test_f)
         assert (test_f, False) in indexer.requirement_graph._scope_cache
 
-        indexer.reindex_file_with_dependents(target)
+        indexer.reindex_file_with_dependents(
+            target, indexer.next_reindex_generation(target)
+        )
 
         assert (test_f, False) not in indexer.requirement_graph._scope_cache
 
@@ -443,16 +445,21 @@ class TestReindexInvalidation:
             other, exports=["keep.this"]
         )
 
-        indexer.reindex_file_with_dependents(target)
+        indexer.reindex_file_with_dependents(
+            target, indexer.next_reindex_generation(target)
+        )
 
         assert other in indexer._file_export_imports
         assert indexer._file_export_imports[other].exports == ["keep.this"]
 
     def test_reindex_calls_compute_test_scopes(self, tmp_path):
         indexer = self._indexer_over(tmp_path, {"file.ivy": "type t\n"})
+        path = str(tmp_path / "file.ivy")
 
         with patch.object(indexer, "_compute_test_scopes") as mock_compute:
-            indexer.reindex_file_with_dependents(str(tmp_path / "file.ivy"))
+            indexer.reindex_file_with_dependents(
+                path, indexer.next_reindex_generation(path)
+            )
 
         mock_compute.assert_called_once()
 
