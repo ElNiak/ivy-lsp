@@ -136,6 +136,26 @@ class ScopeManagerMixin(_ScopeManagerBase):
             recorded = self._indexed_content_hash.get(abs_path)
         return recorded is not None and recorded == content_hash(text)
 
+    def indexed_parse(self, filepath: str, text: str) -> Optional[Any]:
+        """Return the cached parse of *filepath* when *text* is what it was made from.
+
+        Lets a caller compute diagnostics for *text* without parsing it again.
+
+        Args:
+            filepath: The file to ask about.
+            text: The text the caller holds, from disk or from an editor buffer.
+
+        Returns:
+            The parser's result for the content the file was last re-indexed
+            from, or None when *text* is not that content or no parse of it is
+            cached.
+        """
+        abs_path = os.path.abspath(filepath)
+        if not self.matches_indexed_content(abs_path, text):
+            return None
+        cached = self._cache.get(abs_path)
+        return None if cached is None else cached.parse_result
+
     def reindex_own_file(self, filepath: str, generation: int) -> ReindexPass:
         """Re-index the file an event named, and nothing that includes it.
 

@@ -344,3 +344,18 @@ class TestTheIndexedContentIsRecorded:
         indexer.index_workspace()
 
         assert not indexer.matches_indexed_content(a, text)
+
+    def test_the_cached_parse_is_served_for_the_content_it_was_made_from(
+        self, workspace
+    ):
+        indexer, _parser, a, b, _c = workspace
+        with open(a) as f:
+            text = f.read()
+        indexer.reindex_own_file(a, indexer.next_reindex_generation(a))
+
+        parse = indexer.indexed_parse(a, text)
+
+        assert parse is not None and parse.success is False
+        assert indexer.indexed_parse(a, text + "\n") is None, "another content"
+        with open(b) as f:
+            assert indexer.indexed_parse(b, f.read()) is None, "only lexer-scanned"

@@ -8,17 +8,22 @@ re-exported below so existing imports continue to work.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import enum
+import functools
 import hashlib
 import logging
+import os
 from dataclasses import dataclass
 from threading import Lock
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
 from ivy_lsp.core.patterns import EXPORT_RE as _EXPORT_RE
 from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.observability.core import LogCategory, log_phase
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.lsp.diagnostics.compute import (
     check_structural_issues,
@@ -32,6 +37,16 @@ logger = logging.getLogger(__name__)
 #: attempt waits ``lock_timeout`` for the lock again. Measured 2026-10-05: a burst of opens queued
 #: Tier 2 analyses of about 12 s each, and the save's re-index gave up after 30 s.
 _REINDEX_RETRY_DELAYS_S: Tuple[float, ...] = (5.0, 15.0, 30.0)
+
+
+class _OwnFile(enum.Enum):
+    """What became of the re-index of an event's own file."""
+
+    LANDED = "landed"
+    #: The re-index raised; publishing goes on from the index as it was.
+    FAILED = "failed"
+    #: A newer event of the same file exists; this event stops.
+    SUPERSEDED = "superseded"
 
 
 def _cancel_task(tasks: dict[str, asyncio.Task], key: str) -> None:
@@ -197,6 +212,29 @@ def register(server) -> None:
     _deep_tasks: Dict[str, asyncio.Task] = {}
     _reindex_locks: Dict[str, asyncio.Lock] = {}
     _reindex_retries: Dict[str, asyncio.Task] = {}
+    _includer_passes: Set[asyncio.Task] = set()
+
+    def _run_in_worker(
+        loop: asyncio.AbstractEventLoop, fn: Callable[..., Any], *args: Any
+    ) -> "asyncio.Future[Any]":
+        """Run *fn* in the default executor under a copy of the caller's context.
+
+        The copy carries the event's call id into the worker thread, so the
+        records a job writes there can be joined to the notification that
+        caused them.
+        """
+        context = contextvars.copy_context()
+        return loop.run_in_executor(None, functools.partial(context.run, fn, *args))
+
+    def _record_superseded(filepath: str, generation: Optional[int], step: str) -> None:
+        """Record that an event or one of its passes stopped at *step*."""
+        log_phase(
+            logger,
+            category=LogCategory.DIAGNOSTIC,
+            phase="superseded",
+            message="Document event superseded",
+            data={"filepath": filepath, "generation": generation, "step": step},
+        )
 
     def _get_semantic_model():
         return getattr(server, "semantic_model", None)
@@ -213,40 +251,36 @@ def register(server) -> None:
                 )
         return None
 
-    async def _reindex_before_publish(
-        loop: asyncio.AbstractEventLoop, filepath: str
-    ) -> None:
+    async def _reindex_own_file(
+        loop: asyncio.AbstractEventLoop, filepath: str, generation: int
+    ) -> _OwnFile:
         """Re-register a .ivy file in the workspace index before diagnostics run.
 
         Ensures newly-created files the index has not yet walked are present
         in the symbol table, include graph, and requirement graph before
-        ``compute_diagnostics`` queries them. The per-filepath lock serializes
-        concurrent didOpen / didSave for the same URI, which share the
-        non-atomic reindex sequence in ``ScopeManager``.
+        ``compute_diagnostics`` queries them. Only the event's own file is
+        re-indexed here; the files that include it follow after the publish
+        (``_includer_pass``). The per-filepath lock serializes the re-index
+        sequences of one file, and an event that reaches the lock after a
+        newer one has arrived is dropped without having started.
 
         Note: the re-index reads source from disk. For LSP clients
         that publish didOpen / didSave while the buffer is dirty relative to
         disk, the indexer snapshots an older source than ``compute_diagnostics``
         sees; this is a pre-existing asymmetry tracked separately.
         """
-        if not filepath.endswith(".ivy") or server.indexer is None:
-            return
-        # This re-index supersedes a retry still pending from an earlier event.
-        _cancel_task(_reindex_retries, filepath)
-        generation = server.indexer.next_reindex_generation(filepath)
         async with _reindex_lock(filepath):
+            if not server.indexer.is_current_generation(filepath, generation):
+                return _OwnFile.SUPERSEDED
             try:
-                await loop.run_in_executor(
-                    None,
-                    server.indexer.reindex_file_with_dependents,
-                    filepath,
-                    generation,
+                result = await _run_in_worker(
+                    loop, server.indexer.reindex_own_file, filepath, generation
                 )
             except TimeoutError as exc:
                 # The parser lock stayed busy for ``lock_timeout``; publishing goes on, and
                 # the re-index is retried in the background instead of being dropped.
                 logger.warning(
-                    "reindex_file_with_dependents for %s lost the parser lock (%s); "
+                    "re-index of %s lost the parser lock (%s); "
                     "retrying in the background",
                     filepath,
                     exc,
@@ -254,12 +288,11 @@ def register(server) -> None:
                 _register_task(
                     _reindex_retries, filepath, _retry_reindex(filepath, generation)
                 )
+                return _OwnFile.FAILED
             except Exception:
-                logger.warning(
-                    "reindex_file_with_dependents failed for %s",
-                    filepath,
-                    exc_info=True,
-                )
+                logger.warning("re-index failed for %s", filepath, exc_info=True)
+                return _OwnFile.FAILED
+        return _OwnFile.SUPERSEDED if result.superseded else _OwnFile.LANDED
 
     def _reindex_lock(filepath: str) -> asyncio.Lock:
         """The per-file lock that serializes this file's re-index sequences."""
@@ -269,13 +302,59 @@ def register(server) -> None:
             _reindex_locks[filepath] = lock
         return lock
 
+    async def _republish(paths: Iterable[str]) -> None:
+        """Publish diagnostics again for the open documents among *paths*.
+
+        A document is republished only when its buffer is the content its file
+        was re-indexed from: the cached parse then serves and no parser lock is
+        taken. A buffer that differs is left to its next change or save. One
+        document that fails is logged and the others go on.
+        """
+        wanted = {os.path.abspath(path) for path in paths}
+        loop = asyncio.get_running_loop()
+        for uri, doc in list(server.workspace.text_documents.items()):
+            filepath = uri_to_path(uri)
+            if not filepath or os.path.abspath(filepath) not in wanted:
+                continue
+            try:
+                source = doc.source or ""
+                version = doc.version
+                parse_result = server.indexer.indexed_parse(filepath, source)
+                if parse_result is None:
+                    continue
+                diags = await _run_in_worker(
+                    loop,
+                    compute_diagnostics,
+                    None,
+                    source,
+                    filepath,
+                    server.indexer,
+                    _get_semantic_model(),
+                    parse_result,
+                )
+                if doc.version != version:
+                    continue
+                server.diagnostic_cache.update_fast(uri, source, diags)
+                server.text_document_publish_diagnostics(
+                    lsp.PublishDiagnosticsParams(
+                        uri=uri, version=version, diagnostics=diags
+                    )
+                )
+            except Exception:
+                logger.warning(
+                    "Republishing diagnostics failed for %s", uri, exc_info=True
+                )
+
     async def _retry_reindex(filepath: str, generation: int) -> None:
         """Retry a re-index that lost the parser lock, after each of the retry delays.
 
-        Stops at the first attempt that lands or fails for another reason, and logs a
-        WARNING when every attempt lost the lock again. A newer re-index of the same
-        file cancels this task (``_reindex_before_publish``), and its newer
-        generation keeps a retry already running in its worker thread from writing.
+        Each attempt runs the whole dirty set: the file and everything that
+        includes it. Stops at the first attempt that lands or fails for another
+        reason, and logs a WARNING when every attempt lost the lock again. An
+        attempt that lands publishes diagnostics again for the open documents it
+        wrote. A newer event of the same file cancels this task
+        (``_publish_for_event``), and its newer generation keeps a retry already
+        running in its worker thread from writing.
         """
         loop = asyncio.get_running_loop()
         retries = len(_REINDEX_RETRY_DELAYS_S)
@@ -283,8 +362,8 @@ def register(server) -> None:
             await asyncio.sleep(delay)
             async with _reindex_lock(filepath):
                 try:
-                    await loop.run_in_executor(
-                        None,
+                    result = await _run_in_worker(
+                        loop,
                         server.indexer.reindex_file_with_dependents,
                         filepath,
                         generation,
@@ -293,26 +372,184 @@ def register(server) -> None:
                     continue
                 except Exception:
                     logger.warning(
-                        "reindex_file_with_dependents retry %d/%d failed for %s",
+                        "re-index retry %d/%d failed for %s",
                         attempt,
                         retries,
                         filepath,
                         exc_info=True,
                     )
                     return
+            if result.superseded:
+                _record_superseded(filepath, generation, "retry")
+                return
             logger.info(
-                "reindex_file_with_dependents for %s landed on retry %d/%d",
+                "re-index of %s landed on retry %d/%d",
                 filepath,
                 attempt,
                 retries,
             )
+            if result.written:
+                await _republish({filepath, *result.written})
             return
         logger.warning(
-            "reindex_file_with_dependents for %s abandoned after %d retries: "
-            "the parser lock stayed busy",
+            "re-index of %s abandoned after %d retries: the parser lock stayed busy",
             filepath,
             retries,
         )
+
+    async def _includer_pass(filepath: str, generation: int) -> None:
+        """Re-index the files that include *filepath*, then publish again.
+
+        Runs in the background once the event has published. A newer event of
+        the same file stops the pass between two files. A lost parser lock
+        hands the whole dirty set to the retry.
+        """
+        loop = asyncio.get_running_loop()
+        try:
+            async with _reindex_lock(filepath):
+                if not server.indexer.is_current_generation(filepath, generation):
+                    _record_superseded(filepath, generation, "includer pass")
+                    return
+                log_phase(
+                    logger,
+                    category=LogCategory.DIAGNOSTIC,
+                    phase="includers",
+                    message="Includer pass started",
+                    data={"filepath": filepath, "generation": generation},
+                )
+                try:
+                    result = await _run_in_worker(
+                        loop, server.indexer.reindex_includers, filepath, generation
+                    )
+                except TimeoutError as exc:
+                    logger.warning(
+                        "includer pass of %s lost the parser lock (%s); "
+                        "retrying in the background",
+                        filepath,
+                        exc,
+                    )
+                    if server.indexer.is_current_generation(filepath, generation):
+                        _register_task(
+                            _reindex_retries,
+                            filepath,
+                            _retry_reindex(filepath, generation),
+                        )
+                    return
+            if result.superseded:
+                _record_superseded(filepath, generation, "includer pass")
+                return
+            log_phase(
+                logger,
+                category=LogCategory.DIAGNOSTIC,
+                phase="includers",
+                message="Includer pass completed",
+                data={
+                    "filepath": filepath,
+                    "generation": generation,
+                    "written": len(result.written),
+                },
+            )
+            if result.written:
+                await _republish({filepath, *result.written})
+        except Exception:
+            logger.warning("Includer pass failed for %s", filepath, exc_info=True)
+
+    def _start_includer_pass(filepath: str, generation: int) -> None:
+        """Start the background pass over the files that include *filepath*."""
+        task = asyncio.get_running_loop().create_task(
+            _includer_pass(filepath, generation)
+        )
+        _includer_passes.add(task)
+        task.add_done_callback(_includer_passes.discard)
+
+    async def _publish_for_event(
+        uri: str, filepath: str, source: str, trigger: str
+    ) -> Optional[List[lsp.Diagnostic]]:
+        """Run one open or save through to its publish.
+
+        The event re-indexes its own file, analyses it, computes diagnostics
+        and publishes; the files that include it are re-indexed afterwards, in
+        the background. A newer open or save of the same file stops the event
+        before its next step. So does a newer version of the document, but only
+        for the steps that read the buffer (the analysis, the diagnostics and
+        the publish): the re-index and the includer pass read the disk, which
+        typing does not change.
+
+        Args:
+            uri: The document's URI.
+            filepath: Its path on disk.
+            source: The buffer text the event arrived with.
+            trigger: The analysis trigger, ``"change"`` for an open and
+                ``"save"`` for a save.
+
+        Returns:
+            The diagnostics published, or None when the event stopped first.
+        """
+        loop = asyncio.get_running_loop()
+        version = server.workspace.get_text_document(uri).version
+        indexer = server.indexer if filepath.endswith(".ivy") else None
+        # The event's generation when its own file's re-index landed, else None.
+        landed: Optional[int] = None
+        generation: Optional[int] = None
+
+        if indexer is not None:
+            # This event supersedes a retry still pending from an earlier one.
+            _cancel_task(_reindex_retries, filepath)
+            started: int = indexer.next_reindex_generation(filepath)
+            generation = started
+            own_file = await _reindex_own_file(loop, filepath, started)
+            if own_file is _OwnFile.SUPERSEDED:
+                _record_superseded(filepath, started, "re-index")
+                return None
+            if own_file is _OwnFile.LANDED:
+                landed = started
+
+        def _overtaken() -> bool:
+            if indexer is not None and not indexer.is_current_generation(
+                filepath, generation
+            ):
+                return True
+            return server.workspace.get_text_document(uri).version != version
+
+        try:
+            if _overtaken():
+                _record_superseded(filepath, generation, "analysis")
+                return None
+            pipeline_result = await _run_in_worker(
+                loop, _run_pipeline, source, filepath, trigger
+            )
+            if _overtaken():
+                _record_superseded(filepath, generation, "diagnostics")
+                return None
+            diags = await _run_in_worker(
+                loop,
+                compute_diagnostics,
+                server.parser,
+                source,
+                filepath,
+                server.indexer,
+                _get_semantic_model(),
+                pipeline_result,
+            )
+            if _overtaken():
+                _record_superseded(filepath, generation, "publish")
+                return None
+            server.diagnostic_cache.update_fast(uri, source, diags)
+            server.text_document_publish_diagnostics(
+                lsp.PublishDiagnosticsParams(
+                    uri=uri, version=version, diagnostics=diags
+                )
+            )
+            return diags
+        finally:
+            # The includers follow whatever became of the analysis, unless a
+            # newer event of the file has taken over.
+            if (
+                indexer is not None
+                and landed is not None
+                and indexer.is_current_generation(filepath, landed)
+            ):
+                _start_includer_pass(filepath, landed)
 
     @server.feature(lsp.TEXT_DOCUMENT_DID_OPEN)
     async def did_open(params: lsp.DidOpenTextDocumentParams) -> None:
@@ -329,27 +566,7 @@ def register(server) -> None:
                 ws_ctx.overlay.notify_file_change(filepath, source)
             except Exception:
                 logger.debug("Overlay notification failed on open", exc_info=True)
-        loop = asyncio.get_running_loop()
-        await _reindex_before_publish(loop, filepath)
-        pipeline_result = await loop.run_in_executor(
-            None, _run_pipeline, source, filepath, "change"
-        )
-        diags = await loop.run_in_executor(
-            None,
-            compute_diagnostics,
-            server.parser,
-            source,
-            filepath,
-            server.indexer,
-            _get_semantic_model(),
-            pipeline_result,
-        )
-        server.diagnostic_cache.update_fast(uri, source, diags)
-        server.text_document_publish_diagnostics(
-            lsp.PublishDiagnosticsParams(
-                uri=uri, version=doc.version, diagnostics=diags
-            )
-        )
+        await _publish_for_event(uri, filepath, source, "change")
 
     @server.feature(lsp.TEXT_DOCUMENT_DID_CHANGE)
     async def did_change(params: lsp.DidChangeTextDocumentParams) -> None:
@@ -423,27 +640,11 @@ def register(server) -> None:
         filepath = uri_to_path(uri)
         doc = server.workspace.get_text_document(uri)
         source = doc.source or ""
-        loop = asyncio.get_running_loop()
-        await _reindex_before_publish(loop, filepath)
-        pipeline_result = await loop.run_in_executor(
-            None, _run_pipeline, source, filepath, "save"
-        )
-        diags = await loop.run_in_executor(
-            None,
-            compute_diagnostics,
-            server.parser,
-            source,
-            filepath,
-            server.indexer,
-            _get_semantic_model(),
-            pipeline_result,
-        )
-        server.diagnostic_cache.update_fast(uri, source, diags)
-        server.text_document_publish_diagnostics(
-            lsp.PublishDiagnosticsParams(
-                uri=uri, version=doc.version, diagnostics=diags
-            )
-        )
+        diags = await _publish_for_event(uri, filepath, source, "save")
+        if diags is None:
+            # The save stopped before its publish. A newer save runs its own
+            # deep check, and a newer version of the document makes this one's moot.
+            return
 
         doc_version = doc.version
 
