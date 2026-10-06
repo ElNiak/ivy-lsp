@@ -248,7 +248,7 @@ class TestBulkAnalysisEnvVars:
             "FakeIndexer",
             (),
             {
-                "get_all_ivy_file_paths": lambda self: ["/fake/a.ivy"],
+                "covered_files": lambda self: ["/fake/a.ivy"],
             },
         )()
         server._bulk_analysis_cancel = threading.Event()

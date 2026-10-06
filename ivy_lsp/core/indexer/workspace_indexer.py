@@ -11,7 +11,7 @@ import time
 import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ivy_lsp.core.analysis.light_mode_extractor import (
     extract_exports_imports_light,
@@ -321,14 +321,15 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
     def index_workspace(self) -> None:
         """Index the workspace in two phases for responsiveness.
 
-        Phase 1 (synchronous, fast): lexer-only scan of every ``.ivy`` file.
+        Phase 1 (synchronous, fast): lexer-only scan of the covered ``.ivy``
+        files (every file when no workspace is active).
         Populates the symbol table with degraded but usable symbols,
         builds the include graph, extracts requirements and
         export/import info with light-mode extractors.
         The server is marked "ready" immediately after this phase.
 
-        Phase 2 (background, progressive): full-parse ONLY from test entry
-        points (files with exports).  Runs in a daemon thread.  As each
+        Phase 2 (background, progressive): full-parse ONLY from the active
+        entry points (:meth:`active_entry_points`).  Runs in a daemon thread.  As each
         test file completes, its symbols are upgraded with AST-quality data
         under ``_table_lock``.
         """
@@ -375,7 +376,11 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
     # ------------------------------------------------------------------
 
     def _fast_index_all_files(self) -> None:
-        """Scan every .ivy file using the fallback lexer scanner.
+        """Scan the covered .ivy files using the fallback lexer scanner.
+
+        With no workspace active that is every .ivy file. With one active it
+        is the files of its layers, then the workspace files its entry points
+        include from other layers (see :meth:`covered_files`).
 
         Completes in seconds (no background lock contention).
         Provides usable symbols for completion, navigation, and document
@@ -387,13 +392,43 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         """
         from ivy_lsp.core.parsing.fallback_scanner import fallback_scan
 
-        files = self._resolver.find_all_ivy_files()
         num_workers = get_config().fast_index_workers
 
-        if num_workers > 1 and len(files) > 5:
-            self._fast_index_parallel(files, num_workers, fallback_scan)
-        else:
-            self._fast_index_sequential(files, fallback_scan)
+        def _scan(batch: List[str]) -> None:
+            if num_workers > 1 and len(batch) > 5:
+                self._fast_index_parallel(batch, num_workers, fallback_scan)
+            else:
+                self._fast_index_sequential(batch, fallback_scan)
+
+        files = self._resolver.find_all_ivy_files(filter_active=True)
+        _scan(files)
+        self._fast_index_included_files(set(files), _scan)
+
+    def _fast_index_included_files(
+        self, scanned: Set[str], scan: Callable[[List[str]], None]
+    ) -> None:
+        """Scan the workspace files active entry points include from other layers.
+
+        The include graph grows only as files are scanned, so a file two
+        includes away is known only once the file between has been read. Each
+        round scans what the entry points are now known to include, until a
+        round finds nothing new. The standard library is never scanned: only
+        files the resolver discovers in the workspace are.
+
+        Args:
+            scanned: The files the scan has already read; updated in place.
+            scan: Scans one batch of files.
+        """
+        workspace_files = set(self._resolver.find_all_ivy_files())
+        while not scanned >= workspace_files:
+            included: Set[str] = set()
+            for entry_point in self.active_entry_points():
+                included |= self._include_graph.get_transitive_includes(entry_point)
+            batch = sorted((included & workspace_files) - scanned)
+            if not batch:
+                return
+            scan(batch)
+            scanned.update(batch)
 
     def _fast_index_sequential(
         self,
@@ -733,6 +768,43 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
     def get_all_ivy_file_paths(self) -> List[str]:
         """Return all ``.ivy`` file paths known to the resolver."""
         return self._resolver.find_all_ivy_files()
+
+    def active_entry_points(self) -> List[str]:
+        """Return the files with exports that the start-up passes treat as tests.
+
+        With a workspace active these are the files with exports that belong to
+        its layers. A file reached only through an include is covered by the
+        passes but is never an entry point, whichever layer it lives in. With
+        no workspace active, every file with exports is one.
+
+        Returns:
+            Absolute paths, in the order the export map holds them.
+        """
+        own_files = set(self._resolver.find_all_ivy_files(filter_active=True))
+        with self._exports_lock:
+            return [
+                filepath
+                for filepath, info in self._file_export_imports.items()
+                if info.has_exports and filepath in own_files
+            ]
+
+    def covered_files(self) -> List[str]:
+        """Return the files the start-up passes cover.
+
+        The active workspace's own files, plus the workspace files its entry
+        points include from other layers. With no workspace active this is
+        every file. Standard-library files are never part of it.
+
+        Returns:
+            Sorted absolute paths.
+        """
+        covered = set(self._resolver.find_all_ivy_files(filter_active=True))
+        workspace_files = set(self._resolver.find_all_ivy_files())
+        if not covered >= workspace_files:
+            for entry_point in self.active_entry_points():
+                closure = self._include_graph.get_transitive_includes(entry_point)
+                covered |= closure & workspace_files
+        return sorted(covered)
 
     def reindex(self) -> None:
         """Clear caches and fully re-index the workspace."""

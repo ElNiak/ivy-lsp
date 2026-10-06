@@ -56,6 +56,10 @@ class FakeIndexer:
     def __init__(self, graph):
         self.requirement_graph = graph
 
+    def active_entry_points(self):
+        """Every registered test file: these tests set no active workspace."""
+        return self.requirement_graph.list_test_files()
+
 
 class _NullAdapter:
     """No-op adapter for parser/enrichment/compiler."""

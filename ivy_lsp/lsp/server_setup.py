@@ -149,6 +149,10 @@ class ServerSetupMixin(_SetupBase):
         if resolver is None:
             return
 
+        # Before the offline-index thread, the parser and the indexer: every
+        # start-up pass asks the resolver which files are the workspace's.
+        self._apply_restored_workspace(resolver)
+
         with timed_phase(
             logger,
             category=LogCategory.MILESTONE,
@@ -208,6 +212,57 @@ class ServerSetupMixin(_SetupBase):
             channel="lsp",
         ):
             self._setup_analysis_pipeline()
+
+    def _apply_restored_workspace(self, resolver: "IncludeResolver") -> None:
+        """Give *resolver* the workspace selection this server restored.
+
+        The start-up passes take their file lists from the resolver's filtered
+        discovery, so a selection that stays in the workspace context alone
+        narrows nothing. The selection is read from the context, wherever it
+        was restored from. One that matches no file is applied all the same:
+        the passes then cover nothing, and a warning says why.
+
+        Args:
+            resolver: The include resolver the indexer will be built on.
+        """
+        context = getattr(self, "_workspace_context", None)
+        if context is None:
+            return
+        selection = context.active_workspace
+        if not selection.is_set():
+            return
+        resolver.set_active_workspace(selection.active_layers)
+        selected = len(resolver.find_all_ivy_files(filter_active=True))
+        total = len(resolver.find_all_ivy_files())
+        layers = sorted(selection.active_layers)
+        if selected == 0:
+            logger.warning(
+                "Active workspace %s (layers %s) matches no .ivy file under %s; "
+                "the start-up passes cover nothing until the selection is changed",
+                selection.active_group,
+                layers,
+                context.workspace_root,
+            )
+            return
+        slog.info(
+            "Active workspace at start: %s (layers %s), %d of %d workspace files",
+            selection.active_group,
+            layers,
+            selected,
+            total,
+            extra={
+                "event": LogEvent(
+                    LogCategory.MILESTONE,
+                    "active_workspace",
+                    {
+                        "group": selection.active_group,
+                        "layers": layers,
+                        "files": selected,
+                        "workspace_files": total,
+                    },
+                )
+            },
+        )
 
     def _load_offline_indexes_background(self) -> None:
         """Load offline protocol indexes in a background thread."""
@@ -476,11 +531,14 @@ class ServerSetupMixin(_SetupBase):
             # complete even when the workspace holds many more.  The resolver
             # already knows the discoverable set (a dict-keys read once layered
             # staging is built), so the shortfall costs nothing to surface.
+            # The set counted is the one the scan covers: every file with no
+            # workspace active, otherwise the active workspace's own files and
+            # what its entry points include.
             n_discovered = n_files
             _resolver = getattr(self._indexer, "resolver", None)
             if _resolver is not None:
                 try:
-                    n_discovered = max(n_files, len(_resolver.find_all_ivy_files()))
+                    n_discovered = max(n_files, len(self._indexer.covered_files()))
                 except Exception:
                     logger.warning("Could not count discoverable files", exc_info=True)
             slog.info(

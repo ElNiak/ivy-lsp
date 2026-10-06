@@ -1,0 +1,439 @@
+"""A Language Server's start-up passes follow the active workspace.
+
+With a workspace set, the first scan, the deep index, the bulk analysis and the
+bulk compile cover the active entry points and what they include. An entry point
+is a file with exports whose own layer is active. A file reached only through an
+include is covered whichever layer it lives in, and is never an entry point. With
+no workspace set, every pass covers every file.
+"""
+
+import logging
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Dict, List, Optional
+from unittest.mock import MagicMock, PropertyMock, patch
+
+import pytest
+
+from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
+from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
+from ivy_lsp.core.workspace.context import WorkspaceContext
+from ivy_lsp.core.workspace.detection import WorkspaceConfig, WorkspaceLayer
+from ivy_lsp.infra.config import reset_config
+from ivy_lsp.lsp.server import IvyLanguageServer
+
+_GROUPS = {"apt": {"apt", "apt_tests"}, "bgp": {"bgp"}}
+
+# Short name -> (path under the workspace root, body). A file with an ``export``
+# line is a candidate entry point.
+_FILES = {
+    "quic_types": (
+        "protocol-testing/quic/quic_stack/quic_types.ivy",
+        "type quic_type\n",
+    ),
+    "quic_frame": (
+        "protocol-testing/quic/quic_stack/quic_frame.ivy",
+        "include quic_types\ntype quic_frame\n",
+    ),
+    # A library file with an export: included by apt, never apt's entry point.
+    "quic_shim": (
+        "protocol-testing/quic/quic_stack/quic_shim.ivy",
+        "include quic_types\naction shim_send\nexport shim_send\n",
+    ),
+    # Included only by a file no entry point includes.
+    "quic_unused": (
+        "protocol-testing/quic/quic_stack/quic_unused.ivy",
+        "type quic_unused\n",
+    ),
+    "quic_test": (
+        "protocol-testing/quic/quic_tests/quic_server_test.ivy",
+        "include quic_frame\naction quic_run\nexport quic_run\n",
+    ),
+    "apt_model": (
+        "protocol-testing/apt/apt_stack/apt_model.ivy",
+        "include quic_frame\ninclude quic_shim\ninclude fake_std\ntype apt_model\n",
+    ),
+    "apt_entry": (
+        "protocol-testing/apt/apt_stack/apt_entry.ivy",
+        "include apt_model\naction apt_run\nexport apt_run\n",
+    ),
+    "apt_orphan": (
+        "protocol-testing/apt/apt_stack/apt_orphan.ivy",
+        "include quic_unused\ntype apt_orphan\n",
+    ),
+    "apt_test": (
+        "protocol-testing/apt/apt_tests/apt_attack_test.ivy",
+        "include apt_model\naction apt_attack\nexport apt_attack\n",
+    ),
+    "bgp_fsm": ("protocol-testing/bgp/bgp_fsm.ivy", "type bgp_state\n"),
+    "bgp_test": (
+        "protocol-testing/bgp/bgp_open_test.ivy",
+        "include bgp_fsm\naction bgp_run\nexport bgp_run\n",
+    ),
+}
+
+_APT_COVERED = (
+    "apt_entry",
+    "apt_model",
+    "apt_orphan",
+    "apt_test",
+    "quic_frame",
+    "quic_shim",
+    "quic_types",
+)
+
+
+@dataclass
+class _Workspace:
+    root: Path
+    resolver: IncludeResolver
+    files: Dict[str, str]
+    stdlib_file: str
+
+    def paths(self, *names: str) -> List[str]:
+        return sorted(self.files[name] for name in names)
+
+    def activate(self, group: str) -> None:
+        self.resolver.set_active_workspace(set(_GROUPS[group]))
+
+    def indexer(self, parser: Optional[object] = None) -> WorkspaceIndexer:
+        """An indexer after its first scan, with test scopes computed."""
+        indexer = WorkspaceIndexer(
+            str(self.root), parser or FallbackOnlyParser(), self.resolver
+        )
+        indexer._fast_index_all_files()
+        indexer._compute_test_scopes()
+        return indexer
+
+
+@pytest.fixture
+def layered(tmp_path):
+    """Five layers: apt and apt_tests depend on quic; bgp depends on nothing."""
+    root = tmp_path / "workspace"
+    files = {}
+    for name, (relative, body) in _FILES.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#lang ivy1.7\n" + body)
+        files[name] = str(path)
+    stdlib = tmp_path / "stdlib"
+    stdlib.mkdir()
+    (stdlib / "fake_std.ivy").write_text("#lang ivy1.7\ntype std_type\n")
+    layers = [
+        WorkspaceLayer(
+            id="quic", include_paths=["protocol-testing/quic/quic_stack"], priority=1
+        ),
+        WorkspaceLayer(
+            id="quic_tests",
+            include_paths=["protocol-testing/quic/quic_tests"],
+            priority=2,
+            depends_on=["quic"],
+        ),
+        WorkspaceLayer(
+            id="apt",
+            include_paths=["protocol-testing/apt/apt_stack"],
+            priority=3,
+            depends_on=["quic"],
+        ),
+        WorkspaceLayer(
+            id="apt_tests",
+            include_paths=["protocol-testing/apt/apt_tests"],
+            priority=4,
+            depends_on=["apt"],
+        ),
+        WorkspaceLayer(id="bgp", include_paths=["protocol-testing/bgp"], priority=5),
+    ]
+    resolver = IncludeResolver(
+        str(root), ivy_include_path=str(stdlib), workspace_layers=layers
+    )
+    resolver.create_staging_directory()
+    resolver.build_layered_staging()
+    yield _Workspace(root, resolver, files, str(stdlib / "fake_std.ivy"))
+    resolver.cleanup_staging()
+
+
+def _scanned(indexer: WorkspaceIndexer) -> List[str]:
+    """Every file the first scan read."""
+    return sorted(indexer._file_export_imports)
+
+
+def _selection(group: str, layers: set) -> ActiveWorkspace:
+    return ActiveWorkspace(
+        active_group=group,
+        active_layers=set(layers),
+        active_tests=[],
+        granularity="protocol",
+        set_by="explicit",
+    )
+
+
+def _context(root: Path, selection: Optional[ActiveWorkspace] = None):
+    """A workspace context as the server holds it after restoring *selection*."""
+    context = WorkspaceContext(
+        workspace_root=str(root),
+        project_type="fallback",
+        workspace_config=WorkspaceConfig(
+            workspace_root=str(root), detected_by="fallback"
+        ),
+    )
+    if selection is not None:
+        context.active_workspace = selection
+    return context
+
+
+def _bare_server(indexer: Optional[WorkspaceIndexer] = None) -> IvyLanguageServer:
+    server = IvyLanguageServer.__new__(IvyLanguageServer)
+    server._indexer = indexer
+    server._analysis_pipeline = MagicMock()
+    server._compiler_manager = object()
+    server._bulk_analysis_cancel = threading.Event()
+    server._shutdown_event = threading.Event()
+    return server
+
+
+# -- Entry points -------------------------------------------------------------
+
+
+def test_with_a_workspace_set_the_entry_points_are_its_own(layered):
+    layered.activate("bgp")
+    indexer = layered.indexer()
+    assert indexer.active_entry_points() == layered.paths("bgp_test")
+
+
+def test_an_entry_point_is_chosen_by_its_own_layer(layered):
+    """A library file with an export, included from another layer, is not one."""
+    layered.activate("apt")
+    indexer = layered.indexer()
+    assert layered.files["quic_shim"] in _scanned(indexer)
+    assert sorted(indexer.active_entry_points()) == layered.paths(
+        "apt_entry", "apt_test"
+    )
+
+
+def test_with_no_workspace_set_every_file_with_exports_is_an_entry_point(layered):
+    indexer = layered.indexer()
+    assert sorted(indexer.active_entry_points()) == layered.paths(
+        "apt_entry", "apt_test", "bgp_test", "quic_shim", "quic_test"
+    )
+    assert indexer.covered_files() == layered.paths(*_FILES)
+    assert _scanned(indexer) == layered.paths(*_FILES)
+
+
+# -- The first scan -----------------------------------------------------------
+
+
+def test_the_first_scan_of_a_self_contained_group_is_its_own_files(layered):
+    layered.activate("bgp")
+    assert _scanned(layered.indexer()) == layered.paths("bgp_fsm", "bgp_test")
+
+
+def test_the_first_scan_reaches_what_the_active_entry_points_include(layered):
+    """Two hops into a dependency layer, and nothing no entry point includes."""
+    layered.activate("apt")
+    indexer = layered.indexer()
+    closure = indexer._include_graph.get_transitive_includes(layered.files["apt_test"])
+    assert layered.files["quic_types"] in closure  # the second hop
+    assert layered.stdlib_file in closure  # an edge the scan must not follow
+    assert _scanned(indexer) == layered.paths(*_APT_COVERED)
+
+
+def test_the_covered_files_are_the_active_layers_and_the_included_files(layered):
+    layered.activate("apt")
+    assert layered.indexer().covered_files() == layered.paths(*_APT_COVERED)
+
+
+# -- The deep index -----------------------------------------------------------
+
+
+def test_the_deep_index_parses_the_active_entry_points_only(layered, monkeypatch):
+    monkeypatch.setenv("IVY_LSP_PARSE_WORKERS", "1")
+    reset_config()
+    layered.activate("bgp")
+    parser = MagicMock()
+    parser.parse.return_value = MagicMock(success=False, ast=None, errors=[])
+    indexer = layered.indexer(parser=parser)
+
+    indexer._deep_index_from_tests_impl()
+
+    assert indexer._deep_index_progress.total_test_files == 1
+    parsed = [call.args[1] for call in parser.parse.call_args_list]
+    assert parsed == layered.paths("bgp_test")
+
+
+def test_the_deep_index_leaves_out_an_included_file_with_exports(layered, monkeypatch):
+    """The scan reads a dependency file that has exports; the deep index skips it."""
+    monkeypatch.setenv("IVY_LSP_PARSE_WORKERS", "1")
+    reset_config()
+    layered.activate("apt")
+    parser = MagicMock()
+    parser.parse.return_value = MagicMock(success=False, ast=None, errors=[])
+    indexer = layered.indexer(parser=parser)
+    assert layered.files["quic_shim"] in _scanned(indexer)
+
+    indexer._deep_index_from_tests_impl()
+
+    parsed = sorted(call.args[1] for call in parser.parse.call_args_list)
+    assert parsed == layered.paths("apt_entry", "apt_test")
+    assert indexer._deep_index_progress.total_test_files == 2
+
+
+# -- The bulk passes ----------------------------------------------------------
+
+
+def test_the_bulk_analysis_is_handed_the_covered_files(layered):
+    """Files of a dependency layer that an active entry point includes are analysed."""
+    layered.activate("apt")
+    server = _bare_server(layered.indexer())
+    ran = threading.Event()
+
+    def _record(**_kwargs):
+        ran.set()
+        return MagicMock()
+
+    server._analysis_pipeline.run_bulk_t1_t2.side_effect = _record
+    with (
+        patch.object(server, "_make_progress_callback", return_value=None),
+        patch.object(server, "_send_model_ready_notification"),
+        patch.object(server, "_start_bulk_compilation_via_pipeline"),
+    ):
+        server._start_bulk_analysis()
+        assert ran.wait(10), "the bulk analysis never ran"
+        for thread in threading.enumerate():
+            if thread.name == "ivy-bulk-analysis":
+                thread.join(10)
+
+    handed = server._analysis_pipeline.run_bulk_t1_t2.call_args.kwargs["filepaths"]
+    assert handed == layered.paths(*_APT_COVERED)
+
+
+def test_the_bulk_compile_takes_the_active_entry_points_only(layered):
+    layered.activate("apt")
+    indexer = layered.indexer()
+    graph = indexer.requirement_graph
+    assert graph.has_test_scope(layered.files["quic_shim"])  # a scope, not a test
+    server = _bare_server(indexer)
+
+    with patch.object(server, "_make_progress_callback", return_value=None):
+        server._start_bulk_compilation_via_pipeline()
+
+    handed = server._analysis_pipeline.run_bulk_tier3.call_args.args[0]
+    assert sorted(handed) == layered.paths("apt_entry", "apt_test")
+
+
+# -- The selection reaches the resolver ---------------------------------------
+
+
+def test_the_restored_selection_reaches_the_resolver(layered):
+    server = _bare_server()
+    server._workspace_context = _context(layered.root, _selection("bgp", {"bgp"}))
+
+    server._apply_restored_workspace(layered.resolver)
+
+    assert layered.resolver.find_all_ivy_files(filter_active=True) == layered.paths(
+        "bgp_fsm", "bgp_test"
+    )
+
+
+def test_with_nothing_restored_the_resolver_is_left_unfiltered(layered):
+    server = _bare_server()
+    server._workspace_context = _context(layered.root)
+
+    server._apply_restored_workspace(layered.resolver)
+
+    assert layered.resolver.find_all_ivy_files(filter_active=True) == layered.paths(
+        *_FILES
+    )
+
+
+def test_a_selection_matching_no_file_is_honoured_and_warned(layered, caplog):
+    server = _bare_server()
+    server._workspace_context = _context(
+        layered.root, _selection("stale_group", {"renamed_layer"})
+    )
+    caplog.set_level(logging.INFO)
+
+    server._apply_restored_workspace(layered.resolver)
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "stale_group" in record.getMessage()
+    ]
+    assert len(warnings) == 1, warnings
+    assert "renamed_layer" in warnings[0]
+    assert str(layered.root) in warnings[0]
+    indexer = layered.indexer()
+    assert _scanned(indexer) == []
+    assert indexer.covered_files() == []
+
+
+def test_the_selection_is_applied_before_the_first_scan(layered, monkeypatch):
+    state_file = layered.root / ".ivy-workspace-state.json"
+    _selection("bgp", {"bgp"}).save(str(state_file))
+    context = _context(layered.root)  # the server restores the selection itself
+    server = IvyLanguageServer()
+    seen = {}
+
+    def _create_indexer(_ws_root, resolver):
+        seen["discovery"] = resolver.find_all_ivy_files(filter_active=True)
+        return False
+
+    monkeypatch.chdir(layered.root)
+    with (
+        patch.object(
+            IvyLanguageServer,
+            "workspace",
+            new_callable=PropertyMock,
+            return_value=SimpleNamespace(folders={}),
+        ),
+        patch.object(WorkspaceContext, "detect_only", return_value=context),
+        patch.object(server, "_configure_activity_logging"),
+        patch.object(
+            server, "_create_resolver", return_value=(layered.resolver, "unused")
+        ),
+        patch.object(server, "_create_parser"),
+        patch.object(server, "_load_offline_indexes_background"),
+        patch.object(server, "_create_indexer", side_effect=_create_indexer),
+    ):
+        server._setup_indexer()
+
+    assert seen["discovery"] == layered.paths("bgp_fsm", "bgp_test")
+
+
+# -- What the server reports --------------------------------------------------
+
+
+def test_the_indexing_milestone_counts_the_covered_files(layered, caplog):
+    layered.activate("bgp")
+    server = IvyLanguageServer()
+    server._parser = FallbackOnlyParser()
+    server._workspace_context = None
+    caplog.set_level(logging.INFO)
+    with (
+        patch.object(server, "_make_progress_callback", return_value=None),
+        patch.object(server, "window_log_message"),
+        patch.object(server, "window_show_message"),
+        patch.object(server, "_send_model_ready_notification"),
+    ):
+        assert server._create_indexer(str(layered.root), layered.resolver)
+
+    messages = [record.getMessage() for record in caplog.records]
+    milestone = [m for m in messages if "Indexed " in m and " files" in m]
+    assert milestone, messages
+    assert "Indexed 2 of 2 files" in milestone[0], milestone[0]
+    assert not [m for m in messages if "below the" in m and "discoverable" in m]
+
+
+# -- Include resolution is not narrowed ---------------------------------------
+
+
+def test_an_include_into_a_dependency_layer_resolves_with_the_group_active(layered):
+    layered.activate("apt")
+    resolved = layered.resolver.resolve("quic_frame", layered.files["apt_model"])
+    assert resolved == layered.files["quic_frame"]
+    resolved = layered.resolver.resolve("quic_types", layered.files["quic_frame"])
+    assert resolved == layered.files["quic_types"]

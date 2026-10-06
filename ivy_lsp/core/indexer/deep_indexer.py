@@ -53,7 +53,9 @@ class DeepIndexMixin(_DeepIndexBase):
     def _deep_index_from_tests(self) -> None:
         """Full-parse from test entry points in a background thread.
 
-        Only files with exports (test files) are parsed.  As each completes,
+        Only the active entry points are parsed: the files with exports (test
+        files) of the active workspace's layers, or every file with exports
+        when no workspace is active.  As each completes,
         its symbols are upgraded to AST quality.  This progressively enriches
         the symbol table while keeping lock contention to a minimum.
         """
@@ -74,10 +76,7 @@ class DeepIndexMixin(_DeepIndexBase):
 
         slog = StructuredLogAdapter(logger, {})
 
-        with self._exports_lock:
-            test_files = [
-                f for f, info in self._file_export_imports.items() if info.has_exports
-            ]
+        test_files = self.active_entry_points()
         slog.info(
             "Deep index: %d test entry points out of %d files",
             len(test_files),

@@ -894,7 +894,7 @@ def _bulk_server(tmp_path, *, from_cache, status="fresh"):
     server._indexer = SimpleNamespace(
         requirement_graph=None,
         resolver=None,
-        get_all_ivy_file_paths=lambda: list(files),
+        covered_files=lambda: list(files),
         _workspace_root=str(tmp_path),
     )
     server._semantic_model = model

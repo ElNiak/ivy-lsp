@@ -99,45 +99,6 @@ class BulkOrchestrationMixin(_BulkBase):
             except Exception:
                 logger.exception("Failed to clean up staging directory")
 
-    def _filter_files_to_workspace(self, all_files: list[str]) -> list[str]:
-        """Filter file list to only files within active workspace layers.
-
-        If no workspace is active or no layer routing is available,
-        returns all files unchanged.
-        """
-        resolver = self._indexer.resolver if self._indexer else None
-        if resolver is None or not hasattr(resolver, "_active_layers"):
-            return all_files
-
-        active = getattr(resolver, "_active_layers", set())
-        if not active:
-            return all_files
-
-        file_to_layer = getattr(resolver, "_file_to_layer", {})
-        if not file_to_layer:
-            return all_files
-
-        filtered = [f for f in all_files if file_to_layer.get(f) in active]
-
-        if filtered:
-            slog.info(
-                "Workspace-scoped bulk analysis: %d/%d files (layers: %s)",
-                len(filtered),
-                len(all_files),
-                sorted(active),
-                extra={
-                    "event": LogEvent(LogCategory.DIAGNOSTIC, "bulk_workspace_filter")
-                },
-            )
-            return filtered
-
-        # Fallback: if filtering produced empty set, use all files
-        logger.debug(
-            "Workspace filter produced empty set — using all %d files",
-            len(all_files),
-        )
-        return all_files
-
     def _send_model_ready_notification(self) -> None:
         """Send ``ivy/modelReady`` notification so the client can refresh immediately.
 
@@ -319,7 +280,11 @@ class BulkOrchestrationMixin(_BulkBase):
         return _callback
 
     def _start_bulk_analysis(self) -> None:
-        """Kick off background T1+T2 analysis of all workspace files.
+        """Kick off background T1+T2 analysis of the covered files.
+
+        Those are the indexer's ``covered_files()``: every workspace file when
+        no workspace is active, otherwise the active workspace's own files and
+        what its entry points include.
 
         Called as the ``done_callback`` from :class:`WorkspaceIndexer`
         after Phase 2 (deep indexing) completes.  This runs on a pygls
@@ -337,8 +302,7 @@ class BulkOrchestrationMixin(_BulkBase):
             return
 
         include_t2 = get_config().bulk_analysis_t2
-        all_files = self._indexer.get_all_ivy_file_paths()
-        all_files = self._filter_files_to_workspace(all_files)
+        all_files = self._indexer.covered_files()
         if not all_files:
             return
 
@@ -627,7 +591,11 @@ class BulkOrchestrationMixin(_BulkBase):
         if not isinstance(graph, ScopedRequirementModel):
             return
 
-        test_files = graph.list_test_files()
+        # A test scope exists for every file with exports the index holds,
+        # including one a test merely includes; only an active entry point is
+        # compiled as a test.
+        entry_points = set(self._indexer.active_entry_points())
+        test_files = [f for f in graph.list_test_files() if f in entry_points]
         if not test_files:
             logger.info("No test files found for bulk compilation")
             return
