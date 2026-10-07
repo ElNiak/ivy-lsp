@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional
 
 from ivy_lsp.core.adapters.protocols import CompileError, CompileResult
+from ivy_lsp.core.compilation.extractor import sort_is_relational
 from ivy_lsp.core.semantic.snapshots import (
     ModuleSnapshot,
     SignatureSnapshot,
@@ -351,7 +352,9 @@ def _extract_signature_snapshot() -> Optional[SignatureSnapshot]:
         # two snapshot constructors, and it previously left is_uninterpreted,
         # domain_sorts and is_relation at their defaults -- so any caller on the
         # in-process path saw every sort as interpreted and every symbol as
-        # having no domain, silently and with a successful compile.
+        # having no domain, silently and with a successful compile. The
+        # relation flag comes from the extractor's own helper, so the two
+        # constructors cannot drift apart on it.
         sorts = {}
         for name, sort in getattr(sig, "sorts", {}).items():
             arity = getattr(sort, "arity", 0)
@@ -366,12 +369,11 @@ def _extract_signature_snapshot() -> Optional[SignatureSnapshot]:
             sort_obj = getattr(sym, "sort", None)
             sort_str = str(sort_obj) if sort_obj is not None else ""
             domain_sorts = [str(d) for d in (getattr(sort_obj, "dom", []) or [])]
-            range_sort = str(getattr(sort_obj, "rng", "") or "")
             symbols[name] = SymbolInfo(
                 name=name,
                 sort=sort_str,
                 domain_sorts=domain_sorts,
-                is_relation=range_sort.lower() == "bool",
+                is_relation=sort_is_relational(sort_obj),
             )
 
         return SignatureSnapshot(

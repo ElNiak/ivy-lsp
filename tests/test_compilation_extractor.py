@@ -80,7 +80,11 @@ def _make_mock_sort(
 
 
 class _MockSymbolSort:
-    """Mimics a symbol sort with .dom and .rng attributes."""
+    """Mimics a symbol sort with .dom and .rng attributes.
+
+    Like Ivy's own sorts it answers ``is_relational()``: true when its range
+    is the boolean sort, which prints as ``Boolean``.
+    """
 
     def __init__(
         self,
@@ -96,6 +100,9 @@ class _MockSymbolSort:
         if dom_strs:
             return f"{' * '.join(dom_strs)} -> {rng_str}"
         return rng_str
+
+    def is_relational(self) -> bool:
+        return str(self.rng) == "Boolean"
 
 
 class _MockSymbol:
@@ -362,7 +369,7 @@ class TestExtractSymbols:
 
         dom_sort_a = _NamedObj("cid")
         dom_sort_b = _NamedObj("pkt_type")
-        rng_sort = _NamedObj("bool")
+        rng_sort = _NamedObj("Boolean")
         sym = _MockSymbol(
             name="conn_seen",
             sort=_MockSymbolSort(dom=[dom_sort_a, dom_sort_b], rng=rng_sort),
@@ -377,8 +384,73 @@ class TestExtractSymbols:
         assert isinstance(s, SymbolIR)
         assert s.name == "conn_seen"
         assert s.domain_sorts == ("cid", "pkt_type")
-        assert s.range_sort == "bool"
+        assert s.range_sort == "Boolean"
         assert s.is_relation is True
+
+    def test_function_symbol_is_not_a_relation(self):
+        from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
+
+        sym = _MockSymbol(
+            name="owner",
+            sort=_MockSymbolSort(dom=[_NamedObj("pkt_type")], rng=_NamedObj("cid")),
+        )
+        sig = _make_mock_sig(symbols={"owner": sym})
+        mod = _make_mock_module(sig=sig)
+
+        ir = extract_compiled_module_ir(mod, sig, "test.ivy", 0.1)
+
+        assert ir.symbols["owner"].range_sort == "cid"
+        assert ir.symbols["owner"].is_relation is False
+
+    def test_sort_that_cannot_say_is_not_a_relation(self):
+        """The flag is the sort's own answer, never a guess from a printed name."""
+        from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
+
+        def _raise() -> bool:
+            raise RuntimeError("no answer")
+
+        silent = _ns(dom=[_NamedObj("cid")], rng=_NamedObj("Boolean"))
+        failing = _ns(
+            dom=[_NamedObj("cid")], rng=_NamedObj("Boolean"), is_relational=_raise
+        )
+        sig = _make_mock_sig(
+            symbols={
+                "silent": _MockSymbol(name="silent", sort=silent),
+                "failing": _MockSymbol(name="failing", sort=failing),
+            }
+        )
+        mod = _make_mock_module(sig=sig)
+
+        ir = extract_compiled_module_ir(mod, sig, "test.ivy", 0.1)
+
+        assert ir.symbols["silent"].range_sort == "Boolean"
+        assert ir.symbols["silent"].is_relation is False
+        assert ir.symbols["failing"].is_relation is False
+
+    def test_flag_follows_ivys_own_sort_objects(self):
+        """Read the flag on Ivy's own sort and symbol objects, not on doubles."""
+        il = pytest.importorskip("ivy.ivy_logic")
+        from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
+
+        node = il.UninterpretedSort("node")
+        symbols = {
+            "linked": il.Symbol("linked", il.RelationSort([node, node])),
+            "up": il.Symbol("up", il.RelationSort([])),
+            "successor": il.Symbol("successor", il.FunctionSort(node, node)),
+            "root": il.Symbol("root", node),
+        }
+        sig = _make_mock_sig(symbols=symbols)
+        mod = _make_mock_module(sig=sig)
+
+        ir = extract_compiled_module_ir(mod, sig, "test.ivy", 0.1)
+
+        assert {name: s.is_relation for name, s in ir.symbols.items()} == {
+            "linked": True,
+            "up": True,
+            "successor": False,
+            "root": False,
+        }
+        assert ir.symbols["linked"].range_sort == "Boolean"
 
     def test_extracts_destructor_symbol(self):
         from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir

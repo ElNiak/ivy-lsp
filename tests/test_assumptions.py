@@ -183,6 +183,11 @@ class TestAgainstTheRealCompiler:
         sig = self._snapshot().signature
         assert sig.symbols["bgp_id_lt"].domain_sorts == ["bgp_id", "bgp_id"]
 
+    def test_compiler_marks_the_relation(self):
+        sig = self._snapshot().signature
+        assert sig.symbols["bgp_id_lt"].is_relation is True
+        assert sig.relations == ["bgp_id_lt"]
+
     def test_real_bgp_axioms_audit_as_untrusted(self):
         report = audit_assumptions(self._snapshot())
         assert report["trusted"] is False

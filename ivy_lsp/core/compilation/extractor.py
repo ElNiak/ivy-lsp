@@ -277,6 +277,33 @@ def _sort_to_ir(name: str, sort_obj: Any) -> SortIR:
 # ---------------------------------------------------------------------------
 
 
+def sort_is_relational(sort_obj: Any) -> bool:
+    """Say whether a symbol's sort is the sort of a relation.
+
+    Ivy's sorts answer this themselves: a function sort whose range is the
+    boolean sort is relational, and so is the boolean sort alone. The answer
+    is taken from the sort object and never from a printed name or a truth
+    test: the boolean sort prints as ``Boolean``, and Ivy's sort objects are
+    false in a truth test, so a comparison on ``str(rng)`` or an ``rng or ""``
+    default reads every symbol as a function.
+
+    Args:
+        sort_obj: The symbol's Ivy sort object, or None.
+
+    Returns:
+        True when the sort says it is relational. False when it says it is
+        not, when it cannot say, or when asking raises.
+    """
+    is_relational = getattr(sort_obj, "is_relational", None)
+    if not callable(is_relational):
+        return False
+    try:
+        return bool(is_relational())
+    except Exception:
+        logger.debug("is_relational() check failed", exc_info=True)
+        return False
+
+
 def _extract_symbols(sig: Any) -> Dict[str, SymbolIR]:
     """Walk ``sig.symbols`` and produce ``SymbolIR`` instances."""
     if sig is None:
@@ -320,15 +347,7 @@ def _symbol_to_ir(
 
     is_destructor = str(name) in destructor_sorts
     is_constructor = str(name) in constructor_sorts
-    is_relation = range_sort.lower() == "bool"
-    if not is_relation and sort_obj is not None:
-        # Fallback: check Ivy's own is_relation() if available.
-        _is_rel = getattr(sort_obj, "is_relation", None)
-        if callable(_is_rel):
-            try:
-                is_relation = bool(_is_rel())
-            except Exception:
-                logger.debug("is_relation() check failed for %s", name, exc_info=True)
+    is_relation = sort_is_relational(sort_obj)
 
     return SymbolIR(
         name=str(name),
