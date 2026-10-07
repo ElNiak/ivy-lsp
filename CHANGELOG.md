@@ -71,6 +71,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   source-consistency guard added in this phase. Aligned to the
   registry; existing tests pass without changes (none assert on
   `source == "ivy-lint"` for this code).
+- A successful compile writes no row and no edge into the semantic model.
+  Its rows described the whole compiled module under the compiled test's
+  path, replaced that file's own rows, and left its RFC annotation rows
+  where neither analysis tier could update them, so a tag changed or
+  removed in a test file kept its old row until the server restarted. The
+  compile's record stays in the compiler manager, and the requirement
+  graph still receives the compiled actions. The relation flag of a
+  compile record is now true for a symbol whose range is the boolean sort;
+  it was false for every symbol. See
+  `docs/adr/0002-a-compile-writes-no-row-into-the-semantic-model.md`.
 
 ## [Unreleased] — Phase 1 Diagnostic IR Migration
 
