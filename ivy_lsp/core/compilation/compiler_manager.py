@@ -145,7 +145,7 @@ class CompilerManager:
                 the flat root (when it stages the basename) or the file's
                 own directory.
             queue_timeout: Seconds the queue may go without releasing a slot,
-                with no live compile inside its budget, before a waiter fails
+                with no compile inside its budget, before a waiter fails
                 ``queue_timeout``.
         """
         self._staging_dir = staging_dir
@@ -316,7 +316,7 @@ class CompilerManager:
                     filepath,
                     errors=[
                         "Compilation queue stalled: no slot released for "
-                        f"{self._queue_timeout:g} s and no live compile inside "
+                        f"{self._queue_timeout:g} s and no compile inside "
                         f"its {self._timeout:g} s budget"
                     ],
                     duration=waited,
@@ -339,8 +339,10 @@ class CompilerManager:
         """Return how much longer a waiter whose acquire timed out waits.
 
         The caller holds ``self._lock``. A stall is no slot released for
-        ``queue_timeout`` **and** no slot held by a live process inside its
-        ``timeout`` plus ``_OCCUPANT_GRACE_S``. The occupants are the slot
+        ``queue_timeout`` **and** no slot holder inside its ``timeout`` plus
+        ``_OCCUPANT_GRACE_S``, whatever its process's liveness: a holder whose
+        child has not started yet, has sent its result and exited, or was just
+        killed is on its way to the release. The occupants are the slot
         holders, a superseded compile still running included; a queued
         submission (never started) is never an occupant.
 
@@ -358,9 +360,8 @@ class CompilerManager:
             if (
                 record.started_mono is not None
                 and now - record.started_mono < self._timeout + _OCCUPANT_GRACE_S
-                and record.proc.is_alive()
             ):
-                # Slow, not stuck: a live compile is inside its budget.
+                # Slow, not stuck: a compile is inside its budget.
                 return self._queue_timeout
         return None
 

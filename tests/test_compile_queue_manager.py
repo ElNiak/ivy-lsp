@@ -29,6 +29,8 @@ from ivy_lsp.infra.observability import LogCategory
 pytestmark = pytest.mark.unit
 
 QUEUE_BUDGET = 0.2  # seconds: the stall budget the timing tests run under
+STALL_TIMEOUT = 0.1  # seconds: the compile budget of the tests that stall
+STALL_GRACE = 0.05  # seconds: _OCCUPANT_GRACE_S in the tests that stall
 WAIT = 3.0  # seconds: the bound on every wait in this file
 
 _RECORD_KEYS = {
@@ -256,8 +258,11 @@ def _queue(**kwargs: Any):
             try:
                 yield mgr, harness
             finally:
-                # Unwind every waiter before the patches go away.
+                # Unwind every waiter before the patches go away; a start
+                # still held at its gate is let through first.
                 for channel in list(harness.channels):
+                    if channel.start_gate is not None:
+                        channel.start_gate.set()
                     channel.finish()
                 _join_waiters()
     finally:
@@ -273,6 +278,20 @@ def _wait_started(harness: _Harness, filepath: str, index: int = -1) -> None:
     raise AssertionError(f"{filepath} never started")
 
 
+def _hold_in_start(
+    mgr: CompilerManager, harness: _Harness, got: _Collector, filepath: str
+) -> _Channel:
+    """Submit *filepath* and leave it inside ``start()``, holding its slot."""
+    harness.plan(filepath, start_gate=threading.Event())  # nobody opens it
+    mgr.compile_async("type t\n", filepath, got.callback(filepath))
+    deadline = time.monotonic() + WAIT
+    while not harness.procs_for(filepath) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    channel = harness.procs_for(filepath)[0].channel
+    assert channel.start_entered.wait(WAIT), f"{filepath} never entered start()"
+    return channel
+
+
 def _sha(source: str) -> str:
     return hashlib.sha256(source.encode()).hexdigest()
 
@@ -280,16 +299,15 @@ def _sha(source: str) -> str:
 # -- 1. the stall ------------------------------------------------------------
 
 
-def test_a_stall_fails_the_waiter_once_uncached_and_leaks_no_slot():
+def test_a_stall_fails_the_waiter_once_uncached_and_leaks_no_slot(monkeypatch):
+    monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", STALL_GRACE)
     got = _Collector()
-    with _queue(timeout=10.0, max_concurrent=2, queue_timeout=QUEUE_BUDGET) as (
-        mgr,
-        h,
-    ):
+    with _queue(
+        timeout=STALL_TIMEOUT, max_concurrent=2, queue_timeout=QUEUE_BUDGET
+    ) as (mgr, h):
         for name in ("/w/a.ivy", "/w/b.ivy"):
-            h.plan(name, dead=True)  # holds its slot, not alive, pipe never ready
-            mgr.compile_async("type t\n", name, got.callback(name))
-            _wait_started(h, name)
+            # Holds its slot inside start(), past its compile budget.
+            _hold_in_start(mgr, h, got, name)
 
         began = time.monotonic()
         mgr.compile_async("type c\n", "/w/c.ivy", got.callback("c"))
@@ -300,8 +318,8 @@ def test_a_stall_fails_the_waiter_once_uncached_and_leaks_no_slot():
         assert ir.cause == "queue_timeout"
         assert ir.marker is None
         assert ir.errors == (
-            "Compilation queue stalled: no slot released for 0.2 s and no live "
-            "compile inside its 10 s budget",
+            "Compilation queue stalled: no slot released for 0.2 s and no "
+            "compile inside its 0.1 s budget",
         )
         assert waited >= QUEUE_BUDGET
         assert QUEUE_BUDGET <= ir.compile_duration < WAIT
@@ -315,20 +333,23 @@ def test_a_stall_fails_the_waiter_once_uncached_and_leaks_no_slot():
         assert len(h.procs_for("/w/c.ivy")) == 2
         assert all(p.channel.start_count == 0 for p in h.procs_for("/w/c.ivy"))
         assert len(got.of("c")) == 1
-        assert h.max_running == 2
+        # Only the two holders ever took a slot.
+        assert [ch.filepath for ch in h.channels if ch.start_entered.is_set()] == [
+            "/w/a.ivy",
+            "/w/b.ivy",
+        ]
         assert [r for r in h.records if r["message"] == "Compiler semaphore timeout"]
-    assert h.max_running == 2
+    # Unwinding let the two holders through; nothing else ever started.
+    assert sum(ch.start_count for ch in h.channels) == 2
 
 
-def test_a_stall_keeps_its_warning_record():
+def test_a_stall_keeps_its_warning_record(monkeypatch):
+    monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", STALL_GRACE)
     got = _Collector()
-    with _queue(timeout=10.0, max_concurrent=1, queue_timeout=QUEUE_BUDGET) as (
-        mgr,
-        h,
-    ):
-        h.plan("/w/a.ivy", dead=True)
-        mgr.compile_async("type t\n", "/w/a.ivy", got.callback("a"))
-        _wait_started(h, "/w/a.ivy")
+    with _queue(
+        timeout=STALL_TIMEOUT, max_concurrent=1, queue_timeout=QUEUE_BUDGET
+    ) as (mgr, h):
+        _hold_in_start(mgr, h, got, "/w/a.ivy")
         mgr.compile_async("type t\n", "/w/b.ivy", got.callback("b"))
         got.one("b")
     (rec,) = [r for r in h.records if r["message"] == "Compiler semaphore timeout"]
@@ -399,6 +420,30 @@ def test_two_live_in_budget_occupants_are_not_a_stall():
     assert h.max_running == 2
 
 
+def test_two_in_budget_occupants_that_are_not_alive_are_not_a_stall():
+    # A slot holder whose process reports not alive is still on its way to
+    # the release: it has not started yet, has sent its result, or was just
+    # killed.  It counts for as long as it is inside its budget.
+    got = _Collector()
+    with _queue(timeout=10.0, max_concurrent=2, queue_timeout=QUEUE_BUDGET) as (
+        mgr,
+        h,
+    ):
+        for name in ("/w/a.ivy", "/w/b.ivy"):
+            h.plan(name, dead=True, finish_after=2 * QUEUE_BUDGET)
+            mgr.compile_async("type t\n", name, got.callback(name))
+            _wait_started(h, name)
+        h.plan("/w/c.ivy", finish_after=0.0)
+        mgr.compile_async("type c\n", "/w/c.ivy", got.callback("c"))
+
+        ir = got.one("c")
+        c_channel = h.procs_for("/w/c.ivy")[0].channel
+    assert ir.success is True
+    assert ir.cause is None
+    assert c_channel.start_count == 1
+    assert "Compiler semaphore timeout" not in h.messages()
+
+
 def test_two_occupants_at_their_compile_budget_are_not_a_stall():
     # started_mono is stamped before spawn's start(); poll()'s budget clock
     # starts after it, and the slot frees only after kill + drain + join.
@@ -426,20 +471,22 @@ def test_two_occupants_at_their_compile_budget_are_not_a_stall():
     assert "Compiler semaphore timeout" not in h.messages()
 
 
-def test_a_moving_queue_is_not_a_stall_even_with_no_live_occupant():
-    # Every occupant reports is_alive() False, so only ruling 1's idle branch
-    # (a slot released inside the budget) can re-arm a waiter.  The budget is
-    # 0.5 s against a ~0.06 s release cadence; the 16-file tail (~0.96 s on
-    # one slot) keeps its later waiters queued past the budget.
+def test_a_moving_queue_is_not_a_stall_even_with_no_occupant_in_budget(monkeypatch):
+    # The grace is patched so that no slot holder is ever inside its budget,
+    # so only the idle branch (a slot released inside the budget) can re-arm
+    # a waiter.  The budget is 0.5 s against a ~0.06 s release cadence; the
+    # 16-file tail (~0.96 s on one slot) keeps its later waiters queued past
+    # the budget.
+    monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", -10.0)
     got = _Collector()
     budget = 0.5
     tail = [f"/w/d{i}.ivy" for i in range(16)]
     with _queue(timeout=10.0, max_concurrent=2, queue_timeout=budget) as (mgr, h):
-        h.plan("/w/held.ivy", dead=True, finish_after=2 * budget)
+        h.plan("/w/held.ivy", finish_after=2 * budget)
         mgr.compile_async("type h\n", "/w/held.ivy", got.callback("/w/held.ivy"))
         _wait_started(h, "/w/held.ivy")
         for name in tail:
-            h.plan(name, dead=True, finish_after=0.06)
+            h.plan(name, finish_after=0.06)
             mgr.compile_async("type t\n", name, got.callback(name))
 
         results = [got.one(name) for name in tail + ["/w/held.ivy"]]
@@ -612,7 +659,7 @@ def test_a_resubmission_during_start_kills_the_superseded_compile():
 
 def test_a_superseded_compile_that_survives_its_kill_holds_its_slot_uncached():
     # Review I1(b): the kill fails, so the superseded compile keeps running
-    # outside _active. It still holds a slot and counts as a live occupant;
+    # outside _active. It still holds a slot and counts as an occupant;
     # its real result is delivered unmarked but never cached (R-7 amended).
     got = _Collector()
     with _queue(timeout=10.0, max_concurrent=1, queue_timeout=QUEUE_BUDGET) as (
@@ -775,20 +822,22 @@ def test_queue_timeout_defaults_to_60_and_is_stored():
         other.shutdown()
 
 
-def test_queue_timeout_is_the_stall_budget():
+def test_queue_timeout_is_the_stall_budget(monkeypatch):
+    monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", STALL_GRACE)
     got = _Collector()
-    with _queue(timeout=10.0, max_concurrent=1, queue_timeout=0.3) as (mgr, h):
-        h.plan("/w/a.ivy", dead=True)
-        mgr.compile_async("type t\n", "/w/a.ivy", got.callback("a"))
-        _wait_started(h, "/w/a.ivy")
+    with _queue(timeout=STALL_TIMEOUT, max_concurrent=1, queue_timeout=0.3) as (
+        mgr,
+        h,
+    ):
+        _hold_in_start(mgr, h, got, "/w/a.ivy")
         began = time.monotonic()
         mgr.compile_async("type t\n", "/w/b.ivy", got.callback("b"))
         ir = got.one("b")
         assert time.monotonic() - began >= 0.3
     assert ir.cause == "queue_timeout"
     assert ir.errors == (
-        "Compilation queue stalled: no slot released for 0.3 s and no live "
-        "compile inside its 10 s budget",
+        "Compilation queue stalled: no slot released for 0.3 s and no "
+        "compile inside its 0.1 s budget",
     )
 
 

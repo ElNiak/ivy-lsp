@@ -42,6 +42,8 @@ WAIT = 5.0  # seconds: the bound on every wait in this file
 # Seconds: the stall budget of the two stall tests.  Wide enough that all four
 # submissions land before the first stall, even under load.
 QUEUE_BUDGET = 0.5
+STALL_TIMEOUT = 0.1  # seconds: the compile budget of the two stall tests
+STALL_GRACE = 0.05  # seconds: _OCCUPANT_GRACE_S in the two stall tests
 ESTIMATE_KEYS = {"files", "seconds", "workers", "perFileSeconds", "basis"}
 
 
@@ -63,7 +65,8 @@ class _Channel:
         self.started = threading.Event()
         self.ready = threading.Event()
         self.payload: Any = None
-        self.dead = False  # holds its slot but reports not alive
+        # start() blocks on the gate: a start that hangs holds its slot.
+        self.start_gate: Optional[threading.Event] = None
         self.killed = False
         self.finish_after: Optional[float] = None
         self.result: Any = None  # what finish_after delivers (None: a success)
@@ -117,6 +120,8 @@ class _FakeProcess:
         self.pid: Optional[int] = None
 
     def start(self) -> None:
+        if self.channel.start_gate is not None:
+            assert self.channel.start_gate.wait(WAIT), "start gate never opened"
         self.pid = 1
         self.channel.started_mono = time.monotonic()
         self.channel.started.set()
@@ -131,7 +136,7 @@ class _FakeProcess:
 
     def is_alive(self) -> bool:
         ch = self.channel
-        return ch.started.is_set() and not (ch.dead or ch.killed or ch.ready.is_set())
+        return ch.started.is_set() and not (ch.killed or ch.ready.is_set())
 
     def kill(self) -> None:
         # What a killed child leaves on the pipe: end of file.
@@ -206,12 +211,22 @@ def _queue(**kwargs: Any):
             try:
                 yield mgr, harness
             finally:
-                # Unwind every waiter before the patches go away.
+                # Unwind every waiter before the patches go away; a start
+                # still held at its gate is let through first.
                 for channel in list(harness.channels):
+                    if channel.start_gate is not None:
+                        channel.start_gate.set()
                     channel.finish()
                 _join_waiters()
     finally:
         mgr.shutdown()
+
+
+def _release(channel: _Channel) -> None:
+    """Let a start held at its gate through, with its result ready."""
+    assert channel.start_gate is not None, f"{channel.filepath} has no start gate"
+    channel.finish()
+    channel.start_gate.set()
 
 
 def _until(predicate, what: str) -> None:
@@ -456,15 +471,16 @@ def test_a_cancel_while_the_window_is_full_is_seen_within_the_poll(
 # -- 2. the stall abort (30 r2) ----------------------------------------------
 
 
-def test_a_stall_aborts_the_run_and_the_window_drains(tmp_path):
+def test_a_stall_aborts_the_run_and_the_window_drains(tmp_path, monkeypatch):
+    monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", STALL_GRACE)
     files = [_write(tmp_path, f"s{i}.ivy") for i in range(10)]
     notes = _Notifications()
-    with _queue(max_concurrent=2, timeout=10.0, queue_timeout=QUEUE_BUDGET) as (
-        mgr,
-        h,
-    ):
+    with _queue(
+        max_concurrent=2, timeout=STALL_TIMEOUT, queue_timeout=QUEUE_BUDGET
+    ) as (mgr, h):
         for held in files[:2]:
-            h.plan(held, dead=True)  # holds its slot, not alive, never ready
+            # Holds its slot inside start(), past its compile budget.
+            h.plan(held, start_gate=threading.Event())
         pipeline = _pipeline(mgr, notes)
         with _bulk_records() as records:
             # Submission ends on the abort, with two compiles still holding
@@ -480,7 +496,7 @@ def test_a_stall_aborts_the_run_and_the_window_drains(tmp_path):
             assert notes.finals == []
             assert pipeline.get_pipeline_state()["bulkCompileRunning"] is True
             for held in files[:2]:
-                h.channel_for(held).finish()
+                _release(h.channel_for(held))
             notes.wait_finals()
         submitted = len(h.channels)
 
@@ -501,16 +517,17 @@ def test_a_stall_aborts_the_run_and_the_window_drains(tmp_path):
     assert state["bulkCompileCancelled"] is False
 
 
-def test_a_stall_seen_only_in_the_final_drain_aborts_nothing(tmp_path):
+def test_a_stall_seen_only_in_the_final_drain_aborts_nothing(tmp_path, monkeypatch):
     # R-13: the abort is recorded only when it stops a submission.
+    monkeypatch.setattr(cm, "_OCCUPANT_GRACE_S", STALL_GRACE)
     files = [_write(tmp_path, f"d{i}.ivy") for i in range(4)]
     notes = _Notifications()
-    with _queue(max_concurrent=2, timeout=10.0, queue_timeout=QUEUE_BUDGET) as (
-        mgr,
-        h,
-    ):
+    with _queue(
+        max_concurrent=2, timeout=STALL_TIMEOUT, queue_timeout=QUEUE_BUDGET
+    ) as (mgr, h):
         for held in files[:2]:
-            h.plan(held, dead=True)  # holds its slot, not alive, never ready
+            # Holds its slot inside start(), past its compile budget.
+            h.plan(held, start_gate=threading.Event())
         pipeline = _pipeline(mgr, notes)
         with _bulk_records() as records:
             # The window holds all four: submission ends before the stall.
@@ -520,7 +537,7 @@ def test_a_stall_seen_only_in_the_final_drain_aborts_nothing(tmp_path):
                 "the two queued files did not stall",
             )
             for held in files[:2]:
-                h.channel_for(held).finish()
+                _release(h.channel_for(held))
             notes.wait_finals()
 
     (rec,) = _finished(records)
