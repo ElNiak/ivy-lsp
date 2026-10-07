@@ -1419,6 +1419,99 @@ class TestCompileWritesNothingIntoTheSemanticModel:
         assert "send" in graph.actions
 
 
+_FIRST_TEXT = (
+    "require a > 0; # [rfc9000:4.1]\n"
+    "require b > 0; # [rfc9000:4.2]\n"
+    "require c > 0;\n"
+)
+# The same three lines: the first loses its tag, the second gets another tag,
+# and the third is tagged for the first time.
+_SECOND_TEXT = (
+    "require a > 0;\n"
+    "require b > 0; # [rfc9000:5.1]\n"
+    "require c > 0; # [rfc9000:6.1]\n"
+)
+# The line the second text tagged for the first time gets another tag.
+_THIRD_TEXT = (
+    "require a > 0;\n"
+    "require b > 0; # [rfc9000:5.1]\n"
+    "require c > 0; # [rfc9000:7.1]\n"
+)
+
+
+def _annotation_rows(model, filepath):
+    """Return the (line, tags) pairs of a file's annotation rows."""
+    return sorted(
+        (node.line, tuple(node.tags))
+        for node in model.get_nodes_in_file(filepath)
+        if isinstance(node, RfcAnnotation)
+    )
+
+
+def _source_annotations(source, filepath):
+    """Return the (line, tags) pairs the annotation parser reads from *source*."""
+    from ivy_lsp.core.semantic.rfc_annotations import parse_file_rfc_annotations
+
+    return sorted(
+        (annotation.line, tuple(annotation.tags))
+        for annotation in parse_file_rfc_annotations(source, filepath)
+    )
+
+
+class TestAnnotationRowsFollowTheSourceAfterACompile:
+    """A test file's annotation rows are written by the analysis tiers alone.
+
+    Both tiers run after each edit, as on a save: Tier 2 hands a file's
+    annotation rows over again at its own rank, so Tier 1 alone cannot remove
+    a row Tier 2 last handed over.
+    """
+
+    def _pipeline(self):
+        model = SemanticModel()
+        manager = _FakeCompilerManager()
+        manager._cache["test.ivy"] = _compiled_record("test.ivy")
+        pipeline = AnalysisPipeline(
+            model=model,
+            parser_adapter=StubParserAdapter(success=True),
+            enrichment_adapter=StubEnrichmentAdapter(),
+            compiler_adapter=StubCompilerAdapter(success=True),
+            compiler_manager=manager,
+        )
+        return pipeline, model
+
+    def test_an_edit_after_one_compile_is_followed(self):
+        pipeline, model = self._pipeline()
+        pipeline.analyze(_FIRST_TEXT, "test.ivy", trigger="change")
+        assert _annotation_rows(model, "test.ivy") == [
+            (0, ("rfc9000:4.1",)),
+            (1, ("rfc9000:4.2",)),
+        ]
+        pipeline.run_tier3_background(_FIRST_TEXT, "test.ivy")
+
+        pipeline.analyze(_SECOND_TEXT, "test.ivy", trigger="change")
+
+        assert _source_annotations(_SECOND_TEXT, "test.ivy") == [
+            (1, ("rfc9000:5.1",)),
+            (2, ("rfc9000:6.1",)),
+        ]
+        assert _annotation_rows(model, "test.ivy") == _source_annotations(
+            _SECOND_TEXT, "test.ivy"
+        )
+
+    def test_an_edit_after_a_second_compile_is_followed(self):
+        pipeline, model = self._pipeline()
+        pipeline.analyze(_FIRST_TEXT, "test.ivy", trigger="change")
+        pipeline.run_tier3_background(_FIRST_TEXT, "test.ivy")
+        pipeline.analyze(_SECOND_TEXT, "test.ivy", trigger="change")
+        pipeline.run_tier3_background(_SECOND_TEXT, "test.ivy")
+
+        pipeline.analyze(_THIRD_TEXT, "test.ivy", trigger="change")
+
+        assert _annotation_rows(model, "test.ivy") == _source_annotations(
+            _THIRD_TEXT, "test.ivy"
+        )
+
+
 class TestBulkTier3:
     """Verify run_bulk_tier3 state tracking and enrichment."""
 
