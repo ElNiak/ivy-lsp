@@ -1,0 +1,93 @@
+# ADR-0003 — A session's delegated tools follow its own Language Server
+
+**Status:** accepted 2026-10-07
+
+**Context.** A Claude Code session runs two engine processes: an MCP server, and a Language
+Server that Claude Code starts at the first `.ivy` edit or language request. The Language
+Server holds the live index, so it also serves the MCP tools on a local port, and the MCP
+server hands most tool calls to it. A Language Server announced that port in one file per
+workspace, and every one that started overwrote it. So each session's tools went to
+whichever Language Server had started last, a peer's as readily as its own, and each new one
+re-pointed every session of the workspace. In a four-day sample of one machine's logs, 43
+of 106 MCP servers were re-pointed at least once, 104 times in all, and 88 calls were not
+sent and ran locally instead; 70 of the 78 that got no handshake in time fell within an hour
+of a re-point, when the adopted server was still loading. A Language Server's index is
+refreshed only by its own client's open and save notifications (read in the code, not run),
+so a session's saves reach its own server's index and no other's.
+
+**Terms.**
+
+- *Delegator*: a session's MCP server, which hands a tool call on.
+- *Sidecar host*: a Language Server process that serves the MCP tools on a local port.
+- *Workspace slot*: the one file per workspace, `ivy-mcp-<workspace hash>.port`. Every
+  sidecar host of the workspace writes it, and the last to start holds it.
+- *Session slot*: a file per Claude Code process and workspace,
+  `ivy-sidecar-<workspace hash>-<Claude Code pid>.port`. A sidecar host whose parent is a
+  confirmed Claude Code process writes it, and only the delegator with the same parent
+  reads it.
+
+**Decision.** Own first, the workspace slot as the fallback. At every poll a delegator
+holds its own host, when its parent is a confirmed Claude Code process, the session slot of
+that process names a port, and that port's `/health` answers with the delegator's workspace
+root and names that process as the one it serves. Else it holds the workspace slot's port,
+when its `/health` answers with the workspace root. Else it holds none, and its calls run
+locally. A held port that stops qualifying is dropped at that poll.
+
+What joins a delegator to its host is the Claude Code process both are children of. Each
+takes its parent's pid and trusts it only when Claude Code's own record of that pid matches
+the live process's start time. A host checks at its start, and once more when `ps` gave no
+answer. A delegator asks at each poll until the answer is yes, because it can start before
+the record is written.
+
+`/health` names the Claude Code process the host serves, or null. Ports are handed out
+lowest-free, so the session slot a killed host left behind can name a port a peer's host has
+since taken, and the workspace root alone would accept that peer as the session's own.
+
+A starting host removes the session slots of its own workspace whose owner is definitely
+not a live Claude Code process. A slot whose owner `ps` could not judge stays. The pass runs
+beside the server's start, never before it, and starts no check after 10 s. A check that
+needs `ps` took a median of 10 ms and at most 22 ms in 30 runs under a load average of 12,
+and a check for a pid with no record took under 1 ms.
+
+Every host still writes the workspace slot, unchanged. A host removes each file it wrote
+only while the file still names its port.
+
+**Alternatives not taken.**
+
+- *The newest host wins,* as before. It is what re-pointed 43 of 106 delegators.
+- *The incumbent keeps the workspace slot.* A session would still follow a peer's server,
+  only an older one, and that server's lifetime.
+- *The session id as the key.* A session's two servers pin their ids separately, and a
+  `/clear` gives the session a new id inside the same Claude Code process.
+- *Adopting an own server only once its model is ready.* A cold server already answers an
+  index-backed tool with "still computing"; waiting would keep the session on a peer's
+  server through the whole of its own server's start.
+- *A second hop per call,* trying the own host and then the slot's for each call. A call
+  that was sent is never run again, and a call that was not sent already runs locally; a
+  route changes at the monitor's poll.
+- *Adoption only,* never dropping a held port. A delegator would keep a dead port and send
+  each call into a refused connection.
+- *Removing every session slot no live record confirms.* A `ps` that passed its guard would
+  delete a live session's slot, and a host writes its slot once.
+
+**Consequences.** A session with a Language Server of its own is no longer re-pointed when a
+peer's starts, and it meets a loading server once, at its own server's start. An own server
+is adopted at the delegator's next poll, which is up to 30 s after it appears while a
+workspace-slot port is held and 2 s to 10 s otherwise; the cadence is unchanged. A session
+with no Language Server of its own gains nothing: it follows the workspace slot, with its
+re-pointing.
+
+A server whose parent is not the Claude Code process keeps the old behaviour, because no
+session slot is written or read for it. That covers a Language Server started by another
+program, a hand run, and a server started through a wrapper that stays alive as its parent,
+which `uvx` does. A host that could not confirm its parent at its start writes no session
+slot for as long as it lives, and says so in its log. When a second host of the same Claude
+Code process and workspace starts, it takes the session slot; when it exits, the first
+host's slot is not restored.
+
+A server started from code older than this decision reports no owner and writes no session
+slot, so a delegator can hold it only through the workspace slot, and an older delegator
+reads the workspace slot only. The route line of a delegated call says `own` or `slot`.
+Unchanged: a rebuild of the offline index that runs on a Language Server does not reach the
+MCP server's own model and graph builders, which serve a call that runs locally, until the
+MCP server restarts.

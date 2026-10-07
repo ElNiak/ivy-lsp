@@ -36,6 +36,17 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   propagation analysis records that legitimately are not diagnostics.
 - Cleared the audit-fence ALLOWLIST. The set is now empty; new
   transitional entries require an issue link before re-introduction.
+- A session's delegated MCP tools follow its own Language Server. A
+  Language Server whose parent is a confirmed Claude Code process writes a
+  session slot, `ivy-sidecar-<workspace hash>-<Claude Code pid>.port`,
+  beside the workspace slot, and names that process as `claude_code_pid`
+  in `/health`. A session's MCP server holds its own Language Server's
+  port first and the workspace slot's otherwise, is no longer re-pointed
+  when a peer's Language Server starts, and drops a held port that stops
+  answering. A server whose parent is not the Claude Code process keeps
+  the workspace slot only. `start_mcp_http_thread` returns a fourth value,
+  the session slot's path. See
+  `docs/adr/0003-a-sessions-delegated-tools-follow-its-own-language-server.md`.
 
 ### Added
 
