@@ -5,7 +5,7 @@ from ivy_lsp.core.rfc.cache import RfcCache
 from ivy_lsp.core.rfc.fetcher import FetchError, FetchResult, fetch_rfc
 from ivy_lsp.core.rfc.parser import ParsedRfc, RfcSection, parse_rfc_text
 from ivy_lsp.core.rfc.search import DataTrackerClient
-from ivy_lsp.core.rfc.service import RfcService
+from ivy_lsp.core.rfc.service import RfcOfflineError, RfcService
 from ivy_lsp.core.rfc.types import (
     CrossReference,
     NormativeStatement,
@@ -25,6 +25,7 @@ __all__ = [
     "RfcCache",
     "RfcDocument",
     "RfcMetadata",
+    "RfcOfflineError",
     "RfcSearchResult",
     "RfcSection",
     "RfcService",

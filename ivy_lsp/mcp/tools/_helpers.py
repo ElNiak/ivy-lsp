@@ -222,6 +222,22 @@ def _typed(payload: dict, tool: str, status: str, reason: str) -> dict:
     return payload
 
 
+def rfc_offline_refusal(exc: Exception, tool: str) -> dict:
+    """Build the typed refusal of RFC offline mode for *tool*.
+
+    The message is the refusal sentence alone, so every tool that needs an
+    RFC refuses in the same words.
+
+    Args:
+        exc: The ``RfcOfflineError`` the RFC service raised.
+        tool: Bare tool name recorded on the outcome envelope.
+
+    Returns:
+        An error payload typed ``ERROR environment_missing``.
+    """
+    return _typed(error_response(str(exc)), tool, _outcome.ERROR, "environment_missing")
+
+
 def mark_includes_unchecked(result: dict[str, Any], source: str, tool: str) -> None:
     """Type a result whose include resolution never ran as INCOMPLETE.
 

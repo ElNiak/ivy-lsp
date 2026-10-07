@@ -104,7 +104,7 @@ def _fetch_local(path: str) -> str:
         raise FetchError(f"Failed to read {path}: {exc}") from exc
 
 
-def _resolve_source(rfc_source: str) -> tuple[str, str]:
+def resolve_source(rfc_source: str) -> tuple[str, str]:
     """Resolve an RFC source string to (kind, identifier).
 
     Returns:
@@ -156,7 +156,7 @@ async def fetch_rfc(
     Returns:
         FetchResult with the RFC text, source identifier, and content hash.
     """
-    kind, identifier = _resolve_source(rfc_source)
+    kind, identifier = resolve_source(rfc_source)
 
     # Check cache
     if use_cache and identifier in _cache:

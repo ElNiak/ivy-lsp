@@ -83,3 +83,118 @@ class TestLocalFiles:
 
     def test_local_file_not_found(self):
         assert self.cache.get_local("rfc9999") is None
+
+
+def _age_on_disk(cache_dir: str, rfc_id: str, filename: str, seconds: float) -> float:
+    """Move a stored entry's fetch time into the past, in the file the cache wrote.
+
+    Returns:
+        The fetch time now stored.
+    """
+    path = os.path.join(cache_dir, rfc_id, filename)
+    with open(path) as f:
+        stored = json.load(f)
+    stored["fetch_time"] -= seconds
+    with open(path, "w") as f:
+        json.dump(stored, f)
+    return stored["fetch_time"]
+
+
+class TestTextAtAnyAge:
+    """An aged text is a miss by default and a hit when any age is asked for."""
+
+    def setup_method(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.cache = RfcCache(cache_dir=self.tmpdir, cache_ttl=3600)
+
+    def _aged_on_disk(self) -> RfcCache:
+        self.cache.put("rfc4271", "BGP text", "hash123", "https://example.com")
+        _age_on_disk(self.tmpdir, "rfc4271", "meta.json", 7200)
+        # A new instance has an empty memory tier, so the read reaches the disk.
+        return RfcCache(cache_dir=self.tmpdir, cache_ttl=3600)
+
+    def test_aged_text_on_disk_is_a_miss_by_default(self):
+        assert self._aged_on_disk().get("rfc4271") is None
+
+    def test_aged_text_on_disk_is_served_at_any_age(self):
+        entry = self._aged_on_disk().get("rfc4271", any_age=True)
+        assert entry is not None
+        assert entry["text"] == "BGP text"
+        assert entry["content_hash"] == "hash123"
+
+    def test_aged_text_in_memory_is_served_at_any_age_and_kept(self):
+        cache = RfcCache(cache_dir=None, cache_ttl=0)
+        cache.put("rfc4271", "BGP text", "hash", "source")
+        time.sleep(0.01)
+        assert cache.get("rfc4271", any_age=True)["text"] == "BGP text"
+        # The read did not evict the aged entry.
+        assert cache.get("rfc4271", any_age=True)["text"] == "BGP text"
+        assert cache.get("rfc4271") is None
+
+
+class TestRecordTier:
+    """The record tier returns a record with the time it was fetched."""
+
+    RECORD = {"doc_id": "RFC4271", "status": "DRAFT STANDARD"}
+
+    def setup_method(self):
+        self.tmpdir = tempfile.mkdtemp()
+        self.cache = RfcCache(cache_dir=self.tmpdir, cache_ttl=3600)
+
+    def _fresh(self) -> RfcCache:
+        return RfcCache(cache_dir=self.tmpdir, cache_ttl=3600)
+
+    def _record_path(self) -> str:
+        return os.path.join(self.tmpdir, "rfc4271", "record.json")
+
+    def test_put_record_returns_the_fetch_time_it_stored(self):
+        before = time.time()
+        fetch_time = self.cache.put_record("rfc4271", self.RECORD)
+        with open(self._record_path()) as f:
+            stored = json.load(f)
+        assert stored["fetch_time"] == fetch_time
+        assert before <= fetch_time <= time.time()
+
+    def test_record_comes_back_with_its_fetch_time(self):
+        fetch_time = self.cache.put_record("rfc4271", self.RECORD)
+        hit = self.cache.get_record("rfc4271")
+        assert hit.record == self.RECORD
+        assert hit.fetch_time == fetch_time
+
+    def test_disk_hit_keeps_the_stored_fetch_time(self):
+        self.cache.put_record("rfc4271", self.RECORD)
+        stored = _age_on_disk(self.tmpdir, "rfc4271", "record.json", 600)
+        fresh = self._fresh()
+        assert fresh.get_record("rfc4271").fetch_time == stored
+        # The second read is served from memory, with the same time.
+        assert fresh.get_record("rfc4271").fetch_time == stored
+
+    def test_aged_record_is_a_miss_by_default(self):
+        self.cache.put_record("rfc4271", self.RECORD)
+        _age_on_disk(self.tmpdir, "rfc4271", "record.json", 7200)
+        assert self._fresh().get_record("rfc4271") is None
+
+    def test_aged_record_on_disk_is_served_at_any_age_with_its_fetch_time(self):
+        self.cache.put_record("rfc4271", self.RECORD)
+        stored = _age_on_disk(self.tmpdir, "rfc4271", "record.json", 7200)
+        hit = self._fresh().get_record("rfc4271", any_age=True)
+        assert hit.record == self.RECORD
+        assert hit.fetch_time == stored
+
+    def test_aged_record_in_memory_is_served_at_any_age_and_kept(self):
+        cache = RfcCache(cache_dir=None, cache_ttl=0)
+        fetch_time = cache.put_record("rfc4271", self.RECORD)
+        time.sleep(0.01)
+        assert cache.get_record("rfc4271", any_age=True).fetch_time == fetch_time
+        assert cache.get_record("rfc4271", any_age=True).record == self.RECORD
+        assert cache.get_record("rfc4271") is None
+
+    def test_record_with_no_fetch_time_is_a_miss_at_any_age(self):
+        self.cache.put_record("rfc4271", self.RECORD)
+        with open(self._record_path()) as f:
+            stored = json.load(f)
+        del stored["fetch_time"]
+        with open(self._record_path(), "w") as f:
+            json.dump(stored, f)
+        assert self._fresh().get_record("rfc4271") is None
+        assert self._fresh().get_record("rfc4271", any_age=True) is None

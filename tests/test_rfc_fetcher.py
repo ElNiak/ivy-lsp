@@ -9,25 +9,25 @@ from ivy_lsp.core.rfc.fetcher import (
     FetchError,
     FetchResult,
     _compute_hash,
-    _resolve_source,
     clear_cache,
     fetch_rfc,
+    resolve_source,
 )
 
 
 class TestResolveSource:
     def test_rfc_number(self):
-        kind, url = _resolve_source("RFC9000")
+        kind, url = resolve_source("RFC9000")
         assert kind == "rfc"
         assert "9000" in url
 
     def test_bare_number(self):
-        kind, url = _resolve_source("9000")
+        kind, url = resolve_source("9000")
         assert kind == "rfc"
         assert "9000" in url
 
     def test_draft(self):
-        kind, url = _resolve_source("draft-ietf-quic-transport-34")
+        kind, url = resolve_source("draft-ietf-quic-transport-34")
         assert kind == "draft"
         assert "draft-ietf-quic-transport-34" in url
 
@@ -36,20 +36,20 @@ class TestResolveSource:
             f.write(b"test content")
             path = f.name
         try:
-            kind, resolved = _resolve_source(path)
+            kind, resolved = resolve_source(path)
             assert kind == "local"
             assert resolved == os.path.abspath(path)
         finally:
             os.unlink(path)
 
     def test_url(self):
-        kind, url = _resolve_source("https://example.com/rfc.txt")
+        kind, url = resolve_source("https://example.com/rfc.txt")
         assert kind == "url"
         assert url == "https://example.com/rfc.txt"
 
     def test_invalid_source(self):
         with pytest.raises(FetchError):
-            _resolve_source("not-a-valid-source")
+            resolve_source("not-a-valid-source")
 
 
 class TestComputeHash:
@@ -100,5 +100,5 @@ class TestFetchRfcLocal:
     @pytest.mark.asyncio
     async def test_fetch_nonexistent_file_error(self):
         with pytest.raises(FetchError):
-            # This won't match as local file, so _resolve_source will fail
+            # This won't match as local file, so resolve_source will fail
             await fetch_rfc("/nonexistent/path/to/rfc.txt")

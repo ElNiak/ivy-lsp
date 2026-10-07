@@ -46,12 +46,23 @@ class RfcMetadata:
 
 @dataclass
 class RfcDocument:
-    """A fully parsed RFC document."""
+    """A fully parsed RFC document.
+
+    Attributes:
+        number: RFC id (e.g. "rfc4271").
+        title: The document's title.
+        sections: Parsed sections; empty for a metadata-only document.
+        metadata: Metadata fields.
+        record_fetched_at: When the RFC Editor record behind ``metadata`` was
+            fetched, in seconds since the epoch. None for a document parsed
+            from text.
+    """
 
     number: str
     title: str
     sections: List[RfcSection]
     metadata: RfcMetadata = field(default_factory=RfcMetadata)
+    record_fetched_at: Optional[float] = None
 
 
 @dataclass

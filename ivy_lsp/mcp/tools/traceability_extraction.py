@@ -16,9 +16,13 @@ from typing import Any, Literal
 
 from ivy_lsp.core.rfc.analyzer import RfcAnalyzer
 from ivy_lsp.core.rfc.parser import RfcSection, parse_rfc_text
+from ivy_lsp.core.rfc.service import RfcOfflineError
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, safe_tool
-from ivy_lsp.mcp.tools._helpers import validated_identifier_or_error
+from ivy_lsp.mcp.tools._helpers import (
+    rfc_offline_refusal,
+    validated_identifier_or_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -252,11 +256,12 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
         fetch_result = None
         # If rfc_source is provided, fetch and optionally filter by section
         if rfc_source:
+            if ctx.rfc_service is None:
+                return _tc.finish(error_response("RFC service not initialized."))
             try:
-                from ivy_lsp.core.rfc.fetcher import fetch_rfc
                 from ivy_lsp.core.rfc.parser import get_section_text
 
-                fetch_result = await fetch_rfc(rfc_source)
+                fetch_result = await ctx.rfc_service.fetch_source(rfc_source)
                 parsed = parse_rfc_text(fetch_result.text)
 
                 # Auto-detect rfc_name if not provided
@@ -270,6 +275,8 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                 else:
                     rfc_text = fetch_result.text
 
+            except RfcOfflineError as exc:
+                return _tc.finish(rfc_offline_refusal(exc, "ivy_extract_requirements"))
             except Exception as exc:
                 logger.warning(
                     "[ivy_extract_requirements] failed to fetch RFC %r: %s",
@@ -454,6 +461,9 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
         elif mode == "staleness":
             from ivy_lsp.core.rfc.staleness import check_staleness
 
+            if ctx.rfc_service is None:
+                return _tc.finish(error_response("RFC service not initialized."))
+
             reports = []
             for mpath in all_manifests:
                 result = load_manifest_with_metadata(mpath)
@@ -508,6 +518,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                     manifest_hash=meta.content_hash,
                     rfc_number=rfc_num,
                     check_online=check_online,
+                    rfc_service=ctx.rfc_service,
                 )
                 reports.append(
                     {
@@ -529,14 +540,17 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                     error_response("rfc_source is required for mode='refresh'")
                 )
 
+            if ctx.rfc_service is None:
+                return _tc.finish(error_response("RFC service not initialized."))
+
             # Fetch and extract new requirements
             try:
-                from ivy_lsp.core.rfc.fetcher import fetch_rfc
-
-                fetch_result = await fetch_rfc(rfc_source)
+                fetch_result = await ctx.rfc_service.fetch_source(rfc_source)
 
                 # Extract requirements from fetched text
                 new_reqs = await _ivy_extract_requirements_logic(fetch_result.text)
+            except RfcOfflineError as exc:
+                return _tc.finish(rfc_offline_refusal(exc, "ivy_manifest"))
             except Exception as exc:
                 logger.warning(
                     "[ivy_manifest] failed to fetch/parse %r: %s", rfc_source, exc

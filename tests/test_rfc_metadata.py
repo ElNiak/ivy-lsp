@@ -8,8 +8,10 @@ Hermetic: every fetch is patched, no test reaches the network.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -17,7 +19,7 @@ import pytest
 
 from ivy_lsp.core.rfc.cache import RfcCache
 from ivy_lsp.core.rfc.fetcher import FetchError
-from ivy_lsp.core.rfc.service import RfcService
+from ivy_lsp.core.rfc.service import RFC_OFFLINE_REFUSAL, RfcOfflineError, RfcService
 from ivy_lsp.mcp.tools.rfc_tools import _rfc_get_impl
 from tests._silent_handlers import find_silent_broad_handlers
 from tests.helpers.mcp_helpers import get_mcp_app
@@ -44,7 +46,6 @@ EXPECTED_METADATA = {
 }
 
 SERVICE_FETCH = "ivy_lsp.core.rfc.service.fetch_rfc_record"
-STALENESS_FETCH = "ivy_lsp.core.rfc.staleness.fetch_rfc_record"
 
 
 def _ctx(service) -> SimpleNamespace:
@@ -71,6 +72,87 @@ class TestMetadataPopulated:
         assert "note" not in result
 
 
+def _stored_fetch_time(cache_dir, age_by: float = 0) -> float:
+    """Read the record's stored fetch time, first moving it *age_by* seconds back."""
+    path = cache_dir / "rfc4271" / "record.json"
+    stored = json.loads(path.read_text())
+    if age_by:
+        stored["fetch_time"] -= age_by
+        path.write_text(json.dumps(stored))
+    return stored["fetch_time"]
+
+
+def _as_result_writes_it(fetch_time: float) -> str:
+    return datetime.fromtimestamp(fetch_time, tz=timezone.utc).isoformat(
+        timespec="seconds"
+    )
+
+
+class TestRecordFetchDate:
+    """A metadata result names when its record was fetched, online and offline."""
+
+    @pytest.mark.asyncio
+    async def test_online_result_names_the_fetch_date_beside_the_format(self, tmp_path):
+        service = RfcService(cache_dir=str(tmp_path))
+        with patch(SERVICE_FETCH, return_value=RECORD):
+            result = await _rfc_get_impl("4271", "metadata", _ctx(service))
+
+        fetched_at = result["record_fetched_at"]
+        assert fetched_at == _as_result_writes_it(_stored_fetch_time(tmp_path))
+        assert fetched_at.endswith("+00:00")
+        assert "." not in fetched_at
+        assert result["metadata"] == EXPECTED_METADATA
+
+    @pytest.mark.asyncio
+    async def test_cached_record_keeps_the_date_of_its_fetch(self, tmp_path):
+        with patch(SERVICE_FETCH, return_value=RECORD):
+            await _rfc_get_impl(
+                "4271", "metadata", _ctx(RfcService(cache_dir=str(tmp_path)))
+            )
+        stored = _stored_fetch_time(tmp_path, age_by=600)
+
+        service = RfcService(cache_dir=str(tmp_path))
+        with patch(SERVICE_FETCH, side_effect=_must_not_fetch):
+            from_disk = await _rfc_get_impl("4271", "metadata", _ctx(service))
+            from_memory = await _rfc_get_impl("4271", "metadata", _ctx(service))
+        assert from_disk["record_fetched_at"] == _as_result_writes_it(stored)
+        assert from_memory["record_fetched_at"] == _as_result_writes_it(stored)
+
+    @pytest.mark.asyncio
+    async def test_aged_record_is_served_in_rfc_offline_mode_with_its_date(
+        self, tmp_path
+    ):
+        with patch(SERVICE_FETCH, return_value=RECORD):
+            await _rfc_get_impl(
+                "4271", "metadata", _ctx(RfcService(cache_dir=str(tmp_path)))
+            )
+        stored = _stored_fetch_time(tmp_path, age_by=7200)
+
+        offline = RfcService(cache_dir=str(tmp_path), offline=True)
+        with patch(SERVICE_FETCH, side_effect=_must_not_fetch):
+            result = await _rfc_get_impl("4271", "metadata", _ctx(offline))
+        assert result["status"] == "ok"
+        assert result["metadata"] == EXPECTED_METADATA
+        assert result["record_fetched_at"] == _as_result_writes_it(stored)
+
+    @pytest.mark.asyncio
+    async def test_aged_record_is_fetched_again_online(self, tmp_path):
+        with patch(SERVICE_FETCH, return_value=RECORD):
+            await _rfc_get_impl(
+                "4271", "metadata", _ctx(RfcService(cache_dir=str(tmp_path)))
+            )
+        aged = _stored_fetch_time(tmp_path, age_by=7200)
+
+        online = RfcService(cache_dir=str(tmp_path))
+        with patch(SERVICE_FETCH, return_value=RECORD) as fetch:
+            result = await _rfc_get_impl("4271", "metadata", _ctx(online))
+        assert fetch.call_count == 1
+        assert _stored_fetch_time(tmp_path) > aged
+        assert result["record_fetched_at"] == _as_result_writes_it(
+            _stored_fetch_time(tmp_path)
+        )
+
+
 class TestMetadataUnavailable:
     @staticmethod
     def _assert_environment_missing(result):
@@ -86,6 +168,7 @@ class TestMetadataUnavailable:
         with patch(SERVICE_FETCH, side_effect=_must_not_fetch):
             result = await _rfc_get_impl("4271", "metadata", _ctx(service))
         self._assert_environment_missing(result)
+        assert result["message"] == RFC_OFFLINE_REFUSAL
 
     @pytest.mark.asyncio
     async def test_failed_fetch_is_environment_missing(self, tmp_path):
@@ -122,13 +205,14 @@ class TestRecordCacheTiers:
 
 
 class TestStalenessMetadata:
-    def test_failure_returns_empty_and_warns(self, caplog):
+    @pytest.mark.asyncio
+    async def test_failure_returns_empty_and_warns(self, caplog):
         """Ticket 13 ruling 1 via engine-landing 46: the {} contract stays, now visible."""
         from ivy_lsp.core.rfc.staleness import _fetch_rfc_metadata
 
-        with patch(STALENESS_FETCH, side_effect=FetchError("boom")):
+        with patch(SERVICE_FETCH, side_effect=FetchError("boom")):
             with caplog.at_level(logging.DEBUG, logger="ivy_lsp.core.rfc.staleness"):
-                assert _fetch_rfc_metadata("4271") == {}
+                assert await _fetch_rfc_metadata("4271", RfcService()) == {}
         warnings = [
             r
             for r in caplog.records
@@ -136,15 +220,24 @@ class TestStalenessMetadata:
         ]
         assert warnings
 
-    def test_success_keeps_the_same_selection(self):
+    @pytest.mark.asyncio
+    async def test_success_keeps_the_same_selection(self):
         """Ticket 13 ruling 1 via engine-landing 46: same selection as before."""
         from ivy_lsp.core.rfc.staleness import _fetch_rfc_metadata
 
-        with patch(STALENESS_FETCH, return_value=RECORD):
-            assert _fetch_rfc_metadata("4271") == {
+        with patch(SERVICE_FETCH, return_value=RECORD):
+            assert await _fetch_rfc_metadata("4271", RfcService()) == {
                 "updated_by": ["RFC6286"],
                 "errata": ["https://www.rfc-editor.org/errata/rfc4271"],
             }
+
+    @pytest.mark.asyncio
+    async def test_refusal_is_raised_not_turned_into_an_empty_selection(self):
+        from ivy_lsp.core.rfc.staleness import _fetch_rfc_metadata
+
+        with patch(SERVICE_FETCH, side_effect=_must_not_fetch):
+            with pytest.raises(RfcOfflineError):
+                await _fetch_rfc_metadata("4271", RfcService(offline=True))
 
 
 class TestFetchRfcRecord:

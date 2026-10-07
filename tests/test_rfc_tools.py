@@ -1,12 +1,20 @@
 """Tests for RFC MCP tools."""
 
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from ivy_lsp.core.rfc.fetcher import FetchResult
-from ivy_lsp.core.rfc.service import RfcService
+from ivy_lsp.core.rfc.fetcher import FetchError, FetchResult
+from ivy_lsp.core.rfc.service import RFC_OFFLINE_REFUSAL, RfcService
+from ivy_lsp.mcp.context import ToolContext
+from ivy_lsp.mcp.server import create_mcp_app
+from ivy_lsp.mcp.tools.rfc_tools import (
+    _rfc_get_impl,
+    _rfc_search_impl,
+    _rfc_section_impl,
+)
 
 SAMPLE_RFC_TEXT = """\
 Network Working Group                                         Y. Rekhter
@@ -83,15 +91,106 @@ class TestIvyRfcSectionTool:
         assert any(r.target_section == "1" for r in refs)
 
 
+# The fetcher's one network call and the search client's.
+NETWORK = "ivy_lsp.core.rfc.fetcher._fetch_url"
+SEARCH_NETWORK = "ivy_lsp.core.rfc.search._fetch_json"
+
+
+def _ctx(service) -> SimpleNamespace:
+    return SimpleNamespace(rfc_service=service)
+
+
+def _must_not_fetch(*_args, **_kwargs):
+    pytest.fail("a network fetch was attempted")
+
+
+def _assert_refused(result: dict) -> None:
+    """The typed refusal of RFC offline mode, and nothing that reads as an answer."""
+    assert result["success"] is False
+    assert result["message"] == RFC_OFFLINE_REFUSAL
+    assert result["outcome"]["tool"] == "ivy_rfc"
+    assert result["outcome"]["status"] == "ERROR"
+    assert result["outcome"]["reason"] == "environment_missing"
+    assert result["outcome"]["detail"] == RFC_OFFLINE_REFUSAL
+    for answer_key in ("results", "count", "sections", "text", "metadata"):
+        assert answer_key not in result
+
+
 class TestIvyRfcSearchTool:
+    @pytest.mark.asyncio
+    async def test_offline_search_is_the_typed_refusal(self):
+        service = RfcService(offline=True)
+        with patch(SEARCH_NETWORK, side_effect=_must_not_fetch):
+            result = await _rfc_search_impl("BGP", 10, _ctx(service))
+        _assert_refused(result)
+
+
+class TestIvyRfcInOfflineMode:
     def setup_method(self):
-        self.service = RfcService()
+        self.tmpdir = tempfile.mkdtemp()
+        self.offline = RfcService(cache_dir=self.tmpdir, offline=True)
 
     @pytest.mark.asyncio
-    async def test_offline_returns_empty(self):
-        self.service._offline = True
-        results = await self.service.search("BGP")
-        assert results == []
+    @pytest.mark.parametrize("fmt", ["full", "sections", "metadata"])
+    async def test_get_miss_is_the_typed_refusal(self, fmt):
+        with patch(NETWORK, side_effect=_must_not_fetch):
+            result = await _rfc_get_impl("4271", fmt, _ctx(self.offline))
+        _assert_refused(result)
+
+    @pytest.mark.asyncio
+    async def test_section_miss_is_the_typed_refusal(self):
+        with patch(NETWORK, side_effect=_must_not_fetch):
+            result = await _rfc_section_impl("4271", "2", True, _ctx(self.offline))
+        _assert_refused(result)
+
+    @pytest.mark.asyncio
+    async def test_cached_text_is_served_to_get_and_section(self):
+        with patch(NETWORK, return_value=SAMPLE_RFC_TEXT):
+            await RfcService(cache_dir=self.tmpdir).fetch_source("4271")
+        with patch(NETWORK, side_effect=_must_not_fetch):
+            got = await _rfc_get_impl("4271", "full", _ctx(self.offline))
+            section = await _rfc_section_impl("4271", "2", True, _ctx(self.offline))
+        assert got["status"] == "ok"
+        assert len(got["sections"]) >= 3
+        assert section["status"] == "ok"
+        assert "MUST" in section["text"]
+
+
+class TestIvyRfcOnlineFailure:
+    """A fetch that fails online reads as it did before RFC offline mode was typed."""
+
+    def setup_method(self):
+        self.service = RfcService(cache_dir=tempfile.mkdtemp())
+
+    @pytest.mark.asyncio
+    async def test_failed_get_is_an_untyped_failure(self):
+        with patch(NETWORK, side_effect=FetchError("boom")):
+            result = await _rfc_get_impl("4271", "full", _ctx(self.service))
+        assert result["success"] is False
+        assert result["message"].startswith("Failed to fetch RFC 4271:")
+        assert "outcome" not in result
+
+    @pytest.mark.asyncio
+    async def test_failed_section_is_an_untyped_failure(self):
+        with patch(NETWORK, side_effect=FetchError("boom")):
+            result = await _rfc_section_impl("4271", "2", True, _ctx(self.service))
+        assert result["success"] is False
+        assert result["message"].startswith("Failed to fetch RFC 4271:")
+        assert "outcome" not in result
+
+
+class TestIvyRfcDescription:
+    @pytest.mark.asyncio
+    async def test_description_states_what_rfc_offline_mode_does(self, tmp_path):
+        app = create_mcp_app(ToolContext(root=str(tmp_path), executor=None))
+        description = next(
+            tool.description
+            for tool in await app.list_tools()
+            if tool.name == "ivy_rfc"
+        )
+        assert "RFC offline mode" in description
+        assert "record_fetched_at" in description
+        assert "environment_missing" in description
 
 
 class TestToolMetadataRegistration:
