@@ -1,5 +1,6 @@
 """Shared fixtures for Ivy LSP tests."""
 
+import logging
 import os
 import subprocess
 from pathlib import Path
@@ -32,6 +33,21 @@ def _reset_ivy_install_record(monkeypatch):
     next.
     """
     monkeypatch.setattr(ivy_environment, "_recorded_install", None)
+
+
+@pytest.fixture(autouse=True)
+def _restore_ivy_lsp_logger_level():
+    """Leave the ``ivy_lsp`` logger at the level each test found it.
+
+    ``_setup_indexer`` sets that level from the activity-level setting, as a
+    server start should. Without this, a test that runs it in-process would
+    leave every later test on the same worker with its DEBUG records dropped
+    below the ``ivy_lsp`` logger.
+    """
+    package_logger = logging.getLogger("ivy_lsp")
+    level = package_logger.level
+    yield
+    package_logger.setLevel(level)
 
 
 @pytest.fixture(autouse=True)
