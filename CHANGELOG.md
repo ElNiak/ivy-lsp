@@ -81,6 +81,20 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   compile record is now true for a symbol whose range is the boolean sort;
   it was false for every symbol. See
   `docs/adr/0002-a-compile-writes-no-row-into-the-semantic-model.md`.
+- RFC offline mode (`IVY_LSP_RFC_OFFLINE`, the `rfc_offline` key) covers every
+  RFC fetch. `ivy_extract_requirements`, `ivy_manifest(mode="refresh")` and
+  `ivy_manifest(mode="staleness")` now reach an RFC through the RFC service;
+  they fetched from the network whatever the flag said. With the mode on, a
+  cached text or record is served whatever its age (it used to expire after
+  `rfc_cache_ttl` although the text was on disk), a local file path is read
+  from disk, and any other request is refused with the typed
+  `ERROR environment_missing` and one sentence that names the mode. A search
+  is refused the same way; it used to answer with no results. The staleness
+  check skips a fetch it may not make and says so in its report, and never
+  reports a match it did not verify. Online, extraction and the manifest
+  refresh read the disk cache, and the staleness check still fetches anew.
+  An `ivy_rfc(format="metadata")` result gains `record_fetched_at`, the time
+  the RFC Editor record was fetched (ISO 8601, UTC), with the mode on or off.
 
 ## [Unreleased] — Phase 1 Diagnostic IR Migration
 
