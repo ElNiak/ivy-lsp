@@ -47,9 +47,18 @@ class LostInFlight:
     cause: str
 
 
+#: The rules a delegator holds a sidecar port by. Own: the port its session
+#: slot names, a Language Server with the same Claude Code parent. Slot: the
+#: port the workspace slot names, whichever host started last.
+ROUTE_OWN = "own"
+ROUTE_SLOT = "slot"
+
 # --- Global sidecar client state ---
 _sidecar_client: Any | None = None
-_sidecar_port: int | None = None  # Discovered port (set by monitor thread)
+# The held port and the rule that chose it, as one value: the monitor thread
+# replaces it in a single assignment, so a reader never pairs a port with
+# another port's rule.
+_sidecar_route: tuple[int, str] | None = None
 
 
 def get_sidecar_client() -> Any | None:
@@ -65,13 +74,43 @@ def set_sidecar_client(client: Any | None) -> None:
 
 def get_sidecar_port() -> int | None:
     """Read the discovered sidecar port. Set by the monitor thread."""
-    return _sidecar_port
+    route = _sidecar_route
+    return route[0] if route is not None else None
 
 
 def set_sidecar_port(port: int | None) -> None:
-    """Store the discovered sidecar port (monitor thread writes, safe_tool reads)."""
-    global _sidecar_port
-    _sidecar_port = port
+    """Store a sidecar port with no rule of its own, or clear the held route.
+
+    The monitor stores the port together with its rule
+    (:func:`set_sidecar_route`). A port stored here is recorded under the
+    workspace slot's rule, the one that asks nothing about whose host it is.
+    """
+    set_sidecar_route(None if port is None else (port, ROUTE_SLOT))
+
+
+def get_sidecar_route() -> tuple[int, str] | None:
+    """The held sidecar port and the rule that chose it, or ``None``.
+
+    Returns:
+        ``(port, ROUTE_OWN)`` or ``(port, ROUTE_SLOT)``.
+    """
+    return _sidecar_route
+
+
+def set_sidecar_route(route: tuple[int, str] | None) -> None:
+    """Replace the held route (monitor thread writes, safe_tool reads)."""
+    global _sidecar_route
+    _sidecar_route = route
+
+
+def sidecar_route_rule(port: int) -> str | None:
+    """The rule *port* is held by, or ``None`` when it is not the held port.
+
+    For a caller that has already read the port and wants its rule: the answer
+    is ``None`` if the monitor replaced the route in between.
+    """
+    route = _sidecar_route
+    return route[1] if route is not None and route[0] == port else None
 
 
 def _runtime_dir() -> str:
@@ -222,8 +261,30 @@ async def _fetch_health(port: int) -> dict | None:
     return await asyncio.to_thread(_fetch_health_sync, port)
 
 
-async def validate_sidecar_workspace(port: int, expected_root: str) -> bool:
-    """Check that the sidecar's ``workspace_root`` matches ours."""
+async def validate_sidecar_workspace(
+    port: int,
+    expected_root: str,
+    owner_pid: int | None = None,
+    *,
+    quiet: bool = False,
+) -> bool:
+    """Check that the sidecar on *port* is one this delegator may hold.
+
+    Args:
+        port: The sidecar's port.
+        expected_root: This delegator's workspace root, which the sidecar's
+            ``workspace_root`` must equal.
+        owner_pid: When given, the sidecar must also name this Claude Code
+            process as the one it serves. A session slot left by a killed
+            host can name a port a peer's host has since taken, and the root
+            alone would accept that peer as the session's own.
+        quiet: Skip the warnings about the sidecar's model status and
+            budgets. They are for the poll that adopts a port, not for every
+            later poll that finds it still qualifies.
+
+    Returns:
+        Whether the sidecar qualifies.
+    """
     health = await _fetch_health(port)
     if health is None:
         return False
@@ -239,6 +300,16 @@ async def validate_sidecar_workspace(port: int, expected_root: str) -> bool:
             "Workspace mismatch: ours=%s sidecar=%s", expected_root, sidecar_root
         )
         return False
+    if owner_pid is not None and health.get("claude_code_pid") != owner_pid:
+        logger.debug(
+            "Sidecar on port %d serves Claude Code process %s, not ours (%d)",
+            port,
+            health.get("claude_code_pid"),
+            owner_pid,
+        )
+        return False
+    if quiet:
+        return True
     if health.get("model_status") == "error":
         logger.warning(
             "Sidecar on port %d reports its model status as error: %s",

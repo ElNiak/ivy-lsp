@@ -112,3 +112,108 @@ def test_read_port_file_returns_none_when_ws_hash_is_none():
     from ivy_lsp.mcp.client import read_port_file
 
     assert read_port_file("/tmp") is None
+
+
+# ---------------------------------------------------------------------------
+# Whose sidecar: the owner check and the held route
+# ---------------------------------------------------------------------------
+
+
+async def test_validate_with_an_owner_accepts_the_sidecar_that_serves_it():
+    from ivy_lsp.mcp.client import validate_sidecar_workspace
+
+    with patch("ivy_lsp.mcp.client._fetch_health") as mock_fetch:
+        mock_fetch.return_value = {
+            "workspace_root": "/my/workspace",
+            "claude_code_pid": 4242,
+        }
+        assert await validate_sidecar_workspace(19847, "/my/workspace", 4242) is True
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"workspace_root": "/my/workspace", "claude_code_pid": 5151},
+        {"workspace_root": "/my/workspace", "claude_code_pid": None},
+        {"workspace_root": "/my/workspace"},
+    ],
+    ids=["another-owner", "no-owner", "a-body-without-the-field"],
+)
+async def test_validate_with_an_owner_rejects_any_other_sidecar(body):
+    """The root alone would accept a peer's host as the session's own."""
+    from ivy_lsp.mcp.client import validate_sidecar_workspace
+
+    with patch("ivy_lsp.mcp.client._fetch_health") as mock_fetch:
+        mock_fetch.return_value = body
+        assert await validate_sidecar_workspace(19847, "/my/workspace", 4242) is False
+        # Without an owner the same sidecar still qualifies by its root.
+        assert await validate_sidecar_workspace(19847, "/my/workspace") is True
+
+
+async def test_a_quiet_validation_decides_the_same_and_warns_of_nothing(caplog):
+    import logging
+
+    from ivy_lsp.mcp.client import validate_sidecar_workspace
+
+    body = {
+        "workspace_root": "/my/workspace",
+        "model_status": "error",
+        "model_error": "RuntimeError: boom",
+        "budgets": {"tool_timeout_scale": 99.0},
+    }
+    caplog.set_level(logging.DEBUG, logger="ivy_lsp.mcp.client")
+    with patch("ivy_lsp.mcp.client._fetch_health") as mock_fetch:
+        mock_fetch.return_value = body
+        assert await validate_sidecar_workspace(1, "/my/workspace", quiet=True) is True
+        quiet_warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert await validate_sidecar_workspace(1, "/my/workspace") is True
+        loud_warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    assert quiet_warnings == []
+    assert len(loud_warnings) == 2  # the model error and the budget skew
+
+
+@pytest.fixture
+def clean_route():
+    from ivy_lsp.mcp import client
+
+    old_route = client.get_sidecar_route()
+    client.set_sidecar_route(None)
+    yield client
+    client.set_sidecar_route(old_route)
+
+
+def test_the_route_is_the_port_and_its_rule(clean_route):
+    client = clean_route
+
+    client.set_sidecar_route((19847, client.ROUTE_OWN))
+
+    assert client.get_sidecar_route() == (19847, client.ROUTE_OWN)
+    assert client.get_sidecar_port() == 19847
+    assert client.sidecar_route_rule(19847) == client.ROUTE_OWN
+
+
+def test_no_route_is_no_port_and_no_rule(clean_route):
+    client = clean_route
+
+    assert client.get_sidecar_route() is None
+    assert client.get_sidecar_port() is None
+    assert client.sidecar_route_rule(19847) is None
+
+
+def test_a_rule_is_answered_only_for_the_held_port(clean_route):
+    """A caller that read the port before the monitor replaced the route."""
+    client = clean_route
+    client.set_sidecar_route((19848, client.ROUTE_OWN))
+
+    assert client.sidecar_route_rule(19847) is None
+
+
+def test_a_port_set_without_a_rule_is_held_as_the_workspace_slots(clean_route):
+    client = clean_route
+
+    client.set_sidecar_port(19847)
+    assert client.get_sidecar_route() == (19847, client.ROUTE_SLOT)
+
+    client.set_sidecar_port(None)
+    assert client.get_sidecar_route() is None

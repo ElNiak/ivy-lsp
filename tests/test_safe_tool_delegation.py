@@ -131,6 +131,63 @@ async def test_non_local_only_delegates_to_sidecar():
         sidecar_client.set_sidecar_port(old_port)
 
 
+async def _route_line(caplog, route) -> str:
+    """The one ``[TOOL-ROUTE] … -> sidecar`` line of a delegated call."""
+    old_route = sidecar_client.get_sidecar_route()
+    caplog.set_level(logging.DEBUG, logger="ivy_lsp.mcp.tools")
+    try:
+        sidecar_client.set_sidecar_route(route)
+        with patch(
+            "ivy_lsp.mcp.tools.call_sidecar_once",
+            new_callable=AsyncMock,
+            return_value=MagicMock(spec=CallToolResult),
+        ):
+            await _try_sidecar_delegation("ivy_verify", {"test_file": "t.ivy"}, 900.0)
+    finally:
+        sidecar_client.set_sidecar_route(old_route)
+    (line,) = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "ivy_lsp.mcp.tools" and "-> sidecar" in r.getMessage()
+    ]
+    return line
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule", [sidecar_client.ROUTE_OWN, sidecar_client.ROUTE_SLOT])
+async def test_the_route_line_says_whose_server_the_call_goes_to(caplog, rule):
+    """A reading must tell the session's own server from the workspace slot's."""
+    line = await _route_line(caplog, (19847, rule))
+
+    assert f"-> sidecar (port 19847, {rule}, delegation deadline" in line
+
+
+@pytest.mark.asyncio
+async def test_the_route_line_says_so_when_the_port_has_no_recorded_rule(caplog):
+    old_route = sidecar_client.get_sidecar_route()
+    caplog.set_level(logging.DEBUG, logger="ivy_lsp.mcp.tools")
+    try:
+        sidecar_client.set_sidecar_route(None)
+        with (
+            patch("ivy_lsp.mcp.tools.get_sidecar_port", return_value=19847),
+            patch(
+                "ivy_lsp.mcp.tools.call_sidecar_once",
+                new_callable=AsyncMock,
+                return_value=MagicMock(spec=CallToolResult),
+            ),
+        ):
+            await _try_sidecar_delegation("ivy_verify", {"test_file": "t.ivy"}, 900.0)
+    finally:
+        sidecar_client.set_sidecar_route(old_route)
+
+    (line,) = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "ivy_lsp.mcp.tools" and "-> sidecar" in r.getMessage()
+    ]
+    assert "-> sidecar (port 19847, rule not recorded, delegation deadline" in line
+
+
 # ---------------------------------------------------------------------------
 # _error_result helper tests
 # ---------------------------------------------------------------------------

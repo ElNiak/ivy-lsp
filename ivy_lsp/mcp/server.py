@@ -25,7 +25,11 @@ from ivy_lsp.core.parsing.parser_session import ivy_build_gate
 # continue to work after tool handlers moved to ``ivy_lsp.mcp.tools.*``.
 from ivy_lsp.core.verification import run_ivy_check as shared_ivy_check  # noqa: F401
 from ivy_lsp.infra.config import get_config
-from ivy_lsp.infra.observability.session import workspace_hash
+from ivy_lsp.infra.observability.session import (
+    CLAUDE_CONFIRMED,
+    claude_process_state,
+    workspace_hash,
+)
 from ivy_lsp.infra.utils.basename_cache import BasenameCache
 from ivy_lsp.infra.utils.lazy_builder import LazyAsyncBuilder
 from ivy_lsp.mcp import client as sidecar_client
@@ -62,23 +66,114 @@ class _ServerProxy:
     workspace_root: str = ""  # H3: for relative path output
 
 
+async def _qualifying_route(
+    ws_hash: str,
+    workspace_root: str,
+    owner_pid: int | None,
+    held: tuple[int, str] | None,
+) -> tuple[int, str] | None:
+    """The sidecar this delegator may hold right now: own first, then the slot.
+
+    Own: the session slot of *owner_pid* names a port whose ``/health``
+    answers with this workspace root and that owner. A Language Server sees
+    only its own session's saves, so a session's tools belong on its own
+    server whenever it has one. Slot: the workspace slot's port, when its
+    ``/health`` answers with this workspace root.
+
+    Args:
+        ws_hash: The workspace hash both slots are keyed on.
+        workspace_root: This delegator's workspace root.
+        owner_pid: This process's parent once it is a confirmed Claude Code
+            process; ``None`` reads no session slot.
+        held: The route held now. A candidate equal to it is re-validated
+            without its adoption warnings.
+
+    Returns:
+        ``(port, rule)``, or ``None`` when no sidecar qualifies.
+    """
+    if owner_pid is not None:
+        port = sidecar_client.read_session_slot(ws_hash, owner_pid)
+        if port is not None:
+            route = (port, sidecar_client.ROUTE_OWN)
+            if await sidecar_client.validate_sidecar_workspace(
+                port, workspace_root, owner_pid, quiet=route == held
+            ):
+                return route
+    port = sidecar_client.read_port_file(ws_hash=ws_hash)
+    if port is not None:
+        route = (port, sidecar_client.ROUTE_SLOT)
+        if await sidecar_client.validate_sidecar_workspace(
+            port, workspace_root, quiet=route == held
+        ):
+            return route
+        logger.debug(
+            "[SIDECAR-MONITOR] Workspace slot's port %d does not qualify", port
+        )
+    return None
+
+
+def _next_poll_interval(
+    route: tuple[int, str] | None, *, elapsed: float, base: float, held: float
+) -> float:
+    """How long the monitor sleeps before its next poll.
+
+    Args:
+        route: The route held after this poll.
+        elapsed: Seconds the monitor has slept so far.
+        base: The first minute's interval while no port is held.
+        held: The interval while a port is held.
+
+    Returns:
+        *held* while a port is held; else *base* for the first minute and at
+        least 10 s after it.
+    """
+    if route is not None:
+        return held
+    return base if elapsed <= 60 else max(base, 10.0)
+
+
+def _describe_route(route: tuple[int, str] | None) -> str:
+    """A held route in words, for the monitor's lines."""
+    return "no port" if route is None else f"port {route[0]} by rule {route[1]}"
+
+
 async def _sidecar_monitor(
     workspace_root: str,
     _poll_interval: float = 2.0,
     _max_iterations: int = 0,
+    _held_interval: float = 30.0,
 ) -> None:
-    """Background task: poll for sidecar port file, upgrade when ready.
+    """Background task: hold the sidecar this delegator's calls go to.
+
+    At every poll the monitor holds the route :func:`_qualifying_route`
+    gives, so an own Language Server is adopted as soon as it qualifies, a
+    peer taking the workspace slot does not re-point a delegator that has its
+    own, and a held port that stops qualifying is dropped at that poll.
 
     Args:
         workspace_root: Our workspace root for validation.
         _poll_interval: Override for testing (default 2s).
         _max_iterations: If >0, exit after N iterations (for testing).
+        _held_interval: Override for testing (default 30s).
     """
     if get_config().mcp_disable_upgrade:
         logger.info("[SIDECAR-MONITOR] Upgrade disabled by mcp_disable_upgrade")
         return
 
     ws_hash = workspace_hash(workspace_root)
+    parent = os.getppid()
+    # This process's parent, once Claude Code's record confirms it. The record
+    # can be written after this server starts, so the question is asked at
+    # each poll until the answer is yes; the parent cannot change without
+    # this process ending, so a yes is kept.
+    owner_pid: int | None = None
+    logger.info(
+        "[SIDECAR-MONITOR] Polling the session slot %s (read once parent process "
+        "%d is a confirmed Claude Code process) and the workspace slot %s",
+        sidecar_client.session_slot_path(ws_hash, parent),
+        parent,
+        sidecar_client.port_file_path(ws_hash),
+    )
     elapsed = 0.0
     poll = _poll_interval
     iteration = 0
@@ -91,51 +186,32 @@ async def _sidecar_monitor(
         if _max_iterations > 0 and iteration >= _max_iterations:
             return
 
-        # Progressive backoff: fast for first 60s, then slow
-        if elapsed > 60 and poll < 10:
-            poll = 10.0
-            logger.debug("[SIDECAR-MONITOR] Backing off to 10s polling")
+        if owner_pid is None:
+            state = await asyncio.to_thread(claude_process_state, parent)
+            if state == CLAUDE_CONFIRMED:
+                owner_pid = parent
 
-        # Already upgraded — slow heartbeat but re-check port file
-        # to detect sidecar restarts (e.g. new LSP on a different port).
-        current_port = sidecar_client.get_sidecar_port()
-        if current_port is not None:
-            poll = 30.0
-            new_port = sidecar_client.read_port_file(ws_hash=ws_hash)
-            if new_port is not None and new_port != current_port:
-                if await sidecar_client.validate_sidecar_workspace(
-                    new_port, workspace_root
-                ):
-                    sidecar_client.set_sidecar_port(new_port)
-                    logger.info(
-                        "[SIDECAR-MONITOR] Port changed %d -> %d, updated",
-                        current_port,
-                        new_port,
-                    )
-                else:
-                    logger.debug(
-                        "[SIDECAR-MONITOR] Port file says %d but workspace mismatch",
-                        new_port,
-                    )
-            continue
-
-        port = sidecar_client.read_port_file(ws_hash=ws_hash)
-        if port is None:
-            continue
-
-        if not await sidecar_client.validate_sidecar_workspace(port, workspace_root):
-            logger.debug("[SIDECAR-MONITOR] Workspace mismatch, skipping")
-            continue
-
-        # Only store the port — actual connection happens in safe_tool's
-        # event loop to avoid cross-event-loop ClientSession issues.
-        sidecar_client.set_sidecar_port(port)
-        logger.info(
-            "[SIDECAR-DISCOVERED] Sidecar validated on port %d "
-            "(connection deferred to first tool call)",
-            port,
+        held = sidecar_client.get_sidecar_route()
+        route = await _qualifying_route(ws_hash, workspace_root, owner_pid, held)
+        if route != held:
+            # Only the port and its rule are stored — the connection is made
+            # in safe_tool's event loop, per call, to avoid cross-event-loop
+            # ClientSession issues.
+            sidecar_client.set_sidecar_route(route)
+            if route is None:
+                logger.info(
+                    "[SIDECAR-MONITOR] Holding no port, rule none (was: %s)",
+                    _describe_route(held),
+                )
+            else:
+                logger.info(
+                    "[SIDECAR-MONITOR] Holding %s (was: %s)",
+                    _describe_route(route),
+                    _describe_route(held),
+                )
+        poll = _next_poll_interval(
+            route, elapsed=elapsed, base=_poll_interval, held=_held_interval
         )
-        poll = 30.0
 
 
 _MCP_INSTRUCTIONS = (

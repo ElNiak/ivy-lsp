@@ -406,7 +406,12 @@ def error_response(message: str) -> dict:
 # Markdown formatting layer
 # ---------------------------------------------------------------------------
 
-from ivy_lsp.mcp.client import LostInFlight, call_sidecar_once, get_sidecar_port
+from ivy_lsp.mcp.client import (
+    LostInFlight,
+    call_sidecar_once,
+    get_sidecar_port,
+    sidecar_route_rule,
+)
 
 
 async def _cleanup_sidecar(client: Any) -> None:
@@ -642,11 +647,15 @@ async def _try_sidecar_delegation(
     # 0.24 s late was discarded and the call re-run here for another 900 s.
     margin = _get_cfg().delegation_margin
     deadline = runner_deadline + margin
+    # Whose server the call goes to: "own" is this session's Language Server,
+    # "slot" the host that last took the workspace slot. The rule follows the
+    # port, so a reader keyed on "(port N," still matches.
     logger.debug(
-        "[TOOL-ROUTE] %s -> sidecar (port %s, delegation deadline %g s = runner "
+        "[TOOL-ROUTE] %s -> sidecar (port %s, %s, delegation deadline %g s = runner "
         "deadline %g s + margin %g s)",
         tool_name,
         port,
+        sidecar_route_rule(port) or "rule not recorded",
         deadline,
         runner_deadline,
         margin,

@@ -80,7 +80,7 @@ def clean_manager_logger(monkeypatch):
     target = logging.getLogger(_MANAGER)
     saved_level, saved_propagate = target.level, target.propagate
     saved_filters, saved_handlers = list(target.filters), list(target.handlers)
-    monkeypatch.setattr(sidecar_client, "_sidecar_port", None)
+    monkeypatch.setattr(sidecar_client, "_sidecar_route", None)
     monkeypatch.setattr(tools_mod, "_tool_semaphore", None)
     registry.clear()
     try:
