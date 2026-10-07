@@ -173,11 +173,12 @@ class TestOwnFirst:
     async def test_a_peer_taking_the_workspace_slot_does_not_re_point_it(
         self, world, caplog
     ):
+        caplog.set_level(logging.INFO, logger=_SERVER_LOGGER)
         world.own_slot(_OWN_PORT)
         world.workspace_slot(_OWN_PORT)
         world.serve(_OWN_PORT, owner=_PARENT)
         await _poll()
-        caplog.set_level(logging.INFO, logger=_SERVER_LOGGER)
+        caplog.clear()
 
         world.workspace_slot(_PEER_PORT)
         world.serve(_PEER_PORT, owner=_PEER)
@@ -324,10 +325,11 @@ class TestTheLines:
         assert f"was: port {_PEER_PORT} by rule slot" in second
 
     async def test_dropping_a_port_says_rule_none_and_what_it_held(self, world, caplog):
+        caplog.set_level(logging.INFO, logger=_SERVER_LOGGER)
         world.workspace_slot(_PEER_PORT)
         world.serve(_PEER_PORT, owner=_PEER)
         await _poll()
-        caplog.set_level(logging.INFO, logger=_SERVER_LOGGER)
+        caplog.clear()
 
         world.stop(_PEER_PORT)
         await _poll()
@@ -337,10 +339,11 @@ class TestTheLines:
         assert f"was: port {_PEER_PORT} by rule slot" in line
 
     async def test_an_unchanged_hold_writes_no_line(self, world, caplog):
+        caplog.set_level(logging.INFO, logger=_SERVER_LOGGER)
         world.own_slot(_OWN_PORT)
         world.serve(_OWN_PORT, owner=_PARENT)
         await _poll()
-        caplog.set_level(logging.INFO, logger=_SERVER_LOGGER)
+        caplog.clear()
 
         await _poll(4)
 
