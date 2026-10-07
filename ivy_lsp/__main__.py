@@ -643,18 +643,20 @@ def _main_impl(startup_t0: float) -> None:
             if "--lsp-only" not in sys.argv:
                 mcp_port = _parse_mcp_port()
                 server.start_mcp_sidecar(port=mcp_port)
-                # The sidecar host owns its port file (engine-landing ticket
-                # 43, ruling 1): remove the exact path on the signal path and
-                # at exit, only while it still names this sidecar's port.
-                port_file = server.mcp_sidecar_port_file
-                if port_file is not None:
-                    port_file_path, sidecar_port = port_file
+                # The sidecar host owns the files it wrote, the port file and
+                # the session slot: remove each exact path on the signal path
+                # and at exit, only while it still names this sidecar's port.
+                for slot in (
+                    server.mcp_sidecar_port_file,
+                    server.mcp_sidecar_session_slot,
+                ):
+                    if slot is None:
+                        continue
+                    slot_path, sidecar_port = slot
                     _cleanup_actions.append(
-                        functools.partial(
-                            _remove_port_file, port_file_path, sidecar_port
-                        )
+                        functools.partial(_remove_port_file, slot_path, sidecar_port)
                     )
-                    atexit.register(_remove_port_file, port_file_path, sidecar_port)
+                    atexit.register(_remove_port_file, slot_path, sidecar_port)
 
             server.start_io()
         except ImportError as e:

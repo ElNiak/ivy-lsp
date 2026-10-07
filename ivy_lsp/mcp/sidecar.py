@@ -5,7 +5,9 @@ sharing the LSP server's live workspace state (SemanticModel,
 RequirementGraph, WorkspaceIndexer) via ToolContext.from_lsp_server().
 
 Usage (from IvyLanguageServer):
-    thread, port, port_file = start_mcp_http_thread(lsp_server, port=19847)
+    thread, port, port_file, session_slot = start_mcp_http_thread(
+        lsp_server, port=19847
+    )
 """
 
 from __future__ import annotations
@@ -26,6 +28,13 @@ from ivy_lsp.infra.observability import (
     timed_phase,
     workspace_hash,
 )
+from ivy_lsp.infra.observability.session import (
+    CLAUDE_ABSENT,
+    CLAUDE_CONFIRMED,
+    CLAUDE_UNDETERMINED,
+    claude_process_state,
+)
+from ivy_lsp.mcp.client import list_session_slots, port_file_path, session_slot_path
 
 if sys.version_info >= (3, 11):
     from builtins import BaseExceptionGroup
@@ -169,38 +178,164 @@ def _find_available_port(start: int) -> int:
     )
 
 
-def _write_port_file(root: str, port: int) -> str:
-    """Write port to <runtime_dir>/ivy-mcp-{workspace_hash}.port, return the path."""
-    # Lazy: this module is loaded by __main__ on installs without the [mcp]
-    # extra, and the config module's loader logs.
-    from ivy_lsp.infra.config import get_config
+def _write_port(path: str, port: int) -> OSError | None:
+    """Write *port*, alone, to *path* and flush it to disk.
 
-    ws_hash = workspace_hash(root)
-    path = os.path.join(get_config().runtime_dir, f"ivy-mcp-{ws_hash}.port")
+    Returns:
+        ``None`` when the file was written, else the error that stopped it.
+    """
     try:
         with open(path, "w") as f:
             f.write(str(port))
             f.flush()
             os.fsync(f.fileno())
-        logger.info("MCP port file written: %s (port=%d)", path, port)
     except OSError as exc:
-        logger.warning("Failed to write MCP port file %s: %s", path, exc)
+        return exc
+    return None
+
+
+def _write_port_file(root: str, port: int) -> str:
+    """Write port to <runtime_dir>/ivy-mcp-{workspace_hash}.port, return the path."""
+    path = port_file_path(workspace_hash(root))
+    error = _write_port(path, port)
+    if error is None:
+        logger.info("MCP port file written: %s (port=%d)", path, port)
+    else:
+        logger.warning("Failed to write MCP port file %s: %s", path, error)
     return path
+
+
+def _write_session_slot(root: str, port: int, claude_pid: int) -> str:
+    """Write *port* to the session slot of *claude_pid* and *root*'s workspace.
+
+    The workspace slot names whichever host started last. The session slot
+    names this host for one reader: the delegator whose parent is the same
+    Claude Code process.
+
+    Args:
+        root: The workspace root the sidecar serves.
+        port: The port the sidecar bound.
+        claude_pid: The Claude Code process this host serves.
+
+    Returns:
+        The slot's path, written or not: the caller removes exactly this path.
+    """
+    path = session_slot_path(workspace_hash(root), claude_pid)
+    error = _write_port(path, port)
+    if error is None:
+        logger.info(
+            "MCP session slot written: %s (port=%d, Claude Code pid=%d)",
+            path,
+            port,
+            claude_pid,
+        )
+    else:
+        logger.warning("Failed to write MCP session slot %s: %s", path, error)
+    return path
+
+
+def _confirmed_claude_parent() -> int | None:
+    """The Claude Code process this host serves: its parent, when confirmed.
+
+    A host is its session's own only when its parent is a live Claude Code
+    process by Claude Code's own record. Any other parent (another editor, a
+    wrapper that stays alive between the two, a hand run) gets no session
+    slot, and that session's delegated tools follow the workspace slot.
+
+    An answer of "cannot tell" is asked once more, because a host that gives
+    up writes no session slot for as long as it lives.
+
+    Returns:
+        The parent's pid, or ``None`` when it is not a confirmed Claude Code
+        process.
+    """
+    parent = os.getppid()
+    state = claude_process_state(parent)
+    if state == CLAUDE_UNDETERMINED:
+        state = claude_process_state(parent)
+    if state == CLAUDE_CONFIRMED:
+        return parent
+    logger.info(
+        "No MCP session slot: parent process %d is not a confirmed Claude Code "
+        "process (%s); this session's delegated tools follow the workspace slot",
+        parent,
+        state,
+    )
+    return None
+
+
+#: How long one reaping pass may keep starting checks. A check costs a file
+#: read and, for a pid Claude Code has a record of, one ``ps`` under its 2 s
+#: guard; slots the pass does not reach wait for the next sidecar start.
+_SESSION_SLOT_REAP_BUDGET_S = 10.0
+
+
+def _reap_session_slots(
+    root: str, keep: str | None, budget_s: float = _SESSION_SLOT_REAP_BUDGET_S
+) -> tuple[int, int, int]:
+    """Remove the session slots dead sessions of *root*'s workspace left behind.
+
+    A host that is killed outright leaves its session slot. Only slots of this
+    workspace are looked at, never the workspace slot and never another
+    workspace's files. A slot is removed only when its owner is definitely not
+    a live Claude Code process; a slot whose owner could not be judged stays,
+    because a slow ``ps`` must not cost a live session its slot. Between the
+    check and the unlink a new Claude Code process could reuse the pid; that
+    race is accepted.
+
+    Args:
+        root: The workspace root this host serves.
+        keep: This host's own session slot, which is never judged.
+        budget_s: Seconds after which no further check is started.
+
+    Returns:
+        ``(removed, left_undetermined, not_reached)``.
+    """
+    deadline = _time.monotonic() + budget_s
+    removed = undetermined = not_reached = 0
+    for path, claude_pid in list_session_slots(workspace_hash(root)):
+        if path == keep:
+            continue
+        if _time.monotonic() >= deadline:
+            not_reached += 1
+            continue
+        state = claude_process_state(claude_pid)
+        if state == CLAUDE_UNDETERMINED:
+            undetermined += 1
+        elif state == CLAUDE_ABSENT:
+            try:
+                os.unlink(path)
+            except OSError as exc:
+                logger.debug("Stale MCP session slot %s not removed: %s", path, exc)
+            else:
+                removed += 1
+    if removed or undetermined or not_reached:
+        logger.info(
+            "MCP session slots of dead sessions: removed %d, %d left undetermined "
+            "(ps gave no answer), %d not reached within %g s",
+            removed,
+            undetermined,
+            not_reached,
+            budget_s,
+        )
+    return removed, undetermined, not_reached
 
 
 def _remove_port_file(path: str, port: int) -> bool:
     """Remove the port file at *path* if it still names *port*.
 
-    Every sidecar host of one workspace writes the same file and the last
-    writer wins, so a removal unlinks the file only while it still holds this
-    sidecar's port (engine-landing ticket 43, ruling 4); the read-then-unlink
-    race is accepted. The file is read as bytes, so a corrupt file cannot
-    raise ``UnicodeDecodeError`` past the ``OSError`` handler.
+    Guards the workspace slot and the session slot alike. Every sidecar host
+    of one workspace writes the same workspace slot and the last writer wins,
+    and a later host of the same Claude Code process rewrites the session
+    slot, so a removal unlinks a file only while it still holds this
+    sidecar's port; the read-then-unlink race is accepted. The file is read
+    as bytes, so a corrupt file cannot raise ``UnicodeDecodeError`` past the
+    ``OSError`` handler.
 
     Runs inside the signal handler, so it never logs.
 
     Args:
-        path: The exact path ``start_mcp_http_thread`` wrote.
+        path: An exact path ``start_mcp_http_thread`` wrote.
         port: The port this sidecar wrote into it.
 
     Returns:
@@ -218,17 +353,24 @@ def _remove_port_file(path: str, port: int) -> bool:
     return True
 
 
-def _health_middleware_factory(ctx: Any, start_time: float, mcp_app: Any = None) -> Any:
+def _health_middleware_factory(
+    ctx: Any, start_time: float, mcp_app: Any = None, owner_pid: int | None = None
+) -> Any:
     """Create an ASGI middleware that handles /health requests.
 
     Returns an async callable(scope, receive, send) that responds to
     ``GET /health`` with JSON containing status, uptime, tool count,
-    model status, workspace_root and this process's tool budgets.
+    model status, workspace_root, the Claude Code process this host serves
+    and this process's tool budgets.
 
     The body only ever grows (plugin hooks parse it): ``model_error`` names
     the exception behind ``model_status == "error"``, and ``budgets`` carries
     ``tool_timeout_scale``, ``delegation_margin`` and
     ``effective_tool_timeouts`` so a delegator can detect a budget skew.
+    ``claude_code_pid`` says whose host this is: ports are handed out
+    lowest-free, so a session slot a killed host left behind can name a port
+    a peer's host has since taken, and a delegator adopts a session slot's
+    port only when this field names its own parent.
 
     A failing model-status read logs on change only (engine-landing 61 R4):
     the first failure, and any failure that differs in type or message, logs
@@ -240,6 +382,8 @@ def _health_middleware_factory(ctx: Any, start_time: float, mcp_app: Any = None)
         start_time: ``time.monotonic()`` at sidecar start, for the uptime.
         mcp_app: The FastMCP app being served; its registry is counted at
             request time. ``None`` reports ``tools_registered`` as null.
+        owner_pid: The Claude Code process this host serves; ``None``, which
+            is reported as null, when it serves none.
     """
     last_failure: tuple[str, str] | None = None
 
@@ -281,6 +425,7 @@ def _health_middleware_factory(ctx: Any, start_time: float, mcp_app: Any = None)
                 "model_status": model_status,
                 "model_error": model_error,
                 "workspace_root": getattr(ctx, "root", ""),
+                "claude_code_pid": owner_pid,
                 "budgets": {
                     "tool_timeout_scale": cfg.tool_timeout_scale,
                     "delegation_margin": cfg.delegation_margin,
@@ -303,7 +448,7 @@ def _health_middleware_factory(ctx: Any, start_time: float, mcp_app: Any = None)
 def start_mcp_http_thread(
     lsp_server: Any,
     port: int = 0,
-) -> tuple[threading.Thread, int, str]:
+) -> tuple[threading.Thread, int, str, str | None]:
     """Start the MCP HTTP sidecar in a daemon thread.
 
     Args:
@@ -312,9 +457,11 @@ def start_mcp_http_thread(
             on conflict up to +10.
 
     Returns:
-        (thread, actual_port, port_file_path) — the daemon thread, the bound
-        port, and the port file written for it. The caller owns the file's
-        removal: ``_remove_port_file(port_file_path, actual_port)``.
+        (thread, actual_port, port_file_path, session_slot_path) — the daemon
+        thread, the bound port, the workspace slot written for it, and the
+        session slot, which is ``None`` when this host's parent is not a
+        confirmed Claude Code process. The caller owns the removal of both
+        files: ``_remove_port_file(<path>, actual_port)``.
 
     Raises:
         RuntimeError: If no port is available or dependencies are missing.
@@ -344,6 +491,10 @@ def start_mcp_http_thread(
 
         mcp_app = create_mcp_app(ctx)
 
+        # Decided before the thread starts: /health reports it from its first
+        # answer, so no delegator can see the port without its owner.
+        owner_pid = _confirmed_claude_parent()
+
         # Readiness barrier: port file is written only after uvicorn binds,
         # preventing health-check race conditions.
         ready_event = threading.Event()
@@ -360,6 +511,7 @@ def start_mcp_http_thread(
                         ctx.root,
                         ctx=ctx,
                         ready_event=ready_event,
+                        owner_pid=owner_pid,
                     )
                 )
             except Exception:
@@ -381,13 +533,26 @@ def start_mcp_http_thread(
                 "MCP sidecar did not become ready within 10s; "
                 "writing port file anyway"
             )
-        port_file_path = _write_port_file(ctx.root, actual_port)
+        workspace_slot = _write_port_file(ctx.root, actual_port)
+        session_slot = (
+            _write_session_slot(ctx.root, actual_port, owner_pid)
+            if owner_pid is not None
+            else None
+        )
+        # In a thread of its own: a check can wait on ps, and nothing about
+        # this server's start depends on a dead session's leftover.
+        threading.Thread(
+            target=_reap_session_slots,
+            args=(ctx.root, session_slot),
+            name="mcp-session-slot-reaper",
+            daemon=True,
+        ).start()
 
     logger.info(
         "MCP HTTP sidecar started on 127.0.0.1:%d (thread=%s, port_file=%s)",
         actual_port,
         thread.name,
-        port_file_path,
+        workspace_slot,
     )
     log_phase(
         logger,
@@ -397,7 +562,7 @@ def start_mcp_http_thread(
         data={"port": actual_port, "workspace_root": ctx.root},
         level=logging.INFO,
     )
-    return thread, actual_port, port_file_path
+    return thread, actual_port, workspace_slot, session_slot
 
 
 async def _serve_mcp_http(
@@ -406,8 +571,19 @@ async def _serve_mcp_http(
     workspace_root: str,
     ctx: Any = None,
     ready_event: threading.Event | None = None,
+    owner_pid: int | None = None,
 ) -> None:
-    """Run the FastMCP app via uvicorn's Streamable HTTP transport."""
+    """Run the FastMCP app via uvicorn's Streamable HTTP transport.
+
+    Args:
+        mcp_app: The FastMCP app to serve.
+        port: The port to bind on 127.0.0.1.
+        workspace_root: The workspace root, for the ready milestone.
+        ctx: The tool context ``/health`` reports from.
+        ready_event: Set once uvicorn has bound the port.
+        owner_pid: The Claude Code process this host serves, which ``/health``
+            reports; ``None`` when it serves none.
+    """
     try:
         import uvicorn
     except ImportError:
@@ -435,7 +611,7 @@ async def _serve_mcp_http(
     # Wrap the ASGI app with a health-check middleware
     sidecar_start_time = _time.monotonic()
     _health_handler = _health_middleware_factory(
-        ctx, start_time=sidecar_start_time, mcp_app=mcp_app
+        ctx, start_time=sidecar_start_time, mcp_app=mcp_app, owner_pid=owner_pid
     )
 
     async def _health_middleware(scope: dict, receive: Any, send: Any) -> None:

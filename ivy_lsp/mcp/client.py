@@ -17,6 +17,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -73,6 +74,100 @@ def set_sidecar_port(port: int | None) -> None:
     _sidecar_port = port
 
 
+def _runtime_dir() -> str:
+    """The configured ``runtime_dir``, where both kinds of port file live."""
+    # Lazy: the sidecar module imports this one, __main__ loads the sidecar
+    # module on installs without the [mcp] extra, and the config module's
+    # loader logs.
+    from ivy_lsp.infra.config import get_config
+
+    return get_config().runtime_dir
+
+
+def port_file_path(ws_hash: str, port_dir: str | None = None) -> str:
+    """The workspace slot: ``<port_dir>/ivy-mcp-{ws_hash}.port``.
+
+    One file per workspace. Every sidecar host of the workspace writes it and
+    the last to start holds it.
+
+    Args:
+        ws_hash: The workspace hash the file is keyed on.
+        port_dir: Where the file lives; the configured ``runtime_dir`` when
+            omitted.
+
+    Returns:
+        The file's path.
+    """
+    return os.path.join(port_dir or _runtime_dir(), f"ivy-mcp-{ws_hash}.port")
+
+
+#: A session slot's name; :func:`session_slot_path` writes it and
+#: :func:`list_session_slots` reads it back. The prefix keeps a session slot
+#: outside ``ivy-mcp-*.port``, the pattern that selects workspace slots.
+_SESSION_SLOT_NAME = "ivy-sidecar-{ws_hash}-{claude_pid}.port"
+_SESSION_SLOT_RE = re.compile(
+    r"^ivy-sidecar-(?P<ws_hash>[0-9a-f]+)-(?P<pid>\d+)\.port$"
+)
+
+
+def session_slot_path(
+    ws_hash: str, claude_pid: int, port_dir: str | None = None
+) -> str:
+    """The session slot: ``<port_dir>/ivy-sidecar-{ws_hash}-{claude_pid}.port``.
+
+    One file per Claude Code process and workspace. A sidecar host whose
+    parent is that process writes it, and only the delegator with the same
+    parent reads it, so a session's delegator can tell its own host from the
+    host that last took the workspace slot.
+
+    Args:
+        ws_hash: The workspace hash.
+        claude_pid: The Claude Code process both servers are children of.
+        port_dir: Where the file lives; the configured ``runtime_dir`` when
+            omitted.
+
+    Returns:
+        The file's path.
+    """
+    name = _SESSION_SLOT_NAME.format(ws_hash=ws_hash, claude_pid=claude_pid)
+    return os.path.join(port_dir or _runtime_dir(), name)
+
+
+def list_session_slots(
+    ws_hash: str, port_dir: str | None = None
+) -> list[tuple[str, int]]:
+    """Every session slot of one workspace, with the pid in its name.
+
+    Args:
+        ws_hash: The workspace hash; another workspace's slots are not listed.
+        port_dir: Where the files live; the configured ``runtime_dir`` when
+            omitted.
+
+    Returns:
+        ``(path, claude_pid)`` pairs; empty when the directory cannot be read.
+    """
+    directory = port_dir or _runtime_dir()
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    slots = []
+    for name in names:
+        match = _SESSION_SLOT_RE.match(name)
+        if match and match.group("ws_hash") == ws_hash:
+            slots.append((os.path.join(directory, name), int(match.group("pid"))))
+    return slots
+
+
+def _read_port(path: str) -> int | None:
+    """The port a port file holds, or ``None`` when it is missing or corrupt."""
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
 def read_port_file(
     port_dir: str | None = None, ws_hash: str | None = None
 ) -> int | None:
@@ -89,16 +184,24 @@ def read_port_file(
     """
     if ws_hash is None:
         return None
-    if port_dir is None:
-        from ivy_lsp.infra.config import get_config
+    return _read_port(port_file_path(ws_hash, port_dir))
 
-        port_dir = get_config().runtime_dir
-    path = os.path.join(port_dir, f"ivy-mcp-{ws_hash}.port")
-    try:
-        with open(path) as f:
-            return int(f.read().strip())
-    except (OSError, ValueError):
-        return None
+
+def read_session_slot(
+    ws_hash: str, claude_pid: int, port_dir: str | None = None
+) -> int | None:
+    """Read the port from the session slot of ``claude_pid`` and the workspace.
+
+    Args:
+        ws_hash: The workspace hash.
+        claude_pid: The Claude Code process the slot is keyed on.
+        port_dir: Where the file lives; the configured ``runtime_dir`` when
+            omitted.
+
+    Returns:
+        The port, or ``None`` if the file is missing or corrupt.
+    """
+    return _read_port(session_slot_path(ws_hash, claude_pid, port_dir))
 
 
 def _fetch_health_sync(port: int) -> dict | None:

@@ -98,7 +98,7 @@ def fake_sidecar(tmp_path, monkeypatch):
 
     def _fake_start_mcp_http_thread(lsp_server, port=0):
         port_file.write_text(str(_PORT))
-        return threading.Thread(target=lambda: None), _PORT, str(port_file)
+        return threading.Thread(target=lambda: None), _PORT, str(port_file), None
 
     monkeypatch.setattr(
         "ivy_lsp.mcp.sidecar.start_mcp_http_thread", _fake_start_mcp_http_thread
@@ -107,6 +107,33 @@ def fake_sidecar(tmp_path, monkeypatch):
     elsewhere.mkdir()
     monkeypatch.setenv("IVY_WORKSPACE_ROOT", str(elsewhere))
     return port_file
+
+
+@pytest.fixture
+def fake_sidecar_with_owner(tmp_path, monkeypatch):
+    """Fake ``start_mcp_http_thread`` for a host with a confirmed owner.
+
+    It writes a port file and a session slot, both in ``tmp_path``, and
+    returns both paths, as the real start does when the host's parent is a
+    confirmed Claude Code process.
+    """
+    port_file = tmp_path / "ivy-mcp-fake.port"
+    session_slot = tmp_path / "ivy-sidecar-fake-4242.port"
+
+    def _fake_start_mcp_http_thread(lsp_server, port=0):
+        port_file.write_text(str(_PORT))
+        session_slot.write_text(str(_PORT))
+        return (
+            threading.Thread(target=lambda: None),
+            _PORT,
+            str(port_file),
+            str(session_slot),
+        )
+
+    monkeypatch.setattr(
+        "ivy_lsp.mcp.sidecar.start_mcp_http_thread", _fake_start_mcp_http_thread
+    )
+    return port_file, session_slot
 
 
 class TestServerKeepsTheExactPath:
@@ -169,6 +196,78 @@ class TestServerKeepsTheExactPath:
         assert server.mcp_sidecar_port_file is None
 
 
+class TestServerKeepsTheSessionSlot:
+    """The session slot is the host's to remove, under the port file's guard."""
+
+    def test_no_session_slot_before_the_sidecar_starts(self):
+        from ivy_lsp.lsp.server import IvyLanguageServer
+
+        assert IvyLanguageServer().mcp_sidecar_session_slot is None
+
+    def test_a_failed_sidecar_start_records_no_session_slot(self, monkeypatch):
+        from ivy_lsp.lsp.server import IvyLanguageServer
+
+        def _failing_start(lsp_server, port=0):
+            raise RuntimeError("No available port found")
+
+        monkeypatch.setattr("ivy_lsp.mcp.sidecar.start_mcp_http_thread", _failing_start)
+        server = IvyLanguageServer()
+
+        server.start_mcp_sidecar()
+
+        assert server.mcp_sidecar_session_slot is None
+
+    def test_a_host_with_no_owner_records_no_session_slot(self, fake_sidecar):
+        from ivy_lsp.lsp.server import IvyLanguageServer
+
+        server = IvyLanguageServer()
+
+        server.start_mcp_sidecar()
+
+        assert server.mcp_sidecar_port_file == (str(fake_sidecar), _PORT)
+        assert server.mcp_sidecar_session_slot is None
+
+    def test_start_records_the_session_slot_and_port(self, fake_sidecar_with_owner):
+        from ivy_lsp.lsp.server import IvyLanguageServer
+
+        port_file, session_slot = fake_sidecar_with_owner
+        server = IvyLanguageServer()
+
+        server.start_mcp_sidecar()
+
+        assert server.mcp_sidecar_port_file == (str(port_file), _PORT)
+        assert server.mcp_sidecar_session_slot == (str(session_slot), _PORT)
+
+    def test_stop_removes_both_files(self, fake_sidecar_with_owner):
+        from ivy_lsp.lsp.server import IvyLanguageServer
+
+        port_file, session_slot = fake_sidecar_with_owner
+        server = IvyLanguageServer()
+        server.start_mcp_sidecar()
+
+        server._stop_mcp_sidecar()
+
+        assert not port_file.exists()
+        assert not session_slot.exists()
+        assert server.mcp_sidecar_session_slot is None
+
+    def test_stop_leaves_a_session_slot_a_later_host_rewrote(
+        self, fake_sidecar_with_owner
+    ):
+        from ivy_lsp.lsp.server import IvyLanguageServer
+
+        port_file, session_slot = fake_sidecar_with_owner
+        server = IvyLanguageServer()
+        server.start_mcp_sidecar()
+        session_slot.write_text(str(_OTHER_PORT))
+
+        server._stop_mcp_sidecar()
+
+        assert session_slot.read_text() == str(_OTHER_PORT)
+        assert not port_file.exists()
+        assert server.mcp_sidecar_session_slot is None
+
+
 class TestOwnershipInAChild:
     """Ruling 1: the host removes its port file; the delegator never does."""
 
@@ -205,6 +304,55 @@ class TestOwnershipInAChild:
         # delegator exits through it too (engine-landing ticket 43).
         expected = 0 if sig is None else 128 + signal.SIGINT
         assert returncode == expected, files["stderr"].read_text(errors="replace")
+        assert spy_calls(files) == []
+
+
+class TestSessionSlotOwnershipInAChild:
+    """A host with a session slot removes it wherever it removes its port file."""
+
+    def test_sidecar_host_leaves_neither_file_on_normal_exit(self, tmp_path):
+        returncode, files, _pid = run_lsp_child(
+            tmp_path, hold="return", session_slot=True
+        )
+
+        assert returncode == 0, files["stderr"].read_text(errors="replace")
+        assert not files["port_file"].exists()
+        assert not files["session_slot"].exists()
+
+    @pytest.mark.parametrize(
+        "sig", [None, signal.SIGINT], ids=["normal-exit", "SIGINT"]
+    )
+    def test_sidecar_host_calls_the_remover_once_for_each_file(self, tmp_path, sig):
+        _returncode, files, _pid = run_lsp_child(
+            tmp_path,
+            hold="return" if sig is None else "loop",
+            sig=sig,
+            spy=True,
+            session_slot=True,
+        )
+
+        # The exit path runs its removals last-registered first and the
+        # signal path first-registered first, so only the set is compared.
+        assert sorted(spy_calls(files)) == sorted(
+            [
+                [str(files["port_file"]), CHILD_PORT],
+                [str(files["session_slot"]), CHILD_PORT],
+            ]
+        )
+
+    @pytest.mark.parametrize(
+        "sig", [None, signal.SIGINT], ids=["normal-exit", "SIGINT"]
+    )
+    def test_delegator_never_calls_the_remover(self, tmp_path, sig):
+        _returncode, files, _pid = run_lsp_child(
+            tmp_path,
+            hold="return" if sig is None else "loop",
+            sig=sig,
+            delegator=True,
+            spy=True,
+            session_slot=True,
+        )
+
         assert spy_calls(files) == []
 
 

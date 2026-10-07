@@ -649,7 +649,7 @@ class TestSidecarStartRecords:
             seen["port_file_existed"] = port_file.exists()
             seen["record"] = env.recorded_ivy_install()
             port_file.write_text("19999")
-            return SimpleNamespace(), 19999, str(port_file)
+            return SimpleNamespace(), 19999, str(port_file), None
 
         monkeypatch.setattr("ivy_lsp.mcp.sidecar.start_mcp_http_thread", fake_start)
         server = IvyLanguageServer()

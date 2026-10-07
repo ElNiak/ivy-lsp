@@ -40,7 +40,8 @@ _EXIT_TIMEOUT_S = 30
 
 # The child runs the real entry point. Before importing ``ivy_lsp.__main__``
 # it replaces the sidecar start (which would write under /tmp and bind a
-# port) with one that writes a tmp_path port file, optionally replaces
+# port) with one that writes a tmp_path port file (and a session slot beside
+# it when asked), optionally replaces
 # ``_remove_port_file`` with a spy that records its arguments, and replaces
 # the blocking call of the chosen mode (``IvyLanguageServer.start_io`` for
 # the sidecar host, ``start_mcp`` for the ``--mcp`` delegator) with one that
@@ -79,7 +80,15 @@ import ivy_lsp.mcp.sidecar as sidecar
 def _fake_start_mcp_http_thread(lsp_server, port=0):
     with open(cfg["port_file"], "w") as fh:
         fh.write(str(cfg["port"]))
-    return threading.Thread(target=lambda: None), cfg["port"], cfg["port_file"]
+    if cfg["session_slot"]:
+        with open(cfg["session_slot"], "w") as fh:
+            fh.write(str(cfg["port"]))
+    return (
+        threading.Thread(target=lambda: None),
+        cfg["port"],
+        cfg["port_file"],
+        cfg["session_slot"],
+    )
 
 
 sidecar.start_mcp_http_thread = _fake_start_mcp_http_thread
@@ -124,7 +133,9 @@ def _read(path) -> str:
         return "<unreadable>"
 
 
-def run_lsp_child(tmp_path, *, hold, sig=None, delegator=False, spy=False):
+def run_lsp_child(
+    tmp_path, *, hold, sig=None, delegator=False, spy=False, session_slot=False
+):
     """Run the real ``ivy_lsp.__main__.main()`` in a child until it exits.
 
     Args:
@@ -136,10 +147,12 @@ def run_lsp_child(tmp_path, *, hold, sig=None, delegator=False, spy=False):
         sig: Signal sent once the child is ready; None lets it exit alone.
         delegator: Run as the ``--mcp`` delegator instead of the sidecar host.
         spy: Replace ``ivy_lsp.mcp.sidecar._remove_port_file`` with a spy.
+        session_slot: Have the faked sidecar start write a session slot too
+            and return its path, as a host with a confirmed owner does.
 
     Returns:
         ``(returncode, files, pid)``; ``files`` maps ``port_file``,
-        ``pid_file``, ``spy`` and ``stderr`` to their paths.
+        ``session_slot``, ``pid_file``, ``spy`` and ``stderr`` to their paths.
     """
     run_dir = tmp_path / "child"
     run_dir.mkdir()
@@ -148,6 +161,7 @@ def run_lsp_child(tmp_path, *, hold, sig=None, delegator=False, spy=False):
     files = {
         "ready": run_dir / "ready",
         "port_file": run_dir / "ivy-mcp-test.port",
+        "session_slot": run_dir / "ivy-sidecar-test.port",
         "pid_file": run_dir / "server.pid",
         "spy": run_dir / "spy.jsonl",
         "stdout": run_dir / "stdout.txt",
@@ -165,6 +179,7 @@ def run_lsp_child(tmp_path, *, hold, sig=None, delegator=False, spy=False):
         "port": CHILD_PORT,
         "ready": str(files["ready"]),
         "port_file": str(files["port_file"]),
+        "session_slot": str(files["session_slot"]) if session_slot else None,
         "spy": str(files["spy"]) if spy else None,
     }
     # The child runs without coverage. pytest-cov's COV_CORE_* and coverage's

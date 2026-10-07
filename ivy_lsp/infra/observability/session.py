@@ -96,10 +96,22 @@ def claude_sessions_dir() -> Path:
     return (Path(base) if base else Path.home() / ".claude") / "sessions"
 
 
-def process_start_utc(pid: int) -> str | None:
-    """``ps -o lstart=`` of ``pid`` in UTC, whitespace-normalised; None when ``ps`` cannot say.
+#: The three answers of :func:`claude_process_state`.
+CLAUDE_CONFIRMED = "confirmed"
+CLAUDE_ABSENT = "absent"
+CLAUDE_UNDETERMINED = "undetermined"
 
-    The form Claude Code records as ``procStart`` (measured on 2.1.289, Statusline Repair 61).
+
+def _ps_start_utc(pid: int) -> tuple[str | None, str]:
+    """Ask ``ps`` when ``pid`` started; "no such process" is not "no answer".
+
+    Returns:
+        ``(start, "")`` with the whitespace-normalised UTC start time when
+        ``ps`` printed one. Otherwise ``(None, why)``: :data:`CLAUDE_ABSENT`
+        when ``ps`` ran and reported no such process, which it does by a
+        non-zero exit with nothing on stderr; :data:`CLAUDE_UNDETERMINED` when
+        ``ps`` could not run, passed its 2 s guard, failed and said why, or
+        succeeded and printed nothing.
     """
     try:
         result = subprocess.run(
@@ -110,9 +122,21 @@ def process_start_utc(pid: int) -> str | None:
             env={**os.environ, "TZ": "UTC"},
         )
     except (OSError, subprocess.SubprocessError):
-        return None
+        return None, CLAUDE_UNDETERMINED
     started = " ".join(result.stdout.split())
-    return started if result.returncode == 0 and started else None
+    if result.returncode == 0 and started:
+        return started, ""
+    if result.returncode != 0 and not result.stderr.strip():
+        return None, CLAUDE_ABSENT
+    return None, CLAUDE_UNDETERMINED
+
+
+def process_start_utc(pid: int) -> str | None:
+    """``ps -o lstart=`` of ``pid`` in UTC, whitespace-normalised; None when ``ps`` cannot say.
+
+    The form Claude Code records as ``procStart`` (measured on 2.1.289, Statusline Repair 61).
+    """
+    return _ps_start_utc(pid)[0]
 
 
 def read_claude_session_record(pid: int) -> str | None:
@@ -139,6 +163,46 @@ def read_claude_session_record(pid: int) -> str | None:
     if live_start is None or " ".join(live_start.split()) != recorded_start:
         return None
     return session_id
+
+
+def claude_process_state(pid: int) -> str:
+    """Whether ``pid`` is a live Claude Code process: yes, no, or cannot tell.
+
+    The same record and the same start-time test as
+    :func:`read_claude_session_record`, with the one distinction that function
+    does not make: it answers ``None`` both for a process that is gone and for
+    a ``ps`` that gave no answer. A caller that removes a file on "no" must not
+    remove it because ``ps`` was slow or could not run.
+
+    Returns:
+        :data:`CLAUDE_CONFIRMED` when the record names ``pid`` and its
+        ``procStart`` is the live process's start. :data:`CLAUDE_ABSENT` on a
+        definite no: there is no record, the record names another pid or
+        carries no id or start, no such process exists, or its start time
+        differs (the pid was reused). :data:`CLAUDE_UNDETERMINED` when the
+        record could not be read for a reason other than its absence, or
+        ``ps`` gave no answer.
+    """
+    try:
+        text = (claude_sessions_dir() / f"{pid}.json").read_text()
+    except FileNotFoundError:
+        return CLAUDE_ABSENT
+    except OSError:
+        return CLAUDE_UNDETERMINED
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return CLAUDE_ABSENT
+    if not isinstance(data, dict) or data.get("pid") != pid:
+        return CLAUDE_ABSENT
+    session_id = str(data.get("sessionId") or "").strip()
+    recorded_start = " ".join(str(data.get("procStart") or "").split())
+    if session_id in ("", "None", "null", "unknown") or not recorded_start:
+        return CLAUDE_ABSENT
+    live_start, why_not = _ps_start_utc(pid)
+    if live_start is None:
+        return why_not
+    return CLAUDE_CONFIRMED if live_start == recorded_start else CLAUDE_ABSENT
 
 
 def _runtime_dir() -> str:
