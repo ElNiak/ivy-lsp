@@ -1106,9 +1106,9 @@ class TestTier3DoubleDecrement:
         # This call is unconditional on the success path (runs regardless of
         # compiler_manager/enrichment state), so it's a stable fault-injection
         # point for exercising the double-decrement guard -- unlike
-        # model.update_file(), which enrich_semantic_model's tier3 fallback
-        # no longer calls (see graph_enrichment.py / run_tier3_background's
-        # "Do NOT call model.update_file" comment).
+        # model.update_file(), which a compile's callback never calls: a
+        # compile writes nothing into the semantic model (see
+        # run_tier3_background's "Do NOT call model.update_file" comment).
         def raising_record(*args, **kwargs):
             raise RuntimeError("Simulated record_tier3_result failure")
 
@@ -1290,6 +1290,133 @@ class TestRequirementGraphEnrichmentInT3:
         pipeline.run_tier3_background("type cid\n", "test.ivy")
         state = pipeline.get_pipeline_state()
         assert state["tier3FileCount"] == 1
+
+
+def _file_rows_and_edges(model, filepath):
+    """Return a file's rows, and every edge that touches one, in a stable order."""
+    nodes = model.get_nodes_in_file(filepath)
+    rows = sorted(
+        (type(node).__name__, node.id, tuple(getattr(node, "tags", ()) or ()))
+        for node in nodes
+    )
+    edges = set()
+    for node in nodes:
+        for edge_type, target in model.get_outgoing(node.id):
+            edges.add((node.id, edge_type.name, target))
+        for edge_type, source in model.get_incoming(node.id):
+            edges.add((source, edge_type.name, node.id))
+    return rows, sorted(edges)
+
+
+def _compiled_record(filepath):
+    """Build a successful compile record that names sorts, symbols and actions."""
+    from ivy_lsp.core.compilation.ir import (
+        ActionIR,
+        CompiledModuleIR,
+        MixinIR,
+        SortIR,
+        SymbolIR,
+    )
+
+    return CompiledModuleIR(
+        sorts={"cid": SortIR(name="cid")},
+        symbols={
+            "seen": SymbolIR(
+                name="seen",
+                domain_sorts=("cid",),
+                range_sort="Boolean",
+                is_relation=True,
+            )
+        },
+        actions={
+            "send": ActionIR(name="send", formal_params=("src:cid",)),
+            "send[before1]": ActionIR(name="send[before1]"),
+        },
+        mixins={
+            "send": (MixinIR(mixer="send[before1]", mixee="send", kind="before"),),
+        },
+        hierarchy={"send": frozenset(["send[before1]"])},
+        success=True,
+        source_file=filepath,
+    )
+
+
+_TAGGED_SOURCE = "action send(src:cid)\nrequire seen(src); # [rfc9000:4.1]\n"
+
+
+def _analysed_pipeline(filepath, requirement_graph=None):
+    """Return a pipeline whose two analysis tiers have written *filepath*'s rows.
+
+    Tier 1 writes the annotation row and Tier 2 an action row with its
+    parameter edge, so the file holds rows of both kinds and one edge before
+    any compile runs. The compiler manager already holds a successful record
+    for the file.
+    """
+    model = SemanticModel()
+    manager = _FakeCompilerManager()
+    manager._cache[filepath] = _compiled_record(filepath)
+    send = TypeAnnotation(
+        name="send",
+        qualified_name="send",
+        sort_name="action",
+        arity=1,
+        params=["src:cid"],
+        return_sort=None,
+        line=0,
+        is_enum=False,
+    )
+    pipeline = AnalysisPipeline(
+        model=model,
+        parser_adapter=StubParserAdapter(success=True),
+        enrichment_adapter=StubEnrichmentAdapter([send]),
+        compiler_adapter=StubCompilerAdapter(success=True),
+        compiler_manager=manager,
+        requirement_graph=requirement_graph,
+    )
+    pipeline.analyze(_TAGGED_SOURCE, filepath, trigger="change")
+    return pipeline, model
+
+
+class TestCompileWritesNothingIntoTheSemanticModel:
+    """A successful compile leaves a file's rows, their labels and its edges alone.
+
+    A compile's rows would describe the whole compiled module, not the file
+    they are filed under, so they could not follow that file's content; and an
+    update at the compile's rank removes every row of the file at or below it.
+    The model's version counts its updates, so an unchanged version means no
+    row was written, relabelled or removed.
+    """
+
+    def test_single_compile_leaves_rows_labels_and_edges(self):
+        graph = _FakeRequirementGraph()
+        pipeline, model = _analysed_pipeline("test.ivy", requirement_graph=graph)
+        before = _file_rows_and_edges(model, "test.ivy")
+        version = model.version
+        assert before[0] and before[1], "the tiers must have written rows and an edge"
+
+        pipeline.run_tier3_background(_TAGGED_SOURCE, "test.ivy")
+
+        assert pipeline.get_pipeline_state()["tier3FileCount"] == 1
+        assert _file_rows_and_edges(model, "test.ivy") == before
+        assert model.version == version
+        assert "send" in graph.actions
+
+    def test_bulk_compile_leaves_rows_labels_and_edges(self, tmp_path):
+        test_file = tmp_path / "test.ivy"
+        test_file.write_text(_TAGGED_SOURCE)
+        filepath = str(test_file)
+        graph = _FakeRequirementGraph()
+        pipeline, model = _analysed_pipeline(filepath, requirement_graph=graph)
+        before = _file_rows_and_edges(model, filepath)
+        version = model.version
+        assert before[0] and before[1], "the tiers must have written rows and an edge"
+
+        pipeline.run_bulk_tier3([filepath])
+
+        assert pipeline.get_pipeline_state()["bulkCompileCompleted"] == 1
+        assert _file_rows_and_edges(model, filepath) == before
+        assert model.version == version
+        assert "send" in graph.actions
 
 
 class TestBulkTier3:

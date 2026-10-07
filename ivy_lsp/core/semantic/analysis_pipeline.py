@@ -595,42 +595,31 @@ class AnalysisPipeline:
                         marker=result.marker,
                     )
                     return
-                enrichment_performed = False
-
-                # Enrich semantic model and requirement graph from compiled data
+                # Give the requirement graph the actions only a compile finds
                 if self._compiler_manager is not None:
                     try:
                         ir = self._compiler_manager.get_cached(filepath)
-                        if ir is not None:
+                        if ir is not None and self._requirement_graph is not None:
                             from ivy_lsp.core.compilation.graph_enrichment import (
                                 enrich_requirement_graph,
-                                enrich_semantic_model,
                             )
 
-                            enrich_semantic_model(self._model, ir, filepath)
-                            enrichment_performed = True
-                            if self._requirement_graph is not None:
-                                enrich_requirement_graph(self._requirement_graph, ir)
+                            enrich_requirement_graph(self._requirement_graph, ir)
                     except Exception:
                         logger.warning(
                             "Tier 3 enrichment failed for %s", filepath, exc_info=True
                         )
 
-                # When enrichment didn't run (no compiler_manager, no cached
-                # IR, or an enrichment exception), there is no tier3 data to
-                # add. Do NOT call model.update_file(filepath, [], [], "tier3")
-                # here: update_file() ranks tier3 highest, so an empty-node
-                # call would delete every tier1/tier2 node for the file --
-                # including RFC annotations -- with nothing to replace them.
-                # Tier 3 completion is recorded independently below via
-                # _record_tier3_result(), regardless of this flag, so no
-                # model mutation is needed when there is nothing to enrich.
-                if not enrichment_performed:
-                    logger.debug(
-                        "Tier 3 for %s completed without model enrichment; "
-                        "skipping update_file to avoid wiping tier1/tier2 data",
-                        filepath,
-                    )
+                # A compile writes nothing into the semantic model. Its record
+                # describes the whole compiled module, not this file, so rows
+                # made from it could not follow the file's content. Do NOT
+                # call model.update_file(filepath, ..., "tier3") here, not even
+                # with an empty batch: update_file() ranks tier3 highest, so
+                # the call would delete every tier1/tier2 node for the file --
+                # including RFC annotations -- and neither analysis tier could
+                # replace a row written at that rank. The compile's record
+                # stays in the compiler manager, and Tier 3 completion is
+                # recorded below via _record_tier3_result().
                 self._record_tier3_result(
                     filepath,
                     success=True,
@@ -987,7 +976,9 @@ class AnalysisPipeline:
         """Run Tier 3 compilation for all test entry points.
 
         Iterates *test_files*, compiles each via ``CompilerManager.compile_async``,
-        and enriches both RequirementGraph and SemanticModel on completion.
+        and gives the RequirementGraph the compiled actions on completion.  The
+        SemanticModel is not written: a compile's record describes the whole
+        compiled module, not the file.
         Tracks ``_bulk_compile`` state for monitoring endpoints.
 
         At most ``compile_bulk_window`` submissions are outstanding: the next
@@ -1160,16 +1151,13 @@ class AnalysisPipeline:
                     counts = (run.completed, run.succeeded, run.failed)
                     room.notify_all()
 
-                if cause is None:
+                if cause is None and self._requirement_graph is not None:
                     try:
                         from ivy_lsp.core.compilation.graph_enrichment import (
                             enrich_requirement_graph,
-                            enrich_semantic_model,
                         )
 
-                        if self._requirement_graph is not None:
-                            enrich_requirement_graph(self._requirement_graph, ir)
-                        enrich_semantic_model(self._model, ir, filepath)
+                        enrich_requirement_graph(self._requirement_graph, ir)
                     except Exception:
                         logger.warning(
                             "Bulk T3 enrichment failed for %s",
