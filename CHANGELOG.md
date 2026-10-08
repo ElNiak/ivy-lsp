@@ -83,6 +83,21 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   fence loudly. Supersedes a transitional table-driven check that
   walked a hand-maintained signature table inside the schema-compliance
   test.
+- A delegated tool call is recorded by the session that sent it. Before an
+  MCP server sends a call to a sidecar host it writes a `delegation_start`
+  row into its own session's event file, and a `delegation_end` row once the
+  outcome is known, paired by `call_id` and written under the switch a local
+  call's rows are written under. Both rows carry the host's `port`, the
+  `route` rule that holds it (`own` or `slot`) and `host_session_id`. The end
+  row's `status` says how the delegation ended, `returned`, `not_sent`,
+  `lost` or `cancelled`, and a returned result's own `outcome` and `reason`
+  ride beside it; a `not_sent` row always carries a `reason`. `/health` gains
+  `session_id`, the session the host logs under, null when none resolved; the
+  delegator keeps it with the port it holds. `validate_sidecar_workspace`
+  now wraps `fetch_qualifying_health`, which returns the qualifying body.
+  `call_start` and `call_end` still mean a tool ran in this process, and a
+  host's own record of a call is unchanged. See the 2026-10-08 addendum to
+  `docs/adr/0003-a-sessions-delegated-tools-follow-its-own-language-server.md`.
 
 ### Fixed
 
