@@ -230,24 +230,3 @@ class TestCompiledModelCommand:
         assert len(result["mixins"]) == 3
         mixer_names = {m["mixer"] for m in result["mixins"]}
         assert mixer_names == {"m1", "m2", "m3"}
-
-
-class TestCapabilitiesCompiledModel:
-    def test_compiled_model_available_false_without_manager(self):
-        server = FakeServer()
-        from ivy_lsp.lsp.commands import register
-
-        register(server)
-        handler = server._handlers["ivy/capabilities"]
-        result = handler()
-        assert result["compiledModelAvailable"] is False
-
-    def test_compiled_model_available_true_with_manager(self):
-        server = FakeServer()
-        server.compiler_manager = FakeCompilerManager()
-        from ivy_lsp.lsp.commands import register
-
-        register(server)
-        handler = server._handlers["ivy/capabilities"]
-        result = handler()
-        assert result["compiledModelAvailable"] is True

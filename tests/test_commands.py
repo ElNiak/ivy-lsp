@@ -222,36 +222,6 @@ class TestRunTool:
         server.work_done_progress.end.assert_called_once()
 
 
-# ---------------------------------------------------------------------------
-# Full handler registration (ivy/capabilities)
-# ---------------------------------------------------------------------------
-
-
-class TestCapabilities:
-    def test_capabilities_response(self):
-        from ivy_lsp.lsp.commands import register
-
-        server = MagicMock()
-        registered = {}
-
-        def fake_feature(method, _options=None):
-            def decorator(fn):
-                registered[method] = fn
-                return fn
-
-            return decorator
-
-        server.feature = fake_feature
-        register(server)
-
-        assert "ivy/capabilities" in registered
-        result = asyncio.run(registered["ivy/capabilities"](None))
-        assert "fullMode" in result
-        assert "ivyCheckAvailable" in result
-        assert "ivycAvailable" in result
-        assert "ivyShowAvailable" in result
-
-
 class TestVerifyHandler:
     def test_verify_registered(self):
         from ivy_lsp.lsp.commands import register
@@ -272,7 +242,24 @@ class TestVerifyHandler:
         assert "ivy/verify" in registered
         assert "ivy/compile" in registered
         assert "ivy/showModel" in registered
-        assert "ivy/capabilities" in registered
+
+    def test_capabilities_not_registered(self):
+        from ivy_lsp.lsp.commands import register
+
+        server = MagicMock()
+        registered = {}
+
+        def fake_feature(method, _options=None):
+            def decorator(fn):
+                registered[method] = fn
+                return fn
+
+            return decorator
+
+        server.feature = fake_feature
+        register(server)
+
+        assert "ivy/capabilities" not in registered
 
 
 # ---------------------------------------------------------------------------

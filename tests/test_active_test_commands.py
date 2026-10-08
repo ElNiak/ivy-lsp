@@ -126,7 +126,6 @@ class TestNewCommandsRegistered:
         assert "ivy/verify" in registered
         assert "ivy/compile" in registered
         assert "ivy/showModel" in registered
-        assert "ivy/capabilities" in registered
 
 
 # ---------------------------------------------------------------------------

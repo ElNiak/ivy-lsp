@@ -17,7 +17,6 @@ from ivy_lsp.lsp.commands_helpers import (
     _collect_all_isolates,
     _detect_isolate_from_params,
     _find_enclosing_test,
-    _find_tool,
     _get_compile_env,
     _redirect_to_enclosing_test,
     _refresh_open_diagnostics_async,
@@ -193,17 +192,6 @@ def register(server: Any) -> None:
         except Exception as e:
             _track_error(server, op_id, e)
             raise
-
-    @server.feature("ivy/capabilities")
-    async def ivy_capabilities(params: Any = None) -> Dict[str, Any]:
-        return {
-            "fullMode": getattr(server, "full_mode", False),
-            "ivyCheckAvailable": _find_tool("ivy_check") is not None,
-            "ivycAvailable": _find_tool("ivyc") is not None,
-            "ivyShowAvailable": _find_tool("ivy_show") is not None,
-            "compiledModelAvailable": getattr(server, "compiler_manager", None)
-            is not None,
-        }
 
     @server.feature("ivy/setActiveTest")
     async def ivy_set_active_test(params: Any = None) -> Dict[str, Any]:
