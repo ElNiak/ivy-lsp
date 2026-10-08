@@ -1,11 +1,10 @@
-"""Tests for StagingStrategy ABC and StagingResult."""
+"""Tests for FlatStagingStrategy and StagingResult."""
 
 import os
 
 import pytest
 
-from ivy_lsp.core.staging.flat import FlatStagingStrategy
-from ivy_lsp.core.staging.strategy import StagingResult, StagingStrategy
+from ivy_lsp.core.staging.flat import FlatStagingStrategy, StagingResult
 
 
 class TestStagingResult:
@@ -18,18 +17,6 @@ class TestStagingResult:
         assert result.staging_dir == "/tmp/staging"
         assert result.staged_files["types.ivy"] == "/ws/types.ivy"
         assert len(result.collision_map) == 1
-
-    def test_empty(self):
-        result = StagingResult.empty()
-        assert result.staging_dir is None
-        assert result.staged_files == {}
-        assert result.collision_map == {}
-
-
-class TestStagingStrategyABC:
-    def test_cannot_instantiate(self):
-        with pytest.raises(TypeError):
-            StagingStrategy()
 
 
 class TestFlatStagingStrategy:

@@ -460,7 +460,7 @@ class TestTransitiveInjectionLogLine:
 
 @pytest.mark.parametrize(
     "relative",
-    ["core/indexer/include_resolver.py", "core/staging/strategy.py"],
+    ["core/indexer/include_resolver.py", "core/staging/flat.py"],
 )
 def test_no_silent_broad_handler(relative):
     """Test a file this landing touches has no silent broad except handler."""
@@ -473,15 +473,14 @@ def test_no_silent_broad_handler(relative):
 
 
 def test_strategy_docstring_names_only_existing_classes():
-    """Test every *StagingStrategy in strategy.py's docstring is importable."""
-    strategy = importlib.import_module("ivy_lsp.core.staging.strategy")
-    names = set(re.findall(r"\b[A-Z]\w*StagingStrategy\b", strategy.__doc__ or ""))
+    """Test every *StagingStrategy in flat.py's docstring is importable."""
+    flat = importlib.import_module("ivy_lsp.core.staging.flat")
+    names = set(re.findall(r"\b[A-Z]\w*StagingStrategy\b", flat.__doc__ or ""))
     assert names, "docstring should still name the concrete strategies"
     modules = [
         importlib.import_module(m)
         for m in (
             "ivy_lsp.core.staging",
-            "ivy_lsp.core.staging.strategy",
             "ivy_lsp.core.staging.flat",
         )
     ]

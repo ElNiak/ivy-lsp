@@ -1,8 +1,14 @@
-"""Flat staging strategy -- one directory with one symlink per .ivy file.
+"""Flat staging -- one directory with one symlink per .ivy file.
 
-Extracted from IncludeResolver.create_staging_directory(). Creates a
-single temp directory where each basename maps to exactly one file.
-First sorted path wins for basename collisions.
+The Ivy parser resolves an include by bare name in one flat directory.
+FlatStagingStrategy, extracted from IncludeResolver.create_staging_directory(),
+builds that directory for external tools: a temp directory where each
+basename maps to exactly one file. First sorted path wins for basename
+collisions.
+
+Per-layer staging (for multi-protocol workspaces) is not a strategy class;
+it is ``IncludeResolver.build_layered_staging`` in
+``ivy_lsp.core.indexer.include_resolver``.
 """
 
 from __future__ import annotations
@@ -14,9 +20,8 @@ import os
 import shutil
 import tempfile
 import time
-from typing import Any, Dict, List, Optional
-
-from ivy_lsp.core.staging.strategy import StagingResult, StagingStrategy
+from dataclasses import dataclass
+from typing import Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +66,19 @@ def _owner_is_alive(staging_dir: str) -> bool:
     return True
 
 
-class FlatStagingStrategy(StagingStrategy):
+@dataclass(frozen=True)
+class StagingResult:
+    """Result of a staging preparation operation.
+
+    Frozen to prevent mutation after creation.
+    """
+
+    staging_dir: Optional[str]
+    staged_files: Dict[str, str]  # basename -> original absolute path
+    collision_map: Dict[str, List[str]]  # basename -> all colliding paths
+
+
+class FlatStagingStrategy:
     """Create a flat temp directory with one symlink per .ivy basename."""
 
     def __init__(self) -> None:  # noqa: D107
@@ -69,12 +86,7 @@ class FlatStagingStrategy(StagingStrategy):
         self._staged_files: Dict[str, str] = {}
         self._collision_map: Dict[str, List[str]] = {}
 
-    def prepare(
-        self,
-        source_files: List[str],
-        workspace_root: str,
-        workspace_layers: Optional[List[Any]] = None,
-    ) -> StagingResult:
+    def prepare(self, source_files: List[str], workspace_root: str) -> StagingResult:
         """Create flat staging directory with symlinks."""
         self._cleanup_stale_dirs()
 

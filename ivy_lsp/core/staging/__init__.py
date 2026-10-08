@@ -1,5 +1,5 @@
 """Staging strategy package for Ivy include resolution."""
 
-from ivy_lsp.core.staging.strategy import StagingResult, StagingStrategy
+from ivy_lsp.core.staging.flat import FlatStagingStrategy, StagingResult
 
-__all__ = ["StagingStrategy", "StagingResult"]
+__all__ = ["FlatStagingStrategy", "StagingResult"]
