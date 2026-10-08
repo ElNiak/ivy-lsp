@@ -388,7 +388,7 @@ def _report_logging_error(exc: Exception, context: str) -> None:
     """Report a logging subsystem error without disrupting the caller.
 
     Rate-limited to at most one stderr message per 60 seconds.
-    Always increments the error counter (queryable via get_error_count).
+    Always increments the error counter.
     """
     global _error_count, _last_error_report
     _error_count += 1
@@ -403,11 +403,6 @@ def _report_logging_error(exc: Exception, context: str) -> None:
             sys.stderr.flush()
         except Exception:
             pass  # stderr itself is broken
-
-
-def get_error_count() -> int:
-    """Return the total number of silenced logging errors."""
-    return _error_count
 
 
 def _maybe_rotate(
