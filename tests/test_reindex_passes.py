@@ -361,6 +361,109 @@ class TestTheIndexedContentIsRecorded:
             assert indexer.indexed_parse(b, f.read()) is None, "only lexer-scanned"
 
 
+class TestTheContentLastReadIsTold:
+    """A re-index of a file's own event says whether the index read that content last.
+
+    The fast index and every re-index record the content they read from disk.
+    A re-index that wrote the file reports its content unchanged when it equals
+    that record; anything else, including no record at all, reports a change.
+    """
+
+    @staticmethod
+    def _reindex(indexer, path: str):
+        return indexer.reindex_own_file(path, indexer.next_reindex_generation(path))
+
+    def test_the_content_the_fast_index_read_is_unchanged(self, workspace):
+        indexer, _parser, _a, b, _c = workspace
+
+        assert self._reindex(indexer, b).unchanged
+
+    def test_content_changed_on_disk_since_the_fast_index_is_changed(self, workspace):
+        indexer, _parser, _a, b, _c = workspace
+        _write(b, "b_new", include="a")
+
+        assert not self._reindex(indexer, b).unchanged
+
+    def test_a_reindex_records_the_content_it_read(self, workspace):
+        indexer, _parser, _a, b, _c = workspace
+        _write(b, "b_new", include="a")
+        self._reindex(indexer, b)
+
+        assert self._reindex(indexer, b).unchanged
+
+    def test_a_file_the_fast_index_never_read_is_changed(self, workspace):
+        indexer, _parser, a, _b, _c = workspace
+        d = os.path.join(os.path.dirname(a), "d.ivy")
+        _write(d, "d_old")
+
+        assert not self._reindex(indexer, d).unchanged
+
+    def test_an_unreadable_file_is_changed_and_its_record_goes(self, workspace):
+        indexer, _parser, _a, b, _c = workspace
+        with open(b) as f:
+            text = f.read()
+        os.remove(b)
+        assert not self._reindex(indexer, b).unchanged
+
+        with open(b, "w") as f:
+            f.write(text)
+        assert not self._reindex(indexer, b).unchanged
+
+    def test_a_superseded_reindex_leaves_the_record_as_it_was(self, workspace):
+        indexer, parser, a, _b, _c = workspace
+        older = indexer.next_reindex_generation(a)
+        _write(a, "a_mid")
+        entered, release = parser.gate(a)
+        late = _Call(indexer.reindex_own_file, a, older)
+        assert entered.wait(5)
+        newer = indexer.next_reindex_generation(a)
+        release.set()
+        assert late.finish().superseded
+
+        result = indexer.reindex_own_file(a, newer)
+
+        assert not result.unchanged, "the superseded pass's read was not recorded"
+
+    def test_a_reindex_that_keeps_a_later_read_is_changed(self, workspace):
+        indexer, parser, a, b, _c = workspace
+        entered, release = parser.gate(b)
+        own = _Call(indexer.reindex_own_file, b, indexer.next_reindex_generation(b))
+        assert entered.wait(5)
+        assert (
+            b
+            in indexer.reindex_includers(a, indexer.next_reindex_generation(a)).written
+        )
+        release.set()
+        result = own.finish()
+
+        assert result.written == ()
+        assert not result.unchanged
+
+    def test_the_fast_index_records_nothing_a_parse_is_made_from(self, workspace):
+        indexer, _parser, _a, b, _c = workspace
+        with open(b) as f:
+            text = f.read()
+
+        assert not indexer.matches_indexed_content(b, text)
+        assert indexer.indexed_parse(b, text) is None
+
+    def test_a_full_rebuild_records_only_the_files_it_reads(self, workspace):
+        indexer, _parser, a, b, _c = workspace
+        tagged = os.path.join(os.path.dirname(a), "tagged.ivy")
+        with open(tagged, "w") as f:
+            f.write(
+                "#lang ivy1.7\n\ntype cid\naction send(src:cid, dst:cid)\n"
+                "before send {\n    require src ~= dst; # [rfc9000:4.1]\n}\n"
+            )
+        indexer.index_workspace()
+        assert indexer.get_cached_file(tagged).requirements, "fixture lost its tag"
+
+        indexer.index_workspace()
+
+        assert not self._reindex(indexer, tagged).unchanged, "served from the cache"
+        assert self._reindex(indexer, b).unchanged, "read again: no requirements"
+
+
 class TestAnUnchangedOpenIsRecognised:
     """An open may publish from the index only when four conditions hold.
 

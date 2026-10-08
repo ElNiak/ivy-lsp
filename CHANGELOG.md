@@ -58,6 +58,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   second parse, and its `analysis_tier2` record says whether its parse was
   `handed` or its `own`. `AnalysisPipeline.analyze` takes a keyword
   `parse_result` and hands it to Tier 2.
+- An open or a save of an `.ivy` file whose disk content is what the index
+  last read from it starts no includer pass: the files that include it are
+  not parsed again, and the open ones among them are published again from
+  their cached parses. The skip is logged in the `includers` phase as
+  `Includer pass skipped`. The fast index and every re-index record a hash
+  of the content they read, apart from the hash of the content a parse was
+  made from, which still alone lets an open publish without a parse. A file
+  with no such record (one the fast index served from its cache, or one a
+  stored index supplied) starts the pass as before. `ReindexPass` has a new
+  field, `unchanged`.
 
 ### Added
 

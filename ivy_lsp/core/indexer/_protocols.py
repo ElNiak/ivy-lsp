@@ -36,6 +36,7 @@ class WorkspaceIndexerHost(Protocol):
     _read_clock: int
     _indexed_read: Dict[str, int]
     _indexed_content_hash: Dict[str, str]
+    _last_read_hash: Dict[str, str]
 
     # -- Data stores --
     _symbol_table: "SymbolTable"

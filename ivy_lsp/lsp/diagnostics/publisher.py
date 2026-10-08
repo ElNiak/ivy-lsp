@@ -43,6 +43,8 @@ class _OwnFile(enum.Enum):
     """What became of the re-index of an event's own file."""
 
     LANDED = "landed"
+    #: Landed, from the content the index had last read from the file.
+    LANDED_UNCHANGED = "landed unchanged"
     #: The re-index raised; publishing goes on from the index as it was.
     FAILED = "failed"
     #: A newer event of the same file exists; this event stops.
@@ -303,7 +305,9 @@ def register(server) -> None:
             except Exception:
                 logger.warning("re-index failed for %s", filepath, exc_info=True)
                 return _OwnFile.FAILED
-        return _OwnFile.SUPERSEDED if result.superseded else _OwnFile.LANDED
+        if result.superseded:
+            return _OwnFile.SUPERSEDED
+        return _OwnFile.LANDED_UNCHANGED if result.unchanged else _OwnFile.LANDED
 
     def _reindex_lock(filepath: str) -> asyncio.Lock:
         """The per-file lock that serializes this file's re-index sequences."""
@@ -485,11 +489,44 @@ def register(server) -> None:
         except Exception:
             logger.warning("Includer pass failed for %s", filepath, exc_info=True)
 
-    def _start_includer_pass(filepath: str, generation: int) -> None:
-        """Start the background pass over the files that include *filepath*."""
-        task = asyncio.get_running_loop().create_task(
-            _includer_pass(filepath, generation)
-        )
+    async def _skip_includer_pass(filepath: str, generation: int) -> None:
+        """Publish the open documents that include *filepath* again, re-indexing none.
+
+        Takes the place of the includer pass when the event's file holds the
+        content the index had last read from it. The includers' cached parses
+        serve, so nothing is parsed and the parser lock is not taken.
+        """
+        try:
+            log_phase(
+                logger,
+                category=LogCategory.DIAGNOSTIC,
+                phase="includers",
+                message="Includer pass skipped",
+                data={
+                    "filepath": filepath,
+                    "generation": generation,
+                    "reason": "the content is what the index last read",
+                },
+            )
+            includers = server.indexer.include_graph.get_transitive_included_by(
+                os.path.abspath(filepath)
+            )
+            if includers:
+                await _republish(includers)
+        except Exception:
+            logger.warning(
+                "Republishing the includers of %s failed", filepath, exc_info=True
+            )
+
+    def _start_includer_pass(filepath: str, generation: int, unchanged: bool) -> None:
+        """Start the background pass over the files that include *filepath*.
+
+        When the event's file holds the content the index had last read from
+        it, the includers saw nothing new: only the open ones are published
+        again.
+        """
+        work = _skip_includer_pass if unchanged else _includer_pass
+        task = asyncio.get_running_loop().create_task(work(filepath, generation))
         _includer_passes.add(task)
         task.add_done_callback(_includer_passes.discard)
 
@@ -584,7 +621,9 @@ def register(server) -> None:
 
         The event re-indexes its own file, analyses it, computes diagnostics
         and publishes; the files that include it are re-indexed afterwards, in
-        the background. A newer open or save of the same file stops the event
+        the background, unless the file holds the content the index had last
+        read from it: then the open ones are only published again. A newer
+        open or save of the same file stops the event
         before its next step. So does a newer version of the document, but only
         for the steps that read the buffer (the analysis, the diagnostics and
         the publish): the re-index and the includer pass read the disk, which
@@ -606,6 +645,8 @@ def register(server) -> None:
         # The event's generation when its own file's re-index landed, else None.
         landed: Optional[int] = None
         generation: Optional[int] = None
+        # Whether the re-index read the content the index had last read.
+        unchanged = False
 
         if indexer is not None:
             # This event supersedes a retry still pending from an earlier one.
@@ -616,8 +657,9 @@ def register(server) -> None:
             if own_file is _OwnFile.SUPERSEDED:
                 _record_superseded(filepath, started, "re-index")
                 return None
-            if own_file is _OwnFile.LANDED:
+            if own_file in (_OwnFile.LANDED, _OwnFile.LANDED_UNCHANGED):
                 landed = started
+                unchanged = own_file is _OwnFile.LANDED_UNCHANGED
 
         def _overtaken() -> bool:
             if indexer is not None and not indexer.is_current_generation(
@@ -674,7 +716,7 @@ def register(server) -> None:
                 and landed is not None
                 and indexer.is_current_generation(filepath, landed)
             ):
-                _start_includer_pass(filepath, landed)
+                _start_includer_pass(filepath, landed, unchanged)
 
     @server.feature(lsp.TEXT_DOCUMENT_DID_OPEN)
     async def did_open(params: lsp.DidOpenTextDocumentParams) -> None:

@@ -119,6 +119,18 @@ def test_an_unreadable_file_still_counts_through_the_merge(tmp_path, caplog):
     _assert_throttled(merge, MERGE_PHASE, 10)
 
 
+def test_the_parallel_path_records_the_content_of_every_file_it_reads(tmp_path):
+    """A re-index of a file the parallel scan read finds that content on record."""
+    files, resolver = _workspace(tmp_path, 9)
+    files.append(str(tmp_path / "missing.ivy"))
+    indexer = WorkspaceIndexer(str(tmp_path), FallbackOnlyParser(), resolver)
+    indexer._fast_index_parallel(files, 4, fallback_scan)
+
+    for path in files[:-1]:
+        result = indexer.reindex_own_file(path, indexer.next_reindex_generation(path))
+        assert result.unchanged, path
+
+
 def test_the_sequential_path_reports_one_merge_pass(tmp_path, caplog):
     files, resolver = _workspace(tmp_path, 45)
     indexer = WorkspaceIndexer(str(tmp_path), FallbackOnlyParser(), resolver)

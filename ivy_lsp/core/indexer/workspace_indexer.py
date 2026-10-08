@@ -235,6 +235,10 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         self._indexed_read: Dict[str, int] = {}
         # Hash of the disk content each file was last re-indexed from.
         self._indexed_content_hash: Dict[str, str] = {}
+        # Hash of the disk content the index last read from each file, by the
+        # fast index or a re-index. Apart from the hash above: a lexer scan
+        # leaves no parse that content could be served from.
+        self._last_read_hash: Dict[str, str] = {}
 
     # -- Public accessors (Phase 3.2) ----------------------------------------
 
@@ -369,10 +373,12 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         self._file_export_imports = {}
         self._mirror_scope_cache = {}
         # The rebuilt tables come from the lexer scan, so no file's indexed
-        # content is on record until a re-index pass writes it again.
+        # content is on record until a re-index pass writes it again. The scan
+        # puts what it reads back on record as last read.
         with self._reindex_lock:
             self._indexed_read = {}
             self._indexed_content_hash = {}
+            self._last_read_hash = {}
         with self._progress_lock:
             self._deep_index_running = False
 
@@ -502,6 +508,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
             source = self._read_source(filepath)
             if source is None:
                 return
+            self._record_read(filepath, source)
             # Tokenize once for requirement + export extraction
             stream = _try_tokenize(source, filepath)
             reqs, writes = extract_requirements_light(
@@ -517,6 +524,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         if source is None:
             logger.warning("Cannot read %s; file will not be indexed", filepath)
             return
+        self._record_read(filepath, source)
 
         # Tokenize once for symbol scanning + requirement + export extraction
         stream = _try_tokenize(source, filepath)
@@ -658,7 +666,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
             from_cache,
             symbols,
             includes,
-            _source,
+            source,
             reqs_writes,
             info,
         ) in results:
@@ -666,6 +674,9 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
                 logger.warning("Cannot read %s; file will not be indexed", filepath)
                 merged.advance()
                 continue
+
+            if source is not None:
+                self._record_read(filepath, source)
 
             if not from_cache and symbols is not None:
                 reqs_data = reqs_writes if reqs_writes is not None else ([], [])
@@ -715,6 +726,16 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
     # ------------------------------------------------------------------
     # Single-file indexing (used by the incremental re-index)
     # ------------------------------------------------------------------
+
+    def _record_read(self, filepath: str, source: str) -> None:
+        """Put *source* on record as the content the index last read from *filepath*.
+
+        Args:
+            filepath: The file the scan read.
+            source: The text it read from disk.
+        """
+        with self._reindex_lock:
+            self._last_read_hash[os.path.abspath(filepath)] = content_hash(source)
 
     def _read_for_index(self, filepath: str) -> Optional[str]:
         """Return the text of *filepath* as the re-index reads it from disk.

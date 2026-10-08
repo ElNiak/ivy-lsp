@@ -61,6 +61,8 @@ class _IndexerScript:
         self._effects: dict[str, list[BaseException | None]] = {}
         self._gates: dict[str, list[tuple[threading.Event, threading.Event]]] = {}
         self.includers = includers
+        #: Whether the own-file step finds the content the index last read.
+        self.unchanged = False
         self.calls: list[tuple[str, str, int]] = []
         self.call_ids: list[str | None] = []
 
@@ -112,6 +114,8 @@ class _IndexerScript:
         self._enter("own", filepath, generation)
         if not self.is_current(filepath, generation):
             return ReindexPass(superseded=True)
+        if self.unchanged:
+            return ReindexPass(superseded=False, written=(filepath,), unchanged=True)
         return ReindexPass(superseded=False, written=(filepath,))
 
     def includers_step(self, filepath: str, generation: int) -> ReindexPass:
@@ -140,6 +144,7 @@ def _make_indexer(includers: tuple[str, ...] = ()) -> tuple[MagicMock, _IndexerS
     indexer.check_unchanged_open.return_value = OpenCheck(None, "not indexed")
     indexer.matches_indexed_content.return_value = False
     indexer.reindex_clock.return_value = 0
+    indexer.include_graph.get_transitive_included_by.return_value = set(includers)
     return indexer, script
 
 
@@ -1177,3 +1182,202 @@ class TestAnEventParsesItsOwnTextOnce:
             if d.source == "ivy" and d.severity == lsp.DiagnosticSeverity.Error
         ]
         assert errors, "the save published no syntax error"
+
+
+# ===========================================================================
+# 9. Content the index last read starts no includer pass
+# ===========================================================================
+
+
+class TestUnchangedContentStartsNoIncluderPass:
+    """An event whose own file holds what the index last read leaves its includers be.
+
+    The includers are not re-indexed; the open ones are published again from
+    the parses they already have.
+    """
+
+    @staticmethod
+    def _published_uris(server) -> list[str]:
+        calls = server.text_document_publish_diagnostics.call_args_list
+        return [call.args[0].uri for call in calls]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fire", [_open, _save], ids=["open", "save"])
+    async def test_an_event_of_unchanged_content_starts_no_includer_pass(
+        self, fire, caplog
+    ):
+        indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
+        script.unchanged = True
+        _server, handlers = _server_with(indexer)
+
+        with caplog.at_level(logging.INFO):
+            await fire(handlers)
+            await _until(lambda: _records(caplog, "includers"))
+            await asyncio.sleep(0.05)
+
+        assert script.steps("includers") == []
+        assert script.steps("whole") == []
+
+    @pytest.mark.asyncio
+    async def test_the_skipped_pass_is_recorded(self, caplog):
+        indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
+        script.unchanged = True
+        _server, handlers = _server_with(indexer)
+
+        with caplog.at_level(logging.INFO):
+            with call_context("notif-test-save"):
+                await _save(handlers)
+            await _until(lambda: _records(caplog, "includers"))
+
+        [(message, data)] = _records(caplog, "includers")
+        assert message == "Includer pass skipped"
+        assert data["filepath"] == PATH
+        assert data["generation"] == 1
+        assert data["reason"] == "the content is what the index last read"
+        assert data["call_id"] == "notif-test-save"
+
+    @pytest.mark.asyncio
+    async def test_the_open_includers_are_published_again(self, monkeypatch):
+        monkeypatch.setattr(pub_module, "compute_diagnostics", lambda *a, **k: [])
+        includer_uri = "file:///ws/includer.ivy"
+        indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
+        script.unchanged = True
+        indexer.indexed_parse.return_value = MagicMock(success=True)
+        server, handlers = _server_with(indexer)
+        doc = server.workspace.get_text_document.return_value
+        server.workspace.text_documents = {
+            uri: doc for uri in (URI, includer_uri, "file:///ws/unrelated.ivy")
+        }
+
+        await _save(handlers)
+        await _until(lambda: len(self._published_uris(server)) == 2)
+        await asyncio.sleep(0.05)
+
+        assert self._published_uris(server) == [URI, includer_uri]
+        indexer.include_graph.get_transitive_included_by.assert_called_with(PATH)
+
+    @pytest.mark.asyncio
+    async def test_an_event_overtaken_after_its_reindex_landed_skips_nothing(
+        self, caplog, monkeypatch
+    ):
+        entered, release = threading.Event(), threading.Event()
+        computed: list[str] = []
+
+        def compute(*_args, **_kwargs):
+            computed.append("diagnostics")
+            if len(computed) == 1:
+                entered.set()
+                assert release.wait(5), "the gate was never released"
+            return []
+
+        monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
+        indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
+        script.unchanged = True
+        _server, handlers = _server_with(indexer)
+
+        with caplog.at_level(logging.INFO):
+            older = asyncio.ensure_future(_save(handlers))
+            await _until(entered.is_set)
+            await _save(handlers)
+            release.set()
+            await older
+            await _until(lambda: _records(caplog, "includers"))
+            await asyncio.sleep(0.05)
+
+        assert script.steps("own") == [1, 2]
+        [(_message, data)] = _records(caplog, "includers")
+        assert data["generation"] == 2
+
+
+@_needs_the_ivy_parser
+class TestAnIncluderPassFollowsTheDisk:
+    """With the real parser and a real index: which events start the includer pass."""
+
+    @pytest.fixture
+    def indexed(self, tmp_path):
+        """A server over two real files, ``top`` including ``base``, after the fast index."""
+        root = os.path.realpath(tmp_path)
+        base = os.path.join(root, "base.ivy")
+        top = os.path.join(root, "top.ivy")
+        with open(base, "w") as f:
+            f.write("#lang ivy1.7\n\ntype cid\n")
+        with open(top, "w") as f:
+            f.write("#lang ivy1.7\n\ninclude base\n\ntype pkt\n")
+        parser = IvyParserWrapper()
+        indexer = WorkspaceIndexer(root, parser, IncludeResolver(root))
+        indexer._fast_index_all_files()
+        server = _make_server_mock()
+        server.parser = parser
+        server.indexer = indexer
+        handlers, _ = _register_handlers(server)
+        return SimpleNamespace(
+            server=server, handlers=handlers, root=root, base=base, top=top
+        )
+
+    @staticmethod
+    async def _fire(indexed, fire, path: str) -> None:
+        """Fire *fire* on *path* with its disk content as the buffer, background included."""
+        with open(path) as f:
+            indexed.server.workspace.get_text_document.return_value.source = f.read()
+        await fire(indexed.handlers, "file://" + path)
+        background = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        await asyncio.gather(*background)
+
+    @staticmethod
+    def _passes(caplog) -> list[str]:
+        """The message of each ``includers`` record, in order."""
+        return [message for message, _data in _records(caplog, "includers")]
+
+    @pytest.mark.asyncio
+    async def test_an_open_of_what_the_fast_index_read_starts_no_pass(
+        self, indexed, caplog
+    ):
+        with caplog.at_level(logging.INFO):
+            await self._fire(indexed, _open, indexed.base)
+
+        assert self._passes(caplog) == ["Includer pass skipped"]
+
+    @pytest.mark.asyncio
+    async def test_an_open_after_the_disk_changed_starts_the_pass(
+        self, indexed, caplog
+    ):
+        with open(indexed.base, "a") as f:
+            f.write("type frame\n")
+
+        with caplog.at_level(logging.INFO):
+            await self._fire(indexed, _open, indexed.base)
+
+        assert self._passes(caplog)[0] == "Includer pass started"
+
+    @pytest.mark.asyncio
+    async def test_an_open_of_a_file_never_read_starts_the_pass(self, indexed, caplog):
+        late = os.path.join(indexed.root, "late.ivy")
+        with open(late, "w") as f:
+            f.write("#lang ivy1.7\n\ntype late\n")
+
+        with caplog.at_level(logging.INFO):
+            await self._fire(indexed, _open, late)
+
+        assert self._passes(caplog)[0] == "Includer pass started"
+
+    @pytest.mark.asyncio
+    async def test_a_save_of_unchanged_bytes_starts_no_pass(self, indexed, caplog):
+        await self._fire(indexed, _open, indexed.base)
+        caplog.clear()
+
+        with caplog.at_level(logging.INFO):
+            await self._fire(indexed, _save, indexed.base)
+
+        assert self._passes(caplog) == ["Includer pass skipped"]
+
+    @pytest.mark.asyncio
+    async def test_a_save_that_changed_the_bytes_starts_the_pass(self, indexed, caplog):
+        await self._fire(indexed, _open, indexed.base)
+        with open(indexed.base, "a") as f:
+            f.write("type frame\n")
+        caplog.clear()
+
+        with caplog.at_level(logging.INFO):
+            await self._fire(indexed, _save, indexed.base)
+
+        assert self._passes(caplog)[0] == "Includer pass started"

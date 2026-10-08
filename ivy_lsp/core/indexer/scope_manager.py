@@ -55,10 +55,14 @@ class ReindexPass:
     Attributes:
         superseded: True when a newer event of the same file stopped the pass.
         written: The files whose rows the pass replaced, in the order written.
+        unchanged: True when the pass wrote the event's own file and the
+            content it read is the content the index had last read from the
+            file, so the files that include it saw nothing new.
     """
 
     superseded: bool
     written: Tuple[str, ...] = ()
+    unchanged: bool = False
 
 
 @dataclass(frozen=True)
@@ -79,6 +83,8 @@ class _FileOutcome(enum.Enum):
     """What a re-index pass did with one file."""
 
     WRITTEN = "written"
+    #: Written, from the content the index had last read from the file.
+    WRITTEN_UNCHANGED = "written unchanged"
     #: The index already holds a later read of the file; it was left alone.
     KEPT = "kept"
     #: A newer event of the pass's own file exists; the pass stops here.
@@ -260,8 +266,9 @@ class ScopeManagerMixin(_ScopeManagerBase):
 
         self._wire_requirement_graph()
         self._compute_test_scopes(dirty_files={abs_path})
-        written = (abs_path,) if outcome is _FileOutcome.WRITTEN else ()
-        return ReindexPass(superseded=False, written=written)
+        unchanged = outcome is _FileOutcome.WRITTEN_UNCHANGED
+        written = (abs_path,) if outcome is _FileOutcome.WRITTEN or unchanged else ()
+        return ReindexPass(superseded=False, written=written, unchanged=unchanged)
 
     def reindex_includers(self, filepath: str, generation: int) -> ReindexPass:
         """Re-index every file that includes *filepath*, directly or not.
@@ -295,7 +302,7 @@ class ScopeManagerMixin(_ScopeManagerBase):
                 if outcome is _FileOutcome.SUPERSEDED:
                     superseded = True
                     break
-                if outcome is _FileOutcome.WRITTEN:
+                if outcome in (_FileOutcome.WRITTEN, _FileOutcome.WRITTEN_UNCHANGED):
                     written.append(f)
         finally:
             if written and not superseded:
@@ -360,6 +367,8 @@ class ScopeManagerMixin(_ScopeManagerBase):
         re-index the same file, and of two parses the one that read the disk
         later is the one to keep, whichever is written first. Reading the file
         and taking its place in that order are one step for the same reason.
+        The write also puts the content read on record as what the index last
+        read from the file, after comparing it with the record it replaces.
 
         Args:
             filepath: The file to re-index.
@@ -390,8 +399,13 @@ class ScopeManagerMixin(_ScopeManagerBase):
             self._indexed_read[filepath] = reading
             if parsed is None:
                 self._indexed_content_hash.pop(filepath, None)
-            else:
-                self._indexed_content_hash[filepath] = parsed.content_hash
+                self._last_read_hash.pop(filepath, None)
+                return _FileOutcome.WRITTEN
+            self._indexed_content_hash[filepath] = parsed.content_hash
+            last_read = self._last_read_hash.get(filepath)
+            self._last_read_hash[filepath] = parsed.content_hash
+        if last_read == parsed.content_hash:
+            return _FileOutcome.WRITTEN_UNCHANGED
         return _FileOutcome.WRITTEN
 
     def _remove_file_symbols(self, filepath: str) -> None:
