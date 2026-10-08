@@ -92,10 +92,6 @@ def _tokenize(source: str, filename: str = "<string>") -> Tuple[list, Optional[d
 # Name extraction helpers
 # ---------------------------------------------------------------------------
 
-# Token types that represent valid "name" tokens (identifiers / reserved
-# words that may appear as part of a dotted name after BEFORE/AFTER).
-_NAME_TOKEN_TYPES = frozenset({"PRESYMBOL"})
-
 
 def _is_name_token(tok) -> bool:
     """Return True if *tok* can serve as a symbol name component.

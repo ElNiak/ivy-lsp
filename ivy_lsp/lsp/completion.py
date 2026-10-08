@@ -138,8 +138,6 @@ except ImportError:
         "with",
     ]
 
-IVY_KEYWORDS_SET: Set[str] = set(IVY_KEYWORDS)
-
 
 class CompletionContext(enum.Enum):
     """Context kinds that determine which completion items are offered."""
