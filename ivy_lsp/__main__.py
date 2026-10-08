@@ -8,7 +8,6 @@ Supports three modes:
 
 import atexit
 import functools
-import hashlib
 import logging
 import os
 import signal
@@ -159,31 +158,6 @@ def _launcher_style_log_name() -> str:
     return f"ivy-{mode}-{time.strftime('%Y-%m-%dT%H%M%S')}-{os.getpid()}.log"
 
 
-def _find_session_heartbeat() -> str | None:
-    """Locate this session's heartbeat file, if one was registered.
-
-    The bash launcher writes heartbeat files at
-    ``<sessions_dir>/{ws_hash}/{session_tag}.heartbeat``, where the launcher
-    reads only ``IVY_LSP_SESSIONS_DIR`` (default ``/tmp/ivy-lsp-sessions``).
-    We reconstruct the path from the same environment variables and the
-    configured ``sessions_dir``, which the engine derives as
-    ``<runtime_dir>/ivy-lsp-sessions`` -- equal to the launcher's default only
-    while ``runtime_dir`` is ``/tmp``. ``main`` has already loaded the config by the
-    time it calls this, so the root the file is read from is settled.
-    """
-    from ivy_lsp.infra.config import get_config
-
-    ws_root = os.environ.get("IVY_WORKSPACE_ROOT", "")
-    session_tag = os.environ.get("IVY_SESSION_ID", "")
-    if not ws_root or not session_tag:
-        return None
-    ws_hash = hashlib.sha256(ws_root.encode()).hexdigest()[:12]
-    path = os.path.join(
-        get_config().sessions_dir or "", ws_hash, f"{session_tag}.heartbeat"
-    )
-    return path if os.path.exists(path) else None
-
-
 def _overwrite_pid_file() -> str | None:
     """Overwrite the PID file with the current Python process PID.
 
@@ -263,8 +237,8 @@ def _cleanup_and_exit(actions: list[Callable[[], Any]], exit_code: int) -> None:
     *exit_code*. Runs inside the signal handler, so nothing here may log.
 
     Args:
-        actions: Zero-argument callables run in order (PID file, heartbeat
-            and port file removal). ``_main_impl`` keeps appending to this
+        actions: Zero-argument callables run in order (PID file and port
+            file removal). ``_main_impl`` keeps appending to this
             list after the handler is registered.
         exit_code: The process exit status.
     """
@@ -477,7 +451,7 @@ def _main_impl(startup_t0: float) -> None:
     # wrapper PID which becomes stale when uvx exits after spawning us).
     _pid_file = _overwrite_pid_file()
 
-    # Clean up PID file and session heartbeat on exit.
+    # Clean up the PID file on exit.
     if _pid_file:
         _cleanup_actions.append(functools.partial(_unlink_quietly, _pid_file))
 
@@ -490,24 +464,6 @@ def _main_impl(startup_t0: float) -> None:
                 logging.getLogger(__name__).debug("PID file cleanup failed: %s", exc)
 
         atexit.register(_cleanup_pid)
-
-    # Remove session heartbeat file so other tooling knows this session
-    # is no longer active.  The heartbeat is written by start-ivy-server.sh
-    # at <IVY_LSP_SESSIONS_DIR, default /tmp/ivy-lsp-sessions>/{ws_hash}/
-    # {session_tag}.heartbeat; the engine reads it back through sessions_dir.
-    _heartbeat = _find_session_heartbeat()
-    if _heartbeat:
-        _cleanup_actions.append(functools.partial(_unlink_quietly, _heartbeat))
-
-        def _cleanup_heartbeat(path: str = _heartbeat) -> None:
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                logging.getLogger(__name__).debug("Heartbeat cleanup failed: %s", exc)
-
-        atexit.register(_cleanup_heartbeat)
 
     # Parent-process watchdog: detect when Claude Code (our parent) dies.
     # On macOS/Linux, an orphaned process is reparented to PID 1 (launchd/init).

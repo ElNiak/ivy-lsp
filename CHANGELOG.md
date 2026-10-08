@@ -137,6 +137,11 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   and compiles through `ivy/compile`, and a model has `ivy_status` and
   `ivy_compile`. A client that sends either now gets the protocol's
   method-not-found reply.
+- The engine no longer looks for the launcher's session heartbeat or
+  deletes it at exit: the launcher writes it and keeps it after the process
+  ends. The `sessions_dir` key and its variable `IVY_LSP_SESSIONS_DIR`,
+  which served only that lookup, are gone. A config file that still sets
+  `sessions_dir` gets the unknown-key warning, and the variable is not read.
 - The custom LSP requests `ivy/compilationStatus` and `ivy/includeGraph`, with
   the include-graph handler. No client sent either: the editor gets the same
   compilation numbers nested in `ivy/analysisPipelineDetail` and

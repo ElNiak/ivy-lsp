@@ -157,9 +157,6 @@ _KEYS: tuple[_Key, ...] = (
     _Key("iut_cancel_grace", "float", "IVY_LSP_IUT_CANCEL_GRACE", 30.0, floor=0.0),
     _Key("progress_retention", "float", "IVY_LSP_PROGRESS_RETENTION", 900.0, 0.0),
     _Key("runtime_dir", "str", "IVY_LSP_RUNTIME_DIR", "/tmp"),
-    # Derived default (<runtime_dir>/ivy-lsp-sessions) when neither file nor env
-    # sets it; the launcher's own variable, read for the heartbeat file.
-    _Key("sessions_dir", "str", "IVY_LSP_SESSIONS_DIR", None),
     # Ivy install
     _Key("ivy_install.refuse_on_mismatch", "bool", "IVY_LSP_REFUSE_ON_MISMATCH", False),
     _Key("ivy_install.canonical_root", "opt_str", "IVY_CANONICAL_ROOT"),
@@ -221,7 +218,7 @@ _KIND_LABEL = {
 
 
 #: Keys naming a directory the engine writes runtime files into.
-_ABSOLUTE_DIR_KEYS = frozenset({"runtime_dir", "sessions_dir"})
+_ABSOLUTE_DIR_KEYS = frozenset({"runtime_dir"})
 
 #: The boolean spelling set (Statusline Repair ticket 16, ruling 4), matched
 #: case-insensitively after stripping blanks; any other text does not parse.
@@ -398,8 +395,6 @@ class ServerConfig:
     iut_cancel_grace: float = 30.0
     progress_retention: float = 900.0
     runtime_dir: str = "/tmp"
-    # None derives <runtime_dir>/ivy-lsp-sessions (resolved in __post_init__).
-    sessions_dir: str | None = None
 
     # Ivy installation checks
     ivy_install: IvyInstallConfig = field(default_factory=IvyInstallConfig)
@@ -441,11 +436,7 @@ class ServerConfig:
     base_path: str | None = None
 
     def __post_init__(self) -> None:
-        """Resolve the derived defaults from the effective worker counts and dirs."""
-        if self.sessions_dir is None:
-            object.__setattr__(
-                self, "sessions_dir", os.path.join(self.runtime_dir, "ivy-lsp-sessions")
-            )
+        """Resolve the derived defaults from the effective worker counts."""
         if self.compile_bulk_window is None:
             object.__setattr__(self, "compile_bulk_window", 2 * self.compile_workers)
         if self.tool_pool_size is None:

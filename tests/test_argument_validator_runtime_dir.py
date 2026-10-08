@@ -9,7 +9,7 @@ P1/P2 on 16):
   and never quotes file content;
 - ``ivy_iut_test``'s ``config_path`` is contained under the PANTHER root;
 - the engine's runtime files (port file, session-id file, observability
-  fallback, heartbeat) live under the configured ``runtime_dir``;
+  fallback) live under the configured ``runtime_dir``;
 - every touched file ends with no silent broad ``except``.
 
 Every ``ivy_lsp`` import sits inside a test function or fixture, so a missing
@@ -747,44 +747,16 @@ class TestSessionFiles:
 
 
 # ---------------------------------------------------------------------------
-# 9. sessions_dir: the heartbeat reads it
+# 9. The session heartbeat is the launcher's alone
 # ---------------------------------------------------------------------------
 
 
 class TestHeartbeat:
-    def _beat(self, sessions: Path, ws: str, tag: str) -> Path:
-        directory = sessions / _ws_hash(ws)
-        directory.mkdir(parents=True)
-        beat = directory / f"{tag}.heartbeat"
-        beat.write_text("")
-        return beat
+    def test_the_engine_does_not_look_for_a_session_heartbeat(self):
+        """The launcher keeps its heartbeat after exit; the engine never touches it."""
+        import ivy_lsp.__main__ as main
 
-    def test_an_explicit_sessions_dir_is_where_the_heartbeat_is_found(
-        self, runtime_env, monkeypatch, tmp_path
-    ):
-        from ivy_lsp.__main__ import _find_session_heartbeat
-
-        ws = "/some/workspace"
-        sessions = tmp_path / "custom-sessions"
-        beat = self._beat(sessions, ws, "tag-1")
-        monkeypatch.setenv("IVY_WORKSPACE_ROOT", ws)
-        monkeypatch.setenv("IVY_SESSION_ID", "tag-1")
-        monkeypatch.setenv("IVY_LSP_SESSIONS_DIR", str(sessions))
-
-        assert _find_session_heartbeat() == str(beat)
-
-    def test_the_derived_sessions_dir_follows_runtime_dir(
-        self, runtime_env, monkeypatch
-    ):
-        from ivy_lsp.__main__ import _find_session_heartbeat
-
-        ws = "/some/workspace"
-        beat = self._beat(runtime_env / "ivy-lsp-sessions", ws, "tag-2")
-        monkeypatch.setenv("IVY_WORKSPACE_ROOT", ws)
-        monkeypatch.setenv("IVY_SESSION_ID", "tag-2")
-        _use_runtime_dir(monkeypatch, runtime_env)
-
-        assert _find_session_heartbeat() == str(beat)
+        assert not hasattr(main, "_find_session_heartbeat")
 
 
 # ---------------------------------------------------------------------------

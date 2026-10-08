@@ -498,15 +498,6 @@ _NEW_KEYS = [
         "/var/file",
     ),
     (
-        "sessions_dir",
-        "/tmp/ivy-lsp-sessions",
-        "IVY_LSP_SESSIONS_DIR",
-        "/var/sessions-env",
-        "/var/sessions-env",
-        "sessions_dir: /var/sessions-file\n",
-        "/var/sessions-file",
-    ),
-    (
         "progress_retention",
         900.0,
         "IVY_LSP_PROGRESS_RETENTION",
@@ -698,57 +689,36 @@ class TestKeyFloorsAndDerivedDefaults:
         assert cfg.compile_workers == 5
         assert cfg.compile_bulk_window == 10
 
-    def test_sessions_dir_defaults_under_the_file_runtime_dir(self, cfg_root):
-        _write(cfg_root, "runtime_dir: /var/rt-file\n")
-        assert _fresh().sessions_dir == "/var/rt-file/ivy-lsp-sessions"
-
-    def test_sessions_dir_defaults_under_the_env_runtime_dir(
-        self, cfg_root, monkeypatch
-    ):
-        monkeypatch.setenv("IVY_LSP_RUNTIME_DIR", "/var/rt-env")
-        _write(cfg_root, "runtime_dir: /var/rt-file\n")
-        assert _fresh().sessions_dir == "/var/rt-env/ivy-lsp-sessions"
-
-    @pytest.mark.parametrize("key", ["runtime_dir", "sessions_dir"])
     @pytest.mark.parametrize("bad", ["", "relative/dir"])
-    def test_a_non_absolute_env_dir_falls_back_with_a_warning(
-        self, cfg_root, monkeypatch, caplog, key, bad
+    def test_a_non_absolute_env_runtime_dir_falls_back_with_a_warning(
+        self, cfg_root, monkeypatch, caplog, bad
     ):
         caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
-        monkeypatch.setenv(f"IVY_LSP_{key.upper()}", bad)
+        monkeypatch.setenv("IVY_LSP_RUNTIME_DIR", bad)
         cfg = _fresh()
-        assert getattr(cfg, key) == (
-            "/tmp" if key == "runtime_dir" else "/tmp/ivy-lsp-sessions"
-        )
+        assert cfg.runtime_dir == "/tmp"
         lines = [
             r.getMessage()
             for r in _cfg_records(caplog, logging.WARNING)
-            if key in r.getMessage() and "environment" in r.getMessage()
+            if "runtime_dir" in r.getMessage() and "environment" in r.getMessage()
         ]
         assert len(lines) == 1, lines
         assert repr(bad) in lines[0]
 
-    @pytest.mark.parametrize("key", ["runtime_dir", "sessions_dir"])
-    def test_a_relative_file_dir_falls_back_with_a_warning(self, cfg_root, caplog, key):
+    def test_a_relative_file_runtime_dir_falls_back_with_a_warning(
+        self, cfg_root, caplog
+    ):
         caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
-        _write(cfg_root, f"{key}: rel/dir\n")
+        _write(cfg_root, "runtime_dir: rel/dir\n")
         cfg = _fresh()
-        assert getattr(cfg, key) == (
-            "/tmp" if key == "runtime_dir" else "/tmp/ivy-lsp-sessions"
-        )
+        assert cfg.runtime_dir == "/tmp"
         lines = [
             r.getMessage()
             for r in _cfg_records(caplog, logging.WARNING)
-            if key in r.getMessage() and "config file" in r.getMessage()
+            if "runtime_dir" in r.getMessage() and "config file" in r.getMessage()
         ]
         assert len(lines) == 1, lines
         assert "'rel/dir'" in lines[0]
-
-    def test_a_bad_runtime_dir_still_derives_sessions_dir_from_the_default(
-        self, cfg_root, monkeypatch
-    ):
-        monkeypatch.setenv("IVY_LSP_RUNTIME_DIR", "")
-        assert _fresh().sessions_dir == "/tmp/ivy-lsp-sessions"
 
     def test_an_absolute_dir_is_honoured_without_a_warning(
         self, cfg_root, monkeypatch, caplog
@@ -757,12 +727,25 @@ class TestKeyFloorsAndDerivedDefaults:
         monkeypatch.setenv("IVY_LSP_RUNTIME_DIR", "/var/rt-ok")
         cfg = _fresh()
         assert cfg.runtime_dir == "/var/rt-ok"
-        assert cfg.sessions_dir == "/var/rt-ok/ivy-lsp-sessions"
         assert not _cfg_records(caplog, logging.WARNING)
 
-    def test_explicit_sessions_dir_wins_over_the_derived_one(self, cfg_root):
-        _write(cfg_root, "runtime_dir: /var/rt-file\nsessions_dir: /var/own\n")
-        assert _fresh().sessions_dir == "/var/own"
+    def test_a_file_that_sets_sessions_dir_gets_the_unknown_key_warning(
+        self, cfg_root, caplog
+    ):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        _write(cfg_root, "sessions_dir: /var/own\nmax_result_chars: 555\n")
+        cfg = _fresh()
+        assert cfg.max_result_chars == 555
+        assert not hasattr(cfg, "sessions_dir")
+        lines = _warnings_naming(caplog, cfg_root, "unknown key 'sessions_dir' ignored")
+        assert len(lines) == 1, [r.getMessage() for r in lines]
+
+    def test_the_sessions_dir_variable_is_not_read(self, cfg_root, monkeypatch, caplog):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        monkeypatch.setenv("IVY_LSP_SESSIONS_DIR", "/var/own")
+        cfg = _fresh()
+        assert not hasattr(cfg, "sessions_dir")
+        assert not any("/var/own" in r.getMessage() for r in _cfg_records(caplog))
 
     def test_explicit_bulk_window_wins_over_the_derived_one(self, cfg_root):
         _write(cfg_root, "compile_workers: 3\ncompile_bulk_window: 9\n")
@@ -1245,7 +1228,7 @@ def test_key_defaults_match_the_dataclass_defaults():
 
     They must agree. ``observability_enabled`` is deliberately different: a bare
     ``ServerConfig()`` is off, while the loader defaults it on (journal map
-    ticket 10, ruling 4). The three derived keys resolve in ``__post_init__``.
+    ticket 10, ruling 4). The two derived keys resolve in ``__post_init__``.
     """
     from ivy_lsp.infra import config
 
@@ -1254,7 +1237,6 @@ def test_key_defaults_match_the_dataclass_defaults():
         "observability_enabled",
         "compile_bulk_window",
         "tool_pool_size",
-        "sessions_dir",
     }
     empty = {"csv": [], "dict": {}}
     mismatches = []

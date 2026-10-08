@@ -222,7 +222,6 @@ def _run_mcp_mode(tmp_path, *, mcp_absent=False, blocked=()):
         {
             "IVY_LSP_LOG_FILE": str(tmp_path / "ivy-lsp.log"),
             "IVY_LSP_RUNTIME_DIR": str(tmp_path / "run"),
-            "IVY_LSP_SESSIONS_DIR": str(tmp_path / "sessions"),
             "IVY_OBSERVABILITY_DIR": str(tmp_path / "obs"),
             "IVY_WORKSPACE_ROOT": str(workspace),
             "IVY_SESSION_ID": f"mcp-sdk-test-{uuid.uuid4().hex}",
