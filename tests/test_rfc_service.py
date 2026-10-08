@@ -94,68 +94,6 @@ class TestRfcServiceGetRfc:
             assert s.text == ""
 
 
-class TestRfcServiceGetSection:
-    def setup_method(self):
-        self.tmpdir = tempfile.mkdtemp()
-        self.service = RfcService(cache_dir=self.tmpdir)
-
-    @pytest.mark.asyncio
-    async def test_get_existing_section(self):
-        with patch("ivy_lsp.core.rfc.service.fetch_rfc") as mock_fetch:
-            from ivy_lsp.core.rfc.fetcher import FetchResult
-
-            mock_fetch.return_value = FetchResult(
-                text=SAMPLE_RFC_TEXT,
-                source="https://rfc-editor.org/rfc/rfc4271.txt",
-                content_hash="abc123",
-            )
-            section = await self.service.get_section("4271", "2")
-
-        assert section is not None
-        assert section.number == "2"
-        assert "MUST" in section.text
-
-    @pytest.mark.asyncio
-    async def test_get_nonexistent_section(self):
-        with patch("ivy_lsp.core.rfc.service.fetch_rfc") as mock_fetch:
-            from ivy_lsp.core.rfc.fetcher import FetchResult
-
-            mock_fetch.return_value = FetchResult(
-                text=SAMPLE_RFC_TEXT,
-                source="https://rfc-editor.org/rfc/rfc4271.txt",
-                content_hash="abc123",
-            )
-            section = await self.service.get_section("4271", "99.9")
-
-        assert section is None
-
-
-class TestRfcServiceTagResolution:
-    def setup_method(self):
-        self.tmpdir = tempfile.mkdtemp()
-        self.service = RfcService(cache_dir=self.tmpdir)
-
-    @pytest.mark.asyncio
-    async def test_resolve_tag(self):
-        with patch("ivy_lsp.core.rfc.service.fetch_rfc") as mock_fetch:
-            from ivy_lsp.core.rfc.fetcher import FetchResult
-
-            mock_fetch.return_value = FetchResult(
-                text=SAMPLE_RFC_TEXT,
-                source="https://rfc-editor.org/rfc/rfc4271.txt",
-                content_hash="abc123",
-            )
-            section = await self.service.resolve_tag_to_section("rfc4271:2")
-
-        assert section is not None
-        assert section.number == "2"
-
-    @pytest.mark.asyncio
-    async def test_resolve_invalid_tag(self):
-        section = await self.service.resolve_tag_to_section("not-a-tag")
-        assert section is None
-
-
 class TestRfcServiceLocalCache:
     def setup_method(self):
         self.tmpdir = tempfile.mkdtemp()
@@ -253,11 +191,6 @@ class TestRfcOfflineMode:
         with patch(SEARCH_NETWORK, side_effect=_must_not_fetch):
             with pytest.raises(RfcOfflineError):
                 await self.offline.search("BGP")
-
-    @pytest.mark.asyncio
-    async def test_a_refused_tag_resolves_to_no_section(self):
-        with patch(NETWORK, side_effect=_must_not_fetch):
-            assert await self.offline.resolve_tag_to_section("rfc4271:2") is None
 
 
 class TestFetchSource:

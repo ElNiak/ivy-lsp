@@ -30,11 +30,6 @@ class TestMemoryTier:
         time.sleep(0.01)
         assert self.cache.get("rfc9000") is None
 
-    def test_clear(self):
-        self.cache.put("rfc9000", "text", "hash", "source")
-        self.cache.clear()
-        assert self.cache.get("rfc9000") is None
-
 
 class TestDiskTier:
     def setup_method(self):

@@ -176,15 +176,6 @@ class RfcCache:
                 }
         return None
 
-    def set_local_dir(self, path: Path | None) -> None:
-        """Override the local RFC file directory."""
-        self._local_dir = Path(path) if path else None
-
-    def clear(self) -> None:
-        """Clear the in-memory cache. Disk cache is not deleted."""
-        self._memory.clear()
-        self._records.clear()
-
     @staticmethod
     def normalize_id(rfc_id: str) -> str:
         """Normalize to lowercase, reject path traversal attempts."""

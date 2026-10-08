@@ -9,7 +9,6 @@ from ivy_lsp.core.rfc.fetcher import (
     FetchError,
     FetchResult,
     _compute_hash,
-    clear_cache,
     fetch_rfc,
     resolve_source,
 )
@@ -71,31 +70,13 @@ class TestFetchRfcLocal:
             f.write(content)
             path = f.name
         try:
-            clear_cache()
-            result = await fetch_rfc(path, use_cache=False)
+            result = await fetch_rfc(path)
             assert isinstance(result, FetchResult)
             assert result.text == content
             assert result.content_hash == _compute_hash(content)
             assert not result.cached
         finally:
             os.unlink(path)
-
-    @pytest.mark.asyncio
-    async def test_cache_hit(self):
-        content = "cached content"
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
-            f.write(content)
-            path = f.name
-        try:
-            clear_cache()
-            result1 = await fetch_rfc(path, use_cache=True)
-            assert not result1.cached
-            result2 = await fetch_rfc(path, use_cache=True)
-            assert result2.cached
-            assert result2.text == content
-        finally:
-            os.unlink(path)
-            clear_cache()
 
     @pytest.mark.asyncio
     async def test_fetch_nonexistent_file_error(self):

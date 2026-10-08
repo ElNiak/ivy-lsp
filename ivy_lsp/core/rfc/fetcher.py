@@ -1,4 +1,4 @@
-"""RFC text fetcher with caching and async support."""
+"""RFC text fetcher with async support."""
 
 from __future__ import annotations
 
@@ -35,11 +35,6 @@ class FetchResult:
     content_hash: str  # SHA-256 hex digest
     cached: bool = False
     fetch_time: float = 0.0  # seconds
-
-
-# Simple in-memory cache: source -> (FetchResult, expiry_time)
-_cache: dict[str, tuple[FetchResult, float]] = {}
-_DEFAULT_TTL = 3600  # 1 hour
 
 
 def _compute_hash(text: str) -> str:
@@ -137,11 +132,7 @@ def resolve_source(rfc_source: str) -> tuple[str, str]:
     raise FetchError(f"Cannot resolve RFC source: {rfc_source!r}")
 
 
-async def fetch_rfc(
-    rfc_source: str,
-    use_cache: bool = True,
-    cache_ttl: float = _DEFAULT_TTL,
-) -> FetchResult:
+async def fetch_rfc(rfc_source: str) -> FetchResult:
     """Fetch RFC text from a source (RFC number, draft name, URL, or local file).
 
     Args:
@@ -150,25 +141,11 @@ async def fetch_rfc(
             - Internet draft: "draft-ietf-quic-transport-34"
             - Local file path: "/path/to/rfc.txt"
             - Direct URL: "https://example.com/rfc.txt"
-        use_cache: Whether to use in-memory caching.
-        cache_ttl: Cache time-to-live in seconds.
 
     Returns:
         FetchResult with the RFC text, source identifier, and content hash.
     """
     kind, identifier = resolve_source(rfc_source)
-
-    # Check cache
-    if use_cache and identifier in _cache:
-        result, expiry = _cache[identifier]
-        if time.time() < expiry:
-            return FetchResult(
-                text=result.text,
-                source=result.source,
-                content_hash=result.content_hash,
-                cached=True,
-                fetch_time=0.0,
-            )
 
     start = time.time()
 
@@ -181,21 +158,10 @@ async def fetch_rfc(
     elapsed = time.time() - start
     content_hash = _compute_hash(text)
 
-    result = FetchResult(
+    return FetchResult(
         text=text,
         source=identifier,
         content_hash=content_hash,
         cached=False,
         fetch_time=round(elapsed, 3),
     )
-
-    # Cache result
-    if use_cache:
-        _cache[identifier] = (result, time.time() + cache_ttl)
-
-    return result
-
-
-def clear_cache() -> None:
-    """Clear the fetch cache."""
-    _cache.clear()

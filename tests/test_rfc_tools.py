@@ -81,8 +81,8 @@ class TestIvyRfcSectionTool:
                 source="https://rfc-editor.org/rfc/rfc4271.txt",
                 content_hash="abc",
             )
-            section = await self.service.get_section("4271", "2")
-            assert section is not None
+            doc = await self.service.get_rfc("4271", format="full")
+            section = next(s for s in doc.sections if s.number == "2")
             stmts = self.service.extract_normative_statements(section, rfc="rfc4271")
             refs = self.service.extract_cross_references(section)
 

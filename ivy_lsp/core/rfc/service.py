@@ -9,9 +9,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import re
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 from ivy_lsp.core.rfc.analyzer import RfcAnalyzer
 from ivy_lsp.core.rfc.cache import RfcCache
@@ -33,8 +32,6 @@ from ivy_lsp.core.rfc.types import (
 )
 
 logger = logging.getLogger(__name__)
-
-_TAG_RE = re.compile(r"^(rfc\d+):(.+)$", re.IGNORECASE)
 
 #: What RFC offline mode answers to a request that needs the network. One
 #: sentence for every caller, with no double quote in it.
@@ -166,22 +163,6 @@ class RfcService:
 
         return doc
 
-    async def get_section(self, number: str, section: str) -> Optional[RfcSection]:
-        """Return a specific section from an RFC, or None if not found.
-
-        Args:
-            number: RFC number.
-            section: Section number string (e.g. "3.1").
-
-        Returns:
-            Matching RfcSection or None.
-        """
-        doc = await self.get_rfc(number, format="full")
-        for s in doc.sections:
-            if s.number == section:
-                return s
-        return None
-
     async def search(self, query: str, limit: int = 10) -> List[RfcSearchResult]:
         """Search for RFCs matching a query string.
 
@@ -222,7 +203,7 @@ class RfcService:
         """
         kind, identifier = resolve_source(rfc_source)
         if kind == "local":
-            return await fetch_rfc(rfc_source, use_cache=False)
+            return await fetch_rfc(rfc_source)
 
         entry, served = await self._fetch_entry(
             self._cache_key(kind, identifier), rfc_source
@@ -256,7 +237,7 @@ class RfcService:
         kind, _ = resolve_source(rfc_source)
         if kind != "local" and self._offline:
             raise RfcOfflineError()
-        return await fetch_rfc(rfc_source, use_cache=False)
+        return await fetch_rfc(rfc_source)
 
     async def fetch_fresh_record(self, number: str) -> dict:
         """Fetch the RFC Editor's record anew, reading and writing no cache.
@@ -284,29 +265,6 @@ class RfcService:
     def extract_cross_references(self, section: RfcSection) -> List[CrossReference]:
         """Extract cross-references (e.g. [RFC1771]) from a section."""
         return self._analyzer.extract_cross_references(section)
-
-    async def resolve_tag_to_section(self, tag: str) -> Optional[RfcSection]:
-        """Resolve a tag like "rfc4271:3.1" to its section, or None."""
-        m = _TAG_RE.match(tag)
-        if not m:
-            return None
-        rfc_id = m.group(1).lower()
-        section_num = m.group(2)
-        try:
-            return await self.get_section(rfc_id, section_num)
-        except FetchError:
-            logger.warning("Failed to resolve tag '%s': fetch error", tag)
-            return None
-
-    def set_local_cache_dir(self, path: Path) -> None:
-        """Override the local RFC file directory at runtime."""
-        self._cache.set_local_dir(path)
-
-    def clear_cache(self) -> None:
-        """Clear all in-memory and search caches."""
-        self._cache.clear()
-        self._parsed_cache.clear()
-        self._search_client.clear()
 
     async def _get_or_parse(self, rfc_id: str, original_source: str) -> RfcDocument:
         """Return a cached RfcDocument, or fetch + parse + cache it."""
@@ -373,7 +331,7 @@ class RfcService:
         if self._offline:
             raise RfcOfflineError()
 
-        result = await fetch_rfc(original_source, use_cache=False)
+        result = await fetch_rfc(original_source)
         self._cache.put(rfc_id, result.text, result.content_hash, result.source)
         entry = {
             "text": result.text,
