@@ -8,7 +8,6 @@ from ivy_lsp.lsp.ui.monitoring import (
     handle_analysis_pipeline_detail,
     handle_clear_cache,
     handle_feature_status,
-    handle_include_graph,
     handle_indexer_stats,
     handle_operation_history,
     handle_reindex,
@@ -33,16 +32,6 @@ def mock_server():
         last_index_time="2026-01-01T00:00:00+00:00",
         last_index_duration=1.5,
     )
-    server.indexer.include_graph = MagicMock()
-    server.indexer.include_graph._includes = {
-        "a.ivy": {"b.ivy"},
-        "b.ivy": {"c.ivy"},
-    }
-    server.indexer.include_graph._included_by = {
-        "b.ivy": {"a.ivy"},
-        "c.ivy": {"b.ivy"},
-    }
-    server.indexer.get_symbols.return_value = [MagicMock(), MagicMock()]
     return server
 
 
@@ -109,19 +98,6 @@ class TestOperationHistory:
     def test_empty_history(self, mock_server):
         result = handle_operation_history(mock_server)
         assert result["operations"] == []
-
-
-class TestIncludeGraph:
-    def test_returns_nodes_and_edges(self, mock_server):
-        result = handle_include_graph(mock_server)
-        assert len(result["nodes"]) > 0
-        assert len(result["edges"]) > 0
-
-    def test_no_indexer_returns_empty(self, mock_server):
-        mock_server.indexer = None
-        result = handle_include_graph(mock_server)
-        assert result["nodes"] == []
-        assert result["edges"] == []
 
 
 class TestReindex:
@@ -433,3 +409,6 @@ class TestRegister:
 
     def test_compilation_status_not_registered(self):
         assert "ivy/compilationStatus" not in self._registered_methods()
+
+    def test_include_graph_not_registered(self):
+        assert "ivy/includeGraph" not in self._registered_methods()

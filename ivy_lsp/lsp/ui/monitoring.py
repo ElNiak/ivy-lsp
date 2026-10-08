@@ -88,37 +88,6 @@ def handle_operation_history(server: IvyServerProtocol) -> Dict[str, Any]:
     return {"operations": ops}
 
 
-def handle_include_graph(server: IvyServerProtocol) -> Dict[str, Any]:
-    """Return the include dependency graph as nodes and edges."""
-    if server.indexer is None:
-        return {"nodes": [], "edges": []}
-    graph = server.indexer.include_graph
-
-    # Snapshot dicts before iteration to avoid RuntimeError if
-    # background indexing mutates _includes/_included_by concurrently.
-    all_paths: set = set()
-    includes = dict(getattr(graph, "_includes", {}))
-    included_by_keys = set(getattr(graph, "_included_by", {}).keys())
-    all_paths.update(includes.keys())
-    for targets in includes.values():
-        all_paths.update(targets)
-    all_paths.update(included_by_keys)
-
-    nodes = []
-    for fpath in sorted(all_paths):
-        # Normalize to absolute path so get_symbols() cache lookup works
-        abs_path = os.path.abspath(fpath)
-        symbol_count = len(server.indexer.get_symbols(abs_path))
-        nodes.append({"uri": abs_path, "symbolCount": symbol_count, "hasErrors": False})
-
-    edges = []
-    for src, targets in includes.items():
-        for tgt in targets:
-            edges.append({"from": os.path.abspath(src), "to": os.path.abspath(tgt)})
-
-    return {"nodes": nodes, "edges": edges}
-
-
 def handle_reindex(server: IvyServerProtocol) -> Dict[str, Any]:
     """Trigger a workspace re-index and return the result."""
     if server.indexer is None:
@@ -630,11 +599,6 @@ def register(server: Any) -> None:
     @server.feature("ivy/operationHistory")
     async def on_operation_history(params: Any = None) -> Dict[str, Any]:
         return handle_operation_history(server)
-
-    @server.feature("ivy/includeGraph")
-    async def on_include_graph(params: Any = None) -> Dict[str, Any]:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, handle_include_graph, server)
 
     @server.feature("ivy/reindex")
     async def on_reindex(params: Any = None) -> Dict[str, Any]:
