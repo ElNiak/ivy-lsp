@@ -432,6 +432,7 @@ async def _cleanup_sidecar(client: Any) -> None:
         logger.warning("[SIDECAR-CLEANUP] Cleanup failed (non-fatal): %s", exc)
 
 
+from ivy_lsp.mcp.tools import full_output
 from ivy_lsp.mcp.tools.formatters import format_error, format_tool_result, has_formatter
 
 
@@ -615,15 +616,27 @@ def _summarize_for_log(value: Any, max_len: int = 240) -> Any:
 
 
 async def _try_sidecar_delegation(
-    tool_name: str, kwargs: dict, runner_deadline: float
+    tool_name: str,
+    kwargs: dict,
+    runner_deadline: float,
+    *,
+    call: dict | None = None,
 ) -> Any | None:
     """Delegate a tool call to the sidecar process if available.
+
+    An ``ivy_verify`` call asks the host for the checker's whole output in the
+    request's ``_meta``. This process then applies ``compact`` and the cut to
+    the result, keeps what they leave out in its own Session folder, and names
+    the file in the ``delegation_end`` row; see
+    :mod:`ivy_lsp.mcp.tools.full_output`.
 
     Args:
         tool_name: The tool being called.
         kwargs: The call's arguments, forwarded unchanged.
         runner_deadline: The call's runner deadline (``_runner_deadline``):
             what the sidecar's own ``safe_tool`` enforces on it.
+        call: The call's arguments with the tool's own defaults filled in,
+            read when this process shapes the result; *kwargs* when omitted.
 
     Once a sidecar is held for the call, this process records it in its own
     session's event file: a ``delegation_start`` row before the send and a
@@ -672,8 +685,13 @@ async def _try_sidecar_delegation(
         margin,
     )
     record = _DelegationRecord.open(cfg, tool_name, kwargs, port, rule)
+    meta = None
+    if tool_name == "ivy_verify":
+        meta = {
+            full_output.META_KEY: {"max_file_bytes": cfg.full_output_max_file_bytes}
+        }
     try:
-        result = await call_sidecar_once(port, tool_name, kwargs, deadline)
+        result = await call_sidecar_once(port, tool_name, kwargs, deadline, meta=meta)
     except asyncio.CancelledError:
         record.close("cancelled")
         raise
@@ -698,7 +716,14 @@ async def _try_sidecar_delegation(
             reason="still_computing",
         )
     if result is not None:
-        record.close("returned", **_returned_outcome(result))
+        fields = _returned_outcome(result)
+        if tool_name == "ivy_verify":
+            result, kept = _keep_delegated_verify(
+                result, kwargs if call is None else call
+            )
+            if kept is not None:
+                fields["full_output"] = kept
+        record.close("returned", **fields)
         return result
     logger.debug("[TOOL-ROUTE] %s -> local (sidecar fallback)", tool_name)
     record.close("not_sent", reason="the sidecar was not reached before the send")
@@ -721,6 +746,111 @@ def _returned_outcome(result: Any) -> dict:
     if not isinstance(outcome, dict):
         return {"outcome": None}
     return {"outcome": outcome.get("status"), "reason": outcome.get("reason")}
+
+
+def _verify_call(fn: Any, kwargs: dict) -> dict:
+    """An ``ivy_verify`` call's arguments, with the tool's own defaults filled in.
+
+    Args:
+        fn: The tool function ``safe_tool`` wraps.
+        kwargs: The arguments the call was made with.
+
+    Returns:
+        Every parameter's value; *kwargs* unchanged if they do not bind.
+    """
+    try:
+        bound = inspect.signature(fn).bind_partial(**kwargs)
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    bound.apply_defaults()
+    return dict(bound.arguments)
+
+
+def _shape_local_verify(result: dict, mcp_ctx: Any, call: dict) -> None:
+    """Apply ``compact`` and the cut to a verify result this process ran.
+
+    A landed delegator asked for the whole output (``_meta``): it goes back
+    uncut and marked. Another process that did not ask gets today's cut and
+    no file. A call from this session's own client keeps what the result
+    leaves out in this session's folder.
+
+    Args:
+        result: The tool's result, changed in place.
+        mcp_ctx: The call's FastMCP context, or ``None``.
+        call: The call's arguments with the tool's defaults (`_verify_call`).
+    """
+    from ivy_lsp.infra.config import get_config
+
+    cfg = get_config()
+    asked = full_output.requested_max_file_bytes(mcp_ctx)
+    if asked is not None:
+        full_output.hand_back(result, asked)
+    elif full_output.arrived_from_another_process(mcp_ctx):
+        full_output.cut_for_older_caller(
+            result, compact=bool(call.get("compact")), max_raw=cfg.max_raw_output_length
+        )
+    else:
+        full_output.keep(
+            result,
+            compact=bool(call.get("compact")),
+            call=call,
+            max_raw=cfg.max_raw_output_length,
+            max_file_bytes=cfg.full_output_max_file_bytes,
+            total_bytes=cfg.full_output_total_bytes,
+            folder=full_output.session_folder(),
+        )
+
+
+def _keep_delegated_verify(result: Any, call: dict) -> tuple[Any, str | None]:
+    """Apply ``compact`` and the cut to a host's verify result, on this side.
+
+    A marked result carries the whole output (or its head and tail): it is
+    cut here and what is left out is kept in this session's folder. An
+    unmarked one was already cut by its host, and the result says so.
+
+    Args:
+        result: The host's ``CallToolResult``.
+        call: The call's arguments; ``compact`` absent means the tool's own
+            default, on.
+
+    Returns:
+        ``(result, field)``: the result rebuilt from its shaped structured
+        content and rendered again, or *result* unchanged when it carries no
+        structured content; and the ``full_output`` field's value, or
+        ``None`` when it carries none.
+    """
+    structured = getattr(result, "structuredContent", None)
+    if not isinstance(structured, dict):
+        return result, None
+    from ivy_lsp.infra.config import get_config
+
+    cfg = get_config()
+    data = dict(structured)
+    compact = bool(call.get("compact", True))
+    if full_output.WHOLE_MARK in data:
+        kept = full_output.keep(
+            data,
+            compact=compact,
+            call=call,
+            max_raw=cfg.max_raw_output_length,
+            max_file_bytes=cfg.full_output_max_file_bytes,
+            total_bytes=cfg.full_output_total_bytes,
+            folder=full_output.session_folder(),
+        )
+    else:
+        kept = full_output.unmarked_from_host(data, compact=compact)
+        if kept is None:
+            return result, None
+    rendered = _format_result("ivy_verify", data)
+    text = rendered if isinstance(rendered, str) else json.dumps(data, default=str)
+    return (
+        CallToolResult(
+            content=[TextContent(type="text", text=text)],
+            structuredContent=data,
+            isError=bool(getattr(result, "isError", False)),
+        ),
+        kept,
+    )
 
 
 @dataclass
@@ -1310,7 +1440,12 @@ def safe_tool(_fn=None, *, ctx=None):
                 mcp_ctx, tool_name, "delegated to the LSP sidecar", _hb_started
             ):
                 sidecar_result = await _try_sidecar_delegation(
-                    tool_name, kwargs, timeout
+                    tool_name,
+                    kwargs,
+                    timeout,
+                    call=(
+                        _verify_call(fn, kwargs) if tool_name == "ivy_verify" else None
+                    ),
                 )
             if sidecar_result is not None:
                 return sidecar_result
@@ -1410,6 +1545,11 @@ def safe_tool(_fn=None, *, ctx=None):
                         )
                 finally:
                     sem.release()
+
+                # A verify result's compact strip and cut, after the run and
+                # every cache hit alike, before either rendering reads it.
+                if tool_name == "ivy_verify" and isinstance(result, dict):
+                    _shape_local_verify(result, mcp_ctx, _verify_call(fn, kwargs))
 
                 # Before _format_result, so the rendered text and
                 # structuredContent both carry the install warning.
@@ -1649,6 +1789,8 @@ def safe_tool(_fn=None, *, ctx=None):
             "_check_ivy_install": _check_ivy_install,
             "_attach_install_warning": _attach_install_warning,
             "_with_install_warning": _with_install_warning,
+            "_verify_call": _verify_call,
+            "_shape_local_verify": _shape_local_verify,
             "json": json,
             "CallToolResult": CallToolResult,
             "TextContent": TextContent,

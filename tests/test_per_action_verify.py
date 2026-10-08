@@ -1202,7 +1202,7 @@ async def test_the_raw_output_cap_never_cuts_the_refusal_from_the_outcome(tmp_pa
             )
         )
 
-    assert "[truncated at 2000 chars" in data["raw_output"]
+    assert "[cut at 2000 characters" in data["raw_output"]
     assert _NOPE_REFUSAL not in data["raw_output"]
     assert (data["outcome"]["status"], data["outcome"]["reason"]) == (
         "ERROR",

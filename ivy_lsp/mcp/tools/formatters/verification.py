@@ -61,6 +61,10 @@ def _format_ivy_verify(data: dict) -> str:
     if isolate:
         parts.append(_kv("Isolate", f"`{isolate}`"))
 
+    full_output = data.get("full_output")
+    if full_output:
+        parts.append(_kv("Full output", full_output))
+
     diags = data.get("diagnostics", [])
     if diags:
         parts.append("")

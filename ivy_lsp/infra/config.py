@@ -135,6 +135,21 @@ _KEYS: tuple[_Key, ...] = (
     # Tool timeout scale (the per-tool rows are the ``tool_timeouts`` map)
     _Key("tool_timeout_scale", "float", _TOOL_TIMEOUT_SCALE_ENV, 1.0, floor=0.1),
     _Key("max_raw_output_length", "int", "IVY_LSP_MAX_RAW_OUTPUT_LENGTH", 2000),
+    # The full output files' own bound in each Session folder; see the fields.
+    _Key(
+        "full_output_total_bytes",
+        "int",
+        "IVY_LSP_FULL_OUTPUT_TOTAL_BYTES",
+        64 * 1024 * 1024,
+        floor=1,
+    ),
+    _Key(
+        "full_output_max_file_bytes",
+        "int",
+        "IVY_LSP_FULL_OUTPUT_MAX_FILE_BYTES",
+        4 * 1024 * 1024,
+        floor=1,
+    ),
     _Key("max_result_chars", "int", "IVY_LSP_MAX_RESULT_CHARS", 8000),
     # The sidecar delegation's pre-send bound (seconds); see the field's comment.
     _Key(
@@ -377,6 +392,14 @@ class ServerConfig:
     )
     tool_timeout_overrides: dict[str, float] = field(default_factory=dict)
     max_raw_output_length: int = 2000
+    # A verify result that leaves the checker's output out or cuts it keeps
+    # the whole output in a file in the session's Session folder. Those files
+    # keep a bound of their own there: a total, the oldest written removed
+    # first, and a largest single file, beyond which a file keeps the output's
+    # head and tail. A real bgp output measured 15 KB to 36 KB, the larger at
+    # the default 900 s budget; the total stays well under the folder cap.
+    full_output_total_bytes: int = 64 * 1024 * 1024
+    full_output_max_file_bytes: int = 4 * 1024 * 1024
     max_result_chars: int = 8000
 
     # The handshake bound (seconds): how long the standalone MCP server gives

@@ -233,7 +233,7 @@ async def test_a_reply_inside_the_scaled_deadline_returns_and_a_later_one_is_los
     sidecar_client.set_sidecar_port(_PORT)
     inside = _reply("inside the margin")
 
-    async def call_tool(_name, kwargs):
+    async def call_tool(_name, kwargs, meta=None):
         await asyncio.sleep(kwargs["reply_after"])
         return inside if kwargs["reply_after"] < 5.0 else _reply("too late")
 

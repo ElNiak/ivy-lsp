@@ -1336,7 +1336,8 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
         compact: Annotated[
             bool,
             Field(
-                description="When True (default), strip raw_output; the "
+                description="When True (default), leave raw_output out; "
+                "full_output then names the file that keeps it. The "
                 "structured counterexample and its counterexample_trace "
                 "summary are kept."
             ),
@@ -1404,7 +1405,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict:
         """Runs ivy_check on an Ivy file to verify formal properties.
 
-        Returns: {success, diagnostics: [{file, line, severity, message}], check_results, cached, duration_seconds, warnings?, journal_event_ids?, journal_protocol_dir?}
+        Returns: {success, diagnostics: [{file, line, severity, message}], check_results, cached, duration_seconds, warnings?, journal_event_ids?, journal_protocol_dir?, full_output?}
+
+        When raw_output is left out (compact) or cut, full_output is the path of a file in the session's folder holding the checker's whole output (its list of checks, not a trace), or says why none was kept.
 
         Run ivy_compile first to catch compilation errors. For fast structural lint, use ivy_diagnostics mode=structural.
 
@@ -1849,8 +1852,8 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 raise
 
             # The verdict and the journal rows are read from the run as it
-            # ended, BEFORE the compact strip and the raw-output cap below
-            # (controller Ruling 19). Ivy's refusal of an unknown action can
+            # ended, BEFORE the compact strip and the raw-output cap, which the
+            # tool wrapper applies once this returns (controller Ruling 19). Ivy's refusal of an unknown action can
             # survive only as raw_output's last non-empty line (Ruling 12), so
             # either cut turned ERROR unknown_action into INCOMPLETE aborted,
             # on the fresh result and in its journal row, while the cache hit,
@@ -1927,26 +1930,13 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             if journal_warnings:
                 result.setdefault("warnings", []).extend(journal_warnings)
 
-            # Strip verbose fields in compact mode. The structured
-            # counterexample stays: it is the machine-addressable form
-            # (assertion, assertion_line, per-step assignments) callers need to
-            # locate a failure, and it is bounded in size unlike raw_output.
-            # Only what is returned is cut; the outcome above is already set.
-            if compact:
-                result.pop("raw_output", None)
-
-            # Trim raw output regardless of compact mode
-            from ivy_lsp.infra.config import get_config
-
-            max_raw = get_config().max_raw_output_length
-            if max_raw > 0 and "raw_output" in result:
-                raw = result["raw_output"]
-                if len(raw) > max_raw:
-                    result["raw_output"] = (
-                        raw[:max_raw] + f"\n... [truncated at {max_raw} chars,"
-                        " full output in /tmp/ivy-lsp-latest.log]"
-                    )
-
+            # The result leaves here with the checker's whole raw_output. The
+            # compact strip and the cut are the tool wrapper's, applied to
+            # this result and to a cache hit alike, on the side of the server
+            # the session's client called (mcp/tools/full_output.py). The
+            # structured counterexample stays either way: it is the
+            # machine-addressable form callers need to locate a failure, and
+            # it is bounded in size unlike raw_output.
             inject_scope_metadata(result, scope, _resolved_scope)
 
             _tt[0] = result

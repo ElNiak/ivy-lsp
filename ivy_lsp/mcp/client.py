@@ -557,7 +557,11 @@ def _describe_failure(exc: BaseException | None) -> str:
 
 
 async def call_sidecar_once(
-    port: int, tool_name: str, kwargs: dict, deadline: float
+    port: int,
+    tool_name: str,
+    kwargs: dict,
+    deadline: float,
+    meta: dict[str, Any] | None = None,
 ) -> Any:
     """Make one delegated call on a fresh connection to the sidecar.
 
@@ -599,6 +603,8 @@ async def call_sidecar_once(
         deadline: The delegation deadline in seconds: how long to wait for the
             reply once the call is sent. Also the transport's
             ``sse_read_timeout`` (R6).
+        meta: The request's ``_meta``, sent with the call when given. A host
+            that does not know a key ignores it.
 
     Returns:
         The sidecar's ``CallToolResult``; ``None`` when the call was never
@@ -645,7 +651,12 @@ async def call_sidecar_once(
                         if not handshake_expired:
                             sent_at = time.monotonic()
                             with anyio.move_on_after(deadline) as wait_scope:
-                                reply = await session.call_tool(tool_name, kwargs)
+                                if meta is None:
+                                    reply = await session.call_tool(tool_name, kwargs)
+                                else:
+                                    reply = await session.call_tool(
+                                        tool_name, kwargs, meta=meta
+                                    )
                             if wait_scope.cancelled_caught:
                                 timed_out = True
                                 lost_after = time.monotonic() - sent_at

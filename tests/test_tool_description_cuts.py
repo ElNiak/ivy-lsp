@@ -64,7 +64,9 @@ _TOUCHED_FILES = (
 # plus the one per-action sentence 41 keeps in the description for 22 (616).
 _VERIFY_DESCRIPTION = """Runs ivy_check on an Ivy file to verify formal properties.
 
-Returns: {success, diagnostics: [{file, line, severity, message}], check_results, cached, duration_seconds, warnings?, journal_event_ids?, journal_protocol_dir?}
+Returns: {success, diagnostics: [{file, line, severity, message}], check_results, cached, duration_seconds, warnings?, journal_event_ids?, journal_protocol_dir?, full_output?}
+
+When raw_output is left out (compact) or cut, full_output is the path of a file in the session's folder holding the checker's whole output (its list of checks, not a trace), or says why none was kept.
 
 Run ivy_compile first to catch compilation errors. For fast structural lint, use ivy_diagnostics mode=structural.
 
@@ -485,7 +487,7 @@ class TestVerbatimTexts:
     async def test_ivy_verify_description_is_ticket_41s_text(self, app):
         tool = await _tool(app, "ivy_verify")
         assert tool.description == _VERIFY_DESCRIPTION
-        assert len(tool.description) == 616
+        assert len(tool.description) == 832
 
     @pytest.mark.asyncio
     async def test_ivy_verify_protocol_field_is_ticket_41_ruling_2s_text(self, app):
