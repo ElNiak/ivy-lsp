@@ -149,10 +149,6 @@ class FlatStagingStrategy(StagingStrategy):
         self._staged_files.clear()
         self._collision_map.clear()
 
-    def get_dir_for_file(self, filepath: str) -> Optional[str]:
-        """Return the single staging directory."""
-        return self._staging_dir
-
     @property
     def is_active(self) -> bool:
         """Whether staging has been prepared and is usable."""

@@ -76,14 +76,6 @@ class StagingStrategy(ABC):
     def cleanup(self) -> None:
         """Remove staging directory and clear state."""
 
-    @abstractmethod
-    def get_dir_for_file(self, filepath: str) -> Optional[str]:
-        """Return the staging directory path relevant to a file.
-
-        For flat staging, returns the single staging dir.
-        For layered staging, returns the partition dir for the file's layer.
-        """
-
     @property
     @abstractmethod
     def is_active(self) -> bool:
