@@ -118,8 +118,39 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   `call_start` and `call_end` still mean a tool ran in this process, and a
   host's own record of a call is unchanged. See the 2026-10-08 addendum to
   `docs/adr/0003-a-sessions-delegated-tools-follow-its-own-language-server.md`.
+- A verify result that does not carry the checker's whole output names the
+  file that does. When `ivy_verify` leaves `raw_output` out (`compact`, the
+  default) or cuts it to `max_raw_output_length`, and the output is not
+  empty, the whole output is written to `verify-output-<12 hex>.txt` at the
+  top level of the session's Session folder, and the result's new
+  `full_output` field is that file's absolute path, or a sentence starting
+  `not kept:` saying why no file was kept (no session resolved; the write
+  failed; the server that ran the check cut it; the check came from another
+  server that did not ask for the whole output). With `compact` off, a cut
+  `raw_output` ends with a note saying the same. The file holds a few header
+  lines (model, isolate, action, seed) and then the output byte for byte, and
+  is named by the first
+  12 hex digits of its SHA-256, so the same result returned again names the
+  file already there, which is left as it is. The files keep a bound of their
+  own in each Session folder: `full_output_total_bytes`
+  (`IVY_LSP_FULL_OUTPUT_TOTAL_BYTES`, 64 MiB), the oldest written removed
+  first, and `full_output_max_file_bytes`
+  (`IVY_LSP_FULL_OUTPUT_MAX_FILE_BYTES`, 4 MiB), beyond which a file keeps the
+  output's head and tail and says so. The compact strip and the cut now run
+  in the tool wrapper, after the run and after every cache hit alike, so a
+  cache hit no longer returns the whole output. A delegated `ivy_verify` asks
+  its host for the whole output in the request's `_meta`
+  (`ivy-lsp/full-output`, with the delegator's largest-file limit); a host
+  that honours it returns the output uncut and marked, and the delegator
+  applies `compact` and the cut and keeps the file in its own Session folder,
+  naming it in the `delegation_end` row. A host called over HTTP without that
+  key cuts as before and keeps nothing. `call_sidecar_once` takes `meta`.
 
 ### Fixed
+
+- `ivy_verify`'s cut `raw_output` no longer ends with "full output in
+  /tmp/ivy-lsp-latest.log": nothing wrote that file. The note now names the
+  full output file, or says why none was kept.
 
 - `ivy_lsp/core/structural_lint.py`: the `ivy.action.unguardedWrite`
   emit site used `source="ivy-lint"` while the registry and the
