@@ -114,7 +114,10 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   Install with: pip install 'ivy-lsp[mcp]'` once, where it printed the
   missing-package text under "Missing dependency", with the install line
   twice. An import failure on a module outside mcp is reported as that
-  module's own error, no longer as a missing mcp.
+  module's own error, no longer as a missing mcp. A Language Server whose
+  sidecar cannot start for that reason logs the same text in its
+  `MCP sidecar not available (...)` line, with no "missing dependency", and
+  still serves without the sidecar.
 
 ## [Unreleased] — Phase 1 Diagnostic IR Migration
 

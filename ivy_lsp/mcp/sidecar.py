@@ -35,6 +35,7 @@ from ivy_lsp.infra.observability.session import (
     claude_process_state,
 )
 from ivy_lsp.mcp.client import list_session_slots, port_file_path, session_slot_path
+from ivy_lsp.mcp.sdk_requirement import require_mcp_sdk
 
 if sys.version_info >= (3, 11):
     from builtins import BaseExceptionGroup
@@ -489,6 +490,9 @@ def start_mcp_http_thread(
 
         actual_port = _find_available_port(port)
 
+        # Where the server class import would fail: an installed mcp the
+        # engine cannot use says so; a missing one fails as it always has.
+        require_mcp_sdk()
         mcp_app = create_mcp_app(ctx)
 
         # Decided before the thread starts: /health reports it from its first

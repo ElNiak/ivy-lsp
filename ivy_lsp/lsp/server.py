@@ -25,6 +25,7 @@ from ivy_lsp.infra.observability import (
 from ivy_lsp.lsp.bulk_orchestrator import BulkOrchestrationMixin
 from ivy_lsp.lsp.server_setup import ServerSetupMixin
 from ivy_lsp.lsp.ui.status import ServerStateTracker
+from ivy_lsp.mcp.sdk_requirement import UnusableMcpError
 
 if TYPE_CHECKING:
     from ivy_lsp.core.compilation.compiler_manager import CompilerManager
@@ -329,6 +330,12 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
             self._mcp_sidecar_port_file = port_file
             self._mcp_sidecar_session_slot = session_slot
             logger.info("MCP sidecar started on port %d", actual_port)
+        except UnusableMcpError as exc:
+            # mcp is installed, so its own message and no "missing dependency".
+            logger.info(
+                "MCP sidecar not available (%s) — MCP tools will not be served via HTTP",
+                exc,
+            )
         except ImportError as exc:
             logger.info(
                 "MCP sidecar not available (missing dependency: %s) — "

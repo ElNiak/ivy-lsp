@@ -15,9 +15,11 @@ no module under ``mcp``, because ``sys.modules["mcp"] = None`` fails the import 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
+import types
 import uuid
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as installed_version
@@ -265,3 +267,76 @@ class TestEntryPoint:
             f"[MCP-FATAL] Missing dependency: {MISSING_TEXT}\n"
             "Install with: pip install ivy-lsp[mcp]\n"
         ) in proc.stderr
+
+
+class TestSidecarStart:
+    """A Language Server's sidecar says the same, and the server starts without it."""
+
+    @pytest.fixture
+    def sidecar_without_a_bind(self, monkeypatch):
+        """``start_mcp_http_thread`` up to the server class, with no port bound."""
+        import ivy_lsp.mcp.context as context_mod
+        from ivy_lsp.mcp import sidecar
+
+        monkeypatch.setattr(
+            context_mod.ToolContext,
+            "from_lsp_server",
+            staticmethod(lambda _server: types.SimpleNamespace(root="/no-such-root")),
+        )
+        monkeypatch.setattr(sidecar, "_find_available_port", lambda _start: 19999)
+        return sidecar
+
+    def test_an_unusable_mcp_stops_the_sidecar_start_with_its_error(
+        self, sidecar_without_a_bind, mcp_lacks_its_module
+    ):
+        with pytest.raises(UnusableMcpError) as info:
+            sidecar_without_a_bind.start_mcp_http_thread(object())
+
+        assert str(info.value) == UNUSABLE_TEXT
+
+    def test_a_missing_mcp_stops_it_with_the_import_error(
+        self, sidecar_without_a_bind, mcp_absent
+    ):
+        with pytest.raises(ImportError) as info:
+            sidecar_without_a_bind.start_mcp_http_thread(object())
+
+        assert not isinstance(info.value, UnusableMcpError)
+        assert info.value.name == "mcp"
+
+    @staticmethod
+    def _server_lines(monkeypatch, caplog, error):
+        """Start a server's sidecar with a start that raises *error*; return its lines."""
+        from ivy_lsp.lsp.server import IvyLanguageServer
+
+        def _failing_start(lsp_server, port=0):
+            raise error
+
+        monkeypatch.setattr("ivy_lsp.mcp.sidecar.start_mcp_http_thread", _failing_start)
+        caplog.set_level(logging.INFO, logger="ivy_lsp.lsp.server")
+        server = IvyLanguageServer()
+
+        server.start_mcp_sidecar()
+
+        assert server.mcp_sidecar_port_file is None
+        return [
+            r.getMessage() for r in caplog.records if r.name == "ivy_lsp.lsp.server"
+        ]
+
+    def test_the_server_names_an_unusable_mcp(self, monkeypatch, caplog):
+        lines = self._server_lines(monkeypatch, caplog, UnusableMcpError("2.3.0"))
+
+        assert (
+            f"MCP sidecar not available ({UNUSABLE_TEXT}) — "
+            "MCP tools will not be served via HTTP"
+        ) in lines
+        assert not any("missing dependency" in line for line in lines)
+
+    def test_the_server_keeps_its_line_for_a_missing_mcp(self, monkeypatch, caplog):
+        error = ModuleNotFoundError("No module named 'mcp'", name="mcp")
+
+        lines = self._server_lines(monkeypatch, caplog, error)
+
+        assert (
+            "MCP sidecar not available (missing dependency: No module named 'mcp') — "
+            "MCP tools will not be served via HTTP"
+        ) in lines
