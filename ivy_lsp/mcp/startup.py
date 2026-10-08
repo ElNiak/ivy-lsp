@@ -17,6 +17,7 @@ else:
 from ivy_lsp.core.environment import record_ivy_install
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
+from ivy_lsp.mcp.sdk_requirement import require_mcp_sdk
 from ivy_lsp.mcp.server import McpServerState, _sidecar_monitor, create_mcp_app
 
 logger = logging.getLogger(__name__)
@@ -124,8 +125,12 @@ def start_mcp(
         payload={"workspace_root": workspace_root, "docker_image": docker_image},
     ):
         try:
-            import mcp.server.fastmcp  # type: ignore[import-not-found]  # noqa: F401 — validate dependency
-        except ImportError:
+            require_mcp_sdk()
+        except ImportError as exc:
+            # Only an absent package gets this text. An installed mcp the engine
+            # cannot use, and any other failure, say what they are.
+            if exc.name != "mcp":
+                raise
             raise ImportError(
                 "MCP mode requires the 'mcp' package. "
                 "Install with: pip install ivy-lsp[mcp]"

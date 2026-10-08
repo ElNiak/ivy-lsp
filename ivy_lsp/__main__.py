@@ -31,6 +31,7 @@ from ivy_lsp.infra.observability import (
 )
 from ivy_lsp.infra.utils.async_subprocess import kill_all_registered
 from ivy_lsp.mcp.client import set_sidecar_client, set_sidecar_port
+from ivy_lsp.mcp.sdk_requirement import UnusableMcpError
 from ivy_lsp.mcp.sidecar import _remove_port_file
 
 
@@ -621,6 +622,10 @@ def _main_impl(startup_t0: float) -> None:
                         )
                         continue
                     raise  # non-cancel-scope RuntimeError — let outer handler deal with it
+        except UnusableMcpError as e:
+            # The package is installed, so its message, not "Missing dependency".
+            log.critical("[MCP-FATAL] %s", e)
+            sys.exit(1)
         except ImportError as e:
             log.critical(
                 "[MCP-FATAL] Missing dependency: %s\n"

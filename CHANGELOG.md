@@ -106,6 +106,15 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   refresh read the disk cache, and the staleness check still fetches anew.
   An `ivy_rfc(format="metadata")` result gains `record_fetched_at`, the time
   the RFC Editor record was fetched (ISO 8601, UTC), with the mode on or off.
+- The `mcp` extra asks `mcp>=1.26.0,<2`. mcp 2 removed `mcp.server.fastmcp`,
+  which the engine imports, and a fresh install took mcp 2.3.0, under which
+  the MCP tools did not import. An installed mcp that lacks that module is now
+  told apart from a missing one: a `--mcp` start prints `[MCP-FATAL] MCP mode
+  cannot use the installed 'mcp' <version>: ivy-lsp needs mcp>=1.26.0,<2.
+  Install with: pip install 'ivy-lsp[mcp]'` once, where it printed the
+  missing-package text under "Missing dependency", with the install line
+  twice. An import failure on a module outside mcp is reported as that
+  module's own error, no longer as a missing mcp.
 
 ## [Unreleased] — Phase 1 Diagnostic IR Migration
 

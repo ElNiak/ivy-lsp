@@ -9,6 +9,8 @@ from pathlib import Path
 
 from packaging.requirements import Requirement
 
+from ivy_lsp.mcp.sdk_requirement import MCP_REQUIREMENT
+
 if sys.version_info >= (3, 11):
     import tomllib
 else:  # Python 3.10
@@ -40,3 +42,7 @@ def test_the_mcp_extra_still_admits_the_1x_releases_the_engine_runs_on():
     specifier = mcp_requirement().specifier
     for version in ("1.26.0", "1.30.0"):
         assert specifier.contains(version), version
+
+
+def test_the_unusable_mcp_message_names_the_range_the_extra_declares():
+    assert Requirement(MCP_REQUIREMENT) == mcp_requirement()
