@@ -803,8 +803,8 @@ class TestTier2ParseResultReuse:
         pipeline.run_tier2("type cid\n", "test.ivy")
         assert tracking_parser.parse_called
 
-    def test_failed_parse_result_falls_back_to_internal_parse(self):
-        """When parse_result has success=False, the parser should be called."""
+    def test_a_handed_failed_parse_is_not_parsed_again(self):
+        """A failed parse handed in goes to the failure branch without a second parse."""
         model = SemanticModel()
 
         class TrackingParser:
@@ -814,22 +814,113 @@ class TestTier2ParseResultReuse:
             def parse(self, source, filename):
                 self.parse_called = True
                 return ParseResult(
-                    ast=None, errors=[], success=False, filename=filename
+                    ast={"stub": True}, errors=[], success=True, filename=filename
                 )
 
         tracking_parser = TrackingParser()
+        ta = TypeAnnotation(
+            name="cid",
+            qualified_name="quic.cid",
+            sort_name="type",
+            line=1,
+            is_enum=False,
+        )
         pipeline = AnalysisPipeline(
             model=model,
             parser_adapter=tracking_parser,
-            enrichment_adapter=StubEnrichmentAdapter(),
+            enrichment_adapter=StubEnrichmentAdapter([ta]),
             compiler_adapter=NullCompilerAdapter(),
         )
 
         bad_result = ParseResult(
             ast=None, errors=[], success=False, filename="test.ivy"
         )
-        pipeline.run_tier2("type cid\n", "test.ivy", parse_result=bad_result)
-        assert tracking_parser.parse_called
+        source = "type cid\nrequire x; # [rfc9000:4.1]\n"
+        returned = pipeline.run_tier2(source, "test.ivy", parse_result=bad_result)
+
+        assert not tracking_parser.parse_called
+        assert returned is bad_result
+        assert model.get_nodes_by_type(TypeNode) == []
+        nodes = model.get_nodes_in_file("test.ivy")
+        assert [type(n) for n in nodes] == [RfcAnnotation]
+
+    @staticmethod
+    def _tier2_records(caplog) -> list[dict]:
+        """Return the data of each ``analysis_tier2 completed`` record."""
+        import json
+
+        found = []
+        for record in caplog.records:
+            text = record.getMessage()
+            head, _, data = text.partition(" | ")
+            if head == "[PER:tier2] analysis_tier2 completed":
+                found.append(json.loads(data))
+        return found
+
+    def test_tier2_record_says_the_parse_was_handed(self, caplog):
+        import logging
+
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=StubParserAdapter(success=True),
+            enrichment_adapter=StubEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+        handed = ParseResult(ast=None, errors=[], success=False, filename="t.ivy")
+
+        with caplog.at_level(logging.INFO):
+            pipeline.run_tier2("type cid\n", "t.ivy", parse_result=handed)
+
+        (data,) = self._tier2_records(caplog)
+        assert data["filepath"] == "t.ivy"
+        assert data["parse"] == "handed"
+
+    def test_tier2_record_says_the_parse_was_its_own(self, caplog):
+        import logging
+
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=StubParserAdapter(success=True),
+            enrichment_adapter=StubEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+
+        with caplog.at_level(logging.INFO):
+            pipeline.run_tier2("type cid\n", "t.ivy")
+
+        (data,) = self._tier2_records(caplog)
+        assert data["parse"] == "own"
+
+    def test_analyze_hands_a_given_parse_to_tier2(self):
+        """A parse given to analyze() reaches Tier 2, which then does not parse."""
+
+        class TrackingParser:
+            def __init__(self):
+                self.parse_called = False
+
+            def parse(self, source, filename):
+                self.parse_called = True
+                return ParseResult(
+                    ast={"stub": True}, errors=[], success=True, filename=filename
+                )
+
+        tracking_parser = TrackingParser()
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=tracking_parser,
+            enrichment_adapter=StubEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+        given = ParseResult(
+            ast={"given": True}, errors=[], success=True, filename="test.ivy"
+        )
+
+        returned = pipeline.analyze(
+            "type cid\n", "test.ivy", "change", parse_result=given
+        )
+
+        assert not tracking_parser.parse_called
+        assert returned is given
 
     def test_pre_parsed_result_returned_by_run_tier2(self):
         """run_tier2() should return the pre-parsed result when provided."""

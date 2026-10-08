@@ -47,6 +47,17 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   the workspace slot only. `start_mcp_http_thread` returns a fourth value,
   the session slot's path. See
   `docs/adr/0003-a-sessions-delegated-tools-follow-its-own-language-server.md`.
+- A save of an `.ivy` file parses its text once, where it parsed it three
+  times on the one parser lock. An open or a save whose own-file re-index
+  landed hands that re-index's parse to Tier 2 when the buffer is the content
+  the index read; any other buffer (one that differs from the disk, a CRLF
+  buffer) is parsed as before. A save cancels the file's pending change job:
+  one still waiting never parses, one already analysing never publishes, and
+  each cancel is logged as a superseded event with step `change job`.
+  `run_tier2` uses a parse it is handed even when that parse failed, with no
+  second parse, and its `analysis_tier2` record says whether its parse was
+  `handed` or its `own`. `AnalysisPipeline.analyze` takes a keyword
+  `parse_result` and hands it to Tier 2.
 
 ### Added
 
@@ -126,6 +137,12 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   and compiles through `ivy/compile`, and a model has `ivy_status` and
   `ivy_compile`. A client that sends either now gets the protocol's
   method-not-found reply.
+- The custom LSP requests `ivy/compilationStatus` and `ivy/includeGraph`, with
+  the include-graph handler. No client sent either: the editor gets the same
+  compilation numbers nested in `ivy/analysisPipelineDetail` and
+  `ivy/batchStatus`, and a model reads includes through
+  `ivy_analysis(mode="includes")`. A client that sends either now gets the
+  protocol's method-not-found reply.
 
 ## [Unreleased] — Phase 1 Diagnostic IR Migration
 

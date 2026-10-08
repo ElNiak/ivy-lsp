@@ -436,12 +436,16 @@ class AnalysisPipeline:
     ) -> Any:
         """AST-enriched analysis (<200ms, ivy parser).
 
-        - Parse with parser_adapter (or reuse *parse_result* if provided)
+        - Parse with parser_adapter, unless *parse_result* is handed in: a
+          handed parse is used as it is, a failed one included, so a text
+          that does not parse is not parsed a second time
         - Extract type info with enrichment_adapter
         - Build cross-reference edges (HAS_PARAM)
         - Include RFC annotations (reused from T1 via *rfc_annotations*, or
           re-parsed if not provided)
         - Feed into model.update_file at tier2
+
+        The timed record says whether the parse was handed or Tier 2's own.
 
         Returns the ParseResult so callers can reuse it (avoiding double parse).
         """
@@ -451,17 +455,15 @@ class AnalysisPipeline:
             phase="tier2",
             name="analysis_tier2",
             channel="analysis",
-            payload={"filepath": filepath},
+            payload={
+                "filepath": filepath,
+                "parse": "own" if parse_result is None else "handed",
+            },
         ):
             nodes: List[Any] = []
             edges: List[Tuple[str, SemanticEdgeType, str]] = []
 
-            # Parse (reuse pre-parsed result if provided)
-            if (
-                parse_result is not None
-                and parse_result.success
-                and parse_result.ast is not None
-            ):
+            if parse_result is not None:
                 result = parse_result
             else:
                 result = self._parser.parse(source, filepath)
@@ -1408,19 +1410,36 @@ class AnalysisPipeline:
 
     # -- Orchestration ---------------------------------------------------------
 
-    def analyze(self, source: str, filepath: str, trigger: str = "change") -> Any:
+    def analyze(
+        self,
+        source: str,
+        filepath: str,
+        trigger: str = "change",
+        *,
+        parse_result: Any = None,
+    ) -> Any:
         """Run appropriate tiers based on trigger.
 
         trigger: "change" -> T1+T2, "save" -> T1+T2+T3, "command" -> T3 only
 
+        Args:
+            source: The text to analyse.
+            filepath: The file it belongs to.
+            trigger: Which tiers run, as above.
+            parse_result: A parse of *source* the caller already holds; Tier 2
+                uses it instead of parsing.
+
         Returns the ParseResult from Tier 2 (or None if Tier 2 was not run)
         so that callers can reuse it and avoid a redundant parse.
         """
-        parse_result = None
+        tier2_result = None
         if trigger in ("change", "save"):
             t1_annotations = self.run_tier1(source, filepath)
-            parse_result = self.run_tier2(
-                source, filepath, rfc_annotations=t1_annotations
+            tier2_result = self.run_tier2(
+                source,
+                filepath,
+                parse_result=parse_result,
+                rfc_annotations=t1_annotations,
             )
         if trigger in ("save", "command"):
             t3_source, t3_filepath = source, filepath
@@ -1443,6 +1462,6 @@ class AnalysisPipeline:
             # Non-test module files cannot compile standalone — skip T3
             if not redirected and not re.search(r"^\s*export\s", source, re.MULTILINE):
                 logger.debug("T3 skipped for module %s: no enclosing test", filepath)
-                return parse_result
+                return tier2_result
             self.run_tier3_background(t3_source, t3_filepath)
-        return parse_result
+        return tier2_result

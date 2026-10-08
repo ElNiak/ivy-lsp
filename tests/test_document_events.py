@@ -19,12 +19,19 @@ from unittest.mock import MagicMock
 import pytest
 from lsprotocol import types as lsp
 
+from ivy_lsp.core.adapters.null_adapter import (
+    NullAstEnrichmentAdapter,
+    NullCompilerAdapter,
+)
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.scope_manager import OpenCheck, ReindexPass
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 from ivy_lsp.core.parsing import parser_session
 from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 from ivy_lsp.core.parsing.tiered_extractor import tier1_available
+from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
+from ivy_lsp.core.semantic.model import SemanticModel
+from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability.core import call_context, get_call_id
 from ivy_lsp.lsp.diagnostics import publisher as pub_module
 from tests.test_index_build_lock import _CountingLock
@@ -961,3 +968,212 @@ class TestDeepDiagnosticsAndARepublishCompose:
             ["first", "deep"],
             ["fresh", "deep"],
         ]
+
+
+# ===========================================================================
+# 8. An event whose own file was re-indexed parses that text once
+# ===========================================================================
+
+
+class TestTheReindexHandsItsParseToTheAnalysis:
+    """The analysis is handed the parse the event's own re-index cached."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fire", [_open, _save], ids=["open", "save"])
+    async def test_a_landed_reindex_hands_the_indexed_parse(self, fire):
+        indexer, _script = _make_indexer()
+        cached = MagicMock(success=True)
+        indexer.indexed_parse.return_value = cached
+        server, handlers = _server_with(indexer)
+        server.analysis_pipeline = MagicMock()
+
+        await fire(handlers)
+
+        indexer.indexed_parse.assert_called_with(PATH, SOURCE)
+        assert server.analysis_pipeline.analyze.call_args.kwargs["parse_result"] is (
+            cached
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_reindex_that_did_not_land_hands_no_parse(self):
+        indexer, script = _make_indexer()
+        script.effects("own", RuntimeError("indexer exploded"))
+        indexer.indexed_parse.return_value = MagicMock(success=True)
+        server, handlers = _server_with(indexer)
+        server.analysis_pipeline = MagicMock()
+
+        await _save(handlers)
+
+        call = server.analysis_pipeline.analyze.call_args
+        assert call.kwargs.get("parse_result") is None
+
+
+class TestASaveCancelsThePendingChangeJob:
+    """A save takes over from the change job its edit scheduled."""
+
+    @staticmethod
+    def _triggers(server) -> list[str]:
+        return [c.args[2] for c in server.analysis_pipeline.analyze.call_args_list]
+
+    @staticmethod
+    async def _past_the_debounce() -> None:
+        await asyncio.sleep(get_config().debounce_delay + 0.2)
+
+    @pytest.mark.asyncio
+    async def test_the_change_job_neither_analyses_nor_publishes(self):
+        indexer, _script = _make_indexer()
+        server, handlers = _server_with(indexer)
+        server.analysis_pipeline = MagicMock()
+
+        await _event(handlers, lsp.TEXT_DOCUMENT_DID_CHANGE)
+        await _save(handlers)
+        await self._past_the_debounce()
+
+        assert self._triggers(server) == ["save"]
+        # The change's immediate structural push, then the save's publish.
+        assert server.text_document_publish_diagnostics.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_change_job_already_analysing_publishes_nothing(self):
+        indexer, _script = _make_indexer()
+        server, handlers = _server_with(indexer)
+        server.analysis_pipeline = MagicMock()
+        analysing, may_finish = threading.Event(), threading.Event()
+
+        def analyze(source, filepath, trigger, **_kwargs):
+            if trigger == "change":
+                analysing.set()
+                assert may_finish.wait(5), "the change job was never released"
+            return None
+
+        server.analysis_pipeline.analyze.side_effect = analyze
+
+        await _event(handlers, lsp.TEXT_DOCUMENT_DID_CHANGE)
+        await _until(analysing.is_set)
+        await _save(handlers)
+        may_finish.set()
+        await asyncio.sleep(0.1)
+
+        assert self._triggers(server) == ["change", "save"]
+        assert server.text_document_publish_diagnostics.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_the_cancel_is_recorded_under_the_saves_call_id(self, caplog):
+        indexer, _script = _make_indexer()
+        _server, handlers = _server_with(indexer)
+
+        with caplog.at_level(logging.INFO):
+            await _event(handlers, lsp.TEXT_DOCUMENT_DID_CHANGE)
+            with call_context("notif-test-save"):
+                await _save(handlers)
+
+        ((message, data),) = _records(caplog, "superseded")
+        assert message == "Document event superseded"
+        assert data["call_id"] == "notif-test-save"
+        assert data["filepath"] == PATH
+        assert data["step"] == "change job"
+        assert data["generation"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_save_with_no_pending_change_job_records_no_cancel(self, caplog):
+        indexer, _script = _make_indexer()
+        _server, handlers = _server_with(indexer)
+
+        with caplog.at_level(logging.INFO):
+            await _save(handlers)
+
+        assert _records(caplog, "superseded") == []
+
+
+@_needs_the_ivy_parser
+class TestAnEventParsesItsOwnTextOnce:
+    """With the real parser, index and pipeline: how often an event parses its file."""
+
+    TEXT = "#lang ivy1.7\n\ntype pkt\n"
+
+    @pytest.fixture
+    def opened(self, tmp_path, monkeypatch):
+        """A server over one real file, counting every parse of it."""
+        root = os.path.realpath(tmp_path)
+        path = os.path.join(root, "top.ivy")
+        with open(path, "w") as f:
+            f.write(self.TEXT)
+        parser = IvyParserWrapper()
+        indexer = WorkspaceIndexer(root, parser, IncludeResolver(root))
+        indexer._fast_index_all_files()
+        server = _make_server_mock()
+        server.parser = parser
+        server.indexer = indexer
+        server.analysis_pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=parser,
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+        handlers, _ = _register_handlers(server)
+        parses: list[str] = []
+        real_parse = parser.parse
+
+        def counting_parse(source, filename="<string>", *args, **kwargs):
+            if os.path.abspath(filename) == path:
+                parses.append(source)
+            return real_parse(source, filename, *args, **kwargs)
+
+        monkeypatch.setattr(parser, "parse", counting_parse)
+        return SimpleNamespace(
+            server=server, handlers=handlers, path=path, parses=parses
+        )
+
+    @staticmethod
+    async def _fire(opened, fire, text: str) -> None:
+        """Fire *fire* on the file with *text* as its buffer, background work included."""
+        opened.server.workspace.get_text_document.return_value.source = text
+        await fire(opened.handlers, "file://" + opened.path)
+        background = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+        await asyncio.gather(*background)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fire", [_open, _save], ids=["open", "save"])
+    async def test_an_event_parses_its_text_once(self, opened, fire):
+        await self._fire(opened, fire, self.TEXT)
+
+        assert opened.parses == [self.TEXT]
+
+    @pytest.mark.asyncio
+    async def test_a_buffer_that_differs_from_the_disk_is_parsed_again(self, opened):
+        typed = self.TEXT + "\ntype frame\n"
+
+        await self._fire(opened, _save, typed)
+
+        assert opened.parses == [self.TEXT, typed]
+
+    @pytest.mark.asyncio
+    async def test_a_crlf_buffer_is_parsed_again(self, opened):
+        crlf = self.TEXT.replace("\n", "\r\n")
+        with open(opened.path, "w", newline="") as f:
+            f.write(crlf)
+
+        await self._fire(opened, _save, crlf)
+
+        assert len(opened.parses) == 2
+        assert opened.parses[-1] == crlf
+
+    @pytest.mark.asyncio
+    async def test_a_broken_save_publishes_its_syntax_error_from_one_parse(
+        self, opened
+    ):
+        broken = self.TEXT + "action (\n"
+        with open(opened.path, "w") as f:
+            f.write(broken)
+
+        await self._fire(opened, _save, broken)
+
+        assert opened.parses == [broken]
+        published = opened.server.text_document_publish_diagnostics.call_args_list
+        errors = [
+            d
+            for call in published
+            for d in call.args[0].diagnostics
+            if d.source == "ivy" and d.severity == lsp.DiagnosticSeverity.Error
+        ]
+        assert errors, "the save published no syntax error"

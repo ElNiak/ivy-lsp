@@ -242,12 +242,20 @@ def register(server) -> None:
     def _get_semantic_model():
         return getattr(server, "semantic_model", None)
 
-    def _run_pipeline(source: str, filepath: str, trigger: str) -> Any:
-        """Run the analysis pipeline. Returns the ParseResult (or None)."""
+    def _run_pipeline(
+        source: str, filepath: str, trigger: str, parse_result: Any = None
+    ) -> Any:
+        """Run the analysis pipeline. Returns the ParseResult (or None).
+
+        A *parse_result* of *source* the caller holds is handed to Tier 2,
+        which then does not parse.
+        """
         pipeline = getattr(server, "analysis_pipeline", None)
         if pipeline:
             try:
-                return pipeline.analyze(source, filepath, trigger)
+                return pipeline.analyze(
+                    source, filepath, trigger, parse_result=parse_result
+                )
             except Exception:
                 logger.warning(
                     "Pipeline analysis failed for %s", filepath, exc_info=True
@@ -623,8 +631,15 @@ def register(server) -> None:
                 _record_superseded(filepath, generation, "analysis")
                 return None
             reading = indexer.reindex_clock() if indexer is not None else None
+            # The parse this event's re-index cached serves the analysis when
+            # the buffer is the content it was made from; else Tier 2 parses.
+            handed = (
+                indexer.indexed_parse(filepath, source)
+                if indexer is not None and landed is not None
+                else None
+            )
             pipeline_result = await _run_in_worker(
-                loop, _run_pipeline, source, filepath, trigger
+                loop, _run_pipeline, source, filepath, trigger, handed
             )
             if indexer is not None and reading is not None:
                 _note_analysis(filepath, source, reading, pipeline_result)
@@ -756,6 +771,12 @@ def register(server) -> None:
         filepath = uri_to_path(uri)
         doc = server.workspace.get_text_document(uri)
         source = doc.source or ""
+        # The save analyses the same text, so the edit's pending change job
+        # goes: in its sleep it never parses, in its worker it never publishes.
+        pending = _debounce_tasks.get(uri)
+        if pending is not None and not pending.done():
+            _record_superseded(filepath, None, "change job")
+        _cancel_task(_debounce_tasks, uri)
         diags = await _publish_for_event(uri, filepath, source, "save")
         if diags is None:
             # The save stopped before its publish. A newer save runs its own
