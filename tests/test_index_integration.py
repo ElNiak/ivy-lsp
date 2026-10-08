@@ -247,7 +247,7 @@ class TestFullRoundtrip:
         ctx, ws_root, _ = build_index(QUIC_WORKSPACE_FILES)
         idx = ctx.protocol_indexes["quic"]
 
-        includes = idx.includes.get_includes("main.ivy")
+        includes = set(idx.includes.to_edges().get("main.ivy", []))
         assert (
             "types.ivy" in includes
         ), f"Expected main.ivy -> types.ivy edge, got: {includes}"

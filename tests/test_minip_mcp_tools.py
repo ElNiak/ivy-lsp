@@ -27,7 +27,7 @@ class TestIncludeGraphMinip:
     def test_ping_shim_is_hub(self, minip_indexer):
         """ping_shim.ivy should include many files (it's the central hub)."""
         shim_path = str(MINIP_DIR / "minip_shims" / "ping_shim.ivy")
-        includes = minip_indexer.include_graph.get_includes(shim_path)
+        includes = set(minip_indexer.include_graph.to_edges().get(shim_path, []))
         # ping_shim includes ~8 intra-workspace modules (some stdlib unresolved)
         assert len(includes) >= 4, (
             f"Expected ping_shim to include 4+ files, got {len(includes)}: "
@@ -37,7 +37,7 @@ class TestIncludeGraphMinip:
     def test_ping_types_has_no_includes(self, minip_indexer):
         """ping_types.ivy has no include statements — leaf node."""
         types_path = str(MINIP_STACK_DIR / "ping_types.ivy")
-        includes = minip_indexer.include_graph.get_includes(types_path)
+        includes = set(minip_indexer.include_graph.to_edges().get(types_path, []))
         assert len(includes) == 0, (
             f"ping_types.ivy should have no includes, got: "
             f"{[os.path.basename(f) for f in includes]}"
@@ -64,7 +64,7 @@ class TestIncludeGraphMinip:
     def test_include_edges_span_directories(self, minip_indexer):
         """Include edges should connect files across different subdirectories."""
         shim_path = str(MINIP_DIR / "minip_shims" / "ping_shim.ivy")
-        includes = minip_indexer.include_graph.get_includes(shim_path)
+        includes = set(minip_indexer.include_graph.to_edges().get(shim_path, []))
         include_dirs = {os.path.basename(os.path.dirname(f)) for f in includes}
         # shim includes files from minip_stack at minimum
         assert (

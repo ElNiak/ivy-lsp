@@ -74,23 +74,6 @@ class SymbolReference:
     file_path: Optional[str] = None
 
 
-@dataclass
-class IvyScope:
-    """A named scope that holds symbols and links to parent/child scopes.
-
-    Attributes:
-        name: Scope identifier (e.g., ``"global"``, ``"bit"``).
-        symbols: Mapping of symbol name to ``IvySymbol`` within this scope.
-        parent: Enclosing scope, or ``None`` for the root.
-        children: Nested child scopes.
-    """
-
-    name: str
-    symbols: Dict[str, IvySymbol] = field(default_factory=dict)
-    parent: Optional[IvyScope] = None
-    children: List[IvyScope] = field(default_factory=list)
-
-
 class SymbolTable:
     """Indexed collection of ``IvySymbol`` instances with fast lookup.
 
@@ -99,10 +82,9 @@ class SymbolTable:
     """
 
     def __init__(self) -> None:
-        """Initialize empty name, file, kind, and flat symbol indices."""
+        """Initialize empty name, file, and flat symbol indices."""
         self._by_name: Dict[str, List[IvySymbol]] = defaultdict(list)
         self._by_file: Dict[str, List[IvySymbol]] = defaultdict(list)
-        self._by_kind: Dict[SymbolKind, List[IvySymbol]] = defaultdict(list)
         self._all: List[IvySymbol] = []
 
     def add_symbol(self, sym: IvySymbol) -> None:
@@ -110,7 +92,6 @@ class SymbolTable:
         self._by_name[sym.name].append(sym)
         if sym.file_path is not None:
             self._by_file[sym.file_path].append(sym)
-        self._by_kind[sym.kind].append(sym)
         self._all.append(sym)
 
     def lookup(self, name: str) -> List[IvySymbol]:
@@ -174,10 +155,6 @@ class SymbolTable:
         """Return symbols whose ``file_path`` equals *path*."""
         return list(self._by_file.get(path, []))
 
-    def symbols_by_kind(self, kind: SymbolKind) -> List[IvySymbol]:
-        """Return all symbols of a given kind."""
-        return list(self._by_kind.get(kind, []))
-
     def remove_file(self, filepath: str) -> int:
         """Remove all symbols originating from *filepath* in place.
 
@@ -193,11 +170,6 @@ class SymbolTable:
                 self._by_name[sym.name] = [s for s in name_list if id(s) not in old_set]
                 if not self._by_name[sym.name]:
                     del self._by_name[sym.name]
-            kind_list = self._by_kind.get(sym.kind)
-            if kind_list is not None:
-                self._by_kind[sym.kind] = [s for s in kind_list if id(s) not in old_set]
-                if not self._by_kind[sym.kind]:
-                    del self._by_kind[sym.kind]
         self._all = [s for s in self._all if id(s) not in old_set]
         return len(old)
 
@@ -218,10 +190,6 @@ class IncludeGraph:
         """Record that *from_file* includes *to_file*."""
         self._includes[from_file].add(to_file)
         self._included_by[to_file].add(from_file)
-
-    def get_includes(self, f: str) -> Set[str]:
-        """Direct includes of *f*."""
-        return set(self._includes.get(f, set()))
 
     def get_included_by(self, f: str) -> Set[str]:
         """Files that directly include *f*."""

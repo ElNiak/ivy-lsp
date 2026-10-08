@@ -179,7 +179,7 @@ class TestLoadWithValidIndex:
         assert idx.protocol == "quic"
         assert "quic_types.ivy" in idx.symbols
         assert len(idx.symbols["quic_types.ivy"]) == 1
-        assert idx.includes.get_includes("conn.ivy") == {"quic_types.ivy"}
+        assert set(idx.includes.to_edges().get("conn.ivy", [])) == {"quic_types.ivy"}
 
     def test_load_with_exports(self, ws):
         """Exports JSON loads as ExportImportInfo objects."""

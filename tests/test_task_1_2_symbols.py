@@ -117,82 +117,6 @@ class TestIvySymbol:
         assert len(sym2.children) == 0
 
 
-class TestIvyScope:
-    """Verify IvyScope dataclass creation and navigation."""
-
-    def test_creation_minimal(self):
-        from ivy_lsp.core.parsing.symbols import IvyScope
-
-        scope = IvyScope(name="global")
-        assert scope.name == "global"
-
-    def test_default_symbols_empty(self):
-        from ivy_lsp.core.parsing.symbols import IvyScope
-
-        scope = IvyScope(name="global")
-        assert scope.symbols == {}
-
-    def test_default_parent_none(self):
-        from ivy_lsp.core.parsing.symbols import IvyScope
-
-        scope = IvyScope(name="global")
-        assert scope.parent is None
-
-    def test_default_children_empty(self):
-        from ivy_lsp.core.parsing.symbols import IvyScope
-
-        scope = IvyScope(name="global")
-        assert scope.children == []
-
-    def test_parent_link(self):
-        from ivy_lsp.core.parsing.symbols import IvyScope
-
-        parent = IvyScope(name="global")
-        child = IvyScope(name="bit", parent=parent)
-        parent.children.append(child)
-
-        assert child.parent is parent
-        assert child.parent.name == "global"
-        assert len(parent.children) == 1
-        assert parent.children[0].name == "bit"
-
-    def test_symbols_dict_holds_ivy_symbols(self):
-        from ivy_lsp.core.parsing.symbols import IvyScope, IvySymbol
-
-        sym = IvySymbol(
-            name="cid",
-            kind=SymbolKind.Class,
-            range=(2, 0, 2, 8),
-        )
-        scope = IvyScope(name="global", symbols={"cid": sym})
-        assert "cid" in scope.symbols
-        assert scope.symbols["cid"].name == "cid"
-
-    def test_nested_scopes(self):
-        from ivy_lsp.core.parsing.symbols import IvyScope
-
-        root = IvyScope(name="global")
-        obj_scope = IvyScope(name="bit", parent=root)
-        root.children.append(obj_scope)
-        inner = IvyScope(name="inner", parent=obj_scope)
-        obj_scope.children.append(inner)
-
-        assert inner.parent.parent is root
-        assert root.children[0].children[0] is inner
-
-    def test_symbols_default_not_shared(self):
-        """Each instance should get its own symbols dict."""
-        from ivy_lsp.core.parsing.symbols import IvyScope, IvySymbol
-
-        s1 = IvyScope(name="a")
-        s2 = IvyScope(name="b")
-        s1.symbols["x"] = IvySymbol(
-            name="x", kind=SymbolKind.Variable, range=(0, 0, 0, 1)
-        )
-        assert "x" in s1.symbols
-        assert "x" not in s2.symbols
-
-
 class TestSymbolTable:
     """Verify SymbolTable add/lookup/query operations."""
 
@@ -394,12 +318,6 @@ class TestSymbolTable:
 class TestIncludeGraph:
     """Verify IncludeGraph edge tracking and traversal."""
 
-    def test_empty_graph_get_includes(self):
-        from ivy_lsp.core.parsing.symbols import IncludeGraph
-
-        graph = IncludeGraph()
-        assert graph.get_includes("any.ivy") == set()
-
     def test_empty_graph_get_included_by(self):
         from ivy_lsp.core.parsing.symbols import IncludeGraph
 
@@ -412,7 +330,7 @@ class TestIncludeGraph:
         graph = IncludeGraph()
         graph.add_edge("quic_frame.ivy", "quic_types.ivy")
 
-        assert graph.get_includes("quic_frame.ivy") == {"quic_types.ivy"}
+        assert set(graph.to_edges().get("quic_frame.ivy", [])) == {"quic_types.ivy"}
         assert graph.get_included_by("quic_types.ivy") == {"quic_frame.ivy"}
 
     def test_multiple_includes(self):
@@ -422,7 +340,7 @@ class TestIncludeGraph:
         graph.add_edge("quic_frame.ivy", "quic_types.ivy")
         graph.add_edge("quic_frame.ivy", "quic_packet.ivy")
 
-        includes = graph.get_includes("quic_frame.ivy")
+        includes = set(graph.to_edges().get("quic_frame.ivy", []))
         assert includes == {"quic_types.ivy", "quic_packet.ivy"}
 
     def test_included_by_reverse(self):
@@ -522,7 +440,7 @@ class TestIncludeGraph:
         graph.add_edge("a.ivy", "b.ivy")
         graph.add_edge("a.ivy", "b.ivy")
 
-        assert graph.get_includes("a.ivy") == {"b.ivy"}
+        assert set(graph.to_edges().get("a.ivy", [])) == {"b.ivy"}
         assert graph.get_included_by("b.ivy") == {"a.ivy"}
 
 
