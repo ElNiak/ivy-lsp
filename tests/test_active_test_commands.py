@@ -1,11 +1,11 @@
 # tests/test_active_test_commands.py
-"""Tests for ivy/setActiveTest, ivy/listTests, ivy/compileTest commands."""
+"""Tests for ivy/setActiveTest and ivy/listTests commands."""
 
 import asyncio
 import sys
 from collections import namedtuple
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -117,9 +117,9 @@ class TestNewCommandsRegistered:
         _server, registered = _make_registered_handlers()
         assert "ivy/listTests" in registered
 
-    def test_compile_test_registered(self):
+    def test_compile_test_not_registered(self):
         _server, registered = _make_registered_handlers()
-        assert "ivy/compileTest" in registered
+        assert "ivy/compileTest" not in registered
 
     def test_existing_commands_still_registered(self):
         _server, registered = _make_registered_handlers()
@@ -271,176 +271,6 @@ class TestListTestsHandler:
         server, registered, model = scoped_server
         result = _call(registered["ivy/listTests"], None)
         assert result["activeTest"] is None
-
-
-# ---------------------------------------------------------------------------
-# ivy/compileTest
-# ---------------------------------------------------------------------------
-
-
-class TestCompileTestHandler:
-    @pytest.mark.asyncio
-    async def test_compile_success(self, scoped_server):
-        server, registered, model = scoped_server
-        server.indexer.resolver.get_staged_path.return_value = (
-            "/tmp/staging/quic_client_test.ivy"
-        )
-
-        params = _make_namedtuple_params(
-            {
-                "testFile": "/workspace/quic_client_test.ivy",
-                "workDoneToken": None,
-            }
-        )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
-            result = await registered["ivy/compileTest"](params)
-
-        assert result["success"] is True
-        assert result["message"] == "OK"
-
-    @pytest.mark.asyncio
-    async def test_compile_uses_staging(self, scoped_server):
-        server, registered, model = scoped_server
-        server.indexer.resolver.get_staged_path.return_value = (
-            "/tmp/staging/quic_client_test.ivy"
-        )
-
-        params = _make_namedtuple_params(
-            {
-                "testFile": "/workspace/quic_client_test.ivy",
-                "workDoneToken": None,
-            }
-        )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
-            await registered["ivy/compileTest"](params)
-
-        call_args = mock_exec.call_args[0]
-        assert "quic_client_test.ivy" in call_args
-        assert "/workspace/quic_client_test.ivy" not in call_args
-        assert mock_exec.call_args.kwargs.get("cwd") == "/tmp/staging"
-
-    @pytest.mark.asyncio
-    async def test_compile_cmd_has_target_test(self, scoped_server):
-        server, registered, model = scoped_server
-        server.indexer.resolver.get_staged_path.return_value = None
-
-        params = _make_namedtuple_params(
-            {
-                "testFile": "/workspace/quic_client_test.ivy",
-                "workDoneToken": None,
-            }
-        )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
-            await registered["ivy/compileTest"](params)
-
-        call_args = mock_exec.call_args[0]
-        assert "ivyc" in call_args
-        assert "target=test" in call_args
-
-    @pytest.mark.asyncio
-    async def test_compile_stores_result(self, scoped_server):
-        server, registered, model = scoped_server
-        server.indexer.resolver.get_staged_path.return_value = None
-
-        params = _make_namedtuple_params(
-            {
-                "testFile": "/workspace/quic_client_test.ivy",
-                "workDoneToken": None,
-            }
-        )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
-            await registered["ivy/compileTest"](params)
-
-        result = model.get_compilation_result("/workspace/quic_client_test.ivy")
-        assert result is not None
-        assert result["success"]
-
-    @pytest.mark.asyncio
-    async def test_compile_no_test_file(self, scoped_server):
-        server, registered, model = scoped_server
-        params = _make_namedtuple_params(
-            {
-                "testFile": None,
-                "workDoneToken": None,
-            }
-        )
-        result = await registered["ivy/compileTest"](params)
-        assert result["success"] is False
-        assert (
-            "testFile" in result["message"].lower()
-            or "test" in result["message"].lower()
-        )
-
-    @pytest.mark.asyncio
-    async def test_compile_failure_exit_code(self, scoped_server):
-        server, registered, model = scoped_server
-        server.indexer.resolver.get_staged_path.return_value = None
-
-        params = _make_namedtuple_params(
-            {
-                "testFile": "/workspace/quic_client_test.ivy",
-                "workDoneToken": None,
-            }
-        )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"", b"error: compilation failed\n")
-            mock_proc.returncode = 1
-            mock_exec.return_value = mock_proc
-
-            result = await registered["ivy/compileTest"](params)
-
-        assert result["success"] is False
-        assert "Exit code 1" in result["message"]
-
-    @pytest.mark.asyncio
-    async def test_compile_without_scoped_model_still_works(self):
-        """Compile should work even with plain RequirementGraph."""
-        server, registered = _make_registered_handlers()
-        server.indexer.requirement_graph = RequirementGraph()
-        server.indexer.resolver.get_staged_path.return_value = None
-
-        params = _make_namedtuple_params(
-            {
-                "testFile": "/workspace/test.ivy",
-                "workDoneToken": None,
-            }
-        )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
-            result = await registered["ivy/compileTest"](params)
-
-        assert result["success"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -732,13 +562,6 @@ class TestNoneParamsGuards:
         result = _call(registered["ivy/setActiveTest"], None)
         assert result["success"] is False
         assert "No params" in result["error"]
-
-    @pytest.mark.asyncio
-    async def test_compile_test_none_params(self):
-        server, registered = _make_registered_handlers()
-        result = await registered["ivy/compileTest"](None)
-        assert result["success"] is False
-        assert "No params" in result["message"]
 
     def test_active_document_changed_none_params(self):
         server, registered = _make_registered_handlers()

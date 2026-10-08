@@ -260,58 +260,6 @@ def register(server: Any) -> None:
             "activeTest": active.test_file if active else None,
         }
 
-    @server.feature("ivy/compileTest")
-    async def ivy_compile_test(params: Any = None) -> Dict[str, Any]:
-        """Compile a specific test file with ivyc target=test."""
-        if params is None:
-            return {
-                "success": False,
-                "message": "No params provided",
-                "output": [],
-                "duration": 0.0,
-            }
-
-        test_file = getattr(params, "testFile", None)
-        if not test_file:
-            return {
-                "success": False,
-                "message": "No testFile specified",
-                "output": [],
-                "duration": 0.0,
-            }
-
-        op_id = _track_start(server, "compileTest", test_file)
-        token = getattr(params, "workDoneToken", None)
-        staged = _resolve_via_staging(server, test_file)
-        cmd = ["ivyc", "target=test", os.path.basename(staged)]
-        try:
-            result = await _run_tool(
-                cmd,
-                get_config().tool_compile_timeout,
-                server,
-                token,
-                env=_get_compile_env(),
-                cwd=os.path.dirname(staged),
-            )
-
-            # Store compilation result in scoped model if available
-            try:
-                graph = server.indexer.requirement_graph
-                if isinstance(graph, ScopedRequirementModel):
-                    graph.set_compilation_result(test_file, result)
-            except AttributeError:
-                logger.warning(
-                    "Failed to store compilation result for %s",
-                    test_file,
-                    exc_info=True,
-                )
-
-            _track_end(server, op_id, result)
-            return result
-        except Exception as e:
-            _track_error(server, op_id, e)
-            raise
-
     # Extended commands (compiledModel, activeDocumentChanged, code-lens
     # handlers, recompileAll) are registered via commands_extended.py.
     from ivy_lsp.lsp.commands_extended import register_extended_commands

@@ -119,6 +119,14 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   `MCP sidecar not available (...)` line, with no "missing dependency", and
   still serves without the sidecar.
 
+### Removed
+
+- The custom LSP requests `ivy/capabilities` and `ivy/compileTest`. No client
+  sent either: the editor gets the same tool checks from `ivy/serverStatus`
+  and compiles through `ivy/compile`, and a model has `ivy_status` and
+  `ivy_compile`. A client that sends either now gets the protocol's
+  method-not-found reply.
+
 ## [Unreleased] — Phase 1 Diagnostic IR Migration
 
 Phase 1 of the diagnostic redesign. Every diagnostic producer in ivy-lsp now
