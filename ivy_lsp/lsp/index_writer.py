@@ -46,11 +46,6 @@ def write_index_artifacts(
         _write_pickle(index_dir, "requirement_graph.pickle.gz", requirement_graph)
 
 
-def write_health_report(index_dir: str, health: dict) -> None:
-    """Write health report JSON to *index_dir*."""
-    _write_json(os.path.join(index_dir, "health.json"), health)
-
-
 def _write_json(path: str, data: Any) -> None:
     from ivy_lsp.infra.utils.serialization import write_atomic
 
