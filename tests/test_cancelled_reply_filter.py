@@ -182,6 +182,24 @@ def _filter_records(caplog):
     return [r for r in caplog.records if r.name == _LOGGER]
 
 
+async def _assert_bound(h, clock, rid, bound):
+    """Show that *rid*'s entry lives exactly *bound* seconds from its request.
+
+    The request was delivered at ``clock.now``. The id is cancelled there; a
+    reply one second inside the bound is dropped, one second past it passes.
+    The clock is left past the bound.
+    """
+    start = clock.now
+    await _deliver(h, _cancel(rid))
+    clock.now = start + bound - 1.0
+    await h.sdk_write.send(_result(rid, "inside the bound"))
+    assert _drain(h.stdout) == []
+    clock.now = start + bound + 1.0
+    past = _result(rid, "past the bound")
+    await h.sdk_write.send(past)
+    assert _drain(h.stdout) == [past]
+
+
 # ---------------------------------------------------------------------------
 # 1. The SDK stream shape this filter is written against
 # ---------------------------------------------------------------------------
@@ -272,7 +290,7 @@ async def test_both_replies_for_a_cancelled_id_are_dropped_with_a_debug_line_eac
     assert "10.5 s after the request" in second and "8.5 s after the cancel" in second
 
 
-async def test_a_live_ids_reply_passes_unchanged_and_is_forgotten():
+async def test_a_live_ids_reply_passes_unchanged():
     clock = _Clock()
     async with _harness(clock) as h:
         await _deliver(h, _call(6, "ivy_status"))
@@ -287,7 +305,6 @@ async def test_a_live_ids_reply_passes_unchanged_and_is_forgotten():
             passed[0].message.model_dump_json(by_alias=True, exclude_none=True)
             == before
         )
-        assert h.filter.age_bound(6) is None
 
 
 async def test_interleaved_cancelled_and_live_ids_do_not_interfere():
@@ -301,8 +318,6 @@ async def test_interleaved_cancelled_and_live_ids_do_not_interfere():
         await h.sdk_write.send(_result(5, "late"))
 
         assert _drain(h.stdout) == [live]
-        assert h.filter.is_cancelled(5)
-        assert not h.filter.is_cancelled(6)
 
 
 # ---------------------------------------------------------------------------
@@ -319,11 +334,14 @@ async def test_the_cancel_is_marked_before_the_sdk_side_receives_it():
         seen = []
         with anyio.fail_after(5):
             async for item in h.sdk_read:
-                seen.append((item.message.root.method, h.filter.is_cancelled(5)))
+                # Answer the id the moment the SDK side holds each item.
+                reply = _result(5, item.message.root.method)
+                await h.sdk_write.send(reply)
+                seen.append((item.message.root.method, _drain(h.stdout) == [reply]))
                 if len(seen) == 2:
                     break
 
-        assert seen == [("tools/call", False), ("notifications/cancelled", True)]
+        assert seen == [("tools/call", True), ("notifications/cancelled", False)]
 
 
 # ---------------------------------------------------------------------------
@@ -340,40 +358,38 @@ async def test_eviction_follows_the_delegation_deadline_under_scale_two(monkeypa
     clock = _Clock(1000.0)
     async with _harness(clock) as h:
         await _deliver(h, _call(7, "ivy_verify", {"isolate": "this"}))
-        assert h.filter.age_bound(7) == 2 * 900 + 30
         clock.now = 1001.0
         await _deliver(h, _cancel(7))
 
         clock.now = 1000.0 + 1829.0
         await h.sdk_write.send(_sdk_cancelled_error(7))
         assert _drain(h.stdout) == []
-        assert h.filter.is_cancelled(7)
 
         clock.now = 1000.0 + 1831.0
         late = _result(7, "late")
         await h.sdk_write.send(late)
         assert _drain(h.stdout) == [late]
-        assert not h.filter.is_cancelled(7)
 
         await _deliver(h, _call(8, "ivy_verify", {"timeout": 900}))
-        assert h.filter.age_bound(8) == max(1800, 900 + 30) + 30
+        await _assert_bound(h, clock, 8, max(1800, 900 + 30) + 30)
         # A caller timeout at the scaled budget: the runner's +30 s extension is
         # inside the bound, which the bare budget + margin (1830) would not be.
         await _deliver(h, _call(9, "ivy_verify", {"timeout": 1800}))
-        assert h.filter.age_bound(9) == 1800 + 30 + 30
+        await _assert_bound(h, clock, 9, 1800 + 30 + 30)
 
 
 async def test_a_numeric_string_timeout_is_bounded_as_safe_tool_coerces_it():
     # FastMCP's lax validation turns "900" into 900.0 before ``safe_tool`` runs,
     # so the delegation deadline is 900 + 30 + 30; the tap must agree.
     _reload_config()
-    async with _harness(_Clock(1000.0)) as h:
+    clock = _Clock(1000.0)
+    async with _harness(clock) as h:
         await _deliver(h, _call(31, "ivy_verify", {"timeout": "900"}))
-        assert h.filter.age_bound(31) == 960.0
+        await _assert_bound(h, clock, 31, 960.0)
         await _deliver(h, _call(32, "ivy_verify", {"timeout": "soon"}))
-        assert h.filter.age_bound(32) == 900.0 + 30.0
+        await _assert_bound(h, clock, 32, 900.0 + 30.0)
         await _deliver(h, _call(33, "ivy_verify", {"timeout": "nan"}))
-        assert h.filter.age_bound(33) == 900.0 + 30.0
+        await _assert_bound(h, clock, 33, 900.0 + 30.0)
 
 
 # ---------------------------------------------------------------------------
@@ -392,8 +408,6 @@ async def test_an_untracked_cancel_drops_a_later_reply_until_the_default_bound(
     caplog.set_level(logging.DEBUG, logger=_LOGGER)
     async with _harness(clock) as h:
         await _deliver(h, _cancel(11))
-        assert h.filter.is_cancelled(11)
-        assert h.filter.age_bound(11) == default_bound
 
         clock.now = 1001.5
         await h.sdk_write.send(_sdk_cancelled_error(11))
@@ -401,10 +415,7 @@ async def test_an_untracked_cancel_drops_a_later_reply_until_the_default_bound(
         await h.sdk_write.send(_result(11, "late"))
         assert _drain(h.stdout) == []
 
-        # An inbound message past the bound evicts too: either direction.
         clock.now = 1000.0 + 91.0
-        await _deliver(h, _ping(12))
-        assert not h.filter.is_cancelled(11)
         after = _result(11, "after eviction")
         await h.sdk_write.send(after)
         assert _drain(h.stdout) == [after]
@@ -437,7 +448,9 @@ async def test_a_cancel_it_cannot_key_marks_nothing_and_is_forwarded():
     async with _harness(clock) as h:
         got = await _deliver(h, no_id, list_id, bare_call)
         assert got == [no_id, list_id, bare_call]
-        assert not h.filter.is_cancelled(5)
+        stray = _result(5)
+        await h.sdk_write.send(stray)
+        assert _drain(h.stdout) == [stray]
         reply = _result(13)
         await h.sdk_write.send(reply)
         assert _drain(h.stdout) == [reply]
@@ -453,12 +466,14 @@ async def test_a_timeout_too_large_for_a_float_is_forwarded_with_the_budget_boun
     call = SessionMessage(JSONRPCMessage.model_validate_json(line))
     assert call.message.root.params["arguments"]["timeout"] == int("9" * 400)
 
-    async with _harness(_Clock()) as h:
+    clock = _Clock()
+    async with _harness(clock) as h:
         got = await _deliver(h, call)
 
         assert len(got) == 1 and got[0] is call
         expected = cfg.effective_tool_timeout("ivy_verify") + cfg.delegation_margin
-        assert h.filter.age_bound(21) == expected == 900.0 + 30.0
+        assert expected == 900.0 + 30.0
+        await _assert_bound(h, clock, 21, expected)
 
 
 # ---------------------------------------------------------------------------

@@ -106,33 +106,6 @@ class CancelledReplyFilter:
         """
         return _ReadTap(self, read_stream), _ReplyFilter(self, write_stream)
 
-    def is_cancelled(self, request_id: RequestId) -> bool:
-        """Return True while *request_id* is remembered as cancelled.
-
-        Args:
-            request_id: The JSON-RPC id of a ``tools/call`` request.
-
-        Returns:
-            True when a cancel for the id was seen and the entry is not yet
-            evicted or answered.
-        """
-        entry = self._entries.get(request_id)
-        return entry is not None and entry.cancelled_at is not None
-
-    def age_bound(self, request_id: RequestId) -> float | None:
-        """Return the age in seconds past which *request_id* is evicted, if known.
-
-        Args:
-            request_id: The JSON-RPC id of a ``tools/call`` request or cancel.
-
-        Returns:
-            The request's delegation deadline plus ``delegation_margin`` (an
-            untracked cancel gets the ``default`` row's), or None when the id
-            is not remembered.
-        """
-        entry = self._entries.get(request_id)
-        return entry.bound if entry is not None else None
-
     def _evict(self, now: float) -> None:
         expired = [
             rid
