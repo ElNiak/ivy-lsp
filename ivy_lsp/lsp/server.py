@@ -405,7 +405,9 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         signature_help.register(self)
         hover.register(self)
         completion.register(self)
-        diagnostics.register(self)
+        # Called when set-up ends: publishes again, in full, the documents
+        # whose diagnostics were made while set-up ran.
+        self._replay_opens_from_set_up = diagnostics.register(self)
         code_action.register(self)
         code_lens.register(self)
         commands.register(self)
@@ -507,6 +509,7 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
                 self._parser_ready_event.set()
                 self._ready_event.set()
                 self._send_server_ready_notification(init_start)
+                self._replay_opens_from_set_up()
 
         @self.feature(lsp.SHUTDOWN)
         def on_shutdown(params) -> None:

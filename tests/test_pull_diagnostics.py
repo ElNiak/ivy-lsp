@@ -45,6 +45,8 @@ def _make_server_mock(cache=None):
     server.indexer = None
     server.semantic_model = None
     server.analysis_pipeline = None
+    # Set-up has ended; a MagicMock attribute would read as still setting up.
+    server.initializing = False
     server.diagnostic_cache = cache or DiagnosticCache()
 
     doc = MagicMock()

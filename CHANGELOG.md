@@ -68,6 +68,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   with no such record (one the fast index served from its cache, or one a
   stored index supplied) starts the pass as before. `ReindexPass` has a new
   field, `unchanged`.
+- A document whose diagnostics were made while the Language Server was
+  still setting up is published again, in full, when set-up ends. An open,
+  change or save whose handler starts during set-up marks its document; one
+  that starts after set-up, or a close, takes the mark away. When set-up
+  ends with the analysis pipeline built, each marked document is re-indexed,
+  analysed and published as an open is, its includer pass following the
+  open's rule, and each replay is logged in the `setup_replay` phase as
+  `Open published again after set-up`; with no pipeline nothing is replayed,
+  and the skip is logged there. `publisher.register` returns the entry the
+  server calls at the end of set-up.
 
 ### Added
 

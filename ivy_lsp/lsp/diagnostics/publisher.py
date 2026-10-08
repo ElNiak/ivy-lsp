@@ -2,12 +2,15 @@
 
 Cache layer, ``_convert_error_to_diagnostic``, and ``register()`` live
 here.  Pure compute functions are in ``diagnostic_compute.py`` and
-re-exported below so existing imports continue to work.
+re-exported below so existing imports continue to work.  ``register()``
+returns the entry the server calls when set-up ends, which publishes again
+the documents whose diagnostics were made while set-up ran.
 """
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextvars
 import enum
 import functools
@@ -208,8 +211,14 @@ def _convert_error_to_diagnostic(error: Any, source: str) -> lsp.Diagnostic:
     ).to_lsp()
 
 
-def register(server) -> None:
-    """Register diagnostic handlers for didOpen, didChange, didSave, and didClose."""
+def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]]:
+    """Register diagnostic handlers for didOpen, didChange, didSave, and didClose.
+
+    Returns:
+        The entry the server calls from its set-up thread once set-up has
+        ended: it publishes again, in full, the documents whose diagnostics
+        were made while set-up ran.
+    """
     _debounce_tasks: Dict[str, asyncio.Task] = {}
     _deep_tasks: Dict[str, asyncio.Task] = {}
     _reindex_locks: Dict[str, asyncio.Lock] = {}
@@ -218,6 +227,10 @@ def register(server) -> None:
     # For each file, the index clock reading noted before its last analysis by
     # an open or a save whose buffer was the content the index holds.
     _analysed_at: Dict[str, int] = {}
+    # The documents an open, change or save marked while set-up ran, in the
+    # order they were marked, and the event loop those events came in on.
+    _set_up_marks: Dict[str, None] = {}
+    _set_up_loop: Optional[asyncio.AbstractEventLoop] = None
 
     def _run_in_worker(
         loop: asyncio.AbstractEventLoop, fn: Callable[..., Any], *args: Any
@@ -627,7 +640,8 @@ def register(server) -> None:
         before its next step. So does a newer version of the document, but only
         for the steps that read the buffer (the analysis, the diagnostics and
         the publish): the re-index and the includer pass read the disk, which
-        typing does not change.
+        typing does not change. A document published while set-up ran comes
+        through here again, as an open, when set-up ends.
 
         Args:
             uri: The document's URI.
@@ -718,9 +732,100 @@ def register(server) -> None:
             ):
                 _start_includer_pass(filepath, landed, unchanged)
 
+    def _note_set_up(uri: str) -> None:
+        """Mark *uri* when its event starts while set-up runs; clear the mark otherwise.
+
+        Diagnostics made while set-up runs come from a server that has no
+        index or no analysis pipeline yet. A marked document is published
+        again through its open's full path when set-up ends.
+        """
+        nonlocal _set_up_loop
+        if server.initializing:
+            _set_up_marks[uri] = None
+            _set_up_loop = asyncio.get_running_loop()
+        else:
+            _set_up_marks.pop(uri, None)
+
+    async def _replay_set_up_opens() -> None:
+        """Publish each marked document again, through its open's full path.
+
+        Runs on the event loop once set-up has ended; a close has already
+        taken its document's mark away. None of these documents
+        holds a cached parse, so each is re-indexed, analysed and published as
+        an open is, and its includer pass follows the open's rule. A newer
+        event of the document overtakes the replay at its next step. When set-up
+        ended without the analysis pipeline, nothing is replayed.
+        """
+        marked = list(_set_up_marks)
+        _set_up_marks.clear()
+        if not marked:
+            return
+        if getattr(server, "analysis_pipeline", None) is None:
+            log_phase(
+                logger,
+                category=LogCategory.DIAGNOSTIC,
+                phase="setup_replay",
+                message="No replay: set-up ended without the analysis pipeline",
+                data={"marked": len(marked)},
+                level=logging.WARNING,
+            )
+            return
+        for uri in marked:
+            filepath = uri_to_path(uri)
+            try:
+                source = server.workspace.get_text_document(uri).source or ""
+                log_phase(
+                    logger,
+                    category=LogCategory.DIAGNOSTIC,
+                    phase="setup_replay",
+                    message="Open published again after set-up",
+                    data={"filepath": filepath},
+                )
+                await _publish_for_event(uri, filepath, source, "change")
+            except Exception:
+                logger.warning(
+                    "Publishing %s again after set-up failed", uri, exc_info=True
+                )
+
+    def _log_replay_failure(future: "concurrent.futures.Future[None]") -> None:
+        """Log the exception a scheduled replay ended with, if any."""
+        if future.cancelled():
+            return
+        exc = future.exception()
+        if exc is not None:
+            logger.warning(
+                "The replay of the documents opened during set-up failed",
+                exc_info=exc,
+            )
+
+    def replay_opens_from_set_up() -> Optional["concurrent.futures.Future[None]"]:
+        """Schedule the replay of the documents marked while set-up ran.
+
+        Called from the set-up thread once set-up has ended. The replay runs on
+        the event loop the marking events came in on; when no event marked a
+        document, no replay is owed and nothing is scheduled.
+
+        Returns:
+            The scheduled replay's future, or None when nothing was scheduled.
+        """
+        loop = _set_up_loop
+        if loop is None:
+            return None
+        try:
+            future = asyncio.run_coroutine_threadsafe(_replay_set_up_opens(), loop)
+        except RuntimeError:
+            logger.warning(
+                "The replay of the documents opened during set-up was not scheduled",
+                exc_info=True,
+            )
+            return None
+        future.add_done_callback(_log_replay_failure)
+        return future
+
     @server.feature(lsp.TEXT_DOCUMENT_DID_OPEN)
     async def did_open(params: lsp.DidOpenTextDocumentParams) -> None:
         uri = params.text_document.uri
+        _note_set_up(uri)
         server._last_active_uri = uri
         doc = server.workspace.get_text_document(uri)
         filepath = uri_to_path(uri)
@@ -747,6 +852,7 @@ def register(server) -> None:
         # diverges from disk during editing, and reindex reads from disk.
         # Indexer freshness is restored on didSave.
         uri = params.text_document.uri
+        _note_set_up(uri)
         server._last_active_uri = uri
 
         # Immediate structural diagnostics (no debounce) for fast feedback
@@ -810,6 +916,7 @@ def register(server) -> None:
     @server.feature(lsp.TEXT_DOCUMENT_DID_SAVE)
     async def did_save(params: lsp.DidSaveTextDocumentParams) -> None:
         uri = params.text_document.uri
+        _note_set_up(uri)
         filepath = uri_to_path(uri)
         doc = server.workspace.get_text_document(uri)
         source = doc.source or ""
@@ -877,6 +984,7 @@ def register(server) -> None:
     @server.feature(lsp.TEXT_DOCUMENT_DID_CLOSE)
     def did_close(params: lsp.DidCloseTextDocumentParams) -> None:
         uri = params.text_document.uri
+        _set_up_marks.pop(uri, None)
         _cancel_task(_debounce_tasks, uri)
         _cancel_task(_deep_tasks, uri)
         # Clear diagnostics for the closed document
@@ -1047,3 +1155,5 @@ def register(server) -> None:
             )
 
         return lsp.WorkspaceDiagnosticReport(items=items)
+
+    return replay_opens_from_set_up

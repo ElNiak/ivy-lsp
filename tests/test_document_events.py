@@ -1381,3 +1381,298 @@ class TestAnIncluderPassFollowsTheDisk:
             await self._fire(indexed, _save, indexed.base)
 
         assert self._passes(caplog)[0] == "Includer pass started"
+
+
+# ===========================================================================
+# 10. A document published while set-up ran is published again when it ends
+# ===========================================================================
+
+
+def _server_in_set_up(indexer: MagicMock | None = None):
+    """Return a server mock still setting up, its handlers, and the replay entry.
+
+    The document at ``URI`` is open. The entry is what ``register`` returns:
+    the server calls it from its set-up thread once set-up has ended.
+    """
+    server = _make_server_mock()
+    server.indexer = indexer
+    server.initializing = True
+    handlers: dict = {}
+
+    def fake_feature(method, options=None):
+        def decorator(fn):
+            handlers[method] = fn
+            return fn
+
+        return decorator
+
+    server.feature = fake_feature
+    replay = pub_module.register(server)
+    doc = server.workspace.get_text_document.return_value
+    server.workspace.text_documents = {URI: doc}
+    return server, handlers, replay
+
+
+def _end_set_up(server, indexer: MagicMock, pipeline: MagicMock | None) -> None:
+    """Give *server* what set-up builds, and mark set-up as ended."""
+    server.indexer = indexer
+    server.analysis_pipeline = pipeline
+    server.initializing = False
+
+
+async def _replay_from_set_up_thread(replay) -> None:
+    """Call the replay entry from another thread, as set-up does, and await its work."""
+    future = await asyncio.to_thread(replay)
+    if future is not None:
+        await asyncio.wrap_future(future)
+
+
+class TestOpensFromSetUpArePublishedAgain:
+    """A document whose diagnostics were made while set-up ran gets the open's full path."""
+
+    @staticmethod
+    def _pipeline(result: object) -> MagicMock:
+        pipeline = MagicMock()
+        pipeline.analyze.return_value = result
+        return pipeline
+
+    @staticmethod
+    def _computed_from(monkeypatch) -> list:
+        """Record the analysis result each diagnostics computation was handed."""
+        handed: list = []
+
+        def compute(_parser, _source, _filepath, _indexer, _model, parse_result=None):
+            handed.append(parse_result)
+            return []
+
+        monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
+        return handed
+
+    @pytest.mark.asyncio
+    async def test_an_open_before_the_indexer_existed_takes_the_full_path_again(
+        self, monkeypatch, caplog
+    ):
+        handed = self._computed_from(monkeypatch)
+        server, handlers, replay = _server_in_set_up(indexer=None)
+        await _open(handlers)
+        assert server.text_document_publish_diagnostics.call_count == 1
+
+        analysed = object()
+        indexer, script = _make_indexer()
+        pipeline = self._pipeline(analysed)
+        _end_set_up(server, indexer, pipeline)
+        with caplog.at_level(logging.INFO):
+            await _replay_from_set_up_thread(replay)
+
+        assert script.steps("own") == [1]
+        assert pipeline.analyze.call_args.args[2] == "change"
+        assert handed == [None, analysed]
+        assert server.text_document_publish_diagnostics.call_count == 2
+        [(message, data)] = _records(caplog, "setup_replay")
+        assert message == "Open published again after set-up"
+        assert data["filepath"] == PATH
+
+    @pytest.mark.asyncio
+    async def test_an_open_before_the_pipeline_existed_skips_the_unchanged_shortcut(
+        self, monkeypatch
+    ):
+        handed = self._computed_from(monkeypatch)
+        indexer, script = _make_indexer()
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        await _open(handlers)
+        # The index now recognises the open as unchanged: an open through the
+        # handler would publish from the cached parse with no analysis.
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock())
+
+        analysed = object()
+        pipeline = self._pipeline(analysed)
+        _end_set_up(server, indexer, pipeline)
+        await _replay_from_set_up_thread(replay)
+
+        assert script.steps("own")[:2] == [1, 2]
+        pipeline.analyze.assert_called_once()
+        assert handed[-1] is analysed
+
+    @pytest.mark.asyncio
+    async def test_an_open_after_set_up_is_not_replayed(self):
+        indexer, script = _make_indexer()
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        _end_set_up(server, indexer, self._pipeline(None))
+
+        await _open(handlers)
+        assert replay() is None
+
+        assert script.steps("own") == [1]
+        assert server.text_document_publish_diagnostics.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_document_saved_after_set_up_is_not_replayed(self, caplog):
+        indexer, script = _make_indexer()
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        await _open(handlers)
+        _end_set_up(server, indexer, self._pipeline(None))
+
+        await _save(handlers)
+        with caplog.at_level(logging.INFO):
+            await _replay_from_set_up_thread(replay)
+
+        assert script.steps("own") == [1, 2]
+        assert _records(caplog, "setup_replay") == []
+
+    @pytest.mark.asyncio
+    async def test_a_document_closed_during_set_up_is_not_replayed(self):
+        indexer, script = _make_indexer()
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        await _open(handlers)
+        params = MagicMock()
+        params.text_document.uri = URI
+        handlers[lsp.TEXT_DOCUMENT_DID_CLOSE](params)
+        _end_set_up(server, indexer, self._pipeline(None))
+
+        await _replay_from_set_up_thread(replay)
+
+        assert script.steps("own") == [1]
+
+    @pytest.mark.asyncio
+    async def test_a_change_during_set_up_marks_the_document_too(self):
+        indexer, script = _make_indexer()
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        await _event(handlers, lsp.TEXT_DOCUMENT_DID_CHANGE)
+        _end_set_up(server, indexer, self._pipeline(None))
+
+        await _replay_from_set_up_thread(replay)
+
+        assert script.steps("own") == [1]
+
+    @pytest.mark.asyncio
+    async def test_a_newer_save_overtakes_a_replay(self, caplog):
+        indexer, script = _make_indexer()
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        await _open(handlers)
+        _end_set_up(server, indexer, self._pipeline(None))
+        entered, release = script.gate("own")
+
+        with caplog.at_level(logging.INFO):
+            future = await asyncio.to_thread(replay)
+            await _until(entered.is_set)
+            save = asyncio.ensure_future(_save(handlers))
+            await asyncio.sleep(0.05)
+            release.set()
+            await asyncio.wrap_future(future)
+            await save
+
+        assert script.steps("own") == [1, 2, 3]
+        # The open's own includer pass may have been stopped by the replay too.
+        replay_stops = [
+            data["step"]
+            for _m, data in _records(caplog, "superseded")
+            if data["generation"] == 2
+        ]
+        assert replay_stops == ["re-index"]
+        assert server.text_document_publish_diagnostics.call_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("unchanged", "expected"),
+        [(True, "Includer pass skipped"), (False, "Includer pass started")],
+        ids=["content-the-index-last-read", "no-record"],
+    )
+    async def test_the_replays_includer_pass_follows_the_disk(
+        self, unchanged, expected, caplog
+    ):
+        indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        await _open(handlers)
+        _end_set_up(server, indexer, self._pipeline(None))
+        script.unchanged = unchanged
+
+        def replayed() -> list[str]:
+            records = _records(caplog, "includers")
+            return [m for m, data in records if data["generation"] == 2]
+
+        with caplog.at_level(logging.INFO):
+            await _replay_from_set_up_thread(replay)
+            await _until(replayed)
+
+        assert replayed()[0] == expected
+
+    @pytest.mark.asyncio
+    async def test_no_replay_when_set_up_ended_without_the_pipeline(self, caplog):
+        indexer, script = _make_indexer()
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        await _open(handlers)
+        _end_set_up(server, indexer, None)
+
+        with caplog.at_level(logging.INFO):
+            await _replay_from_set_up_thread(replay)
+
+        assert script.steps("own") == [1]
+        assert server.text_document_publish_diagnostics.call_count == 1
+        [(message, data)] = _records(caplog, "setup_replay")
+        assert message == "No replay: set-up ended without the analysis pipeline"
+        assert data["marked"] == 1
+
+    @pytest.mark.asyncio
+    async def test_the_documents_are_replayed_once(self):
+        indexer, script = _make_indexer()
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        await _open(handlers)
+        _end_set_up(server, indexer, self._pipeline(None))
+
+        await _replay_from_set_up_thread(replay)
+        await _replay_from_set_up_thread(replay)
+
+        assert script.steps("own") == [1, 2]
+
+    @pytest.mark.asyncio
+    async def test_a_document_that_fails_does_not_stop_the_others(
+        self, monkeypatch, caplog
+    ):
+        other_uri = "file:///ws/other.ivy"
+
+        def compute(_parser, _source, filepath, *_args, **_kwargs):
+            if filepath == PATH:
+                raise RuntimeError("diagnostics exploded")
+            return []
+
+        indexer, _script = _make_indexer()
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        await _open(handlers)
+        await _open(handlers, other_uri)
+        monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
+        published_before = server.text_document_publish_diagnostics.call_count
+        _end_set_up(server, indexer, self._pipeline(None))
+
+        with caplog.at_level(logging.WARNING):
+            await _replay_from_set_up_thread(replay)
+
+        calls = server.text_document_publish_diagnostics.call_args_list
+        assert [c.args[0].uri for c in calls[published_before:]] == [other_uri]
+        assert any(
+            r.getMessage() == f"Publishing {URI} again after set-up failed"
+            for r in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_replay_that_fails_as_a_whole_is_logged(self, caplog):
+        indexer, _script = _make_indexer()
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        await _open(handlers)
+
+        def lookup_fails(_server):
+            raise RuntimeError("the pipeline lookup failed")
+
+        # Each MagicMock has a class of its own, so this reaches this server only.
+        type(server).analysis_pipeline = property(lookup_fails)
+        server.initializing = False
+
+        with caplog.at_level(logging.WARNING):
+            future = await asyncio.to_thread(replay)
+            with pytest.raises(RuntimeError):
+                await asyncio.wrap_future(future)
+            await asyncio.sleep(0.05)
+
+        assert any(
+            r.getMessage() == "The replay of the documents opened during set-up failed"
+            for r in caplog.records
+        )
