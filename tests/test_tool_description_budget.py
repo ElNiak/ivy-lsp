@@ -38,7 +38,7 @@ from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
 
 # ---------------------------------------------------------------------------
-# The 21 tools registered today (register_all_tools -> create_mcp_app).
+# The tools registered today (register_all_tools -> create_mcp_app).
 # Static so parametrize() can run at collection time -- it can't await.
 # ---------------------------------------------------------------------------
 
@@ -100,10 +100,10 @@ def app():
 
 class TestRegistrationUsesCleandoc:
     @pytest.mark.asyncio
-    async def test_registered_tool_count_is_21(self, app):
-        """The app registers exactly today's 21 tools (guards an empty list)."""
+    async def test_registered_tool_count_is_the_expected_lists(self, app):
+        """The app registers as many tools as the static list (guards an empty list)."""
         tools = await app.list_tools()
-        assert len(tools) == 21
+        assert len(tools) == len(_EXPECTED_TOOL_NAMES)
 
     @pytest.mark.asyncio
     async def test_every_description_equals_cleandoc_of_handler_doc(self, app):
@@ -174,7 +174,7 @@ class TestDecoratorSpelling:
                 assert any(
                     "mcp.tool" in d for d in decorator_srcs
                 ), f"{path.name}:{node.name} has @safe_tool but no @mcp.tool()"
-        assert found == 21
+        assert found == len(_EXPECTED_TOOL_NAMES)
 
 
 # ---------------------------------------------------------------------------
