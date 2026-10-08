@@ -456,25 +456,6 @@ class WorkspaceContext:
         """Return sorted list of indexed protocol names."""
         return sorted(self.protocol_indexes.keys())
 
-    def list_tests(self, protocol: Optional[str] = None) -> List[str]:
-        """Return test names across protocol indexes.
-
-        Args:
-            protocol: If given, only list tests for that protocol.
-
-        Returns:
-            Sorted list of test names (scope keys).
-        """
-        tests: List[str] = []
-        if protocol is not None:
-            idx = self.protocol_indexes.get(protocol)
-            if idx is not None:
-                tests.extend(idx.scopes.keys())
-        else:
-            for idx in self.protocol_indexes.values():
-                tests.extend(idx.scopes.keys())
-        return sorted(tests)
-
     def get_test_scope(self, test_name: str) -> Optional[TestScope]:
         """Look up a test scope by name across all protocol indexes.
 
@@ -512,37 +493,6 @@ class WorkspaceContext:
         view = TestScopeView(name, test_name, protocol, scope, self.overlay)
         self.active_views[name] = view
         return view
-
-    def resolve_include(
-        self, name: str, from_file: Optional[str] = None  # noqa: ARG002
-    ) -> Optional[str]:
-        """Resolve an include name to a file path using the index.
-
-        Searches include graphs across all protocol indexes for a file
-        whose basename (without extension) matches *name*.
-
-        Args:
-            name: The include name (e.g. ``"quic_types"``).
-            from_file: Optional file requesting the include (unused currently
-                       but reserved for future context-aware resolution).
-
-        Returns:
-            Absolute file path if resolved, else ``None``.
-        """
-        for idx in self.protocol_indexes.values():
-            # Search through include graph edges for a matching target
-            edges = idx.includes.to_edges()
-            for targets in edges.values():
-                for target in targets:
-                    basename = os.path.splitext(os.path.basename(target))[0]
-                    if basename == name:
-                        return target
-            # Also check symbols keys (which are file paths)
-            for file_path in idx.symbols:
-                basename = os.path.splitext(os.path.basename(file_path))[0]
-                if basename == name:
-                    return file_path
-        return None
 
 
 # ---------------------------------------------------------------------------

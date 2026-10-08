@@ -266,7 +266,6 @@ class TestLoadWithoutIndex:
         """Workspace with nothing returns empty indexes."""
         ctx = WorkspaceContext.load(str(ws))
         assert not ctx.has_index()
-        assert ctx.list_tests() == []
 
 
 # ---------------------------------------------------------------------------
@@ -661,46 +660,6 @@ class TestGetTestScope:
 
 
 # ---------------------------------------------------------------------------
-# Test: list_tests()
-# ---------------------------------------------------------------------------
-
-
-class TestListTests:
-    """Test 9: list_tests() with and without protocol filter."""
-
-    def test_list_all_tests(self, ws):
-        """list_tests() without filter returns all tests sorted."""
-        quic_idx = _make_manifest(ws, "quic")
-        _make_scope_file(quic_idx, "test_b", _scope_dict("test_b", "tests/test_b.ivy"))
-        _make_scope_file(quic_idx, "test_a", _scope_dict("test_a", "tests/test_a.ivy"))
-
-        apt_idx = _make_manifest(ws, "apt")
-        _make_scope_file(apt_idx, "test_c", _scope_dict("test_c", "tests/test_c.ivy"))
-
-        ctx = WorkspaceContext.load(str(ws))
-        tests = ctx.list_tests()
-        assert tests == ["test_a", "test_b", "test_c"]
-
-    def test_list_tests_filtered(self, ws):
-        """list_tests(protocol=...) returns only that protocol's tests."""
-        quic_idx = _make_manifest(ws, "quic")
-        _make_scope_file(quic_idx, "quic_test", _scope_dict("quic_test", "t.ivy"))
-        apt_idx = _make_manifest(ws, "apt")
-        _make_scope_file(apt_idx, "apt_test", _scope_dict("apt_test", "t.ivy"))
-
-        ctx = WorkspaceContext.load(str(ws))
-        assert ctx.list_tests(protocol="quic") == ["quic_test"]
-        assert ctx.list_tests(protocol="apt") == ["apt_test"]
-
-    def test_list_tests_unknown_protocol(self, ws):
-        """list_tests(protocol=...) with unknown protocol returns empty."""
-        _make_manifest(ws, "quic")
-
-        ctx = WorkspaceContext.load(str(ws))
-        assert ctx.list_tests(protocol="nonexistent") == []
-
-
-# ---------------------------------------------------------------------------
 # Test: list_protocols()
 # ---------------------------------------------------------------------------
 
@@ -721,47 +680,6 @@ class TestListProtocols:
         """No protocols -> empty list."""
         ctx = WorkspaceContext.load(str(ws))
         assert ctx.list_protocols() == []
-
-
-# ---------------------------------------------------------------------------
-# Test: resolve_include()
-# ---------------------------------------------------------------------------
-
-
-class TestResolveInclude:
-    """resolve_include() searches include graphs and symbol keys."""
-
-    def test_resolve_from_include_graph(self, ws):
-        """Finds file via include graph edges."""
-        idx_dir = _make_manifest(ws, "quic")
-        _make_includes_json(idx_dir, {"conn.ivy": ["/opt/ivy/quic_types.ivy"]})
-
-        ctx = WorkspaceContext.load(str(ws))
-        result = ctx.resolve_include("quic_types")
-        assert result == "/opt/ivy/quic_types.ivy"
-
-    def test_resolve_from_symbols_keys(self, ws):
-        """Finds file via symbols dict keys when not in include graph."""
-        idx_dir = _make_manifest(ws, "quic")
-        _make_symbols_json(
-            idx_dir,
-            {
-                "/workspace/quic_frame.ivy": [
-                    {"name": "frame", "kind": 5, "range": [0, 0, 0, 5]}
-                ]
-            },
-        )
-
-        ctx = WorkspaceContext.load(str(ws))
-        result = ctx.resolve_include("quic_frame")
-        assert result == "/workspace/quic_frame.ivy"
-
-    def test_resolve_not_found(self, ws):
-        """Returns None when include name not found."""
-        _make_manifest(ws, "quic")
-
-        ctx = WorkspaceContext.load(str(ws))
-        assert ctx.resolve_include("nonexistent") is None
 
 
 # ---------------------------------------------------------------------------
