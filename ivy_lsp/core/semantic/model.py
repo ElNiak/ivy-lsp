@@ -359,27 +359,7 @@ class SemanticModel:
         with self._lock:
             return len(self._edges)
 
-    # -- Domain query methods (RequirementGraph compatibility) -----------------
-
-    def get_requirements_for_action(self, action_id: str) -> List[Any]:
-        """Get all requirement nodes constraining an action via CONSTRAINS edges."""
-        with self._lock:
-            incoming = self._incoming.get(action_id, [])
-            return [
-                self._nodes[src]
-                for et, src in incoming
-                if et == SemanticEdgeType.CONSTRAINS and src in self._nodes
-            ]
-
-    def get_state_vars_read_by(self, node_id: str) -> List[Any]:
-        """Get state variable nodes read by a requirement/property via READS edges."""
-        with self._lock:
-            outgoing = self._outgoing.get(node_id, [])
-            return [
-                self._nodes[tgt]
-                for et, tgt in outgoing
-                if et == SemanticEdgeType.READS and tgt in self._nodes
-            ]
+    # -- Domain query methods ---------------------------------------------------
 
     def get_coverage_stats(self) -> Dict[str, Any]:
         """Count requirement nodes carrying a ``COVERS`` edge -- **not RFC coverage**.
