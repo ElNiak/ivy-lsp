@@ -59,6 +59,9 @@ _sidecar_client: Any | None = None
 # replaces it in a single assignment, so a reader never pairs a port with
 # another port's rule.
 _sidecar_route: tuple[int, str] | None = None
+# The session id a host's /health answer named, kept with that host's port so
+# a reader never pairs one host's id with another host's port.
+_sidecar_host_session: tuple[int, str | None] | None = None
 
 
 def get_sidecar_client() -> Any | None:
@@ -111,6 +114,26 @@ def sidecar_route_rule(port: int) -> str | None:
     """
     route = _sidecar_route
     return route[1] if route is not None and route[0] == port else None
+
+
+def set_sidecar_host_session(port: int | None, session_id: str | None) -> None:
+    """Record the session id the host on *port* logs under, from its ``/health``.
+
+    A pointer to the host's Session folder for a delegated call's rows; it
+    never chooses a route. ``port=None`` forgets the record.
+    """
+    global _sidecar_host_session
+    _sidecar_host_session = None if port is None else (port, session_id)
+
+
+def sidecar_host_session(port: int) -> str | None:
+    """The session id the host on *port* logs under, or ``None``.
+
+    ``None`` when the host reported none, when its ``/health`` predates the
+    field, or when the record is of another port.
+    """
+    record = _sidecar_host_session
+    return record[1] if record is not None and record[0] == port else None
 
 
 def _runtime_dir() -> str:
@@ -270,6 +293,30 @@ async def validate_sidecar_workspace(
 ) -> bool:
     """Check that the sidecar on *port* is one this delegator may hold.
 
+    The answer of :func:`fetch_qualifying_health`, as a yes or no.
+
+    Args:
+        port: The sidecar's port.
+        expected_root: This delegator's workspace root.
+        owner_pid: When given, the Claude Code process the sidecar must serve.
+        quiet: Skip the adoption warnings.
+
+    Returns:
+        Whether the sidecar qualifies.
+    """
+    health = await fetch_qualifying_health(port, expected_root, owner_pid, quiet=quiet)
+    return health is not None
+
+
+async def fetch_qualifying_health(
+    port: int,
+    expected_root: str,
+    owner_pid: int | None = None,
+    *,
+    quiet: bool = False,
+) -> dict | None:
+    """The ``/health`` body of the sidecar on *port*, if this delegator may hold it.
+
     Args:
         port: The sidecar's port.
         expected_root: This delegator's workspace root, which the sidecar's
@@ -283,15 +330,15 @@ async def validate_sidecar_workspace(
             later poll that finds it still qualifies.
 
     Returns:
-        Whether the sidecar qualifies.
+        The body when the sidecar qualifies, else ``None``.
     """
     health = await _fetch_health(port)
     if health is None:
-        return False
+        return None
     sidecar_root = health.get("workspace_root", "")
     if not sidecar_root:
         logger.debug("Sidecar /health missing workspace_root")
-        return False
+        return None
     match = os.path.realpath(sidecar_root) == os.path.realpath(expected_root)
     if not match:
         # A sidecar that will not be used is not warned about: the monitor polls
@@ -299,7 +346,7 @@ async def validate_sidecar_workspace(
         logger.debug(
             "Workspace mismatch: ours=%s sidecar=%s", expected_root, sidecar_root
         )
-        return False
+        return None
     if owner_pid is not None and health.get("claude_code_pid") != owner_pid:
         logger.debug(
             "Sidecar on port %d serves Claude Code process %s, not ours (%d)",
@@ -307,9 +354,9 @@ async def validate_sidecar_workspace(
             health.get("claude_code_pid"),
             owner_pid,
         )
-        return False
+        return None
     if quiet:
-        return True
+        return health
     if health.get("model_status") == "error":
         logger.warning(
             "Sidecar on port %d reports its model status as error: %s",
@@ -317,7 +364,7 @@ async def validate_sidecar_workspace(
             health.get("model_error"),
         )
     _compare_budgets(port, health.get("budgets"))
-    return True
+    return health
 
 
 def _compare_budgets(port: int, theirs: Any) -> None:

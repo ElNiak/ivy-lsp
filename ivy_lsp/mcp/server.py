@@ -80,6 +80,10 @@ async def _qualifying_route(
     server whenever it has one. Slot: the workspace slot's port, when its
     ``/health`` answers with this workspace root.
 
+    The session id the qualifying host's ``/health`` names is recorded with
+    its port (:func:`~ivy_lsp.mcp.client.set_sidecar_host_session`), so a
+    delegated call's rows name the host's Session folder at no extra request.
+
     Args:
         ws_hash: The workspace hash both slots are keyed on.
         workspace_root: This delegator's workspace root.
@@ -95,16 +99,20 @@ async def _qualifying_route(
         port = sidecar_client.read_session_slot(ws_hash, owner_pid)
         if port is not None:
             route = (port, sidecar_client.ROUTE_OWN)
-            if await sidecar_client.validate_sidecar_workspace(
+            health = await sidecar_client.fetch_qualifying_health(
                 port, workspace_root, owner_pid, quiet=route == held
-            ):
+            )
+            if health is not None:
+                sidecar_client.set_sidecar_host_session(port, health.get("session_id"))
                 return route
     port = sidecar_client.read_port_file(ws_hash=ws_hash)
     if port is not None:
         route = (port, sidecar_client.ROUTE_SLOT)
-        if await sidecar_client.validate_sidecar_workspace(
+        health = await sidecar_client.fetch_qualifying_health(
             port, workspace_root, quiet=route == held
-        ):
+        )
+        if health is not None:
+            sidecar_client.set_sidecar_host_session(port, health.get("session_id"))
             return route
         logger.debug(
             "[SIDECAR-MONITOR] Workspace slot's port %d does not qualify", port

@@ -33,6 +33,7 @@ from ivy_lsp.infra.observability.session import (
     CLAUDE_CONFIRMED,
     CLAUDE_UNDETERMINED,
     claude_process_state,
+    pinned_session_id,
 )
 from ivy_lsp.mcp.client import list_session_slots, port_file_path, session_slot_path
 from ivy_lsp.mcp.sdk_requirement import require_mcp_sdk
@@ -361,8 +362,8 @@ def _health_middleware_factory(
 
     Returns an async callable(scope, receive, send) that responds to
     ``GET /health`` with JSON containing status, uptime, tool count,
-    model status, workspace_root, the Claude Code process this host serves
-    and this process's tool budgets.
+    model status, workspace_root, the Claude Code process this host serves,
+    the session this process logs under and this process's tool budgets.
 
     The body only ever grows (plugin hooks parse it): ``model_error`` names
     the exception behind ``model_status == "error"``, and ``budgets`` carries
@@ -371,7 +372,10 @@ def _health_middleware_factory(
     ``claude_code_pid`` says whose host this is: ports are handed out
     lowest-free, so a session slot a killed host left behind can name a port
     a peer's host has since taken, and a delegator adopts a session slot's
-    port only when this field names its own parent.
+    port only when this field names its own parent. ``session_id`` is the
+    session this process logs under, null when none resolved: a delegator's
+    record of a call names the host's Session folder by it. It never chooses
+    a route.
 
     A failing model-status read logs on change only (engine-landing 61 R4):
     the first failure, and any failure that differs in type or message, logs
@@ -427,6 +431,7 @@ def _health_middleware_factory(
                 "model_error": model_error,
                 "workspace_root": getattr(ctx, "root", ""),
                 "claude_code_pid": owner_pid,
+                "session_id": pinned_session_id(),
                 "budgets": {
                     "tool_timeout_scale": cfg.tool_timeout_scale,
                     "delegation_margin": cfg.delegation_margin,

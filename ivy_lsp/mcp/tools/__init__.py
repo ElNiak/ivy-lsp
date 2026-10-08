@@ -410,6 +410,7 @@ from ivy_lsp.mcp.client import (
     LostInFlight,
     call_sidecar_once,
     get_sidecar_port,
+    sidecar_host_session,
     sidecar_route_rule,
 )
 
@@ -624,6 +625,14 @@ async def _try_sidecar_delegation(
         runner_deadline: The call's runner deadline (``_runner_deadline``):
             what the sidecar's own ``safe_tool`` enforces on it.
 
+    Once a sidecar is held for the call, this process records it in its own
+    session's event file: a ``delegation_start`` row before the send and a
+    ``delegation_end`` row once the outcome is known, both naming the port,
+    the rule that chose it and the session id the host logs under, so the
+    host's own lines can be found in its Session folder. ``call_start`` and
+    ``call_end`` stay the record of a tool run in this process. The rows are
+    written under the same switch as a local run's.
+
     Returns:
         The sidecar's result; an INCOMPLETE ``still_computing`` error result
         when the call was sent and its reply lost (it is never re-run here);
@@ -645,8 +654,10 @@ async def _try_sidecar_delegation(
     # arrives before this side stops waiting (Engine Landing 61, R1). The old
     # max(8 s floor, budget) wait equalled the sidecar's deadline: a reply
     # 0.24 s late was discarded and the call re-run here for another 900 s.
-    margin = _get_cfg().delegation_margin
+    cfg = _get_cfg()
+    margin = cfg.delegation_margin
     deadline = runner_deadline + margin
+    rule = sidecar_route_rule(port)
     # Whose server the call goes to: "own" is this session's Language Server,
     # "slot" the host that last took the workspace slot. The rule follows the
     # port, so a reader keyed on "(port N," still matches.
@@ -655,17 +666,23 @@ async def _try_sidecar_delegation(
         "deadline %g s + margin %g s)",
         tool_name,
         port,
-        sidecar_route_rule(port) or "rule not recorded",
+        rule or "rule not recorded",
         deadline,
         runner_deadline,
         margin,
     )
-    result = await call_sidecar_once(port, tool_name, kwargs, deadline)
+    record = _DelegationRecord.open(cfg, tool_name, kwargs, port, rule)
+    try:
+        result = await call_sidecar_once(port, tool_name, kwargs, deadline)
+    except asyncio.CancelledError:
+        record.close("cancelled")
+        raise
     if isinstance(result, LostInFlight):
         # Sent, and the reply lost: the sidecar may still be running the call,
         # so it is never re-run here (61, R2 and R3). Task 34 adds the retry
         # clause and ``recoverable`` once its store keeps the result (R8).
         logger.debug("[TOOL-ROUTE] %s -> lost in flight, not re-run", tool_name)
+        record.close("lost")
         return _error_result(
             {
                 "success": False,
@@ -681,9 +698,134 @@ async def _try_sidecar_delegation(
             reason="still_computing",
         )
     if result is not None:
+        record.close("returned", **_returned_outcome(result))
         return result
     logger.debug("[TOOL-ROUTE] %s -> local (sidecar fallback)", tool_name)
+    record.close("not_sent", reason="the sidecar was not reached before the send")
     return None
+
+
+def _returned_outcome(result: Any) -> dict:
+    """The outcome a sidecar's result carries, for its ``delegation_end`` row.
+
+    Args:
+        result: The sidecar's ``CallToolResult``.
+
+    Returns:
+        ``{"outcome": status, "reason": reason}`` from the result's
+        ``structuredContent["outcome"]``, or ``{"outcome": None}`` when the
+        result carries none.
+    """
+    structured = getattr(result, "structuredContent", None)
+    outcome = structured.get("outcome") if isinstance(structured, dict) else None
+    if not isinstance(outcome, dict):
+        return {"outcome": None}
+    return {"outcome": outcome.get("status"), "reason": outcome.get("reason")}
+
+
+@dataclass
+class _DelegationRecord:
+    """This process's record of one call it sends to a sidecar host.
+
+    Attributes:
+        tool_name: The delegated tool.
+        port: The host's port.
+        route: The rule the port is held by (``own`` or ``slot``), or
+            ``None`` for a port set without the monitor.
+        host_session_id: The session id the host's ``/health`` named, or
+            ``None``.
+        call_id: Pairs the start row with the end row.
+        started: ``time.monotonic()`` at the send.
+        session: The session event logger, or ``None`` when the switch is off.
+    """
+
+    tool_name: str
+    port: int
+    route: str | None
+    host_session_id: str | None
+    call_id: str
+    started: float
+    session: Any
+
+    @classmethod
+    def open(
+        cls, cfg: Any, tool_name: str, kwargs: dict, port: int, route: str | None
+    ) -> "_DelegationRecord":
+        """Write the ``delegation_start`` row and return the open record.
+
+        Args:
+            cfg: The engine config; ``debug_log`` is the switch.
+            tool_name: The delegated tool.
+            kwargs: The call's arguments, summarised as a local run's are.
+            port: The host's port.
+            route: The rule the port is held by.
+
+        Returns:
+            The record, whose :meth:`close` writes the end row.
+        """
+        from ivy_lsp.infra.observability import get_session_logger
+
+        record = cls(
+            tool_name=tool_name,
+            port=port,
+            route=route,
+            host_session_id=sidecar_host_session(port),
+            call_id=(
+                f"{tool_name}-{int(time.time() * 1000)}-{id(asyncio.current_task())}"
+            ),
+            started=time.monotonic(),
+            session=get_session_logger() if cfg.debug_log else None,
+        )
+        if record.session is not None:
+            kw_summary = {k: _summarize_for_log(v) for k, v in list(kwargs.items())[:8]}
+            record.session.log_event(
+                channel="mcp",
+                event_type="delegation_start",
+                name=tool_name,
+                status="started",
+                payload={"kwargs": kw_summary, **record._host()},
+                call_id=record.call_id,
+            )
+        return record
+
+    def _host(self) -> dict:
+        """The port, its rule and the host's session id, for both rows."""
+        return {
+            "port": self.port,
+            "route": self.route,
+            "host_session_id": self.host_session_id,
+        }
+
+    def close(self, status: str, **fields: Any) -> None:
+        """Write the ``delegation_end`` row and its server log line.
+
+        Args:
+            status: How the delegation ended: ``returned``, ``not_sent``,
+                ``lost`` or ``cancelled``. Never the result's verdict.
+            **fields: Further payload fields: ``outcome`` and ``reason``.
+        """
+        if self.session is None:
+            return
+        elapsed_ms = (time.monotonic() - self.started) * 1000
+        logger.debug(
+            "[TOOL-ROUTE] %s -> sidecar %s (port %s, host session %s) "
+            "call_id=%s duration_ms=%.0f",
+            self.tool_name,
+            status,
+            self.port,
+            self.host_session_id or "not named",
+            self.call_id,
+            elapsed_ms,
+        )
+        self.session.log_event(
+            channel="mcp",
+            event_type="delegation_end",
+            name=self.tool_name,
+            status=status,
+            duration_ms=elapsed_ms,
+            payload={**self._host(), **fields},
+            call_id=self.call_id,
+        )
 
 
 def _check_model_readiness(ctx: Any, tool_name: str) -> dict | None:
