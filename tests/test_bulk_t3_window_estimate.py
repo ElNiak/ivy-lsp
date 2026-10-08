@@ -24,7 +24,6 @@ from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
 from ivy_lsp.core.adapters.null_adapter import (
     NullAstEnrichmentAdapter,
     NullCompilerAdapter,
-    NullParserAdapter,
 )
 from ivy_lsp.core.adapters.protocols import CompileResult
 from ivy_lsp.core.compilation import compiler_manager as cm
@@ -35,6 +34,7 @@ from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.infra.config import reset_config
 from ivy_lsp.infra.observability import LogCategory
+from tests.helpers.null_parser import NullParserAdapter
 
 pytestmark = pytest.mark.unit
 

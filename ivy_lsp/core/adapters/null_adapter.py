@@ -9,15 +9,6 @@ from __future__ import annotations
 from typing import Any, Callable, List, Optional
 
 from ivy_lsp.core.adapters.protocols import CompileResult, TypeAnnotation
-from ivy_lsp.core.parsing.parser_session import ParseResult
-
-
-class NullParserAdapter:
-    """No-op parser that always returns a failed ParseResult."""
-
-    def parse(self, source: str, filename: str) -> ParseResult:
-        """Return a failed ParseResult without parsing."""
-        return ParseResult(ast=None, errors=[], success=False, filename=filename)
 
 
 class NullAstEnrichmentAdapter:

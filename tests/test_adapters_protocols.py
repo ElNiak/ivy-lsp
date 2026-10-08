@@ -59,7 +59,7 @@ class TestRuntimeCheckable:
     """Verify isinstance checks work on conforming classes."""
 
     def test_conforming_parser(self):
-        from ivy_lsp.core.adapters.null_adapter import NullParserAdapter
+        from tests.helpers.null_parser import NullParserAdapter
 
         adapter = NullParserAdapter()
         assert isinstance(adapter, IParserAdapter)

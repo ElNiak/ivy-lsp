@@ -5,7 +5,6 @@ import unittest.mock as mock
 from ivy_lsp.core.adapters.null_adapter import (
     NullAstEnrichmentAdapter,
     NullCompilerAdapter,
-    NullParserAdapter,
 )
 from ivy_lsp.core.adapters.protocols import TypeAnnotation
 from ivy_lsp.core.parsing.parser_session import ParseResult
@@ -13,6 +12,7 @@ from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, SymbolNode, TypeNode
+from tests.helpers.null_parser import NullParserAdapter
 
 # ---------------------------------------------------------------------------
 # Helper: stub adapters that return controllable data
@@ -567,8 +567,8 @@ class TestPipelineState:
         from ivy_lsp.core.adapters.null_adapter import (
             NullAstEnrichmentAdapter,
             NullCompilerAdapter,
-            NullParserAdapter,
         )
+        from tests.helpers.null_parser import NullParserAdapter
 
         m = model or SemanticModel()
         return (

@@ -23,7 +23,6 @@ from _silent_handlers import find_silent_broad_handlers
 from ivy_lsp.core.adapters.null_adapter import (
     NullAstEnrichmentAdapter,
     NullCompilerAdapter,
-    NullParserAdapter,
 )
 from ivy_lsp.core.compilation import compiler_manager as cm
 from ivy_lsp.core.compilation import ir as ir_mod
@@ -35,6 +34,7 @@ from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.infra.config import reset_config
 from ivy_lsp.infra.observability import LogCategory
 from ivy_lsp.lsp import bulk_orchestrator as bo
+from tests.helpers.null_parser import NullParserAdapter
 
 pytestmark = pytest.mark.unit
 
