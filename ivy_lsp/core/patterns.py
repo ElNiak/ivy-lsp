@@ -98,8 +98,6 @@ OBJECT_RE = re.compile(r"^\s*object\s+([\w.]+)", re.MULTILINE)
 
 MODULE_DECL_RE = re.compile(r"^\s*module\s+([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE)
 
-ISOLATE_RE = re.compile(r"^\s*isolate\s+([\w.]+)", re.MULTILINE)
-
 # Union variant: group 1 is the keyword, group 2 the name. For consumers that
 # treat the three container kinds as one family in a single pass.
 CONTAINER_DECL_RE = re.compile(
@@ -130,24 +128,16 @@ ACTION_BLOCK_RE = re.compile(
 # is overwhelmingly the common one in real models, so a pattern requiring the
 # literal `action` keyword misses most of the corpus -- which is precisely how
 # the LSP and MCP sides of the no-monitor check came to disagree by an order of
-# magnitude. Prefer this over EXPORT_ACTION_RE unless you specifically mean the
-# `export action` spelling.
+# magnitude.
 EXPORT_RE = re.compile(r"^\s*export\s+(?:action\s+)?([\w.]+)", re.MULTILINE)
 
 IMPORT_RE = re.compile(r"^\s*import\s+(?:action\s+)?([\w.]+)", re.MULTILINE)
-
-# Strict: `export action foo` only. Kept for callers that genuinely mean that
-# spelling; see EXPORT_RE above before reaching for it.
-EXPORT_ACTION_RE = re.compile(r"^\s*export\s+action\s+([\w.]+)", re.MULTILINE)
-
 
 # ---------------------------------------------------------------------------
 # Monitors and implementations
 # ---------------------------------------------------------------------------
 
 MONITOR_RE = re.compile(rf"^\s*(?:{_MONITOR_KW})\s+([\w.]+)", re.MULTILINE)
-
-IMPLEMENT_RE = re.compile(r"^\s*implement\s+([\w.]+)", re.MULTILINE)
 
 MONITOR_BLOCK_RE = re.compile(
     rf"^\s*({_MONITOR_KW})\s+([\w.]+)\s*(?:\([^)]*\))?\s*\{{", re.MULTILINE
@@ -163,12 +153,6 @@ IMPLEMENT_BLOCK_RE = re.compile(
 # ---------------------------------------------------------------------------
 
 RELATION_RE = re.compile(r"^\s*relation\s+([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE)
-
-# Column-zero anchored on purpose: for the structural scope check the column IS
-# the test. Allowing indentation there took one check from 4 findings to 111
-# across 25 files, because it stopped distinguishing a top-level declaration
-# from a nested one.
-RELATION_TOPLEVEL_RE = re.compile(r"^relation\s+([\w.]+)", re.MULTILINE)
 
 FUNCTION_RE = re.compile(
     r"^\s*function\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*:\s*(\w+))?",

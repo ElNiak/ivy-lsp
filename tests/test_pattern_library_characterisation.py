@@ -185,9 +185,6 @@ def test_export_detection_now_sees_bare_exports():
     the overwhelming majority of `export` lines are the bare form -- and that one
     missing token is what made the MCP and LSP sides of the `ivy.action.noMonitor`
     check disagree by an order of magnitude.
-
-    `EXPORT_ACTION_RE` still exists for callers that genuinely mean the
-    `export action` spelling; it is simply no longer the default.
     """
     assert pl.EXPORT_RE.findall(SOURCE) == ["handle_open", "handle_notify"]
     assert pl.IMPORT_RE.findall(SOURCE) == ["send_raw"]

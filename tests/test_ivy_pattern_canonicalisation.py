@@ -253,8 +253,7 @@ def test_inline_declaration_regexes_are_reported_but_not_yet_ruled_on():
     * `scope_manager.py` is the indexer's **include resolution**, column-zero
       anchored where canonical `INCLUDE_RE` allows indentation. Measured across
       the corpus: **2,639 column-zero includes and zero indented ones**, so the
-      stricter anchor loses nothing -- the same deliberate shape as
-      `RELATION_TOPLEVEL_RE`, just undocumented until now.
+      stricter anchor loses nothing.
 
     This test never fails. It exists so the number is on the record and the
     decision -- widen the enforced scope, or exempt these deliberately -- is made

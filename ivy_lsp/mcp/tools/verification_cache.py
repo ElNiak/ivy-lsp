@@ -85,9 +85,9 @@ ACTION_FAN_OUT_SLOT = "*action_fan_out"
 # ivy-pattern-exempt: out of charter (ticket 02 D12) — a `PASS`/`FAIL` *result
 # line* from ivy_check's output, not an isolate declaration. This file is the
 # charter's working precedent: it imports INCLUDE_RE from canonical for the
-# source-parsing half above and keeps this one local, because canonical
-# ISOLATE_RE matches `isolate foo` in a `.ivy` file and would happily match a
-# declaration here, silently turning a declaration into a fake verdict.
+# source-parsing half above and keeps this one local, because a declaration
+# pattern for `isolate foo` in a `.ivy` file would happily match a declaration
+# here, silently turning a declaration into a fake verdict.
 ISOLATE_STATUS_RE = re.compile(
     r"^\s*isolate\s+([\w.]+)\s*:\s*(PASS|FAIL|OK)\s*$", re.MULTILINE
 )
