@@ -656,10 +656,6 @@ def register(server: Any) -> None:
             server, params if isinstance(params, dict) else None
         )
 
-    @server.feature("ivy/compilationStatus")
-    async def on_compilation_status(params: Any = None) -> Dict[str, Any]:
-        return handle_compilation_progress(server)
-
     @server.feature("ivy/analysisPipelineDetail")
     async def on_analysis_pipeline_detail(params: Any = None) -> Dict[str, Any]:
         return handle_analysis_pipeline_detail(

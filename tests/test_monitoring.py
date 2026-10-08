@@ -410,3 +410,26 @@ class TestAnalysisPipelineDetail:
 
         result = handle_analysis_pipeline_detail(server)
         assert result["tier3"]["pending"] == 0
+
+
+class TestRegister:
+    @staticmethod
+    def _registered_methods():
+        from ivy_lsp.lsp.ui.monitoring import register
+
+        server = MagicMock()
+        registered = {}
+
+        def fake_feature(method, _options=None):
+            def decorator(fn):
+                registered[method] = fn
+                return fn
+
+            return decorator
+
+        server.feature = fake_feature
+        register(server)
+        return registered
+
+    def test_compilation_status_not_registered(self):
+        assert "ivy/compilationStatus" not in self._registered_methods()
