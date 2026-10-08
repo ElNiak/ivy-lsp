@@ -91,3 +91,49 @@ reads the workspace slot only. The route line of a delegated call says `own` or 
 Unchanged: a rebuild of the offline index that runs on a Language Server does not reach the
 MCP server's own model and graph builders, which serve a call that runs locally, until the
 MCP server restarts.
+
+## Addendum, 2026-10-08 — who records a delegated call
+
+**Context.** A delegated call's start and end rows were written by the host that ran it, so
+they landed in the host's Session folder. The session that sent the call kept one route line
+in its MCP server's log. With own-first delegation the host is often the session's own
+Language Server, but it is a peer's whenever the session has none, and nothing about the
+caller crosses the wire.
+
+**Decision.** Each server writes only into its own session's folder.
+
+- The delegator records the call it sends, in its own event file: a `delegation_start` row
+  before the send and a `delegation_end` row once the outcome is known, paired by one
+  `call_id`. `call_start` and `call_end` keep one meaning, a tool ran in this process, so a
+  call sent to the session's own Language Server, whose rows share that event file, is not
+  counted twice.
+- Both rows name the host's `port`, the `route` rule that holds it (`own` or `slot`) and
+  `host_session_id`, the session the host logs under. The start row also carries the
+  argument summaries a local `call_start` carries.
+- The end row's `status` says how the delegation ended: `returned`, `not_sent` (the call
+  then runs locally and writes its own `call_start` and `call_end`), `lost` or
+  `cancelled`. It never carries a verdict: a returned result's own outcome is in the row's
+  `outcome` and `reason`. A `not_sent` row always carries a `reason`.
+- The host's `/health` answer gains `session_id`, null when the host resolved none. The
+  delegator reads it at the polls it already makes and keeps it with the port it holds. It
+  is a pointer to a folder and never chooses a route.
+- The rows are written under the switch a local call's rows are written under. The host's
+  own log and rows for a call it runs are unchanged and name no caller.
+
+**Refused.**
+
+- *Sending the caller's session id with the call, for the host to file the rows in the
+  caller's folder.* A process would write into a folder it does not own, and a host is not
+  a sure witness even of its own session: a Language Server is handed no session variable.
+- *Rows in the host's folder that name the caller.* The host would need the caller's id on
+  the wire for no reader of its own, and a host's folder can be removed while the caller's
+  stays, taking the caller's only record of its calls with it.
+- *No record at the delegator.* The asking session's folder would hold a route line and no
+  record of the call it made, and its calls would be found only in peers' folders.
+
+**Consequences.** With the switch on, a session's event file holds every call it sent,
+wherever it ran; the
+host's lines for one are found in the folder `host_session_id` names. The id is the one the
+delegator held at the send, read from the host up to one poll earlier. A delegator talking
+to a host started from code older than this addendum names its session as null. A file a
+delegated call produces is not covered here.
