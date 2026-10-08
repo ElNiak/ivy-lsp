@@ -770,8 +770,8 @@ def compute_diagnostics(
 def parse_ivy_check_output(output: str) -> List[IvyDiagnostic]:
     """Parse ivy_check stderr/stdout into IvyDiagnostic IR.
 
-    Uses ``parse_ivy_output`` directly (not ``parse_ivy_check_lines``) so
-    the ``source`` field is available for granular code selection:
+    Uses ``parse_ivy_output`` so the ``source`` field is available for
+    granular code selection:
     - ``cpp_compiler`` source -> ``ivy.verify.compileError``
     - error severity         -> ``ivy.verify.checkError``
     - warning severity       -> ``ivy.verify.checkWarning``

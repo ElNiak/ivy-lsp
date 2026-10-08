@@ -6,26 +6,13 @@ from ivy_lsp.infra.utils.ivy_output import (
     format_ivy_error,
     format_ivy_errors,
     parse_check_results,
-    parse_ivy_check_lines,
     parse_ivy_output,
 )
 
 
-def test_parse_error_line():
-    output = "test.ivy:10: error: type mismatch"
-    result = parse_ivy_check_lines(output)
-    assert len(result) == 1
-    assert result[0] == {
-        "file": "test.ivy",
-        "line": 10,
-        "severity": "error",
-        "message": "type mismatch",
-    }
-
-
 def test_parse_warning_line():
     output = "model.ivy:42: warning: unused variable"
-    result = parse_ivy_check_lines(output)
+    result = parse_ivy_output(output)
     assert result[0]["severity"] == "warning"
     assert result[0]["line"] == 42
 
@@ -37,17 +24,13 @@ def test_parse_multiline_output():
         "test.ivy:12: warning: shadowed\n"
         "OK\n"
     )
-    result = parse_ivy_check_lines(output)
+    result = parse_ivy_output(output)
     assert len(result) == 2
-
-
-def test_parse_empty_output():
-    assert parse_ivy_check_lines("") == []
 
 
 def test_parse_file_with_colons_in_path():
     output = "C:\\Users\\dev\\test.ivy:5: error: bad type"
-    result = parse_ivy_check_lines(output)
+    result = parse_ivy_output(output)
     assert len(result) == 1
     assert result[0]["file"] == "C:\\Users\\dev\\test.ivy"
     assert result[0]["line"] == 5
@@ -238,35 +221,6 @@ def test_parse_ivy_output_staging_mixed_formats():
     assert any("quic_types.ivy" in f for f in files)
     assert any("quic_frame.ivy" in f for f in files)
     assert any("quic_packet.ivy" in f for f in files)
-
-
-def test_parse_ivy_check_lines_verbose_format():
-    """parse_ivy_check_lines now handles verbose format via delegation."""
-    output = "/tmp/ivy-lsp-stage-abc/quic_types.ivy: " "line 42: error: type mismatch"
-    result = parse_ivy_check_lines(output)
-    assert len(result) == 1
-    assert result[0]["file"] == "/tmp/ivy-lsp-stage-abc/quic_types.ivy"
-    assert result[0]["line"] == 42
-    assert result[0]["severity"] == "error"
-    # parse_ivy_check_lines strips the 'source' key
-    assert "source" not in result[0]
-
-
-def test_parse_ivy_check_lines_absolute_path():
-    """parse_ivy_check_lines handles absolute staging paths."""
-    output = "/var/folders/T5/xyz/ivy-lsp-stage-abc/test.ivy:10: error: bad"
-    result = parse_ivy_check_lines(output)
-    assert len(result) == 1
-    assert result[0]["file"] == "/var/folders/T5/xyz/ivy-lsp-stage-abc/test.ivy"
-    assert result[0]["line"] == 10
-
-
-def test_parse_ivy_check_lines_backward_compat():
-    """Existing callers get the same schema (no 'source' key)."""
-    output = "test.ivy:10: error: type mismatch"
-    result = parse_ivy_check_lines(output)
-    assert len(result) == 1
-    assert set(result[0].keys()) == {"file", "line", "severity", "message"}
 
 
 # --- extract_error_summary tests ---

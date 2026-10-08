@@ -91,23 +91,6 @@ DEFAULT_EXCLUDE_DIRS = frozenset(
 )
 
 
-def parse_ivy_check_lines(output: str) -> List[Dict[str, Any]]:
-    """Parse ivy_check output into structured dicts.
-
-    Each dict has keys: file (str), line (int), severity (str), message (str).
-    Non-matching lines are silently skipped.
-
-    Delegates to :func:`parse_ivy_output` so that all error formats are
-    handled consistently (standard, verbose with absolute paths, IvyError
-    tracebacks, and C++ compiler errors).  The ``source`` key added by
-    ``parse_ivy_output`` is stripped to preserve the original return schema.
-    """
-    return [
-        {k: v for k, v in entry.items() if k != "source"}
-        for entry in parse_ivy_output(output)
-    ]
-
-
 def parse_ivy_output(output: str) -> List[Dict[str, Any]]:
     """Parse any Ivy tool output into structured diagnostics.
 
