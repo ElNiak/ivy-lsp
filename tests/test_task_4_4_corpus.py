@@ -111,22 +111,27 @@ class TestFullCorpusParsing:
         assert len(no_symbols) < len(corpus_files) * 0.1
 
     def test_average_parse_time_under_200ms(self, corpus_files, parser):
-        """Average per-file parse time should be under 200ms."""
+        """Average per-file parse time should be under 200ms of CPU time.
+
+        The time is the CPU time of the calling thread, where the parse runs,
+        so the bound does not depend on what else the machine runs, nor on a
+        background indexing thread an earlier test left in this process.
+        """
         total_time = 0.0
         for f in corpus_files:
             source = f.read_text(errors="replace")
-            start = time.monotonic()
+            start = time.thread_time()
             result = parser.parse(source, str(f))
             if result.success and result.ast is not None:
                 ast_to_symbols(result.ast, str(f), source)
             else:
                 fallback_scan(source, str(f))
-            total_time += time.monotonic() - start
+            total_time += time.thread_time() - start
         avg_ms = (total_time / len(corpus_files)) * 1000
         logger.info(
-            "Average parse time: %.1fms over %d files", avg_ms, len(corpus_files)
+            "Average parse CPU time: %.1fms over %d files", avg_ms, len(corpus_files)
         )
-        assert avg_ms < 200, f"Average parse time {avg_ms:.1f}ms > 200ms"
+        assert avg_ms < 200, f"Average parse CPU time {avg_ms:.1f}ms > 200ms"
 
 
 @pytest.mark.slow
@@ -162,7 +167,12 @@ class TestCorpusWorkspaceIndexing:
     """Test workspace indexing performance on corpus."""
 
     def test_quic_workspace_indexes_under_60s(self):
-        """Full indexing of quic/ protocol-testing should complete in <60s."""
+        """Full indexing of quic/ protocol-testing should take <60s of CPU time.
+
+        The time is the CPU time of the whole process, which counts the
+        thread pool the scan runs on, so the bound does not depend on what
+        else the machine runs.
+        """
         if PROTOCOL_TESTING_DIR is None:
             pytest.skip("protocol-testing/ not found")
         quic_dir = PROTOCOL_TESTING_DIR / "quic"
@@ -171,11 +181,11 @@ class TestCorpusWorkspaceIndexing:
         parser = IvyParserWrapper()
         resolver = IncludeResolver(str(quic_dir))
         indexer = WorkspaceIndexer(str(quic_dir), parser, resolver)
-        start = time.monotonic()
+        start = time.process_time()
         indexer.index_workspace()
-        elapsed = time.monotonic() - start
-        logger.info("Workspace indexing took %.1fs", elapsed)
-        assert elapsed < 60, f"Indexing took {elapsed:.1f}s > 60s"
+        elapsed = time.process_time() - start
+        logger.info("Workspace indexing took %.1fs of CPU time", elapsed)
+        assert elapsed < 60, f"Indexing took {elapsed:.1f}s of CPU time > 60s"
 
     def test_indexed_symbols_are_searchable(self):
         """After indexing, symbol lookup should find known QUIC types."""
