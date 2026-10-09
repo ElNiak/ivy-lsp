@@ -17,6 +17,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- A result the MCP server delegates to a Language Server now carries the calling
+  session's `_context`, as a local run of the same call would, plus the route
+  that ran it: `route` (`own` or `slot`, or `null` when not recorded) and
+  `host_session_id`. A block the host sent is replaced, and the
+  `delegation_end` row's `host_context` says whether there was one. The text is
+  rendered again on the caller's side, so it opens with the context banner,
+  whose new `Sidecar host` part names the route; with no active workspace the
+  route is the whole block and the whole banner. An error result is stamped and
+  keeps its error text; a result with no structured dict gets the route's banner
+  line in front of its text; a reply lost in flight is stamped with the route of
+  the host that went silent. Until now a delegated result carried no `_context`
+  and its text no banner, while a local one carried both.
+
 - The Ivy install check's canonical root is now the `ivy/` package directory
   itself. Inside a PANTHER checkout it is `<panther_ivy>/ivy`, so an Ivy
   installed anywhere else in the checkout, such as the copy in a submodule's own
