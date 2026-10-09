@@ -1030,7 +1030,10 @@ class _DelegationRecord:
         Args:
             status: How the delegation ended: ``returned``, ``not_sent``,
                 ``lost`` or ``cancelled``. Never the result's verdict.
-            **fields: Further payload fields: ``outcome`` and ``reason``.
+            **fields: Further payload fields: ``outcome`` and ``reason``; on a
+                returned call also ``host_context`` (whether the host's result
+                carried its own ``_context``) and, for a verify result,
+                ``full_output``; on a call not sent, ``reason`` alone.
         """
         if self.session is None:
             return
