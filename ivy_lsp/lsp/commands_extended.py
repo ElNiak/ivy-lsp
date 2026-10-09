@@ -397,6 +397,8 @@ def register_extended_commands(server: Any) -> None:
         ),
         "ivy.navigateToInclude": lambda p=None: _handle_navigate_to_include(server, p),
         "ivy.showRfcDetails": lambda p=None: _handle_show_rfc_details(server, p),
+        # No client sends this request: the VS Code extension runs the command itself.
+        # Kept until it is decided whether another editor client is supported.
         "ivy.noop": lambda p=None: _handle_noop(server, p),
     }
 
