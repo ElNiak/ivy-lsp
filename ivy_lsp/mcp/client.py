@@ -371,14 +371,19 @@ def _compare_budgets(port: int, theirs: Any) -> None:
     """Warn once, naming each value, when the sidecar's budgets differ from ours.
 
     The delegator still waits its own computed deadline; this only makes a
-    skew visible. A body without ``budgets`` (an older sidecar) logs DEBUG.
+    skew visible. A body without a ``budgets`` object is reported the same
+    way, since its budgets cannot be compared with ours.
 
     Args:
         port: The sidecar's port, for the message.
         theirs: The ``budgets`` object from the sidecar's ``/health`` body.
     """
     if not isinstance(theirs, dict):
-        logger.debug("Sidecar on port %d reports no budgets (older sidecar)", port)
+        logger.warning(
+            "Sidecar on port %d reports no budgets object in /health; "
+            "the delegator still waits its own deadline",
+            port,
+        )
         return
     from ivy_lsp.infra.config import get_config
 

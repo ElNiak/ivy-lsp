@@ -17,6 +17,14 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- A sidecar whose `/health` body carries no `budgets` object is now reported
+  when a delegator adopts it, at WARNING, the way a budget mismatch is: its
+  budgets cannot be compared with this process's. Until now the client logged
+  only a DEBUG line for it. Every sidecar has sent `budgets`
+  since the delegation transport landed, so only one still running from before
+  then sends such a body, and the delegator still adopts it and waits its own
+  deadline.
+
 - A bare RFC tag on a requirement (`# [4]`, with no `rfc<N>:` prefix) now
   links COVERS edges only to its own protocol's manifest entries: those of the
   manifests inside the protocol directory that holds the requirement's file.

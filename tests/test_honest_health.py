@@ -206,15 +206,17 @@ async def test_an_equal_body_logs_no_warning(monkeypatch, caplog):
     assert [r for r in _client_records(caplog) if r.levelno >= logging.WARNING] == []
 
 
-async def test_an_older_sidecar_body_is_debug_only(monkeypatch, caplog):
+async def test_a_body_without_budgets_warns_as_a_skew(monkeypatch, caplog):
     _serve_body(monkeypatch, {"workspace_root": "/ws"})
     caplog.set_level(logging.DEBUG, logger=_CLIENT_LOGGER)
-    assert await sidecar_client.validate_sidecar_workspace(1, "/ws") is True
+    # The missing object does not reject the sidecar; it is reported like a skew.
+    assert await sidecar_client.validate_sidecar_workspace(4242, "/ws") is True
     records = _client_records(caplog)
-    assert [r for r in records if r.levelno >= logging.WARNING] == []
-    assert any(
-        "budgets" in r.getMessage() for r in records if r.levelno == logging.DEBUG
-    )
+    warnings = [r for r in records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "budgets" in warnings[0].getMessage()
+    assert "4242" in warnings[0].getMessage()
+    assert [r for r in records if r.levelno == logging.DEBUG] == []
 
 
 async def test_the_result_still_follows_workspace_root(monkeypatch, caplog):
