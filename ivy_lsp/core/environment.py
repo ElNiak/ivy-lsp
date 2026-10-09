@@ -174,8 +174,9 @@ class IvyInstall:
     Attributes:
         origin: Where ``ivy.ivy_check`` loads from (:func:`ivy_entry_origin`).
         stdlib: Ivy's standard library directory (:func:`ivy_stdlib_dir`).
-        canonical_root: The directory the imported Ivy must lie under
-            (:func:`canonical_ivy_root`, or the root a parent handed down).
+        canonical_root: The ``ivy/`` package directory the imported Ivy must
+            lie under (:func:`canonical_ivy_root`, or the root a parent handed
+            down).
         match: True when *origin* lies under *canonical_root*, both resolved
             through symlinks; False when it does not; None when either is
             unknown.
@@ -214,15 +215,18 @@ class IvyInstall:
 
 
 def canonical_ivy_root(workspace_root: str | None, origin: str | None) -> str | None:
-    """Return the directory the imported Ivy must lie under.
+    """Return the ``ivy/`` package directory the imported Ivy must lie under.
 
     The first that applies: the configured ``ivy_install.canonical_root``
-    (``IVY_CANONICAL_ROOT``), made absolute; the workspace's panther_ivy
-    directory when the workspace is a PANTHER checkout
+    (``IVY_CANONICAL_ROOT``), which names an ``ivy/`` package directory, made
+    absolute; the ``ivy/`` directory of the workspace's panther_ivy directory
+    when the workspace is a PANTHER checkout
     (:func:`~ivy_lsp.core.workspace.detection.panther_ivy_dir`: *workspace_root*
-    itself, or its ``panther/plugins/services/testers/panther_ivy``);
-    otherwise the parent of the ``ivy/`` package directory holding *origin*,
-    so outside PANTHER the check holds by construction.
+    itself, or its ``panther/plugins/services/testers/panther_ivy``), so a copy
+    of Ivy installed anywhere else in the checkout, such as a submodule's own
+    virtual environment, does not match; otherwise the ``ivy/`` package
+    directory holding *origin*, so outside PANTHER the check holds by
+    construction.
 
     Args:
         workspace_root: The process's workspace root, or None.
@@ -242,9 +246,9 @@ def canonical_ivy_root(workspace_root: str | None, origin: str | None) -> str | 
         return os.path.abspath(os.path.expanduser(configured))
     panther_ivy = panther_ivy_dir(workspace_root) if workspace_root else None
     if panther_ivy is not None:
-        return panther_ivy
+        return os.path.join(panther_ivy, "ivy")
     if origin:
-        return os.path.dirname(os.path.dirname(origin))
+        return os.path.dirname(origin)
     return None
 
 

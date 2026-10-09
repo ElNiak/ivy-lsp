@@ -17,6 +17,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- The Ivy install check's canonical root is now the `ivy/` package directory
+  itself. Inside a PANTHER checkout it is `<panther_ivy>/ivy`, so an Ivy
+  installed anywhere else in the checkout, such as the copy in a submodule's own
+  virtual environment, reads `match: false` and warns, or refuses where
+  `ivy_install.refuse_on_mismatch` is on. Until now the root was the
+  `panther_ivy` directory, which holds those environments, so such a copy read
+  `match: true`. A configured `ivy_install.canonical_root`
+  (`IVY_CANONICAL_ROOT`) names an `ivy/` directory, and outside PANTHER the
+  root is the `ivy/` directory holding the imported module. Pinned by
+  `tests/test_ivy_install_detection.py`.
 - `ivy_compile`'s tool description names each diagnostic's `source`:
   `ivy_check` (Ivy's front-end check), `ivy_error` (an Ivy error traceback),
   `cpp_compiler` (the host's C++ build of the generated code) or

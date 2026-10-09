@@ -325,7 +325,17 @@ def _coerce_file_value(key: _Key, value: Any) -> tuple[bool, Any]:
 
 @dataclass(frozen=True)
 class IvyInstallConfig:
-    """The ``ivy_install`` map: how strictly the Ivy installation is checked."""
+    """The ``ivy_install`` map: how strictly the Ivy installation is checked.
+
+    Attributes:
+        refuse_on_mismatch: When True, the install-gated tools refuse with
+            ``ivy_install_mismatch`` in a process whose imported Ivy is not
+            under the canonical root; when False they run and warn.
+        canonical_root: The ``ivy/`` package directory the imported Ivy must
+            lie under, overriding the one
+            :func:`~ivy_lsp.core.environment.canonical_ivy_root` computes
+            (inside a PANTHER checkout, ``<panther_ivy>/ivy``).
+    """
 
     refuse_on_mismatch: bool = False
     canonical_root: str | None = None

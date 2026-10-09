@@ -285,31 +285,31 @@ class TestCanonicalIvyRoot:
 
     def test_a_home_relative_override_is_expanded(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path / "home"))
-        monkeypatch.setenv("IVY_CANONICAL_ROOT", "~/src/panther_ivy")
+        monkeypatch.setenv("IVY_CANONICAL_ROOT", "~/src/panther_ivy/ivy")
         reset_config()
 
         root = env.canonical_ivy_root(None, "/elsewhere/ivy/ivy_check.py")
 
-        assert root == str(tmp_path / "home" / "src" / "panther_ivy")
+        assert root == str(tmp_path / "home" / "src" / "panther_ivy" / "ivy")
 
     def test_a_relative_override_is_made_absolute(self, tmp_path, monkeypatch):
         # The autouse fixture made tmp_path the working directory.
-        monkeypatch.setenv("IVY_CANONICAL_ROOT", "src/panther_ivy")
+        monkeypatch.setenv("IVY_CANONICAL_ROOT", "src/panther_ivy/ivy")
         reset_config()
 
         root = env.canonical_ivy_root(None, "/elsewhere/ivy/ivy_check.py")
 
         assert os.path.isabs(root)
-        assert root == os.path.join(os.getcwd(), "src", "panther_ivy")
+        assert root == os.path.join(os.getcwd(), "src", "panther_ivy", "ivy")
 
-    def test_panther_shaped_workspace_yields_the_workspace_root(self, tmp_path):
+    def test_panther_shaped_workspace_yields_its_ivy_package_directory(self, tmp_path):
         panther = _panther_shaped(tmp_path / "panther_ivy")
 
         root = env.canonical_ivy_root(str(panther), "/elsewhere/ivy/ivy_check.py")
 
-        assert root == str(panther)
+        assert root == str(panther / "ivy")
 
-    def test_a_panther_checkout_yields_its_nested_panther_ivy_dir(self, tmp_path):
+    def test_a_panther_checkout_yields_its_nested_ivy_package_directory(self, tmp_path):
         # The PANTHER root itself (an explicit --workspace), not the plugin dir.
         nested = _panther_shaped(
             tmp_path.joinpath(
@@ -319,16 +319,16 @@ class TestCanonicalIvyRoot:
 
         root = env.canonical_ivy_root(str(tmp_path), "/elsewhere/ivy/ivy_check.py")
 
-        assert root == str(nested)
+        assert root == str(nested / "ivy")
 
-    def test_otherwise_the_parent_of_the_ivy_package_directory(self, tmp_path):
+    def test_otherwise_the_ivy_package_directory_holding_the_origin(self, tmp_path):
         root = env.canonical_ivy_root(str(tmp_path), "/opt/copy/ivy/ivy_check.py")
 
-        assert root == "/opt/copy"
+        assert root == "/opt/copy/ivy"
 
     def test_no_workspace_root_falls_back_to_the_origin(self):
         assert env.canonical_ivy_root(None, "/opt/copy/ivy/ivy_check.py") == (
-            "/opt/copy"
+            "/opt/copy/ivy"
         )
 
     def test_none_when_nothing_is_known(self, tmp_path):
@@ -419,8 +419,41 @@ class TestDetectIvyInstall:
 
         install = env.detect_ivy_install("mcp", workspace_root=str(panther))
 
-        assert install.canonical_root == str(panther)
+        assert install.canonical_root == str(panther / "ivy")
         assert install.match is False
+
+    def test_a_copy_installed_under_the_panther_ivy_dir_is_a_mismatch(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        # A non-editable install inside a nested environment of the checkout,
+        # as a submodule's own virtual environment holds one.
+        panther = _panther_shaped(tmp_path / "panther_ivy")
+        _fake_origin(panther)
+        site_packages = panther.joinpath(
+            "submodules", "tool", ".venv", "lib", "python3.11", "site-packages"
+        )
+        copy = _fake_origin(site_packages)
+        _pin_origin(monkeypatch, copy)
+
+        with caplog.at_level(logging.WARNING, logger=_ENV_LOGGER):
+            install = env.detect_ivy_install("lsp", workspace_root=str(panther))
+
+        assert install.canonical_root == str(panther / "ivy")
+        assert install.match is False
+        warnings = _mismatch_warnings(caplog)
+        assert len(warnings) == 1
+        assert copy in warnings[0].getMessage()
+
+    def test_the_checkouts_own_ivy_package_matches(self, tmp_path, monkeypatch, caplog):
+        panther = _panther_shaped(tmp_path / "panther_ivy")
+        _pin_origin(monkeypatch, _fake_origin(panther))
+
+        with caplog.at_level(logging.WARNING, logger=_ENV_LOGGER):
+            install = env.detect_ivy_install("lsp", workspace_root=str(panther))
+
+        assert install.canonical_root == str(panther / "ivy")
+        assert install.match is True
+        assert _mismatch_warnings(caplog) == []
 
     def test_a_given_root_is_used_as_is(self, tmp_path, monkeypatch):
         panther = _panther_shaped(tmp_path / "panther_ivy")
@@ -542,7 +575,7 @@ class TestCanonicalRootForWorkers:
         panther = _panther_shaped(tmp_path / "panther_ivy")
         _pin_origin(monkeypatch, _fake_origin(tmp_path / "frozen-wheel"))
 
-        assert env.canonical_root_for_workers(str(panther)) == str(panther)
+        assert env.canonical_root_for_workers(str(panther)) == str(panther / "ivy")
 
     def test_never_raises(self, monkeypatch, caplog):
         def broken(workspace_root, origin):
@@ -578,7 +611,7 @@ class TestMcpStartRecords:
         install = env.recorded_ivy_install()
         assert install is not None
         assert install.process == "mcp"
-        assert install.canonical_root == str(panther)
+        assert install.canonical_root == str(panther / "ivy")
         assert install.origin == env.ivy_entry_origin("ivy_check")
         assert install.stdlib == env.ivy_stdlib_dir()
 
@@ -592,7 +625,7 @@ class TestMcpStartRecords:
         assert install is not None
         assert install.process == "mcp"
         assert install.origin == origin
-        expected_root = os.path.dirname(os.path.dirname(origin)) if origin else None
+        expected_root = os.path.dirname(origin) if origin else None
         assert install.canonical_root == expected_root
 
 
@@ -622,7 +655,7 @@ class TestLspSetupRecords:
         install = env.recorded_ivy_install()
         assert install is not None
         assert install.process == "lsp"
-        assert install.canonical_root == str(panther)
+        assert install.canonical_root == str(panther / "ivy")
         assert install.origin == env.ivy_entry_origin("ivy_check")
 
 
@@ -660,7 +693,9 @@ class TestSidecarStartRecords:
         record = seen["record"]
         assert record is not None
         assert record.process == "lsp"
-        assert os.path.realpath(record.canonical_root) == os.path.realpath(panther)
+        assert os.path.realpath(record.canonical_root) == os.path.realpath(
+            panther / "ivy"
+        )
         assert server.mcp_sidecar_port_file == (str(port_file), 19999)
 
 
@@ -740,7 +775,7 @@ class TestIndexPoolRecords:
         assert captured["initializer"] is worker_init
         parent_path, canonical_root = captured["initargs"]
         assert parent_path == list(sys.path)
-        expected = str(recorded_root) if with_record else str(panther)
+        expected = str(recorded_root) if with_record else str(panther / "ivy")
         assert canonical_root == expected
 
     @pytest.mark.parametrize("case", ["recorded", "computed", "no-resolver-config"])
@@ -784,9 +819,9 @@ class TestIndexPoolRecords:
         expected = {
             "recorded": str(recorded_root),
             # The resolver config carries the indexer's workspace root (2b).
-            "computed": str(panther),
-            # No workspace root: the parent of the ivy/ package directory (2c).
-            "no-resolver-config": os.path.dirname(os.path.dirname(origin)),
+            "computed": str(panther / "ivy"),
+            # No workspace root: the ivy/ package directory (2c).
+            "no-resolver-config": os.path.dirname(origin),
         }[case]
         assert canonical_root == expected
 

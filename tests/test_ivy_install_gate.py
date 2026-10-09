@@ -697,7 +697,7 @@ async def test_a_started_server_detects_the_mismatch_then_warns_or_refuses(
     record = ivy_environment.recorded_ivy_install()
     assert record is not None and record.process == "mcp"
     assert record.match is False
-    assert os.path.realpath(record.canonical_root) == os.path.realpath(panther)
+    assert os.path.realpath(record.canonical_root) == os.path.realpath(panther / "ivy")
     assert record.origin == str(frozen_ivy / "ivy_check.py")
 
     verify = _app_payload(
