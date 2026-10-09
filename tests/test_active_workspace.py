@@ -211,7 +211,7 @@ class TestSaveAndLoad:
             granularity="test",
             set_by="explicit",
         )
-        state_file = str(tmp_path / ".ivy-workspace-state.json")
+        state_file = str(tmp_path / "workspace.json")
         ws.save(state_file)
 
         loaded = ActiveWorkspace.load(state_file)
@@ -229,7 +229,7 @@ class TestSaveAndLoad:
             granularity="protocol",
             set_by="auto",
         )
-        state_file = str(tmp_path / ".ivy-workspace-state.json")
+        state_file = str(tmp_path / "workspace.json")
         ws.save(state_file)
 
         with open(state_file) as f:
@@ -243,24 +243,20 @@ class TestSaveAndLoad:
         assert data["set_by"] == "auto"
         assert "timestamp" in data
 
-    def test_load_missing_file_returns_cleared(self, tmp_path):
+    def test_load_missing_file_is_never_chose(self, tmp_path):
         state_file = str(tmp_path / "nonexistent.json")
-        loaded = ActiveWorkspace.load(state_file)
-        assert loaded.is_set() is False
-        assert loaded.granularity == "none"
+        assert ActiveWorkspace.load(state_file) is None
 
-    def test_load_corrupt_file_returns_cleared(self, tmp_path):
-        state_file = str(tmp_path / ".ivy-workspace-state.json")
+    def test_load_corrupt_file_is_never_chose(self, tmp_path):
+        state_file = str(tmp_path / "workspace.json")
         with open(state_file, "w") as f:
             f.write("NOT VALID JSON {{{{")
 
-        loaded = ActiveWorkspace.load(state_file)
-        assert loaded.is_set() is False
-        assert loaded.granularity == "none"
+        assert ActiveWorkspace.load(state_file) is None
 
     def test_load_empty_layers_preserves_cleared_semantics(self, tmp_path):
         """A saved state with granularity=none loads as cleared."""
-        state_file = str(tmp_path / ".ivy-workspace-state.json")
+        state_file = str(tmp_path / "workspace.json")
         data = {
             "version": 1,
             "active_group": None,

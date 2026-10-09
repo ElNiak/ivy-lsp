@@ -1,0 +1,26 @@
+{
+  "about": "Where a session's workspace selection file is: the session id, the IVY_OBSERVABILITY_DIR redirect (null when unset) and the workspace root, then the path. The engine's tests and the plugin's hooks' parity test read these rows as data; neither side imports the other.",
+  "rows": [
+    {
+      "case": "under the workspace root",
+      "session_id": "0b3c5d7e-1111-4222-8333-944455556666",
+      "observability_dir": null,
+      "workspace_root": "/work/panther_ivy",
+      "expected": "/work/panther_ivy/.observability/sessions/0b3c5d7e-1111-4222-8333-944455556666/workspace.json"
+    },
+    {
+      "case": "under the observability redirect",
+      "session_id": "0b3c5d7e-1111-4222-8333-944455556666",
+      "observability_dir": "/redirect/observability",
+      "workspace_root": "/work/panther_ivy",
+      "expected": "/redirect/observability/sessions/0b3c5d7e-1111-4222-8333-944455556666/workspace.json"
+    },
+    {
+      "case": "a root with a space in it",
+      "session_id": "s-2",
+      "observability_dir": null,
+      "workspace_root": "/work/a root/panther_ivy",
+      "expected": "/work/a root/panther_ivy/.observability/sessions/s-2/workspace.json"
+    }
+  ]
+}

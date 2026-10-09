@@ -235,7 +235,7 @@ class TestRoutedWritersAreAtomic:
     ):
         from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
 
-        target = tmp_path / ".ivy-workspace-state.json"
+        target = tmp_path / "workspace.json"
         ActiveWorkspace.cleared().save(str(target))
         old_text = target.read_text()
 
@@ -244,4 +244,4 @@ class TestRoutedWritersAreAtomic:
             ActiveWorkspace.cleared().save(str(target))
 
         assert target.read_text() == old_text
-        assert _names(tmp_path) == {".ivy-workspace-state.json"}
+        assert _names(tmp_path) == {"workspace.json"}

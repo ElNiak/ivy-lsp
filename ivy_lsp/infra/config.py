@@ -22,7 +22,8 @@ defaults plus the environment.
 *Bootstrap keys* locate the file or are read before it (the workspace roots and
 the log setup), so they are environment-only; a file that sets one is warned
 about and the value ignored. *Plumbing* (``IVY_MCP_PORT``, ``IVY_PID_FILE``,
-the session ids, ``Z3DIR``, ...) stays outside the loader.
+the session ids, ``Z3DIR``, ...) stays outside the loader, and so does the
+starting workspace, read by :func:`starting_workspace` with its own rule.
 
 Individual modules import and use the singleton :func:`get_config` (reading it
 at use, not at import) rather than reading ``os.environ`` directly.
@@ -34,6 +35,7 @@ import logging
 import math
 import os
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, List
@@ -868,3 +870,47 @@ def reset_config() -> None:
     with _config_lock:
         _config = None
         _config_session_id = None
+
+
+# --- The starting workspace -------------------------------------------------
+#
+# A string plugin option with a variable beside it is not a key: the loader
+# lets an option name beat the variable, and leaves a string unstripped. The
+# starting workspace takes the variable first, and both names strip exactly
+# the six characters below, as the plugin's own readers do (its
+# ``tests/test_plugin_options.py`` holds the three to one table).
+
+STARTING_WORKSPACE_ENV = "IVY_STARTING_WORKSPACE"
+STARTING_WORKSPACE_OPTION_ENV = "CLAUDE_PLUGIN_OPTION_STARTING_WORKSPACE"
+
+#: The characters stripped from each end of a value. Spelt out, and not
+#: ``str.strip()``'s own set, which also takes a no-break space and an em space.
+OUTER_WHITESPACE = " \t\n\r\f\v"
+
+
+def starting_workspace(environ: Mapping[str, str] | None = None) -> tuple[str, str]:
+    """The starting workspace a session takes when it has chosen none, and its source.
+
+    Read at each use, from the environment only: ``IVY_STARTING_WORKSPACE``
+    decides for one launch, else the plugin option ``starting_workspace``.
+    Each value is stripped of :data:`OUTER_WHITESPACE`, and one that is then
+    empty is no value; case and inner whitespace are kept. Whether the value
+    names a group of the workspace root is the caller's to decide.
+
+    Args:
+        environ: The environment to read; the process environment if omitted.
+
+    Returns:
+        The value and the name that supplied it (``IVY_STARTING_WORKSPACE`` or
+        ``the plugin option starting_workspace``), or ``("", "")`` when
+        neither holds a value.
+    """
+    source = os.environ if environ is None else environ
+    for name, label in (
+        (STARTING_WORKSPACE_ENV, STARTING_WORKSPACE_ENV),
+        (STARTING_WORKSPACE_OPTION_ENV, "the plugin option starting_workspace"),
+    ):
+        value = source.get(name, "").strip(OUTER_WHITESPACE)
+        if value:
+            return value, label
+    return "", ""

@@ -20,7 +20,7 @@ import pytest
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
-from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
+from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace, selection_file_path
 from ivy_lsp.core.workspace.context import WorkspaceContext
 from ivy_lsp.core.workspace.detection import WorkspaceConfig, WorkspaceLayer
 from ivy_lsp.infra.config import reset_config
@@ -372,7 +372,10 @@ def test_a_selection_matching_no_file_is_honoured_and_warned(layered, caplog):
 
 
 def test_the_selection_is_applied_before_the_first_scan(layered, monkeypatch):
-    state_file = layered.root / ".ivy-workspace-state.json"
+    monkeypatch.delenv("IVY_OBSERVABILITY_DIR", raising=False)
+    monkeypatch.setattr("ivy_lsp.lsp.server_setup.pinned_session_id", lambda: "s-start")
+    state_file = selection_file_path("s-start", str(layered.root))
+    state_file.parent.mkdir(parents=True)
     _selection("bgp", {"bgp"}).save(str(state_file))
     context = _context(layered.root)  # the server restores the selection itself
     server = IvyLanguageServer()

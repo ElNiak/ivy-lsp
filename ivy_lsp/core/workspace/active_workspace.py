@@ -20,9 +20,14 @@ Typical usage::
     # Check whether a file is in scope
     allowed, reason = ws.is_file_allowed(filepath, resolver._file_to_layer)
 
-    # Persist / restore across sessions
-    ws.save("/path/to/.ivy-workspace-state.json")
-    ws_restored = ActiveWorkspace.load("/path/to/.ivy-workspace-state.json")
+    # Keep it as this session's own choice, and restore it at a later start
+    ws.save(str(selection_file_path(session_id, workspace_root)))
+    ws_restored = restore_session_selection(workspace_root, groups, session_id)
+
+Each session keeps its own selection, in :data:`SELECTION_FILE_NAME` at the top
+level of its Session folder. A session with no such file has never chosen, and
+starts from the starting workspace (:func:`ivy_lsp.infra.config.starting_workspace`)
+resolved against the workspace root's groups; with none set, from no workspace.
 """
 
 from __future__ import annotations
@@ -30,16 +35,27 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
+from ivy_lsp.infra.config import starting_workspace
+from ivy_lsp.infra.observability.session import resolve_session_log_dir
 from ivy_lsp.infra.utils.serialization import write_atomic
 
 logger = logging.getLogger(__name__)
 
 # State file format version — bump when the schema changes in a breaking way.
 _STATE_VERSION = 1
+
+#: A session's selection file, at the top level of its Session folder.
+SELECTION_FILE_NAME = "workspace.json"
+
+#: The ``set_by`` of a selection taken from the starting workspace: the session
+#: has chosen none of its own, and nothing is written for it.
+STARTING_WORKSPACE = "starting_workspace"
 
 # Sentinel substring that identifies Ivy stdlib files (always allowed).
 _STDLIB_SENTINEL = "ivy/include"
@@ -58,15 +74,24 @@ class ActiveWorkspace:
             Empty means *all tests in the active layers* are in scope.
         granularity: Coarseness of the active scope.
             One of ``"protocol"``, ``"role_pair"``, ``"test"``, or ``"none"``.
-        set_by: How the workspace was activated.
-            One of ``"explicit"``, ``"auto"``, ``"marker"``, or ``"cleared"``.
+        set_by: How the workspace was activated. ``"explicit"`` (a group),
+            ``"auto"`` (a test file's scope) and ``"cleared"`` are the
+            session's own choice; ``"starting_workspace"`` means it has chosen
+            none and took the starting workspace.
+        source: For a ``"starting_workspace"`` selection, the name that
+            supplied it (``IVY_STARTING_WORKSPACE`` or ``the plugin option
+            starting_workspace``), empty when none is set. Never saved.
+        note: For a ``"starting_workspace"`` selection that selects nothing,
+            why. Never saved.
     """
 
     active_group: Optional[str]
     active_layers: Set[str]
     active_tests: List[str]
     granularity: str  # "protocol" | "role_pair" | "test" | "none"
-    set_by: str  # "explicit" | "auto" | "marker" | "cleared"
+    set_by: str  # "explicit" | "auto" | "cleared" | "starting_workspace"
+    source: str = ""
+    note: str = ""
 
     # ------------------------------------------------------------------
     # Factory class methods
@@ -87,37 +112,30 @@ class ActiveWorkspace:
         )
 
     @classmethod
-    def load(cls, state_file_path: str) -> ActiveWorkspace:
-        """Load workspace state from a JSON state file.
+    def load(cls, state_file_path: str) -> Optional[ActiveWorkspace]:
+        """Load a session's selection from its file.
 
-        On any error (file missing, corrupt JSON, unexpected schema) returns
-        :meth:`cleared` so the server degrades gracefully.
+        A missing file means the session never chose. A file that cannot be
+        read (not JSON, not an object, a field of the wrong type) counts the
+        same, with a warning naming it; the session's next ``set`` or
+        ``clear`` overwrites it. A cleared file loads as :meth:`cleared`: the
+        session chose no workspace.
 
         Args:
-            state_file_path: Path to the ``.ivy-workspace-state.json`` file.
+            state_file_path: Path to the session's selection file.
 
         Returns:
-            A populated :class:`ActiveWorkspace`, or ``cleared()`` on failure.
+            The saved selection, or ``None`` when there is none to restore.
         """
         if not os.path.isfile(state_file_path):
-            logger.debug(
-                "Workspace state file not found at %s, returning cleared state",
-                state_file_path,
-            )
-            return cls.cleared()
+            logger.debug("No workspace selection file at %s", state_file_path)
+            return None
 
         try:
             with open(state_file_path, encoding="utf-8") as f:
                 data = json.load(f)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            logger.warning(
-                "Failed to load workspace state from %s: %s — returning cleared state",
-                state_file_path,
-                exc,
-            )
-            return cls.cleared()
-
-        try:
+            if not isinstance(data, dict):
+                raise ValueError(f"a JSON {type(data).__name__}, not an object")
             return cls(
                 active_group=data.get("active_group"),
                 active_layers=set(data.get("active_layers", [])),
@@ -127,11 +145,76 @@ class ActiveWorkspace:
             )
         except Exception as exc:
             logger.warning(
-                "Corrupt workspace state schema in %s: %s — returning cleared state",
+                "Workspace selection file %s cannot be read (%s); this session "
+                "starts as one that has not chosen, and its next choice "
+                "replaces the file",
                 state_file_path,
                 exc,
             )
-            return cls.cleared()
+            return None
+
+    @classmethod
+    def from_starting_workspace(
+        cls,
+        workspace_groups: Mapping[str, List[str]],
+        environ: Optional[Mapping[str, str]] = None,
+    ) -> ActiveWorkspace:
+        """The selection of a session that has chosen none: the starting workspace.
+
+        The value is resolved against the workspace root's own groups. One
+        that names no group selects nothing, and a warning names it.
+
+        Args:
+            workspace_groups: The workspace root's groups, name to layer ids.
+            environ: The environment to read; the process environment if
+                omitted.
+
+        Returns:
+            A ``"starting_workspace"`` selection carrying its ``source``, and a
+            ``note`` when it selects nothing.
+        """
+        value, source = starting_workspace(environ)
+        if not value:
+            return cls(
+                active_group=None,
+                active_layers=set(),
+                active_tests=[],
+                granularity="none",
+                set_by=STARTING_WORKSPACE,
+                note=(
+                    "No starting workspace is set, so no workspace is selected: "
+                    "the plugin option starting_workspace names one for every "
+                    "session, IVY_STARTING_WORKSPACE for one launch."
+                ),
+            )
+        if value not in workspace_groups:
+            logger.warning(
+                "The starting workspace '%s' (from %s) names no group of this "
+                "workspace root; starting with no workspace. Groups: %s",
+                value,
+                source,
+                ", ".join(sorted(workspace_groups)) or "(none)",
+            )
+            return cls(
+                active_group=None,
+                active_layers=set(),
+                active_tests=[],
+                granularity="none",
+                set_by=STARTING_WORKSPACE,
+                source=source,
+                note=(
+                    f"The starting workspace '{value}' names no group of this "
+                    "workspace root, so no workspace is selected."
+                ),
+            )
+        return cls(
+            active_group=value,
+            active_layers=set(workspace_groups[value]),
+            active_tests=[],
+            granularity="protocol",
+            set_by=STARTING_WORKSPACE,
+            source=source,
+        )
 
     @classmethod
     def from_test_file(
@@ -348,6 +431,91 @@ class ScopeProjection:
         if layer is None:
             return True  # unknown files are visible by default
         return layer in self.active_layers
+
+
+# ---------------------------------------------------------------------------
+# A session's own selection
+# ---------------------------------------------------------------------------
+
+
+def selection_file_path(session_id: str, workspace_root: str) -> Path:
+    """Where a session's selection file is: the top level of its Session folder.
+
+    Args:
+        session_id: The session the selection belongs to.
+        workspace_root: The workspace root the server runs under.
+
+    Returns:
+        ``<Session folder>/workspace.json``, the folder found as every other
+        per-session file's is (``IVY_OBSERVABILITY_DIR``, else the root's
+        ``.observability``).
+    """
+    folder = resolve_session_log_dir(session_id, workspace_root=workspace_root)
+    return folder / SELECTION_FILE_NAME
+
+
+def restore_session_selection(
+    workspace_root: str,
+    workspace_groups: Mapping[str, List[str]],
+    session_id: Optional[str],
+    environ: Optional[Mapping[str, str]] = None,
+) -> ActiveWorkspace:
+    """The selection a server starts with: its session's own, else the starting workspace.
+
+    The session's own file is read when there is one, a cleared one
+    included. A session with no file has never chosen and takes the
+    starting workspace. With no session resolved there is no file to read,
+    so the starting workspace is taken too; a choice made later is then
+    kept in memory only.
+
+    Args:
+        workspace_root: The workspace root the server runs under.
+        workspace_groups: The root's groups, name to layer ids.
+        session_id: The session this process serves, or ``None``.
+        environ: The environment the starting workspace is read from; the
+            process environment if omitted.
+
+    Returns:
+        The selection to apply.
+    """
+    if session_id:
+        saved = ActiveWorkspace.load(
+            str(selection_file_path(session_id, workspace_root))
+        )
+        if saved is not None:
+            return saved
+    return ActiveWorkspace.from_starting_workspace(workspace_groups, environ)
+
+
+def selection_at_start(ws: ActiveWorkspace, session_id: Optional[str]) -> str:
+    """The line a server logs for the selection it took at its start.
+
+    Worded apart from the launchers' ``Starting workspace: …`` line, which
+    says what a launch was handed; this says what the server took, and why.
+
+    Args:
+        ws: The selection :func:`restore_session_selection` returned.
+        session_id: The session this process serves, or ``None``.
+
+    Returns:
+        One line of prose.
+    """
+    if ws.is_set():
+        what = ws.active_group or ", ".join(sorted(ws.active_layers))
+    else:
+        what = "none"
+    if ws.set_by != STARTING_WORKSPACE:
+        line = f"Workspace selection at start: {what}, this session's own choice"
+    elif ws.is_set():
+        line = (
+            f"Workspace selection at start: {what}, the starting workspace from "
+            f"{ws.source}; this session has chosen none"
+        )
+    else:
+        line = f"Workspace selection at start: none. {ws.note}"
+    if not session_id:
+        line += " No session resolved, so a choice made now is kept in memory only."
+    return line
 
 
 # ---------------------------------------------------------------------------

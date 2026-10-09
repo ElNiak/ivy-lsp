@@ -88,10 +88,12 @@ def register_workspace_tools(mcp: Any, ctx: Any) -> None:
         go through ``error_response()``.
 
         Modes (return shapes):
-        - set: {success, active_layers, files_in_scope, roles?}
-        - get: {success, active_group, active_layers, active_tests, granularity, set_by, roles?}
+        - set: {success, active_layers, files_in_scope, roles?, note?}
+        - get: {success, active_group, active_layers, active_tests, granularity, set_by, source?, note?, roles?}
         - list: {success, active_group, available_groups, protocols: {dir: {files, status}}}
-        - clear: {success}
+        - clear: {success, note?}
+
+        The selection is this session's own: other sessions never change it, and a resumed session keeps it, a clear included. A session that has chosen none has the starting workspace (set_by "starting_workspace"; source names where it is set).
 
         Set workspace before running ivy_coverage or ivy_diagnostics to scope results to a specific test.
 
@@ -218,9 +220,7 @@ async def _handle_set(
             set_by="explicit",
         )
 
-    # Persist state
-    state_path = os.path.join(ctx.root, ".ivy-workspace-state.json")
-    ws.save(state_path)
+    kept = _keep_for_session(ctx, ws)
 
     # In-process mutation: update resolver active-layer filter (instant,
     # no filesystem I/O — just sets a filter flag).
@@ -253,38 +253,64 @@ async def _handle_set(
     }
     if role_list:
         reply["roles"] = _roles_note(role_list)
+    if not kept:
+        reply["note"] = _MEMORY_ONLY
     return reply
+
+
+_MEMORY_ONLY = "No session resolved, so this choice is kept in memory only."
+
+
+def _keep_for_session(ctx: Any, ws: Any) -> bool:
+    """Save *ws* as this session's own choice, in its Session folder.
+
+    Args:
+        ctx: The tool context; ``ctx.root`` is the workspace root.
+        ws: The selection just made, a cleared one included.
+
+    Returns:
+        ``True`` when it was saved; ``False`` when no session resolved, so
+        the choice lives in this process's memory alone.
+
+    Raises:
+        OSError: If the file cannot be written.
+    """
+    from ivy_lsp.core.workspace.active_workspace import selection_file_path
+    from ivy_lsp.infra.observability.session import pinned_session_id
+
+    session_id = pinned_session_id()
+    if not session_id:
+        return False
+    path = selection_file_path(session_id, ctx.root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ws.save(str(path))
+    return True
 
 
 def _handle_get(ctx: Any) -> dict:
     """Handle action='get' for ivy_workspace."""
+    from ivy_lsp.core.workspace.active_workspace import (
+        STARTING_WORKSPACE,
+        restore_session_selection,
+    )
+
     ws = ctx.active_workspace
     if ws is None:
-        from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
+        # The start restores a selection into the context; a context built
+        # without that start restores it here, by the same rule.
+        from ivy_lsp.infra.observability.session import pinned_session_id
 
-        # Fall back to persisted state before returning cleared.
-        state_path = os.path.join(ctx.root, ".ivy-workspace-state.json")
-        if os.path.exists(state_path):
-            try:
-                ws = ActiveWorkspace.load(state_path)
-            except Exception:
-                logger.warning(
-                    "Failed to load persisted workspace state", exc_info=True
-                )
-                ws = None
-            if ws is not None and ws.is_set():
-                ctx.active_workspace = ws  # Restore in-memory state
-                if ctx.include_resolver is not None and hasattr(
-                    ctx.include_resolver, "set_active_workspace"
-                ):
-                    ctx.include_resolver.set_active_workspace(ws.active_layers)
-                if hasattr(ctx, "_basename_cache_invalidate"):
-                    ctx._basename_cache_invalidate()
-                logger.info(
-                    "Restored workspace from persisted state: %s", ws.active_group
-                )
-        if ws is None or not ws.is_set():
-            ws = ActiveWorkspace.cleared()
+        ws = restore_session_selection(
+            ctx.root, ctx.workspace_groups, pinned_session_id()
+        )
+        ctx.active_workspace = ws
+        if ws.is_set():
+            if ctx.include_resolver is not None and hasattr(
+                ctx.include_resolver, "set_active_workspace"
+            ):
+                ctx.include_resolver.set_active_workspace(ws.active_layers)
+            if hasattr(ctx, "_basename_cache_invalidate"):
+                ctx._basename_cache_invalidate()
 
     reply = {
         "success": True,
@@ -294,6 +320,10 @@ def _handle_get(ctx: Any) -> dict:
         "granularity": ws.granularity,
         "set_by": ws.set_by,
     }
+    if ws.set_by == STARTING_WORKSPACE:
+        reply["source"] = ws.source
+        if ws.note:
+            reply["note"] = ws.note
     stored_roles = [t[len("role:") :] for t in ws.active_tests if t.startswith("role:")]
     if stored_roles:
         reply["roles"] = _roles_note(stored_roles)
@@ -320,11 +350,10 @@ def _handle_clear(ctx: Any) -> dict:
     """Handle action='clear' for ivy_workspace."""
     from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
 
+    # A clear is this session's choice of no workspace, kept as such: a
+    # resumed session stays cleared rather than taking the starting workspace.
     ws = ActiveWorkspace.cleared()
-
-    # Persist cleared state
-    state_path = os.path.join(ctx.root, ".ivy-workspace-state.json")
-    ws.save(state_path)
+    kept = _keep_for_session(ctx, ws)
 
     # In-process mutation: clear resolver filter
     if ctx.include_resolver is not None and hasattr(
@@ -335,4 +364,4 @@ def _handle_clear(ctx: Any) -> dict:
     # Store on context
     ctx.active_workspace = ws
 
-    return {"success": True}
+    return {"success": True} if kept else {"success": True, "note": _MEMORY_ONLY}

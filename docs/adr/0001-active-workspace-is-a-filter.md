@@ -62,3 +62,41 @@ Language Server see its filtered discovery from the start. This addendum does no
 what a running server does when the selection changes, the editor's navigation lists
 (references, rename, completion, call hierarchy), a flag on an opened file outside the
 workspace, or which stored indexes are loaded; those still behave as before.
+
+## Addendum, 2026-10-09 — each session keeps its own selection
+
+**Context.** The selection was one file per workspace root,
+`<root>/.ivy-workspace-state.json`, with no session in it. Each server read it once at
+its start, so whichever session had written last decided what every later server
+started with, whatever that session had chosen for itself.
+
+**Decision.** Each session keeps its own selection, and a start reads it:
+
+- The selection is kept in `workspace.json` at the top level of the session's Session
+  folder (`IVY_OBSERVABILITY_DIR/sessions/<id>/`, else
+  `<root>/.observability/sessions/<id>/`). The session's own MCP server writes it, at a
+  `set` and at a `clear`; no other process does.
+- At a start, both servers read the file of the session they belong to: the MCP server
+  before its pre-warm, the Language Server before its first pass.
+- A session with no file has never chosen. It takes the **starting workspace**:
+  `IVY_STARTING_WORKSPACE` for one launch, else the plugin option `starting_workspace`,
+  resolved against the workspace root's own groups. With neither set, it starts with no
+  workspace. Taking it writes nothing, so a session that never chose takes the starting
+  workspace of each later start.
+- A starting workspace that names no group of the root selects nothing, and the server
+  logs a warning that names the value.
+- A `clear` is the session's choice of no workspace and is kept as such, so a resumed
+  session stays cleared. A file that cannot be read counts as no file, with a warning,
+  and the session's next choice replaces it.
+- A server whose session did not resolve takes the starting workspace and keeps a later
+  choice in memory only.
+- The root file has no reader and no writer.
+
+**Consequences.** `ivy_workspace(get)` and every result's `_context` say where a selection
+came from: `set_by` is `starting_workspace` for one the session did not choose, and `get`
+then names its `source` and, when it selects nothing, why. A `/clear` begins a new
+session, so it starts from the starting workspace; nothing is handed over. A user who
+sets no starting workspace has every new session start with no workspace, which costs a
+whole-workspace start each time. This addendum does not cover what a running server does
+when its session switches, nor whether a call may be handed to a server holding another
+selection; both still behave as before.

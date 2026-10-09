@@ -54,7 +54,32 @@ class MockToolContext:
 # Helpers
 # ---------------------------------------------------------------------------
 
-STATE_FILENAME = ".ivy-workspace-state.json"
+ROOT_STATE_FILENAME = ".ivy-workspace-state.json"
+SESSION = "s1"
+OPTION = "CLAUDE_PLUGIN_OPTION_STARTING_WORKSPACE"
+
+
+@pytest.fixture(autouse=True)
+def _pinned_session(monkeypatch):
+    """Every test runs as session ``s1``, with no root or option from the shell."""
+    from ivy_lsp.infra.observability.session import pin_session_id, reset_session_pin
+
+    for name in (
+        "IVY_OBSERVABILITY_DIR",
+        "IVY_WORKSPACE_ROOT",
+        "IVY_STARTING_WORKSPACE",
+        OPTION,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    pin_session_id(SESSION, source="test")
+    yield
+    reset_session_pin()
+
+
+def _session_file(tmp_path: Path, session_id: str = SESSION) -> Path:
+    from ivy_lsp.core.workspace.active_workspace import selection_file_path
+
+    return selection_file_path(session_id, str(tmp_path))
 
 
 def _make_ctx(tmp_path: Path, groups: dict | None = None) -> MockToolContext:
@@ -219,19 +244,143 @@ async def test_clear_workspace(make_workspace_tool):
 
 @pytest.mark.asyncio
 async def test_set_workspace_persists(make_workspace_tool, tmp_path):
-    """State file is written to disk after set."""
+    """A set is saved in the session's own folder, and never at the root."""
     groups = {"quic": ["quic_stack", "quic_tests"]}
     tool_fn, ctx = make_workspace_tool(groups)
 
-    await tool_fn(action="set", group="quic")
+    result = await tool_fn(action="set", group="quic")
 
-    state_path = tmp_path / STATE_FILENAME
-    assert state_path.exists(), "State file was not written"
+    state_path = _session_file(tmp_path)
+    assert state_path.exists(), "The session's selection file was not written"
+    assert state_path.name == "workspace.json"
+    assert not (tmp_path / ROOT_STATE_FILENAME).exists()
+    assert "note" not in result
 
     data = json.loads(state_path.read_text())
     assert data["active_group"] == "quic"
     assert set(data["active_layers"]) == {"quic_stack", "quic_tests"}
     assert data["granularity"] == "protocol"
+    assert data["set_by"] == "explicit"
+
+
+@pytest.mark.asyncio
+async def test_a_clear_is_kept_as_the_sessions_choice(make_workspace_tool, tmp_path):
+    groups = {"quic": ["quic_stack"]}
+    tool_fn, ctx = make_workspace_tool(groups)
+    await tool_fn(action="set", group="quic")
+
+    assert await tool_fn(action="clear") == {"success": True}
+
+    data = json.loads(_session_file(tmp_path).read_text())
+    assert data["set_by"] == "cleared"
+    assert data["active_layers"] == []
+    assert not (tmp_path / ROOT_STATE_FILENAME).exists()
+
+
+@pytest.mark.asyncio
+async def test_with_no_session_a_choice_is_kept_in_memory_only(
+    make_workspace_tool, tmp_path
+):
+    from ivy_lsp.infra.observability.session import pin_session_id
+
+    pin_session_id(None)
+    groups = {"quic": ["quic_stack"]}
+    tool_fn, ctx = make_workspace_tool(groups)
+
+    set_reply = await tool_fn(action="set", group="quic")
+    clear_reply = await tool_fn(action="clear")
+
+    memory_only = "No session resolved, so this choice is kept in memory only."
+    assert set_reply["note"] == memory_only
+    assert clear_reply == {"success": True, "note": memory_only}
+    assert ctx.active_workspace.set_by == "cleared"
+    written = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert written == []
+
+
+@pytest.mark.asyncio
+async def test_a_set_never_writes_another_sessions_file(make_workspace_tool, tmp_path):
+    tool_fn, ctx = make_workspace_tool({"quic": ["quic_stack"]})
+    await tool_fn(action="set", group="quic")
+    assert not _session_file(tmp_path, "other").exists()
+
+
+class TestGetSaysWhereTheSelectionCameFrom:
+    """A session that has chosen none reads as the starting workspace."""
+
+    def _get(self, tmp_path, groups):
+        from ivy_lsp.mcp.tools.workspace import _handle_get
+
+        ctx = _make_ctx(tmp_path, groups)
+        ctx.active_workspace = None
+        return _handle_get(ctx), ctx
+
+    def test_the_starting_workspace_taken(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(OPTION, "quic")
+        result, ctx = self._get(tmp_path, {"quic": ["quic_stack", "quic_tests"]})
+
+        assert result["active_group"] == "quic"
+        assert result["set_by"] == "starting_workspace"
+        assert result["source"] == "the plugin option starting_workspace"
+        assert "note" not in result
+        assert ctx.build_context_metadata()["set_by"] == "starting_workspace"
+        ctx.include_resolver.set_active_workspace.assert_called_with(
+            {"quic_stack", "quic_tests"}
+        )
+
+    def test_a_starting_workspace_naming_no_group(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("IVY_STARTING_WORKSPACE", "xyz")
+        result, ctx = self._get(tmp_path, {"quic": ["quic_stack"]})
+
+        assert result["active_group"] is None
+        assert result["active_layers"] == []
+        assert result["set_by"] == "starting_workspace"
+        assert result["source"] == "IVY_STARTING_WORKSPACE"
+        assert result["note"] == (
+            "The starting workspace 'xyz' names no group of this workspace "
+            "root, so no workspace is selected."
+        )
+        assert ctx.build_context_metadata() == {}
+
+    def test_no_starting_workspace_set(self, tmp_path):
+        result, ctx = self._get(tmp_path, {"quic": ["quic_stack"]})
+
+        assert result["active_group"] is None
+        assert result["set_by"] == "starting_workspace"
+        assert result["source"] == ""
+        assert "starting_workspace" in result["note"]
+
+    def test_the_sessions_own_choice_carries_no_source(self, tmp_path, monkeypatch):
+        from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
+
+        monkeypatch.setenv(OPTION, "quic")
+        path = _session_file(tmp_path)
+        path.parent.mkdir(parents=True)
+        ActiveWorkspace.cleared().save(str(path))
+
+        result, ctx = self._get(tmp_path, {"quic": ["quic_stack"]})
+
+        assert result["set_by"] == "cleared"
+        assert "source" not in result and "note" not in result
+
+
+def test_the_real_context_metadata_copies_set_by():
+    from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
+    from ivy_lsp.mcp.context import ToolContext
+
+    ctx = ToolContext.__new__(ToolContext)
+    ctx.active_workspace = ActiveWorkspace(
+        active_group="quic",
+        active_layers={"quic_stack"},
+        active_tests=[],
+        granularity="protocol",
+        set_by="starting_workspace",
+        source="the plugin option starting_workspace",
+    )
+    ctx.include_resolver = None
+    meta = ctx.build_context_metadata()
+    assert meta["set_by"] == "starting_workspace"
+    assert "source" not in meta
 
 
 @pytest.mark.asyncio
@@ -325,14 +474,15 @@ async def test_invalid_action(make_workspace_tool):
 
 
 class TestHandleGetFallbackToPersisted:
-    """_handle_get should fall back to persisted state when in-memory is None."""
+    """_handle_get restores the session's own file when in-memory is None."""
 
     def test_get_returns_persisted_explicit_state(self, tmp_path):
         """Restore persisted explicit state when in-memory is None."""
         from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
         from ivy_lsp.mcp.tools.workspace import _handle_get
 
-        state_file = tmp_path / STATE_FILENAME
+        state_file = _session_file(tmp_path)
+        state_file.parent.mkdir(parents=True)
         ws = ActiveWorkspace(
             active_group="quic",
             active_layers={"quic", "quic_tests"},
@@ -352,23 +502,32 @@ class TestHandleGetFallbackToPersisted:
         assert ctx.active_workspace is not None
         assert ctx.active_workspace.active_group == "quic"
 
-    def test_get_returns_cleared_when_no_state_file(self, tmp_path):
-        """When both in-memory and persisted state are missing, return cleared."""
+    def test_get_never_reads_the_root_file(self, tmp_path):
+        """A root-wide state file is not this session's choice."""
+        from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
         from ivy_lsp.mcp.tools.workspace import _handle_get
 
+        ActiveWorkspace(
+            active_group="quic",
+            active_layers={"quic"},
+            active_tests=[],
+            granularity="protocol",
+            set_by="explicit",
+        ).save(str(tmp_path / ROOT_STATE_FILENAME))
         ctx = _make_ctx(tmp_path)
         ctx.active_workspace = None
         result = _handle_get(ctx)
 
         assert result["active_group"] is None
-        assert result["set_by"] == "cleared"
+        assert result["set_by"] == "starting_workspace"
 
     def test_get_returns_cleared_when_persisted_is_cleared(self, tmp_path):
         """When persisted state is also cleared, return cleared."""
         from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
         from ivy_lsp.mcp.tools.workspace import _handle_get
 
-        state_file = tmp_path / STATE_FILENAME
+        state_file = _session_file(tmp_path)
+        state_file.parent.mkdir(parents=True)
         ws = ActiveWorkspace.cleared()
         ws.save(str(state_file))
 

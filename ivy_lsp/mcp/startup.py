@@ -24,37 +24,34 @@ logger = logging.getLogger(__name__)
 
 
 def _restore_workspace_at_boot(ctx: Any, root: str) -> None:
-    """Restore persisted workspace state before prewarm.
+    """Restore this session's workspace selection before prewarm.
 
-    Mirrors tools/workspace.py:_handle_get fall-back-restore branch so the
+    The session's own selection file, else the starting workspace, so the
     model build sees the filtered resolver scope. Without this, prewarm
     iterates the full global scope (e.g. 643 .ivy files) and times out.
     """
-    from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace
+    from ivy_lsp.core.workspace.active_workspace import (
+        restore_session_selection,
+        selection_at_start,
+    )
+    from ivy_lsp.infra.observability.session import pinned_session_id
 
-    state_path = os.path.join(root, ".ivy-workspace-state.json")
-    if not os.path.exists(state_path):
-        return
+    session_id = pinned_session_id()
     try:
-        ws = ActiveWorkspace.load(state_path)
+        ws = restore_session_selection(root, ctx.workspace_groups, session_id)
     except Exception:
         logger.warning(
-            "Failed to restore persisted workspace at boot",
-            exc_info=True,
+            "Failed to restore the workspace selection at boot", exc_info=True
         )
         return
-    if not ws.is_set():
-        return
     ctx.active_workspace = ws
-    if ctx.include_resolver is not None and hasattr(
-        ctx.include_resolver, "set_active_workspace"
+    if (
+        ws.is_set()
+        and ctx.include_resolver is not None
+        and hasattr(ctx.include_resolver, "set_active_workspace")
     ):
         ctx.include_resolver.set_active_workspace(ws.active_layers)
-    logger.info(
-        "[MCP-WORKSPACE] Restored workspace at boot: %s (%d layers)",
-        ws.active_group,
-        len(ws.active_layers),
-    )
+    logger.info("[MCP-WORKSPACE] %s", selection_at_start(ws, session_id))
 
 
 async def _serve_stdio(app: Any) -> None:

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Optional, Tuple
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.environment import record_ivy_install
+from ivy_lsp.core.workspace.active_workspace import selection_at_start
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import (
     LogCategory,
@@ -21,6 +22,7 @@ from ivy_lsp.infra.observability import (
     StructuredLogAdapter,
     timed_phase,
 )
+from ivy_lsp.infra.observability.session import pinned_session_id
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.lsp.lsp_log_handler import LspLogHandler
 
@@ -105,28 +107,17 @@ class ServerSetupMixin(_SetupBase):
                 ),
             )
 
-        # Load active workspace state with RF-5 tiebreak logic.
-        # workspace_config comes from the WorkspaceContext that was just loaded;
-        # protocol_id is set when a .ivyworkspace marker declares one.
+        # This session's own selection, else the starting workspace; the
+        # session is the one this process pinned at its start.
         try:
-            _ws_cfg = getattr(self._workspace_context, "workspace_config", None)
-            _detected_protocol_id = (
-                getattr(_ws_cfg, "protocol_id", None) if _ws_cfg is not None else None
-            )
-            _state_file = os.path.join(
-                self._workspace_context.workspace_root,
-                ".ivy-workspace-state.json",
-            )
             if hasattr(self._workspace_context, "load_active_workspace"):
-                self._workspace_context.load_active_workspace(
-                    _state_file,
-                    detected_protocol_id=_detected_protocol_id,
-                )
-                logger.debug(
-                    "Active workspace loaded: set=%s, group=%s, set_by=%s",
-                    self._workspace_context.active_workspace.is_set(),
-                    self._workspace_context.active_workspace.active_group,
-                    self._workspace_context.active_workspace.set_by,
+                session_id = pinned_session_id()
+                self._workspace_context.load_active_workspace(session_id)
+                logger.info(
+                    "%s",
+                    selection_at_start(
+                        self._workspace_context.active_workspace, session_id
+                    ),
                 )
         except Exception:
             logger.warning(
