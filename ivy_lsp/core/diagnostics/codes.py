@@ -355,11 +355,7 @@ _reg(
 
 # ---------------------------------------------------------------------------
 # Namespaced emit-site backfill — registered so the IR migration can build
-# IvyDiagnostic from these emit sites. Hyphenated legacy codes
-# (missing-lang-header, param-name-style, unguarded-action, missing-init,
-# empty-init, duplicate-decl, unresolved-include) are intentionally NOT
-# registered here; their emit sites are renamed to canonical namespaced
-# forms in Tasks 4 and 7.
+# IvyDiagnostic from these emit sites.
 # ---------------------------------------------------------------------------
 
 _reg(

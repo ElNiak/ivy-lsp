@@ -304,6 +304,12 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- `IvyDiagnostic.from_dict()`, the helper that turned a legacy raw-dict
+  diagnostic into the IR. Every producer builds `IvyDiagnostic` directly and
+  `tests/test_no_raw_dict_diagnostics.py` forbids the raw-dict shape, so
+  nothing called it. Its severity-string table and the module logger, which
+  only it used, go with it.
+
 - The MCP sidecar's fallback to the SSE transport. The sidecar serves
   streamable HTTP only, the one transport the engine's delegating client
   speaks, and every mcp release the engine accepts (`>=1.26.0,<2`) provides

@@ -7,23 +7,13 @@ It converts to LSP ``Diagnostic`` (via ``to_lsp()``) or MCP dict (via
 
 from __future__ import annotations
 
-import logging
 import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from lsprotocol import types as lsp
 
-logger = logging.getLogger(__name__)
-
-# Module-level severity / tag mappings — used by from_dict, to_lsp, to_mcp_dict.
-_STR_TO_SEVERITY: Dict[str, lsp.DiagnosticSeverity] = {
-    "error": lsp.DiagnosticSeverity.Error,
-    "warning": lsp.DiagnosticSeverity.Warning,
-    "info": lsp.DiagnosticSeverity.Information,
-    "information": lsp.DiagnosticSeverity.Information,
-    "hint": lsp.DiagnosticSeverity.Hint,
-}
+# Module-level severity / tag mappings — used by to_mcp_dict.
 _SEVERITY_TO_STR: Dict[lsp.DiagnosticSeverity, str] = {
     lsp.DiagnosticSeverity.Error: "error",
     lsp.DiagnosticSeverity.Warning: "warning",
@@ -218,56 +208,3 @@ class IvyDiagnostic:
             result["has_quick_fix"] = True
 
         return result
-
-    @classmethod
-    def from_dict(cls, d: Dict[str, Any]) -> "IvyDiagnostic":
-        """Build an IvyDiagnostic from a legacy raw-dict emission.
-
-        Accepts the wire shape used by structural_lint and the MCP tools:
-        ``{code, message, line(1-based), severity(str), source?(str)}``.
-        Unknown severity strings degrade to Hint. Source defaults to the
-        registry descriptor if absent.
-
-        Args:
-            d: Raw-dict emission with at minimum `code`, `message`, `line`.
-
-        Returns:
-            Validated IvyDiagnostic instance.
-
-        Raises:
-            ValueError: If `code`, `message`, or `line` is missing from `d`,
-                or if the resulting IvyDiagnostic fails ``__post_init__``
-                validation (unregistered code, empty message, negative line).
-        """
-        from ivy_lsp.core.diagnostics.codes import DIAGNOSTIC_REGISTRY
-
-        for required in ("code", "message", "line"):
-            if required not in d:
-                raise ValueError(
-                    f"IvyDiagnostic.from_dict: missing required key {required!r}"
-                )
-
-        # Treat severity=None / missing key consistently — fall back to "hint".
-        sev_raw = d.get("severity") or "hint"
-        sev_key = str(sev_raw).lower()
-        if sev_key not in _STR_TO_SEVERITY:
-            logger.warning(
-                "IvyDiagnostic.from_dict: unknown severity %r, falling back to Hint",
-                sev_raw,
-            )
-        severity = _STR_TO_SEVERITY.get(sev_key, lsp.DiagnosticSeverity.Hint)
-
-        code = d["code"]
-        descriptor = DIAGNOSTIC_REGISTRY.get(code)
-        source = d.get("source") or (descriptor.source if descriptor else "ivy")
-
-        # Wire shape uses 1-based lines; IR uses 0-based.
-        line_zero = max(0, int(d["line"]) - 1)
-
-        return cls(
-            code=code,
-            message=str(d["message"]),
-            line=line_zero,
-            severity=severity,
-            source=source,
-        )
