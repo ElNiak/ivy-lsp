@@ -15,7 +15,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from ivy_lsp.core.analysis.light_mode_extractor import extract_exports_imports_light
 from ivy_lsp.core.analysis.mirror import Mirror, MirrorId, MirrorRole
@@ -544,22 +544,28 @@ class ScopeManagerMixin(_ScopeManagerBase):
         # Wire cross-file propagation edges
         self._requirement_graph.wire_propagation_edges(self._include_graph)
 
-    def _load_requirement_manifests(self) -> None:
-        """Load RFC requirement manifests from the workspace and add to the graph."""
-        from ivy_lsp.core.semantic.rfc_annotations import (
-            find_manifests,
-            load_requirement_manifest,
+    def _load_requirement_manifests(self) -> Dict[str, Set[str]]:
+        """Load RFC requirement manifests from the workspace and add to the graph.
+
+        Returns:
+            Each protocol directory's manifest ids, for ``_wire_coverage_edges``.
+        """
+        from ivy_lsp.core.semantic.rfc_annotations import load_manifests_by_protocol_dir
+
+        reqs, keys_by_protocol_dir = load_manifests_by_protocol_dir(
+            self._workspace_root
         )
+        for req in reqs:
+            self._requirement_graph.add_rfc_requirement(req)
+        return keys_by_protocol_dir
 
-        manifests = find_manifests(self._workspace_root)
-        for path in manifests:
-            reqs = load_requirement_manifest(path)
-            for req in reqs.values():
-                self._requirement_graph.add_rfc_requirement(req)
+    def _wire_coverage_edges(self, keys_by_protocol_dir: Dict[str, Set[str]]) -> None:
+        """Wire COVERS edges from requirement bracket tags to RFC requirements.
 
-    def _wire_coverage_edges(self) -> None:
-        """Wire COVERS edges from requirement bracket tags to RFC requirements."""
-        self._requirement_graph.wire_coverage_edges()
+        Args:
+            keys_by_protocol_dir: What ``_load_requirement_manifests`` returned.
+        """
+        self._requirement_graph.wire_coverage_edges(keys_by_protocol_dir)
 
     def _compute_test_scopes(self, dirty_files: Optional[set] = None) -> None:
         """Build a TestScope for each file that has exports and register it.

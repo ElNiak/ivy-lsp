@@ -87,7 +87,7 @@ def _graph():
     graph.add_requirement(_node(BGP_FILE, 12, "h = 0 | h >= 3", ["rfc4271:4.2.2"]))
     graph.add_requirement(_node(BGP_FILE, 20, "marker = all_ones", []))
     graph.add_requirement(_node(QUIC_FILE, 5, "pkt.len > 0", []))
-    graph.wire_coverage_edges()
+    graph.wire_coverage_edges({})
     return graph
 
 
@@ -270,7 +270,7 @@ def _graph_without_manifests():
     graph = RequirementGraph()
     graph.add_requirement(_node(BGP_FILE, 12, "h = 0 | h >= 3", ["rfc4271:4.2.2"]))
     graph.add_requirement(_node(BGP_FILE, 20, "marker = all_ones", []))
-    graph.wire_coverage_edges()
+    graph.wire_coverage_edges({})
     return graph
 
 

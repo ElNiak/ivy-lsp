@@ -371,9 +371,9 @@ class TestScopeComputation:
 
         orig_wire = indexer._wire_coverage_edges
 
-        def track_wire():
+        def track_wire(*args):
             call_order.append("wire_coverage")
-            orig_wire()
+            orig_wire(*args)
 
         def track_compute():
             call_order.append("compute_scopes")

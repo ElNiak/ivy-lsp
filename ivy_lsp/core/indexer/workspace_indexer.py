@@ -387,8 +387,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
 
         # Post-indexing wiring
         self._wire_requirement_graph()
-        self._load_requirement_manifests()
-        self._wire_coverage_edges()
+        self._wire_coverage_edges(self._load_requirement_manifests())
         self._compute_test_scopes()
         self._last_index_duration = time.time() - start
         self._last_index_time = time.time()

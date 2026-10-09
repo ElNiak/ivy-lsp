@@ -664,17 +664,15 @@ def build_requirement_graph(
         # Load RFC requirement manifests and wire COVERS edges
         try:
             from ivy_lsp.core.semantic.rfc_annotations import (
-                find_manifests,
-                load_requirement_manifest,
+                load_manifests_by_protocol_dir,
             )
 
-            for manifest_path in find_manifests(root):
-                reqs_dict = load_requirement_manifest(manifest_path)
-                for rfc_req in reqs_dict.values():
-                    graph.add_rfc_requirement(rfc_req)
+            rfc_reqs, keys_by_protocol_dir = load_manifests_by_protocol_dir(root)
+            for rfc_req in rfc_reqs:
+                graph.add_rfc_requirement(rfc_req)
 
             if graph.rfc_requirements:
-                graph.wire_coverage_edges()
+                graph.wire_coverage_edges(keys_by_protocol_dir)
         except ImportError:
             logger.debug("rfc_annotations unavailable; skipping manifest loading")
 

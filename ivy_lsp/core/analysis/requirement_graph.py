@@ -590,10 +590,18 @@ class RequirementGraph:
                             elif pb.kind == "axiom" and pa.kind != "axiom":
                                 self.add_edge(pid_a, EdgeType.DEPENDS_ON, pid_b)
 
-    def wire_coverage_edges(self) -> None:
+    def wire_coverage_edges(self, keys_by_protocol_dir: Dict[str, Set[str]]) -> None:
         """Match bracket_tags on RequirementNodes to rfc_requirements keys, add COVERS edges.
 
         Uses tag normalization so bare tags like '4' match 'rfc9000:4.1' etc.
+
+        A bare tag (no ``rfc<N>:`` prefix) expands only under the
+        requirement's own protocol's manifest ids: the entry of
+        *keys_by_protocol_dir* whose directory contains the requirement's
+        file. A requirement in no listed directory (a relative path
+        included), or in a protocol with no manifest, links nothing through
+        a bare tag. A qualified tag names its RFC itself and is matched
+        against every loaded key.
 
         Deliberately left on prefix/section-expansion semantics, unlike the
         exact-match-only counting in ``get_coverage_stats()`` /
@@ -606,15 +614,31 @@ class RequirementGraph:
         bracket_tags, not by querying COVERS edges). Making this exact
         would silently narrow which RFC entries a coarse annotation can be
         browsed toward, for no coverage-count benefit.
+
+        Args:
+            keys_by_protocol_dir: Real absolute protocol directory -> the
+                manifest ids loaded from that protocol's manifests, as
+                ``load_manifests_by_protocol_dir`` returns it.
         """
-        from ivy_lsp.core.semantic.rfc_annotations import normalize_tag_to_manifest_ids
+        from ivy_lsp.core.semantic.rfc_annotations import (
+            normalize_tag_to_manifest_ids,
+            owning_protocol_dir,
+        )
 
         with self._lock:
             existing = {(s, t) for s, et, t in self.edges if et == EdgeType.COVERS}
             rfc_keys = set(self.rfc_requirements.keys())
+            own_keys_by_file: Dict[str, Set[str]] = {}
             for req in self.requirements.values():
+                if req.file not in own_keys_by_file:
+                    owner = owning_protocol_dir(req.file, keys_by_protocol_dir)
+                    own_keys_by_file[req.file] = (
+                        keys_by_protocol_dir[owner] if owner is not None else set()
+                    )
+                own_keys = own_keys_by_file[req.file]
                 for tag in req.bracket_tags:
-                    for rfc_id in normalize_tag_to_manifest_ids(tag, rfc_keys):
+                    scope = rfc_keys if ":" in tag else own_keys
+                    for rfc_id in normalize_tag_to_manifest_ids(tag, scope):
                         if (req.id, rfc_id) not in existing:
                             self.add_edge(req.id, EdgeType.COVERS, rfc_id)
 

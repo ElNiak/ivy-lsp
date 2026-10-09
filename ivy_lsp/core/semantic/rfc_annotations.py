@@ -696,6 +696,66 @@ def find_manifests(workspace_root: str, protocol: str | None = None) -> List[str
     return sorted(results)
 
 
+def owning_protocol_dir(path: str, protocol_dirs: Iterable[str]) -> Optional[str]:
+    """Return the protocol directory that contains *path*, or None.
+
+    Args:
+        path: A file path; a relative one is contained by no directory.
+        protocol_dirs: Real (symlink-resolved) absolute protocol directories.
+
+    Returns:
+        The member of *protocol_dirs* that *path*'s real path lies under.
+    """
+    if not os.path.isabs(path):
+        return None
+    real = os.path.realpath(path)
+    for proto_dir in protocol_dirs:
+        if real.startswith(proto_dir + os.sep):
+            return proto_dir
+    return None
+
+
+def load_manifests_by_protocol_dir(
+    workspace_root: str,
+) -> tuple[List[RfcRequirement], Dict[str, set[str]]]:
+    """Load every manifest ``find_manifests`` finds, with each protocol's ids.
+
+    A bare RFC tag links only to its own protocol's manifest ids, so the
+    loaders hand the requirement graph's linker this grouping alongside the
+    requirements themselves.
+
+    Args:
+        workspace_root: Workspace root, or a protocol directory with no
+            ``protocol-testing/`` of its own (``find_manifests``' fallback).
+
+    Returns:
+        ``(requirements, keys_by_protocol_dir)``: every requirement of every
+        manifest, in manifest order; and, keyed by the real path of each
+        protocol directory (each directory directly under
+        ``protocol-testing/``, or *workspace_root* itself when it has none),
+        the ids of the manifests inside it. A manifest in no protocol
+        directory adds requirements but joins no protocol's ids.
+    """
+    # Lazy: core.workspace.context imports the indexer's analysis modules.
+    from ivy_lsp.core.workspace.context import protocol_directories
+
+    if os.path.isdir(os.path.join(workspace_root, "protocol-testing")):
+        proto_dirs = protocol_directories(workspace_root)
+    else:
+        proto_dirs = [workspace_root]
+    real_dirs = [os.path.realpath(d) for d in proto_dirs]
+
+    requirements: List[RfcRequirement] = []
+    keys_by_protocol_dir: Dict[str, set[str]] = {}
+    for manifest_path in find_manifests(workspace_root):
+        reqs = load_requirement_manifest(manifest_path)
+        requirements.extend(reqs.values())
+        owner = owning_protocol_dir(manifest_path, real_dirs)
+        if owner is not None:
+            keys_by_protocol_dir.setdefault(owner, set()).update(reqs)
+    return requirements, keys_by_protocol_dir
+
+
 # ---------------------------------------------------------------------------
 # Coverage computation
 # ---------------------------------------------------------------------------

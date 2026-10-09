@@ -17,6 +17,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- A bare RFC tag on a requirement (`# [4]`, with no `rfc<N>:` prefix) now
+  links COVERS edges only to its own protocol's manifest entries: those of the
+  manifests inside the protocol directory that holds the requirement's file.
+  Until now it expanded under every loaded manifest's prefix, so a server
+  rooted above several protocols linked, for example, an apt or coap
+  requirement to quic's and bgp's RFC entries, and `ivy_search` showed that
+  text as the predicate's description. A requirement whose protocol has no
+  manifest, or whose file lies in no protocol directory, links nothing through
+  a bare tag. Inside its own prefix a bare tag still prefix-expands (`[4]`
+  links every `rfc9000:4.*` entry); a qualified tag still matches every loaded
+  entry; coverage numbers and annotation diagnostics are unchanged.
+  `RequirementGraph.wire_coverage_edges` takes the protocol directory to
+  manifest ids mapping that the new `load_manifests_by_protocol_dir` returns.
 - Each session keeps its own workspace selection. `ivy_workspace(set)` and
   `clear` save it in `workspace.json` at the top level of the session's Session
   folder, and both servers restore their own session's file at a start, the MCP
