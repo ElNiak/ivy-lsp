@@ -17,6 +17,22 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- The editor's `ivy/verify`, `ivy/compile` and `ivy/showModel`, and the deep
+  check every save runs, now run Ivy through `core/verification.py`'s runners,
+  as the MCP tools do: under the server's own interpreter, from the file's own
+  layer staging directory (the flat root only in an unlayered workspace). Until
+  now they looked `ivy_check`, `ivyc` and `ivy_show` up on the search path and
+  staged through the flat root, where one copy per basename across every layer
+  could let a test include another layer's same-named file. The result keeps
+  the shape the VS Code extension reads (`success`, `message`, `output`,
+  `duration`); `message` is `OK` on success and the runner's error summary
+  otherwise, and the work-done progress is kept. When `ivy.<module>` is not
+  importable by the server's interpreter, each command answers with the MCP
+  tools' sentence and the save publishes no deep diagnostics. The compile no
+  longer adds Homebrew's include and library directories: `ivyc` names its z3,
+  OpenSSL and `Z3DIR` directories itself. `run_ivy_check` gains `coi`, and
+  `run_deep_diagnostics` takes `staging_dir` and `resolver` in place of
+  `ivy_check_cmd` and `cwd`.
 - A result the MCP server delegates to a Language Server now carries the calling
   session's `_context`, as a local run of the same call would, plus the route
   that ran it: `route` (`own` or `slot`, or `null` when not recorded) and
