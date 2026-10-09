@@ -85,8 +85,8 @@ class IvyDiagnostic:
 
         Raises:
             ValueError: If `message` is empty or whitespace-only, if `line` is
-                negative, if `severity` is None, if `code` is not registered
-                in DIAGNOSTIC_REGISTRY, or if the range geometry is invalid
+                negative, if `code` is not registered in DIAGNOSTIC_REGISTRY,
+                or if the range geometry is invalid
                 (`end_line < line`, `character < 0`, or `end_character <
                 character` on the same line).
         """
@@ -100,13 +100,6 @@ class IvyDiagnostic:
         if self.line < 0:
             raise ValueError(
                 f"IvyDiagnostic.line must be >= 0 (got {self.line}, code={self.code!r})"
-            )
-        # The dataclass field default is non-None, but callers can pass None
-        # at runtime (e.g. via dict-spread from legacy emit sites). Defensive
-        # check survives the type-system "unreachable" pyright lint.
-        if self.severity is None:  # type: ignore[unreachable]
-            raise ValueError(
-                f"IvyDiagnostic.severity must not be None (code={self.code!r})"
             )
         if self.code not in DIAGNOSTIC_REGISTRY:
             raise ValueError(

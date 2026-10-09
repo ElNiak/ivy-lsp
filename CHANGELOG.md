@@ -304,6 +304,11 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- `IvyDiagnostic`'s check that `severity` is not `None`. No producer passes
+  `None`: each passes a `DiagnosticSeverity` member or the field's default.
+  A caller that passes `None` now gets a diagnostic with no severity instead
+  of a `ValueError`, and `to_mcp_dict()` reports it as `"hint"`.
+
 - `IvyDiagnostic.from_dict()`, the helper that turned a legacy raw-dict
   diagnostic into the IR. Every producer builds `IvyDiagnostic` directly and
   `tests/test_no_raw_dict_diagnostics.py` forbids the raw-dict shape, so
