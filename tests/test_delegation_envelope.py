@@ -125,7 +125,8 @@ async def test_a_returned_call_writes_the_pair_naming_the_host(delegator):
     _hold_host()
     reply = _reply()
 
-    assert await _delegate(reply) is reply
+    result = await _delegate(reply)
+    assert result.structuredContent["outcome"] == reply.structuredContent["outcome"]
 
     rows = _rows(delegator)
     (start,) = _of(rows, "delegation_start")

@@ -434,6 +434,7 @@ async def _cleanup_sidecar(client: Any) -> None:
 
 from ivy_lsp.mcp.tools import full_output
 from ivy_lsp.mcp.tools.formatters import format_error, format_tool_result, has_formatter
+from ivy_lsp.mcp.tools.formatters.primitives import _format_context_banner
 
 
 def _truncate_if_needed(result_str: str) -> str:
@@ -621,6 +622,7 @@ async def _try_sidecar_delegation(
     runner_deadline: float,
     *,
     call: dict | None = None,
+    ctx: Any = None,
 ) -> Any | None:
     """Delegate a tool call to the sidecar process if available.
 
@@ -630,6 +632,10 @@ async def _try_sidecar_delegation(
     the file in the ``delegation_end`` row; see
     :mod:`ivy_lsp.mcp.tools.full_output`.
 
+    Every result this returns for a call it sent is stamped with this
+    process's ``_context`` and the route that ran it, and rendered again
+    (:func:`_stamp_delegated`); a reply lost in flight is stamped too.
+
     Args:
         tool_name: The tool being called.
         kwargs: The call's arguments, forwarded unchanged.
@@ -637,6 +643,8 @@ async def _try_sidecar_delegation(
             what the sidecar's own ``safe_tool`` enforces on it.
         call: The call's arguments with the tool's own defaults filled in,
             read when this process shapes the result; *kwargs* when omitted.
+        ctx: This process's tool context, whose metadata the stamp carries;
+            ``None`` stamps the route alone.
 
     Once a sidecar is held for the call, this process records it in its own
     session's event file: a ``delegation_start`` row before the send and a
@@ -701,28 +709,32 @@ async def _try_sidecar_delegation(
         # clause and ``recoverable`` once its store keeps the result (R8).
         logger.debug("[TOOL-ROUTE] %s -> lost in flight, not re-run", tool_name)
         record.close("lost")
+        lost = {
+            "success": False,
+            "tool": result.tool,
+            "elapsed_s": round(result.elapsed_s, 1),
+            "message": (
+                f"Connection to the Ivy engine was lost "
+                f"{round(result.elapsed_s)} s into {result.tool}; the call "
+                "may still complete on the engine."
+            ),
+        }
+        lost["_context"] = {**_context_for(ctx, lost), **record.route_fields()}
         return _error_result(
-            {
-                "success": False,
-                "tool": result.tool,
-                "elapsed_s": round(result.elapsed_s, 1),
-                "message": (
-                    f"Connection to the Ivy engine was lost "
-                    f"{round(result.elapsed_s)} s into {result.tool}; the call "
-                    "may still complete on the engine."
-                ),
-            },
+            lost,
             status=_outcome.INCOMPLETE,
             reason="still_computing",
         )
     if result is not None:
         fields = _returned_outcome(result)
-        if tool_name == "ivy_verify":
-            result, kept = _keep_delegated_verify(
-                result, kwargs if call is None else call
-            )
-            if kept is not None:
-                fields["full_output"] = kept
+        result = _stamp_delegated(
+            result,
+            tool_name,
+            ctx,
+            record.route_fields(),
+            fields,
+            call=kwargs if call is None else call,
+        )
         record.close("returned", **fields)
         return result
     logger.debug("[TOOL-ROUTE] %s -> local (sidecar fallback)", tool_name)
@@ -801,7 +813,7 @@ def _shape_local_verify(result: dict, mcp_ctx: Any, call: dict) -> None:
         )
 
 
-def _keep_delegated_verify(result: Any, call: dict) -> tuple[Any, str | None]:
+def _shape_delegated_verify(data: dict, call: dict) -> str | None:
     """Apply ``compact`` and the cut to a host's verify result, on this side.
 
     A marked result carries the whole output (or its head and tail): it is
@@ -809,26 +821,19 @@ def _keep_delegated_verify(result: Any, call: dict) -> tuple[Any, str | None]:
     unmarked one was already cut by its host, and the result says so.
 
     Args:
-        result: The host's ``CallToolResult``.
+        data: A copy of the host's structured result, changed in place.
         call: The call's arguments; ``compact`` absent means the tool's own
             default, on.
 
     Returns:
-        ``(result, field)``: the result rebuilt from its shaped structured
-        content and rendered again, or *result* unchanged when it carries no
-        structured content; and the ``full_output`` field's value, or
-        ``None`` when it carries none.
+        The ``full_output`` field's value, or ``None`` when it carries none.
     """
-    structured = getattr(result, "structuredContent", None)
-    if not isinstance(structured, dict):
-        return result, None
     from ivy_lsp.infra.config import get_config
 
     cfg = get_config()
-    data = dict(structured)
     compact = bool(call.get("compact", True))
     if full_output.WHOLE_MARK in data:
-        kept = full_output.keep(
+        return full_output.keep(
             data,
             compact=compact,
             call=call,
@@ -837,19 +842,112 @@ def _keep_delegated_verify(result: Any, call: dict) -> tuple[Any, str | None]:
             total_bytes=cfg.full_output_total_bytes,
             folder=full_output.session_folder(),
         )
-    else:
-        kept = full_output.unmarked_from_host(data, compact=compact)
-        if kept is None:
-            return result, None
-    rendered = _format_result("ivy_verify", data)
+    return full_output.unmarked_from_host(data, compact=compact)
+
+
+_TESTS_ROLE = {"client": "server", "server": "client", "mim": "network"}
+
+
+def _context_for(ctx: Any, result: dict) -> dict:
+    """The ``_context`` block this process gives *result*.
+
+    The workspace metadata of *ctx*, enriched from the result itself: the
+    scope's roles and name, and the include closure size a handler reported.
+
+    Args:
+        ctx: This process's tool context, or ``None`` for no metadata.
+        result: The result the block is for; read, never changed.
+
+    Returns:
+        The block; empty when there is nothing to say.
+    """
+    meta = ctx.build_context_metadata() if ctx is not None else {}
+    scope_role = result.get("scope_role")
+    if scope_role:
+        meta["ivy_role"] = scope_role
+        meta["tests_role"] = _TESTS_ROLE.get(scope_role, "unknown")
+    scope_name = result.get("scope")
+    if scope_name:
+        meta["mirror"] = scope_name
+    closure_size = result.get("include_closure_size")
+    if closure_size is not None:
+        meta["closure_size"] = closure_size
+    return meta
+
+
+def _stamp_delegated(
+    result: Any,
+    tool_name: str,
+    ctx: Any,
+    route: dict,
+    fields: dict,
+    *,
+    call: dict,
+) -> Any:
+    """Give a host's result this process's ``_context`` and the route, rendered.
+
+    The block is the one a local run of the call would carry, computed from
+    the result, plus the route that ran it; a block the host sent is
+    replaced. A verify result is shaped first (:func:`_shape_delegated_verify`).
+    The text is rendered again from the stamped result, so it opens with the
+    context banner; an error envelope renders as an error, with no banner. A
+    result with no structured dict gets the route's banner line in front of
+    its text and is otherwise left as sent.
+
+    Args:
+        result: The host's ``CallToolResult``.
+        tool_name: The delegated tool.
+        ctx: This process's tool context, or ``None``.
+        route: ``route`` and ``host_session_id``, from the delegation record.
+        fields: The ``delegation_end`` row's payload fields; gains
+            ``host_context`` (whether the host sent a block) and, for a
+            verify result, ``full_output`` when it carries one.
+        call: The call's arguments, for the verify shaping.
+
+    Returns:
+        The stamped result.
+    """
+    structured = getattr(result, "structuredContent", None)
+    fields["host_context"] = isinstance(structured, dict) and "_context" in structured
+    if not isinstance(structured, dict):
+        return _with_route_line(result, route)
+    data = dict(structured)
+    if tool_name == "ivy_verify":
+        kept = _shape_delegated_verify(data, call)
+        if kept is not None:
+            fields["full_output"] = kept
+    data["_context"] = {**_context_for(ctx, data), **route}
+    rendered = _format_result(tool_name, data)
     text = rendered if isinstance(rendered, str) else json.dumps(data, default=str)
-    return (
-        CallToolResult(
-            content=[TextContent(type="text", text=text)],
-            structuredContent=data,
-            isError=bool(getattr(result, "isError", False)),
-        ),
-        kept,
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structuredContent=data,
+        isError=bool(getattr(result, "isError", False)),
+    )
+
+
+def _with_route_line(result: Any, route: dict) -> Any:
+    """*result* with the route's banner line in front of its first text block.
+
+    Args:
+        result: A host's result that carries no structured dict.
+        route: ``route`` and ``host_session_id``.
+
+    Returns:
+        A copy with the line in front, or *result* unchanged when it has no
+        leading text block or the banner is switched off.
+    """
+    line = _format_context_banner({"_context": route})
+    content = getattr(result, "content", None)
+    if not line or not isinstance(content, list) or not content:
+        return result
+    first = content[0]
+    if not isinstance(first, TextContent):
+        return result
+    return CallToolResult(
+        content=[TextContent(type="text", text=line + "\n" + first.text), *content[1:]],
+        structuredContent=getattr(result, "structuredContent", None),
+        isError=bool(getattr(result, "isError", False)),
     )
 
 
@@ -920,11 +1018,11 @@ class _DelegationRecord:
 
     def _host(self) -> dict:
         """The port, its rule and the host's session id, for both rows."""
-        return {
-            "port": self.port,
-            "route": self.route,
-            "host_session_id": self.host_session_id,
-        }
+        return {"port": self.port, **self.route_fields()}
+
+    def route_fields(self) -> dict:
+        """The rule and the host's session id, as a delegated result carries them."""
+        return {"route": self.route, "host_session_id": self.host_session_id}
 
     def close(self, status: str, **fields: Any) -> None:
         """Write the ``delegation_end`` row and its server log line.
@@ -1377,7 +1475,8 @@ def safe_tool(_fn=None, *, ctx=None):
     4. Catches unhandled exceptions and returns a JSON error instead of
        crashing the sidecar process.
     5. Injects workspace context metadata into dict results before formatting
-       (when *ctx* is provided).
+       (when *ctx* is provided). A result a sidecar host returns is stamped
+       with this process's metadata too, plus the route that ran it.
 
     The wrapper is rebuilt with the original function's ``__globals__`` so
     that FastMCP can resolve ``ForwardRef`` type annotations (``Literal``,
@@ -1446,6 +1545,7 @@ def safe_tool(_fn=None, *, ctx=None):
                     call=(
                         _verify_call(fn, kwargs) if tool_name == "ivy_verify" else None
                     ),
+                    ctx=ctx,
                 )
             if sidecar_result is not None:
                 return sidecar_result
@@ -1559,23 +1659,7 @@ def safe_tool(_fn=None, *, ctx=None):
                 # Inject workspace context metadata into dict results
                 raw_dict = None
                 if ctx is not None and isinstance(result, dict):
-                    _ctx_meta = ctx.build_context_metadata()
-                    # Enrich with mirror info if handler provided scope
-                    scope_role = result.get("scope_role")
-                    if scope_role:
-                        _ctx_meta["ivy_role"] = scope_role
-                        _ctx_meta["tests_role"] = {
-                            "client": "server",
-                            "server": "client",
-                            "mim": "network",
-                        }.get(scope_role, "unknown")
-                    scope_name = result.get("scope")
-                    if scope_name:
-                        _ctx_meta["mirror"] = scope_name
-                    # Propagate closure size from handler result
-                    closure_size = result.get("include_closure_size")
-                    if closure_size is not None:
-                        _ctx_meta["closure_size"] = closure_size
+                    _ctx_meta = _context_for(ctx, result)
                     if _ctx_meta:
                         result["_context"] = _ctx_meta
                     raw_dict = result  # Capture before formatting
@@ -1791,6 +1875,7 @@ def safe_tool(_fn=None, *, ctx=None):
             "_with_install_warning": _with_install_warning,
             "_verify_call": _verify_call,
             "_shape_local_verify": _shape_local_verify,
+            "_context_for": _context_for,
             "json": json,
             "CallToolResult": CallToolResult,
             "TextContent": TextContent,

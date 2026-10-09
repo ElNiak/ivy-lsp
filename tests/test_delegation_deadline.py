@@ -243,7 +243,8 @@ async def test_a_reply_inside_the_scaled_deadline_returns_and_a_later_one_is_los
             _try_sidecar_delegation("ivy_verify", {"reply_after": 6.0}, runner),
         )
 
-    assert got_inside is inside
+    # The reply itself, re-rendered with the route's line in front.
+    assert got_inside.content[0].text.endswith("inside the margin")
     assert isinstance(got_late, CallToolResult)
     assert got_late.isError is True
     assert got_late.structuredContent["outcome"]["status"] == "INCOMPLETE"
@@ -416,7 +417,7 @@ async def test_a_failing_list_tools_on_a_warm_port_runs_the_tool_locally():
         session.list_tools.side_effect = RuntimeError("list_tools failed")
         await handler()
 
-    assert first is delegated
+    assert first.content[0].text.endswith("from the sidecar")
     assert session.list_tools.await_count == 2
     assert session.call_tool.await_count == 1
     assert calls == [120.0]
@@ -436,7 +437,7 @@ async def test_the_transport_reads_with_the_delegation_deadline():
             "ivy_verify", kwargs, _runner_deadline("ivy_verify", kwargs)
         )
 
-    assert result is reply
+    assert result.content[0].text.endswith(reply.content[0].text)
     assert transport.call_args.kwargs.get("sse_read_timeout") == 960.0
 
 

@@ -565,10 +565,12 @@ async def test_an_unmarked_cut_result_loses_the_old_note(caller):
     assert _every_kept_file(caller) == []
 
 
-async def test_an_unmarked_refusal_is_returned_unchanged(caller):
+async def test_an_unmarked_refusal_keeps_nothing_and_is_not_shaped(caller):
     refusal = _host_reply({"success": False, "message": "refused before any run"})
     result, _stub = await _delegate(refusal)
-    assert result is refusal
+    data = dict(result.structuredContent)
+    data.pop("_context")
+    assert data == refusal.structuredContent
     assert _every_kept_file(caller) == []
 
 

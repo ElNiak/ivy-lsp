@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ivy_lsp.infra.config import get_config
+from ivy_lsp.mcp.client import ROUTE_OWN, ROUTE_SLOT
 
 
 def _section(title: str, level: int = 3) -> str:
@@ -75,6 +76,8 @@ def _format_context_banner(data: dict) -> str:
     """Render a one-line workspace/scope context banner as a blockquote.
 
     Reads ``_context`` from the result dict (injected by safe_tool).
+    A delegated result's ``_context`` carries the route, rendered as a
+    ``Sidecar host`` part, alone when the caller had no workspace.
     Returns empty string when no context is available or when
     the ``no_context_banner`` setting (``IVY_LSP_NO_CONTEXT_BANNER``) is on.
     """
@@ -106,6 +109,28 @@ def _format_context_banner(data: dict) -> str:
         parts.append(
             f"**Mirror**: {mirror} (Ivy={ivy_role}, tests {tests_role}, {closure} files)"
         )
+    if "route" in ctx:
+        parts.append(_sidecar_host_part(ctx))
     if not parts:
         return ""
     return "> " + " | ".join(parts) + "\n"
+
+
+_RULE_WORDS = {ROUTE_OWN: "own", ROUTE_SLOT: "workspace slot"}
+
+
+def _sidecar_host_part(ctx: dict) -> str:
+    """The banner part naming the sidecar host that ran a delegated call.
+
+    Args:
+        ctx: A delegated result's ``_context``, which carries ``route`` (the rule
+            the host was held by, or ``None``) and ``host_session_id``.
+
+    Returns:
+        ``**Sidecar host**: <rule>, session <id>``, with ``rule not recorded``
+        and ``session not named`` standing in for a ``None``.
+    """
+    rule = _RULE_WORDS.get(ctx.get("route"), "rule not recorded")
+    session = ctx.get("host_session_id")
+    named = f"session {session}" if session else "session not named"
+    return f"**Sidecar host**: {rule}, {named}"
