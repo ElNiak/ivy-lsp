@@ -211,6 +211,17 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   skipped for lack of budget. The result fingerprint ledger still records
   every call, stored or not. The plugin's vendored copy of the contract
   follows.
+- The pre-warm thread says which stage was not requested. With
+  `IVY_LSP_PREWARM_MODEL=0` it logs `[INDEX-MODEL-SKIPPED]`, and with
+  `IVY_LSP_PREWARM_GRAPH=0` it logs `[INDEX-GRAPH-SKIPPED]`: once, at the
+  thread's start and before the workspace load, both stages off included.
+  `[MCP-PREWARM-SKIPPED]` still follows as the run's one thread-level token.
+  Until now a stage switched off logged nothing, so a reader of the model's
+  tokens met only `[INDEX-PREWARM]` and read "building" for as long as the
+  graph stage ran; the plugin now reads the model as "off" at once, and its
+  startup wait no longer waits for a model nobody requested. A skipped stage
+  token is never evidence that a model exists. The sidecar's
+  `[MCP-PREWARM] Model pre-warm disabled by config` line is unchanged.
 
 ### Removed
 
