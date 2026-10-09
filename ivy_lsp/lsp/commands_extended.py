@@ -374,6 +374,8 @@ def register_extended_commands(server: Any) -> None:
     core commands have been registered.
     """
 
+    # No client sends this request today. It is kept as the one request that
+    # returns a file's whole cached compile record.
     @server.feature("ivy/compiledModel")
     async def ivy_compiled_model(params: Any = None) -> Dict[str, Any]:
         return await _handle_compiled_model(server, params)
