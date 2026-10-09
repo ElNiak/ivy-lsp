@@ -381,7 +381,7 @@ def _main_impl(startup_t0: float) -> None:
     if cfg.debug_log:
         from ivy_lsp.infra.observability import init_tracer
 
-        ws_root = cfg.workspace or cfg.workspace_root or os.getcwd()
+        ws_root = cfg.workspace_root or os.getcwd()
         tracer = init_tracer(
             workspace_root=ws_root,
             log_path=cfg.debug_log_path,

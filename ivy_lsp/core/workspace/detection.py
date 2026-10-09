@@ -439,7 +439,7 @@ def detect_ivy_workspace(
     """Detect the correct Ivy workspace scope.
 
     Detection priority:
-        1. Explicit ``--workspace`` / ``IVY_LSP_WORKSPACE`` env var
+        1. Explicit ``--workspace`` / ``IVY_WORKSPACE_ROOT`` env var
         2. ``IVY_LSP_WORKSPACE_HINT`` env var → check for marker or PANTHER heuristic
         3. Walk up from *start_dir* looking for ``.ivyworkspace``
         4. Walk down 6 levels looking for ``.ivyworkspace``
@@ -457,7 +457,7 @@ def detect_ivy_workspace(
         A WorkspaceConfig with the detected workspace root and paths.
     """
     # 1. Explicit workspace
-    ws = explicit_workspace or get_config().workspace
+    ws = explicit_workspace or get_config().workspace_root
     if ws:
         ws = os.path.realpath(os.path.abspath(ws))
         logger.info("Using explicit workspace: %s", ws)

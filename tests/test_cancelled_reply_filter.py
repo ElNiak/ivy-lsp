@@ -76,7 +76,7 @@ def _isolated_config(monkeypatch, tmp_path):
             monkeypatch.delenv(name, raising=False)
     root = tmp_path / "cfg-root"
     root.mkdir()
-    monkeypatch.setenv("IVY_LSP_WORKSPACE", str(root))
+    monkeypatch.setenv("IVY_WORKSPACE_ROOT", str(root))
     reset_config()
     yield
     reset_config()

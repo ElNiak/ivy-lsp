@@ -94,7 +94,7 @@ class TestWorkspaceContextHasActiveWorkspace:
             "workspace_layers": [{"id": "default", "include_paths": []}],
         }
         (tmp_path / ".ivyworkspace").write_text(json.dumps(marker))
-        monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
+        monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
         monkeypatch.delenv("IVY_LSP_WORKSPACE_HINT", raising=False)
 
         ctx = WorkspaceContext.load(str(tmp_path))

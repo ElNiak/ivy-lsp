@@ -81,14 +81,13 @@ _REFUSE_TOOLS = ("ivy_verify", "ivy_compile", "ivy_iut_test", "ivy_assumptions")
 def _isolated(monkeypatch, tmp_path):
     """No config file, no inherited flag, no sidecar; a fresh config.
 
-    The config file is read from ``IVY_LSP_WORKSPACE``/``IVY_WORKSPACE_ROOT``
-    or the working directory, so both are cleared and the directory is a fresh
+    The config file is read from ``IVY_WORKSPACE_ROOT`` or the working
+    directory, so the variable is cleared and the directory is a fresh
     one. The process record itself is reset around every test by the autouse
     ``_reset_ivy_install_record`` fixture in ``tests/conftest.py``.
     """
     for name in (
         "IVY_LSP_REFUSE_ON_MISMATCH",
-        "IVY_LSP_WORKSPACE",
         "IVY_WORKSPACE_ROOT",
     ):
         monkeypatch.delenv(name, raising=False)

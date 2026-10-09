@@ -236,15 +236,23 @@ class TestDetectIvyWorkspace:
         assert config.workspace_root == str(tmp_workspace / "my_ws")
 
     def test_env_workspace_overrides(self, tmp_workspace, monkeypatch):
-        monkeypatch.setenv("IVY_LSP_WORKSPACE", str(tmp_workspace / "env_ws"))
+        monkeypatch.setenv("IVY_WORKSPACE_ROOT", str(tmp_workspace / "env_ws"))
         reset_config()
         config = detect_ivy_workspace(start_dir=str(tmp_workspace))
         assert config.detected_by == "explicit"
         assert config.workspace_root == str(tmp_workspace / "env_ws")
 
+    def test_the_retired_root_name_is_not_explicit(self, tmp_workspace, monkeypatch):
+        monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
+        monkeypatch.delenv("IVY_LSP_WORKSPACE_HINT", raising=False)
+        monkeypatch.setenv("IVY_LSP_WORKSPACE", str(tmp_workspace / "env_ws"))
+        reset_config()
+        config = detect_ivy_workspace(start_dir=str(tmp_workspace))
+        assert config.detected_by != "explicit"
+
     def test_env_workspace_hint(self, tmp_workspace, monkeypatch):
         # Clean env to avoid interference
-        monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
+        monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
         sub = tmp_workspace / "ivy-project"
         sub.mkdir()
         marker = {
@@ -259,7 +267,7 @@ class TestDetectIvyWorkspace:
         assert config.workspace_root == str(sub)
 
     def test_marker_walk_up(self, tmp_workspace, ivyworkspace_marker, monkeypatch):
-        monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
+        monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
         monkeypatch.delenv("IVY_LSP_WORKSPACE_HINT", raising=False)
         child = tmp_workspace / "sub" / "deep"
         child.mkdir(parents=True)
@@ -268,7 +276,7 @@ class TestDetectIvyWorkspace:
         assert config.workspace_root == str(tmp_workspace)
 
     def test_fallback_to_start_dir(self, isolated_tmp, monkeypatch):
-        monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
+        monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
         monkeypatch.delenv("IVY_LSP_WORKSPACE_HINT", raising=False)
         # Skip if TMPDIR fallback landed inside a real workspace tree
         if _walk_up_for_marker(str(isolated_tmp)):
@@ -288,7 +296,7 @@ class TestDetectIvyWorkspace:
         assert config.exclude_paths == ["vendor"]
 
     def test_panther_heuristic_detected(self, isolated_tmp, monkeypatch):
-        monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
+        monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
         monkeypatch.delenv("IVY_LSP_WORKSPACE_HINT", raising=False)
         # Skip if TMPDIR fallback landed inside a real workspace tree
         if _walk_up_for_marker(str(isolated_tmp)):
@@ -349,7 +357,7 @@ class TestResolveGitWorktree:
 class TestWorktreeWorkspaceDetection:
     def test_worktree_detects_panther_via_main_tree(self, isolated_tmp, monkeypatch):
         """detect_ivy_workspace should follow worktree link to find PANTHER structure."""
-        monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
+        monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
         monkeypatch.delenv("IVY_LSP_WORKSPACE_HINT", raising=False)
         # Skip if TMPDIR fallback landed inside a real workspace tree
         if _walk_up_for_marker(str(isolated_tmp)):
@@ -390,7 +398,7 @@ class TestWorktreeWorkspaceDetection:
 class TestHintWithHeuristic:
     def test_hint_with_panther_structure_and_markers(self, tmp_workspace, monkeypatch):
         """Hint pointing to a dir with PANTHER structure and protocol markers should work."""
-        monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
+        monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
         panther_ivy = tmp_workspace / "panther_ivy"
         pt = panther_ivy / "protocol-testing"
         pt.mkdir(parents=True)
@@ -898,7 +906,7 @@ class TestPantherHeuristicMarkerMerge:
 class TestSymlinkCanonicalization:
     def test_detect_ivy_workspace_resolves_symlinks(self, tmp_path, monkeypatch):
         """Verify detect_ivy_workspace returns canonical path when given a symlink."""
-        monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
+        monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
         monkeypatch.delenv("IVY_LSP_WORKSPACE_HINT", raising=False)
         reset_config()
 

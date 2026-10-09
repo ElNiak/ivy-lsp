@@ -27,7 +27,6 @@ def _isolated(monkeypatch, tmp_path):
         "IVY_LSP_TOOL_TIMEOUT_IVY_VERIFY",
         "IVY_LSP_TOOL_TIMEOUT_IVY_IUT_TEST",
         "IVY_LSP_TOOL_TIMEOUT_SCALE",
-        "IVY_LSP_WORKSPACE",
         "IVY_WORKSPACE_ROOT",
     ):
         monkeypatch.delenv(name, raising=False)

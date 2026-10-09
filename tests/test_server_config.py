@@ -25,7 +25,7 @@ class TestServerConfigFromEnv:
             cfg = ServerConfig.load()
         assert cfg.log_level == "INFO"
         assert cfg.activity_level == "phase"
-        assert cfg.workspace is None
+        assert cfg.workspace_root is None
         assert cfg.workspace_hint is None
         assert cfg.include_paths == []
         assert cfg.exclude_paths == []
@@ -125,13 +125,20 @@ class TestServerConfigFromEnv:
         with patch.dict(
             os.environ,
             {
-                "IVY_LSP_WORKSPACE": "/tmp/ws",
+                "IVY_WORKSPACE_ROOT": "/tmp/ws",
                 "IVY_LSP_WORKSPACE_HINT": "proto",
             },
         ):
             cfg = ServerConfig.load()
-        assert cfg.workspace == "/tmp/ws"
+        assert cfg.workspace_root == "/tmp/ws"
         assert cfg.workspace_hint == "proto"
+
+    def test_the_retired_root_name_is_not_read(self):
+        """``IVY_LSP_WORKSPACE`` is no key: every root reader takes ``workspace_root``."""
+        with patch.dict(os.environ, {"IVY_LSP_WORKSPACE": "/tmp/ws"}, clear=True):
+            cfg = ServerConfig.load()
+        assert not hasattr(cfg, "workspace")
+        assert cfg.workspace_root is None
 
     def test_compile_workers_floor_at_1(self):
         with patch.dict(os.environ, {"IVY_LSP_COMPILE_WORKERS": "0"}):

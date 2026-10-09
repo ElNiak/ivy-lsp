@@ -273,6 +273,18 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- The `IVY_LSP_WORKSPACE` environment variable and the `workspace`
+  configuration key it filled. The workspace root has one name,
+  `IVY_WORKSPACE_ROOT`: workspace detection's explicit step, the debug
+  tracer, the session logger's key and the search for `.ivy-lsp.yaml` all
+  read it (the file is looked for there, else in the current directory).
+  Until now detection and the configuration file preferred the old name
+  while the session logger preferred the new one. A process started by
+  hand with `IVY_LSP_WORKSPACE` alone no longer gets that root: detection
+  falls back to its markers and heuristics, and the configuration file is
+  read from the current directory. The plugin's launchers and the Serena
+  fork's Ivy server pass `IVY_WORKSPACE_ROOT`.
+
 - The custom LSP requests `ivy/capabilities` and `ivy/compileTest`. No client
   sent either: the editor gets the same tool checks from `ivy/serverStatus`
   and compiles through `ivy/compile`, and a model has `ivy_status` and

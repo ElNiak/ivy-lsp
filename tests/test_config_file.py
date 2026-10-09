@@ -47,7 +47,7 @@ def cfg_root(monkeypatch, tmp_path):
             monkeypatch.delenv(name, raising=False)
     root = tmp_path / "root"
     root.mkdir()
-    monkeypatch.setenv("IVY_LSP_WORKSPACE", str(root))
+    monkeypatch.setenv("IVY_WORKSPACE_ROOT", str(root))
     return root
 
 
@@ -126,24 +126,37 @@ class TestPrecedence:
 
 
 # ---------------------------------------------------------------------------
-# 2. Root: IVY_LSP_WORKSPACE > IVY_WORKSPACE_ROOT > cwd
+# 2. Root: IVY_WORKSPACE_ROOT > cwd
 # ---------------------------------------------------------------------------
 
 
 def test_root_precedence(cfg_root, monkeypatch, tmp_path):
     dirs = {}
-    for name, value in (("ws", 1001), ("wsroot", 1002), ("cwd", 1003)):
+    for name, value in (("wsroot", 1002), ("cwd", 1003)):
         d = tmp_path / name
         d.mkdir()
         _write(d, f"max_result_chars: {value}\n")
         dirs[name] = d
-    monkeypatch.setenv("IVY_LSP_WORKSPACE", str(dirs["ws"]))
     monkeypatch.setenv("IVY_WORKSPACE_ROOT", str(dirs["wsroot"]))
     monkeypatch.chdir(dirs["cwd"])
-    assert _fresh().max_result_chars == 1001
-    monkeypatch.delenv("IVY_LSP_WORKSPACE")
     assert _fresh().max_result_chars == 1002
     monkeypatch.delenv("IVY_WORKSPACE_ROOT")
+    assert _fresh().max_result_chars == 1003
+
+
+def test_the_retired_root_name_does_not_locate_the_file(
+    cfg_root, monkeypatch, tmp_path
+):
+    """``IVY_LSP_WORKSPACE`` alone leaves the root at the current directory."""
+    dirs = {}
+    for name, value in (("old", 1001), ("cwd", 1003)):
+        d = tmp_path / name
+        d.mkdir()
+        _write(d, f"max_result_chars: {value}\n")
+        dirs[name] = d
+    monkeypatch.delenv("IVY_WORKSPACE_ROOT")
+    monkeypatch.setenv("IVY_LSP_WORKSPACE", str(dirs["old"]))
+    monkeypatch.chdir(dirs["cwd"])
     assert _fresh().max_result_chars == 1003
 
 
@@ -288,7 +301,6 @@ class TestBadFile:
 # ---------------------------------------------------------------------------
 
 _BOOTSTRAP = [
-    ("workspace", "IVY_LSP_WORKSPACE", "/elsewhere/ws"),
     ("workspace_root", "IVY_WORKSPACE_ROOT", "/elsewhere/wsroot"),
     ("workspace_hint", "IVY_LSP_WORKSPACE_HINT", "/elsewhere/hint"),
     ("log_level", "IVY_LSP_LOG_LEVEL", "DEBUG"),
@@ -1143,7 +1155,7 @@ import threading
 from pathlib import Path
 
 root = Path(sys.argv[1])
-os.environ["IVY_LSP_WORKSPACE"] = str(root)
+os.environ["IVY_WORKSPACE_ROOT"] = str(root)
 os.environ["IVY_OBSERVABILITY_DIR"] = str(root / "obs")
 os.environ["IVY_OBSERVABILITY_ENABLED"] = "1"
 os.environ["IVY_SESSION_ID"] = "session-a"

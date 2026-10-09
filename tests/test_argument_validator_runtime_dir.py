@@ -611,7 +611,9 @@ def runtime_env(monkeypatch, tmp_path):
             monkeypatch.delenv(name, raising=False)
     root = tmp_path / "cfgroot"
     root.mkdir()
-    monkeypatch.setenv("IVY_LSP_WORKSPACE", str(root))
+    # The config file is found through the working directory, so the workspace
+    # root stays unset and the log-dir fallbacks below are the ones reached.
+    monkeypatch.chdir(root)
     rt = tmp_path / "rt"
     rt.mkdir()
 

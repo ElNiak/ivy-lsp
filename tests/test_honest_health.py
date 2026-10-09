@@ -34,7 +34,7 @@ def cfg_root(monkeypatch, tmp_path):
             monkeypatch.delenv(name, raising=False)
     root = tmp_path / "root"
     root.mkdir()
-    monkeypatch.setenv("IVY_LSP_WORKSPACE", str(root))
+    monkeypatch.setenv("IVY_WORKSPACE_ROOT", str(root))
     monkeypatch.chdir(tmp_path)
     reset_config()
     yield root

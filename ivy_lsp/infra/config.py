@@ -14,8 +14,7 @@ order of precedence:
    row) and ``ivy_install`` (``refuse_on_mismatch``, ``canonical_root``);
 3. the built-in default.
 
-The root is ``IVY_LSP_WORKSPACE``, else ``IVY_WORKSPACE_ROOT``, else the current
-directory. The file is read once, at the first :func:`get_config`, and again only
+The root is ``IVY_WORKSPACE_ROOT``, else the current directory. The file is read once, at the first :func:`get_config`, and again only
 when ``IVY_SESSION_ID`` changes. A bad file never stops the server: each problem
 logs one WARNING naming the file and the key, and the loader continues with the
 defaults plus the environment.
@@ -58,7 +57,6 @@ _DEFAULT_ROW = "default"
 # Env-only keys, refused in the file. The last three have no ServerConfig field:
 # the log bootstrap reads them straight from the environment.
 _BOOTSTRAP_ENV = {
-    "workspace": "IVY_LSP_WORKSPACE",
     "workspace_root": "IVY_WORKSPACE_ROOT",
     "workspace_hint": "IVY_LSP_WORKSPACE_HINT",
     "log_level": "IVY_LSP_LOG_LEVEL",
@@ -99,7 +97,6 @@ _KEYS: tuple[_Key, ...] = (
     _Key("log_level", "str", "IVY_LSP_LOG_LEVEL", "INFO", upper=True, bootstrap=True),
     _Key("activity_level", "str", "IVY_LSP_ACTIVITY_LEVEL", "phase"),
     # Workspace
-    _Key("workspace", "opt_str", "IVY_LSP_WORKSPACE", bootstrap=True),
     _Key("workspace_root", "opt_str", "IVY_WORKSPACE_ROOT", bootstrap=True),
     _Key("workspace_hint", "opt_str", "IVY_LSP_WORKSPACE_HINT", bootstrap=True),
     _Key("include_paths", "csv", "IVY_LSP_INCLUDE_PATHS"),
@@ -354,7 +351,6 @@ class ServerConfig:
     activity_level: str = "phase"
 
     # Workspace
-    workspace: str | None = None
     workspace_root: str | None = None
     workspace_hint: str | None = None
     include_paths: List[str] = field(default_factory=list)
@@ -624,12 +620,10 @@ def _config_root() -> Path | None:
     """The directory that may hold ``.ivy-lsp.yaml``.
 
     Returns:
-        ``IVY_LSP_WORKSPACE``, else ``IVY_WORKSPACE_ROOT``, else the current
-        directory (``None`` when even that is gone).
+        ``IVY_WORKSPACE_ROOT``, else the current directory (``None`` when even
+        that is gone).
     """
-    explicit = os.environ.get("IVY_LSP_WORKSPACE") or os.environ.get(
-        "IVY_WORKSPACE_ROOT"
-    )
+    explicit = os.environ.get("IVY_WORKSPACE_ROOT")
     if explicit:
         return Path(explicit)
     try:

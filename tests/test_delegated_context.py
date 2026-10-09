@@ -74,7 +74,7 @@ def delegator(monkeypatch, tmp_path):
             monkeypatch.delenv(name, raising=False)
     root = tmp_path / "root"
     root.mkdir()
-    monkeypatch.setenv("IVY_LSP_WORKSPACE", str(root))
+    monkeypatch.setenv("IVY_WORKSPACE_ROOT", str(root))
     monkeypatch.setenv("IVY_LSP_DEBUG_LOG", "1")
     monkeypatch.setenv("IVY_OBSERVABILITY_ENABLED", "1")
     monkeypatch.setenv("IVY_OBSERVABILITY_DIR", str(tmp_path / "obs"))

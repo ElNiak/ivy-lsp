@@ -35,7 +35,6 @@ _ENV_LOGGER = "ivy_lsp.core.environment"
 # config file's location, or workspace detection away from the tmp dirs here.
 _STEERING_ENV = (
     "IVY_CANONICAL_ROOT",
-    "IVY_LSP_WORKSPACE",
     "IVY_WORKSPACE_ROOT",
     "IVY_LSP_WORKSPACE_HINT",
 )

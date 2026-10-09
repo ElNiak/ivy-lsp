@@ -149,7 +149,7 @@ def ws(tmp_path, monkeypatch):
     }
     (tmp_path / ".ivyworkspace").write_text(json.dumps(marker))
     # Ensure no env vars leak into detection
-    monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
+    monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
     monkeypatch.delenv("IVY_LSP_WORKSPACE_HINT", raising=False)
     return tmp_path
 

@@ -169,7 +169,6 @@ def _make_workspace_config(ws_root):
 @pytest.fixture
 def clean_env(monkeypatch):
     """Ensure no IVY_LSP_* env vars leak into workspace detection."""
-    monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
     monkeypatch.delenv("IVY_LSP_WORKSPACE_HINT", raising=False)
     monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
 

@@ -125,7 +125,7 @@ def ws(tmp_path, monkeypatch):
         "workspace_layers": [{"id": "default", "include_paths": ["protocol-testing"]}],
     }
     (tmp_path / ".ivyworkspace").write_text(json.dumps(marker))
-    monkeypatch.delenv("IVY_LSP_WORKSPACE", raising=False)
+    monkeypatch.delenv("IVY_WORKSPACE_ROOT", raising=False)
     monkeypatch.delenv("IVY_LSP_WORKSPACE_HINT", raising=False)
     return tmp_path
 

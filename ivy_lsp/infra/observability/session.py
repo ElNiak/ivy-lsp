@@ -650,7 +650,7 @@ def get_session_logger(*, session_dir: str | None = None) -> SessionEventLogger:
         session_id=session_id,
         enabled=cfg.observability_enabled and session_id is not None,
         observability_dir=cfg.observability_dir,
-        workspace_root=cfg.workspace_root or cfg.workspace,
+        workspace_root=cfg.workspace_root,
     )
 
     global _logger, _logger_key, _warned_unresolved
