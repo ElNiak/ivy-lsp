@@ -17,6 +17,24 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- Each session keeps its own workspace selection. `ivy_workspace(set)` and
+  `clear` save it in `workspace.json` at the top level of the session's Session
+  folder, and both servers restore their own session's file at a start, the MCP
+  server before its pre-warm and the Language Server before its first pass. A
+  session with no file has never chosen and starts from the starting workspace:
+  `IVY_STARTING_WORKSPACE`, else the plugin option `starting_workspace`, read by
+  `infra.config.starting_workspace()` (variable first; six ASCII whitespace
+  characters stripped), resolved against the root's groups, else no workspace. A
+  starting workspace naming no group selects nothing, with a warning. A cleared
+  file is kept, so a resumed session stays cleared; an unreadable one counts as
+  no file. With no session resolved, a choice is kept in memory only and the
+  reply's `note` says so. `set_by` gains `starting_workspace`, and `get` then
+  adds `source` and, when nothing is selected, `note`. Each server logs one
+  `Workspace selection at start: …` line. `<root>/.ivy-workspace-state.json` is
+  no longer read or written; `ActiveWorkspace.load` returns `None` for a missing
+  or unreadable file, and `WorkspaceContext.load_active_workspace` takes the
+  session id (its marker tie-break, which nothing wrote, is gone). ADR 0001
+  gains a dated addendum.
 - The editor's `ivy/verify`, `ivy/compile` and `ivy/showModel`, and the deep
   check every save runs, now run Ivy through `core/verification.py`'s runners,
   as the MCP tools do: under the server's own interpreter, from the file's own
