@@ -339,3 +339,74 @@ class TestSidecarStart:
             "MCP sidecar not available (missing dependency: No module named 'mcp') — "
             "MCP tools will not be served via HTTP"
         ) in lines
+
+    @staticmethod
+    def _fastmcp_without_streamable_http(sse_calls):
+        """A FastMCP with ``sse_app()`` and no ``streamable_http_app()``."""
+
+        class _SseOnly:
+            def sse_app(self):
+                sse_calls.append(True)
+                return object()
+
+        return _SseOnly()
+
+    @staticmethod
+    def _no_server(monkeypatch):
+        """Make ``uvicorn.Config`` raise, so no serve can bind a port."""
+        import uvicorn
+
+        class _Configured(Exception):
+            """Raised where a server would be configured."""
+
+        def _config(*_args, **_kwargs):
+            raise _Configured
+
+        monkeypatch.setattr(uvicorn, "Config", _config)
+
+    async def test_a_fastmcp_without_streamable_http_stops_the_serve(self, monkeypatch):
+        from ivy_lsp.mcp import sidecar
+
+        self._no_server(monkeypatch)
+        sse_calls: list[bool] = []
+
+        with pytest.raises(AttributeError, match="streamable_http_app"):
+            await sidecar._serve_mcp_http(
+                self._fastmcp_without_streamable_http(sse_calls), 0, "/no-such-root"
+            )
+
+        assert sse_calls == []
+
+    def test_the_start_reports_it_as_the_sidecar_crashing(self, monkeypatch, caplog):
+        import ivy_lsp.mcp.context as context_mod
+        import ivy_lsp.mcp.server as server_mod
+        from ivy_lsp.mcp import sidecar
+
+        self._no_server(monkeypatch)
+        sse_calls: list[bool] = []
+        monkeypatch.setattr(
+            context_mod.ToolContext,
+            "from_lsp_server",
+            staticmethod(lambda _server: types.SimpleNamespace(root="/no-such-root")),
+        )
+        monkeypatch.setattr(
+            server_mod,
+            "create_mcp_app",
+            lambda _ctx: self._fastmcp_without_streamable_http(sse_calls),
+        )
+        monkeypatch.setattr(sidecar, "_find_available_port", lambda _start: 19999)
+        monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: None)
+        monkeypatch.setattr(
+            sidecar, "_write_port_file", lambda _root, _port: "/no-such-root/port"
+        )
+        monkeypatch.setattr(sidecar, "_reap_session_slots", lambda _root, _keep: None)
+        caplog.set_level(logging.ERROR, logger="ivy_lsp.mcp.sidecar")
+
+        thread, *_ = sidecar.start_mcp_http_thread(object())
+        thread.join(timeout=10)
+
+        [crash] = [
+            r for r in caplog.records if r.getMessage() == "MCP HTTP sidecar crashed"
+        ]
+        assert crash.exc_info[0] is AttributeError
+        assert sse_calls == []

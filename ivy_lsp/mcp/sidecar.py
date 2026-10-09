@@ -603,19 +603,7 @@ async def _serve_mcp_http(
         return
 
     # FastMCP exposes an ASGI app via streamable_http_app()
-    try:
-        asgi_app = mcp_app.streamable_http_app()
-    except AttributeError:
-        # Fallback: try sse_app() for older mcp versions
-        try:
-            asgi_app = mcp_app.sse_app()
-            logger.info("Using SSE transport (mcp <1.8)")
-        except AttributeError:
-            logger.error(
-                "FastMCP has no streamable_http_app() or sse_app() — "
-                "upgrade mcp package to >= 1.0"
-            )
-            return
+    asgi_app = mcp_app.streamable_http_app()
 
     # Wrap the ASGI app with a health-check middleware
     sidecar_start_time = _time.monotonic()

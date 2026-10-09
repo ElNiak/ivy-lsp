@@ -273,6 +273,13 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- The MCP sidecar's fallback to the SSE transport. The sidecar serves
+  streamable HTTP only, the one transport the engine's delegating client
+  speaks, and every mcp release the engine accepts (`>=1.26.0,<2`) provides
+  it. An installed mcp whose FastMCP has no `streamable_http_app()` now fails
+  the sidecar's start, which logs the `AttributeError` as a sidecar crash;
+  until now that sidecar served SSE, which no client reads.
+
 - The `IVY_LSP_WORKSPACE` environment variable and the `workspace`
   configuration key it filled. The workspace root has one name,
   `IVY_WORKSPACE_ROOT`: workspace detection's explicit step, the debug
