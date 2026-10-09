@@ -936,16 +936,14 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
 
         async def _deep():
             try:
-                import os
-
                 from ivy_lsp.lsp.commands_helpers import (
                     _find_enclosing_test,
-                    _resolve_via_staging,
+                    _runner_staging,
                 )
 
                 enclosing = _find_enclosing_test(server, filepath)
                 if enclosing is not None:
-                    deep_filepath = _resolve_via_staging(server, enclosing)
+                    deep_filepath = enclosing
                 elif not _EXPORT_RE.search(source):
                     # Module file without test scope — can't compile standalone.
                     # Still trigger a diagnostic refresh so pull clients re-request
@@ -960,10 +958,9 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                         )
                     return
                 else:
-                    deep_filepath = _resolve_via_staging(server, filepath)
+                    deep_filepath = filepath
                 deep = await run_deep_diagnostics(
-                    deep_filepath,
-                    cwd=os.path.dirname(deep_filepath),
+                    deep_filepath, **_runner_staging(server)
                 )
                 server.diagnostic_cache.update_deep(uri, deep)
                 _publish_cached(uri, doc_version, diags + deep)

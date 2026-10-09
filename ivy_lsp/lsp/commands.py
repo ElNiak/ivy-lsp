@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any, Dict
 
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+from ivy_lsp.core.verification import run_ivy_check, run_ivy_compile, run_ivy_show
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
 from ivy_lsp.infra.utils import uri_to_path
@@ -17,11 +17,11 @@ from ivy_lsp.lsp.commands_helpers import (
     _collect_all_isolates,
     _detect_isolate_from_params,
     _find_enclosing_test,
-    _get_compile_env,
+    _ivy_missing_result,
     _redirect_to_enclosing_test,
     _refresh_open_diagnostics_async,
-    _resolve_via_staging,
-    _run_tool,
+    _run_runner,
+    _runner_staging,
     _track_end,
     _track_error,
     _track_start,
@@ -48,21 +48,24 @@ def register(server: Any) -> None:
         )
 
         op_id = _track_start(server, "verify", filepath)
-        staged_filepath = _resolve_via_staging(server, filepath)
-        cmd = ["ivy_check"]
-        if isolate:
-            cmd.append(f"isolate={_validate_ivy_param(isolate)}")
-        elif redirected:
-            cmd.append("coi=false")
-        cmd.append(staged_filepath)
+        missing = _ivy_missing_result("ivy_check", "ivy/verify")
+        if missing is not None:
+            _track_end(server, op_id, missing)
+            return missing
+        checked_isolate = _validate_ivy_param(isolate) if isolate else None
 
         try:
-            result = await _run_tool(
-                cmd,
-                get_config().verify_timeout,
+            result = await _run_runner(
                 server,
                 token,
-                cwd=os.path.dirname(staged_filepath),
+                "ivy_check",
+                run_ivy_check(
+                    filepath,
+                    isolate=checked_isolate,
+                    timeout=get_config().verify_timeout,
+                    coi=not (redirected and not isolate),
+                    **_runner_staging(server),
+                ),
             )
             result["isolate"] = isolate
 
@@ -118,21 +121,24 @@ def register(server: Any) -> None:
             filepath = enclosing_test
 
         op_id = _track_start(server, "compile", filepath)
+        missing = _ivy_missing_result("ivy_to_cpp", "ivy/compile")
+        if missing is not None:
+            _track_end(server, op_id, missing)
+            return missing
+        checked_target = _validate_ivy_param(target)
 
-        staged_filepath = _resolve_via_staging(server, filepath)
-        cmd = [
-            "ivyc",
-            f"target={_validate_ivy_param(target)}",
-            os.path.basename(staged_filepath),
-        ]
         try:
-            result = await _run_tool(
-                cmd,
-                get_config().tool_compile_timeout,
+            result = await _run_runner(
                 server,
                 token,
-                cwd=os.path.dirname(staged_filepath),
-                env=_get_compile_env(),
+                "ivyc",
+                run_ivy_compile(
+                    filepath,
+                    workspace_root=getattr(server.indexer, "_workspace_root", ""),
+                    target=checked_target,
+                    timeout=get_config().tool_compile_timeout,
+                    **_runner_staging(server),
+                ),
             )
             _track_end(server, op_id, result)
             return result
@@ -171,20 +177,24 @@ def register(server: Any) -> None:
         )
 
         op_id = _track_start(server, "showModel", filepath)
-        staged_filepath = _resolve_via_staging(server, filepath)
-        cmd = ["ivy_show"]
-        if isolate:
-            cmd.append(f"isolate={_validate_ivy_param(isolate)}")
-        elif redirected:
-            cmd.append("coi=false")
-        cmd.append(staged_filepath)
+        missing = _ivy_missing_result("ivy_show", "ivy/showModel")
+        if missing is not None:
+            _track_end(server, op_id, missing)
+            return missing
+        checked_isolate = _validate_ivy_param(isolate) if isolate else None
+
         try:
-            result = await _run_tool(
-                cmd,
-                get_config().show_model_timeout,
+            result = await _run_runner(
                 server,
                 token,
-                cwd=os.path.dirname(staged_filepath),
+                "ivy_show",
+                run_ivy_show(
+                    filepath,
+                    isolate=checked_isolate,
+                    timeout=get_config().show_model_timeout,
+                    coi=not (redirected and not isolate),
+                    **_runner_staging(server),
+                ),
             )
             result["isolate"] = isolate
             _track_end(server, op_id, result)

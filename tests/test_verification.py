@@ -230,6 +230,19 @@ async def test_run_ivy_check_defaults_are_the_whole_isolate_run():
 
 
 @pytest.mark.asyncio
+async def test_run_ivy_check_coi_false_precedes_isolate():
+    """``coi=False`` adds ``coi=false``, before ``isolate=``, as ``run_ivy_show``."""
+    cmd = await _check_argv(isolate="iso", coi=False)
+    assert cmd[3:] == ["coi=false", "isolate=iso", "model.ivy"]
+
+
+@pytest.mark.asyncio
+async def test_run_ivy_check_coi_default_adds_nothing():
+    cmd = await _check_argv(isolate="iso")
+    assert not any(arg.startswith("coi=") for arg in cmd)
+
+
+@pytest.mark.asyncio
 async def test_run_ivy_check_timed_phase_payload_carries_action_and_seed():
     """The phase record names what was asked, beside ``isolate``."""
     mock_result = SubprocessResult(

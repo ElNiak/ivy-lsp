@@ -5,49 +5,70 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import shutil
 import sys
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Awaitable, Dict, List, Optional, Sequence, Union
 
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+from ivy_lsp.core.environment import ivy_entry_importable
 from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
 from ivy_lsp.infra.utils import uri_to_path
-from ivy_lsp.infra.utils.async_subprocess import run_ivy_subprocess
 
 logger = logging.getLogger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 
-def _find_tool(name: str) -> Optional[str]:
-    """Check if an Ivy CLI tool is available on PATH."""
-    return shutil.which(name)
+def _runner_staging(server: Any) -> Dict[str, Any]:
+    """Return the ``staging_dir`` and ``resolver`` a runner stages a file with.
 
+    The runners of :mod:`ivy_lsp.core.verification` pick the directory Ivy runs
+    in from these two: the file's own layer staging directory in a layered
+    workspace, the flat root only in an unlayered one. The MCP tools pass the
+    same pair, read from the same include resolver.
 
-def _resolve_via_staging(server: Any, filepath: str) -> str:
-    """Return the staging-directory path for *filepath* if available.
+    Args:
+        server: The language server.
 
-    Ivy's ``import_module()`` resolves ``include`` directives relative
-    to the **process CWD** (via bare ``open(fname, 'r')``), *not* the
-    input file's directory.  Callers must therefore also pass
-    ``cwd=os.path.dirname(staged_path)`` to ``_run_tool()`` so the
-    subprocess CWD points into the staging directory where every
-    workspace ``.ivy`` file has a flat symlink.
-
-    Falls back to the original path when the server has no active
-    staging directory or the file's basename is not in the staging map.
+    Returns:
+        ``{"staging_dir": ..., "resolver": ...}``, each None when the server
+        has no indexer or no resolver yet.
     """
-    try:
-        resolver = server.indexer.resolver
-    except AttributeError:
-        return filepath
+    indexer = getattr(server, "indexer", None)
+    resolver = getattr(indexer, "resolver", None)
+    return {
+        "staging_dir": getattr(resolver, "_staging_dir", None),
+        "resolver": resolver,
+    }
 
-    staged = resolver.get_staged_path(filepath)
-    if staged is not None:
-        return staged
-    return filepath
+
+def _ivy_missing_result(module: str, command: str) -> Optional[Dict[str, Any]]:
+    """Return the editor's refusal when ``ivy.<module>`` cannot be imported.
+
+    The runners start Ivy under this server's own interpreter, so Ivy must be
+    importable there; a console script on PATH does not count.
+
+    Args:
+        module: The Ivy entry module, e.g. ``"ivy_check"``.
+        command: The editor command's name, as the refusal names it.
+
+    Returns:
+        None when the module is importable; otherwise a failed result in the
+        shape the editor reads.
+    """
+    if ivy_entry_importable(module):
+        return None
+    return {
+        "success": False,
+        "message": (
+            f"ivy.{module} is not importable by this server's interpreter "
+            f"({sys.executable}). {command} runs Ivy in that interpreter, so "
+            "Ivy must be installed into it."
+        ),
+        "output": [],
+        "duration": 0.0,
+    }
 
 
 def _detect_isolate_at_position(
@@ -188,56 +209,28 @@ def _find_enclosing_test(
     return None
 
 
-def _get_compile_env() -> Optional[Dict[str, str]]:
-    """Build environment with system include/lib paths for C++ compilation.
-
-    On macOS, Homebrew installs headers/libs outside the default compiler
-    search paths. This adds them via CPLUS_INCLUDE_PATH and LIBRARY_PATH
-    so that g++ (invoked by ivyc) can find Z3, OpenSSL, etc.
-    """
-    if sys.platform != "darwin":
-        return None
-
-    env = dict(os.environ)
-    extra_includes: List[str] = []
-    extra_libs: List[str] = []
-
-    for prefix in ("/opt/homebrew", "/usr/local"):
-        inc = os.path.join(prefix, "include")
-        lib = os.path.join(prefix, "lib")
-        if os.path.isdir(inc):
-            extra_includes.append(inc)
-        if os.path.isdir(lib):
-            extra_libs.append(lib)
-
-    if not extra_includes and not extra_libs:
-        return None
-
-    if extra_includes:
-        existing = env.get("CPLUS_INCLUDE_PATH", "")
-        env["CPLUS_INCLUDE_PATH"] = os.pathsep.join(
-            filter(None, [existing] + extra_includes)
-        )
-    if extra_libs:
-        existing = env.get("LIBRARY_PATH", "")
-        env["LIBRARY_PATH"] = os.pathsep.join(filter(None, [existing] + extra_libs))
-
-    return env
-
-
-async def _run_tool(
-    cmd: List[str],
-    timeout: float,
+async def _run_runner(
     server: Any,
-    token: Optional[Union[str, int]] = None,
-    cwd: Optional[str] = None,
-    env: Optional[Dict[str, str]] = None,
+    token: Optional[Union[str, int]],
+    tool: str,
+    run: Awaitable[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Run an Ivy CLI tool as async subprocess with progress reporting.
+    """Await one Ivy runner under work-done progress; return the editor's shape.
 
-    Delegates to :func:`run_ivy_subprocess` for bounded-concurrency
-    execution and wraps the result with LSP work-done progress
-    notifications.
+    The VS Code extension reads ``success``, ``message``, ``output`` (one
+    string per line) and ``duration``. A runner returns ``success``,
+    ``error_summary``, ``raw_output`` and ``duration_seconds``; this converts
+    one into the other. ``message`` is ``"OK"`` on success and the runner's
+    error summary otherwise.
+
+    Args:
+        server: The language server.
+        token: The client's work-done progress token, or None.
+        tool: The Ivy tool's name, shown in the progress message.
+        run: The runner call, not yet awaited.
+
+    Returns:
+        ``success``, ``message``, ``output`` and ``duration``.
     """
     if token is not None:
         # Skip progress if the client doesn't support work-done progress
@@ -251,7 +244,7 @@ async def _run_tool(
                     token,
                     lsp.WorkDoneProgressBegin(
                         title="Ivy",
-                        message=f"Running {cmd[0]}...",
+                        message=f"Running {tool}...",
                         cancellable=True,
                     ),
                 )
@@ -260,19 +253,7 @@ async def _run_tool(
                 token = None  # fall back to no progress
 
     try:
-        result = await run_ivy_subprocess(
-            cmd,
-            timeout=timeout,
-            cwd=cwd,
-            env=env,
-        )
-
-        return {
-            "success": result.success,
-            "message": result.message,
-            "output": result.output_lines,
-            "duration": result.duration,
-        }
+        result = await run
     finally:
         if token is not None:
             try:
@@ -285,6 +266,13 @@ async def _run_tool(
                     token,
                     exc_info=True,
                 )
+
+    return {
+        "success": result["success"],
+        "message": "OK" if result["success"] else result["error_summary"],
+        "output": result["raw_output"].splitlines(),
+        "duration": result["duration_seconds"],
+    }
 
 
 def _redirect_to_enclosing_test(
@@ -424,37 +412,6 @@ def _track_error(srv: Any, op_id: Optional[str], exc: Exception) -> None:
     tracker.operation_tracker.record_end(
         op_id, success=False, message=str(exc), duration=0.0
     )
-
-
-def _refresh_open_diagnostics_sync(srv: Any) -> None:
-    """Re-publish diagnostics for all open documents (sequential).
-
-    Called from non-async contexts. For async callers prefer
-    :func:`_refresh_open_diagnostics_async` which processes
-    documents in parallel.
-    """
-    from ivy_lsp.lsp.diagnostics.compute import compute_diagnostics
-
-    try:
-        items = list(srv.workspace.text_documents.items())
-    except (AttributeError, TypeError):
-        return
-
-    for uri, doc in items:
-        if not uri.startswith("file://"):
-            continue
-        filepath = uri_to_path(uri)
-        try:
-            diags = compute_diagnostics(
-                srv.parser, doc.source or "", filepath, srv.indexer
-            )
-            srv.text_document_publish_diagnostics(
-                lsp.PublishDiagnosticsParams(
-                    uri=uri, version=doc.version, diagnostics=diags
-                )
-            )
-        except Exception:
-            logger.warning("Failed to refresh diagnostics for %s", uri, exc_info=True)
 
 
 async def _refresh_open_diagnostics_async(srv: Any) -> None:

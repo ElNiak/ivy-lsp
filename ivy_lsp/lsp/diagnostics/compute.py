@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from lsprotocol import types as lsp
@@ -821,55 +822,63 @@ def parse_ivy_check_output(output: str) -> List[IvyDiagnostic]:
 
 async def run_deep_diagnostics(
     filepath: str,
-    ivy_check_cmd: str = "ivy_check",
-    cwd: Optional[str] = None,
+    staging_dir: Optional[str] = None,
+    resolver: Any = None,
     timeout: float = 30.0,
 ) -> List[lsp.Diagnostic]:
-    """Run ivy_check as subprocess and convert output to diagnostics.
+    """Run ivy_check on *filepath* and convert its output to diagnostics.
 
-    Routes through ``run_ivy_subprocess`` for semaphore enforcement,
-    PID tracking, and process-group kill on timeout.
+    Runs through :func:`ivy_lsp.core.verification.run_ivy_check`, so Ivy is
+    staged and started as the MCP tools start it: in the file's own layer
+    staging directory, under this server's interpreter.
+
+    Args:
+        filepath: The ``.ivy`` file to check.
+        staging_dir: The flat staging root, or None.
+        resolver: The workspace's ``IncludeResolver``, or None.
+        timeout: Wall-clock seconds before the check is killed.
+
+    Returns:
+        The check's diagnostics; empty when Ivy is not importable by this
+        interpreter, when the check timed out, or when it could not run.
     """
-    from ivy_lsp.infra.utils.async_subprocess import run_ivy_subprocess
+    from ivy_lsp.core.environment import ivy_entry_importable
+    from ivy_lsp.core.verification import run_ivy_check
+
+    if not ivy_entry_importable("ivy_check"):
+        slog.info(
+            "ivy.ivy_check is not importable by %s",
+            sys.executable,
+            extra={
+                "event": LogEvent(
+                    LogCategory.DIAGNOSTIC,
+                    "diagnostics",
+                    {"tool": "ivy_check", "interpreter": sys.executable},
+                )
+            },
+        )
+        return []
 
     try:
-        result = await run_ivy_subprocess(
-            [ivy_check_cmd, filepath],
-            timeout=timeout,
-            cwd=cwd,
-            use_semaphore=True,
+        result = await run_ivy_check(
+            filepath, staging_dir=staging_dir, timeout=timeout, resolver=resolver
         )
     except Exception:
         logger.warning("Deep diagnostics failed for %s", filepath, exc_info=True)
         return []
 
-    if not result.success:
-        if "not found on PATH" in result.message:
-            slog.info(
-                "%s not found on PATH",
-                ivy_check_cmd,
-                extra={
-                    "event": LogEvent(
-                        LogCategory.DIAGNOSTIC,
-                        "diagnostics",
-                        {"tool": ivy_check_cmd},
-                    )
-                },
-            )
-            return []
-        if "Timed out" in result.message:
-            slog.warning(
-                "Deep diagnostics timed out for %s",
-                filepath,
-                extra={
-                    "event": LogEvent(
-                        LogCategory.DIAGNOSTIC,
-                        "diagnostics",
-                        {"filepath": filepath},
-                    )
-                },
-            )
-            return []
+    if result.get("timed_out"):
+        slog.warning(
+            "Deep diagnostics timed out for %s",
+            filepath,
+            extra={
+                "event": LogEvent(
+                    LogCategory.DIAGNOSTIC,
+                    "diagnostics",
+                    {"filepath": filepath},
+                )
+            },
+        )
+        return []
 
-    output = "\n".join(result.output_lines)
-    return [d.to_lsp() for d in parse_ivy_check_output(output)]
+    return [d.to_lsp() for d in parse_ivy_check_output(result["raw_output"])]

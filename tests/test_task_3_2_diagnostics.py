@@ -547,13 +547,65 @@ class TestDiagnosticEndPosition:
 
 class TestDeepDiagnostics:
     @pytest.mark.asyncio
-    async def test_missing_ivyc_handled(self):
+    async def test_ivy_not_importable_yields_no_diagnostics(self):
+        from unittest.mock import AsyncMock, patch
+
         from ivy_lsp.lsp.diagnostics.compute import run_deep_diagnostics
 
-        result = await run_deep_diagnostics(
-            "nonexistent.ivy", ivy_check_cmd="nonexistent_binary_12345"
-        )
+        with (
+            patch("ivy_lsp.core.environment.ivy_entry_importable", return_value=False),
+            patch("ivy_lsp.core.verification.run_ivy_check", new=AsyncMock()) as run,
+        ):
+            result = await run_deep_diagnostics("nonexistent.ivy")
+
         assert result == []
+        run.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_runs_the_check_runner_with_the_staging_pair(self, tmp_path):
+        """A save's check runs in the file's layer directory.
+
+        It runs under this interpreter, and its output becomes diagnostics.
+        """
+        import os
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+
+        from ivy_lsp.infra.utils.async_subprocess import SubprocessResult
+        from ivy_lsp.lsp.diagnostics.compute import run_deep_diagnostics
+
+        source = tmp_path / "src" / "test.ivy"
+        layer_dir = tmp_path / "layer-bgp"
+        source.parent.mkdir()
+        layer_dir.mkdir()
+        source.write_text("#lang ivy1.7\n")
+        (layer_dir / "test.ivy").write_text("#lang ivy1.7\n")
+        resolver = SimpleNamespace(
+            _staging_dir=None,
+            _file_to_layer={os.path.realpath(source): "bgp"},
+            _partition_staging={"bgp": str(layer_dir)},
+            _staging_lock=None,
+        )
+        ran = SubprocessResult(
+            success=False,
+            message="Exit code 1",
+            output_lines=["test.ivy:3: error: bad"],
+            duration=0.5,
+        )
+
+        with (
+            patch("ivy_lsp.core.environment.ivy_entry_importable", return_value=True),
+            patch(
+                "ivy_lsp.core.verification.run_ivy_subprocess",
+                new=AsyncMock(return_value=ran),
+            ) as run,
+        ):
+            result = await run_deep_diagnostics(str(source), resolver=resolver)
+
+        assert run.call_args[0][0][0] == sys.executable
+        assert run.call_args.kwargs["cwd"] == str(layer_dir)
+        assert [d.range.start.line for d in result] == [2]
 
 
 class TestDiagnosticVersion:

@@ -2,8 +2,10 @@
 
 These functions encapsulate staging-dir resolution, auto-isolate detection,
 and subprocess execution. They are called by:
-- features/commands.py (LSP handlers)
-- mcp_server.py (MCP tool handlers)
+- lsp/commands.py (the editor's ivy/verify, ivy/compile and ivy/showModel)
+- lsp/diagnostics/compute.py (the deep check run on every save)
+- mcp/tools/verification.py (the MCP tools ivy_verify, ivy_compile and
+  ivy_model_info)
 """
 
 from __future__ import annotations
@@ -149,15 +151,16 @@ async def run_ivy_check(
     resolver: Any | None = None,
     action: str | None = None,
     seed: int | None = None,
+    coi: bool = True,
 ) -> dict[str, Any]:
     """Run ivy_check and return structured diagnostics.
 
     If staging_dir is provided, resolves the filepath through it
     so that include resolution works correctly.
 
-    The arguments are forwarded, not validated: the caller (the ``ivy_verify``
-    tool) owns validation. The command is ``isolate=``, ``action=``, ``seed=``
-    (each only when given), then the basename.
+    The arguments are forwarded, not validated: the caller owns validation.
+    The command is ``coi=false`` (only when *coi* is False), ``isolate=``,
+    ``action=``, ``seed=`` (each only when given), then the basename.
 
     Args:
         filepath: The ``.ivy`` file to check.
@@ -171,6 +174,8 @@ async def run_ivy_check(
         seed: Ivy's ``seed=`` (Z3's ``smt.random_seed``, ``ivy_solver.py:46``).
             0 and None add nothing: Ivy's default seed is 0, so they are the
             same run (map #9's 33 ruling 1).
+        coi: False adds ``coi=false``, which turns off Ivy's
+            cone-of-influence reduction; True adds nothing.
 
     Returns:
         ``success``, ``diagnostics``, ``diagnostic_count``, ``error_summary``,
@@ -193,6 +198,8 @@ async def run_ivy_check(
         resolved = resolve_staging_path(filepath, staging_dir, resolver=resolver)
         cwd = os.path.dirname(resolved)
         cmd = _ivy_entry_command("ivy_check", "main")
+        if not coi:
+            cmd.append("coi=false")
         if isolate:
             cmd.append(f"isolate={isolate}")
         if action:

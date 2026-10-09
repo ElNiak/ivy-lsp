@@ -910,7 +910,7 @@ class TestDeepDiagnosticsAndARepublishCompose:
         """
         deep_may_land = asyncio.Event()
 
-        async def run_deep(_path, cwd=None):
+        async def run_deep(_path, staging_dir=None, resolver=None):
             await deep_may_land.wait()
             return [_make_diag("deep")]
 
@@ -922,7 +922,6 @@ class TestDeepDiagnosticsAndARepublishCompose:
         monkeypatch.setattr(pub_module, "run_deep_diagnostics", run_deep)
         monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
         monkeypatch.setattr(commands_helpers, "_find_enclosing_test", lambda *a: None)
-        monkeypatch.setattr(commands_helpers, "_resolve_via_staging", lambda *a: PATH)
 
         indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
         indexer.indexed_parse.return_value = MagicMock(success=True)

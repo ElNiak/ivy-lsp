@@ -1,6 +1,6 @@
 """Tests for LSP custom command handlers (ivy/verify, ivy/compile, etc.)."""
 
-import asyncio
+import os
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,14 +13,51 @@ if str(IVY_ROOT) not in sys.path:
     sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
+from ivy_lsp.infra.utils.async_subprocess import SubprocessResult
 from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_param
 from ivy_lsp.lsp.commands_helpers import (
     _detect_isolate_at_position,
     _find_enclosing_test,
-    _find_tool,
-    _run_tool,
+    _run_runner,
+    _runner_staging,
 )
 from ivy_lsp.lsp.diagnostics.compute import parse_ivy_check_output
+
+
+@pytest.fixture(autouse=True)
+def _ivy_importable():
+    """Ivy is importable unless a test says otherwise."""
+    with patch(
+        "ivy_lsp.lsp.commands_helpers.ivy_entry_importable", return_value=True
+    ) as importable:
+        yield importable
+
+
+def _plain_resolver(staging_dir=None, file_to_layer=None, partition_staging=None):
+    """An include resolver whose staging attributes are real values.
+
+    The runners stage from these four; every other attribute stays a mock,
+    for the fast diagnostics the verify handler publishes.
+    """
+    resolver = MagicMock()
+    resolver._staging_dir = staging_dir
+    resolver._file_to_layer = file_to_layer or {}
+    resolver._partition_staging = partition_staging or {}
+    resolver._staging_lock = None
+    return resolver
+
+
+def _runner_result(success=True, error_summary="", raw_output="ok"):
+    """A runner's result, as ``core.verification``'s runners return it."""
+    return {
+        "success": success,
+        "diagnostics": [],
+        "diagnostic_count": 0,
+        "error_summary": error_summary,
+        "raw_output": raw_output,
+        "duration_seconds": 1.25,
+    }
+
 
 # ---------------------------------------------------------------------------
 # parse_ivy_check_output
@@ -63,20 +100,6 @@ class TestParseIvyCheckOutput:
         diags = [d.to_lsp() for d in parse_ivy_check_output(output)]
         assert len(diags) == 1
         assert diags[0].range.start.line == 0  # max(0, 0-1) = 0
-
-
-# ---------------------------------------------------------------------------
-# _find_tool
-# ---------------------------------------------------------------------------
-
-
-class TestFindTool:
-    def test_existing_tool(self):
-        # python should always be on PATH in test envs
-        assert _find_tool("python3") is not None or _find_tool("python") is not None
-
-    def test_nonexistent_tool(self):
-        assert _find_tool("definitely_nonexistent_tool_xyz") is None
 
 
 # ---------------------------------------------------------------------------
@@ -134,91 +157,73 @@ class TestDetectIsolateAtPosition:
 
 
 # ---------------------------------------------------------------------------
-# _run_tool
+# _run_runner
 # ---------------------------------------------------------------------------
 
 
-class TestRunTool:
-    @pytest.mark.asyncio
-    async def test_success(self):
-        mock_proc = AsyncMock()
-        mock_proc.communicate.return_value = (b"ok\n", b"")
-        mock_proc.returncode = 0
+async def _returns(value):
+    return value
 
+
+class TestRunRunner:
+    @pytest.mark.asyncio
+    async def test_success_takes_the_editors_shape(self):
         server = MagicMock()
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
-            result = await _run_tool(["ivy_check", "f.ivy"], 10.0, server)
+        result = await _run_runner(
+            server, None, "ivy_check", _returns(_runner_result(raw_output="a\nb"))
+        )
 
-        assert result["success"] is True
-        assert result["message"] == "OK"
-        assert "ok" in result["output"]
+        assert result == {
+            "success": True,
+            "message": "OK",
+            "output": ["a", "b"],
+            "duration": 1.25,
+        }
 
     @pytest.mark.asyncio
-    async def test_failure_exit_code(self):
-        mock_proc = AsyncMock()
-        mock_proc.communicate.return_value = (b"", b"file.ivy:1: error: bad\n")
-        mock_proc.returncode = 1
-
+    async def test_failure_message_is_the_error_summary(self):
         server = MagicMock()
+        failed = _runner_result(
+            success=False,
+            error_summary="f.ivy:1: bad",
+            raw_output="f.ivy:1: error: bad",
+        )
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
-            result = await _run_tool(["ivy_check", "f.ivy"], 10.0, server)
+        result = await _run_runner(server, None, "ivy_check", _returns(failed))
 
         assert result["success"] is False
-        assert "Exit code 1" in result["message"]
-
-    @pytest.mark.asyncio
-    async def test_tool_not_found(self):
-        server = MagicMock()
-
-        with patch(
-            "asyncio.create_subprocess_exec",
-            side_effect=FileNotFoundError("not found"),
-        ):
-            result = await _run_tool(["nonexistent_tool", "f.ivy"], 10.0, server)
-
-        assert result["success"] is False
-        assert "not found" in result["message"]
-
-    @pytest.mark.asyncio
-    async def test_timeout(self):
-        mock_proc = AsyncMock()
-
-        async def slow_communicate():
-            await asyncio.sleep(10)
-            return b"", b""
-
-        mock_proc.communicate = slow_communicate
-        mock_proc.kill = MagicMock()
-        mock_proc.wait = AsyncMock()
-
-        server = MagicMock()
-
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
-            result = await _run_tool(["ivy_check", "f.ivy"], 0.01, server)
-
-        assert result["success"] is False
-        assert "Timed out" in result["message"]
+        assert result["message"] == "f.ivy:1: bad"
+        assert result["output"] == ["f.ivy:1: error: bad"]
 
     @pytest.mark.asyncio
     async def test_with_progress_token(self):
-        mock_proc = AsyncMock()
-        mock_proc.communicate.return_value = (b"ok\n", b"")
-        mock_proc.returncode = 0
-
         server = MagicMock()
         server.work_done_progress = MagicMock()
         server.work_done_progress.create_async = AsyncMock()
 
-        with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
-            result = await _run_tool(
-                ["ivy_check", "f.ivy"], 10.0, server, token="tok-1"
-            )
+        result = await _run_runner(
+            server, "tok-1", "ivy_check", _returns(_runner_result())
+        )
 
         assert result["success"] is True
         server.work_done_progress.create_async.assert_called_once_with("tok-1")
-        server.work_done_progress.begin.assert_called_once()
+        begin = server.work_done_progress.begin.call_args[0][1]
+        assert begin.message == "Running ivy_check..."
+        server.work_done_progress.end.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_progress_ends_when_the_runner_raises(self):
+        server = MagicMock()
+        server.work_done_progress = MagicMock()
+        server.work_done_progress.create_async = AsyncMock()
+
+        async def boom():
+            raise RuntimeError("runner crashed")
+
+        with pytest.raises(RuntimeError):
+            await _run_runner(server, "tok-1", "ivy_check", boom())
+
         server.work_done_progress.end.assert_called_once()
 
 
@@ -307,7 +312,7 @@ class TestShowModelHandlerParams:
     async def test_show_model_with_namedtuple_params(self):
         """Reproduce the exact bug: pygls sends namedtuple, not dict."""
         _server, registered = _make_registered_handlers()
-        _server.indexer.resolver.get_staged_path.return_value = None
+        _server.indexer.resolver = _plain_resolver()
 
         params = _make_namedtuple_params(
             {"textDocument": {"uri": "file:///test.ivy"}, "workDoneToken": None}
@@ -328,7 +333,7 @@ class TestCompileHandlerParams:
     @pytest.mark.asyncio
     async def test_compile_with_namedtuple_params(self):
         _server, registered = _make_registered_handlers()
-        _server.indexer.resolver.get_staged_path.return_value = None
+        _server.indexer.resolver = _plain_resolver()
 
         params = _make_namedtuple_params(
             {
@@ -338,12 +343,10 @@ class TestCompileHandlerParams:
             }
         )
 
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
+        with patch(
+            "ivy_lsp.lsp.commands.run_ivy_compile",
+            new=AsyncMock(return_value=_runner_result()),
+        ):
             result = await registered["ivy/compile"](params)
 
         assert result["success"] is True
@@ -361,7 +364,7 @@ class TestVerifyHandlerParams:
         server.workspace.get_text_document.return_value = doc
         server.parser = MagicMock()
         server.indexer = MagicMock()
-        server.indexer.resolver.get_staged_path.return_value = None
+        server.indexer.resolver = _plain_resolver()
 
         params = _make_namedtuple_params(
             {"textDocument": {"uri": "file:///test.ivy"}, "workDoneToken": None}
@@ -380,131 +383,190 @@ class TestVerifyHandlerParams:
 
 
 # ---------------------------------------------------------------------------
-# _resolve_via_staging
+# _runner_staging
 # ---------------------------------------------------------------------------
 
 
-class TestResolveViaStaging:
-    def test_staging_available(self):
-        from ivy_lsp.lsp.commands_helpers import _resolve_via_staging
-
+class TestRunnerStaging:
+    def test_reads_the_resolvers_staging_dir(self):
+        resolver = _plain_resolver(staging_dir="/tmp/staging")
         server = MagicMock()
-        server.indexer.resolver.get_staged_path.return_value = "/tmp/staging/foo.ivy"
-        assert (
-            _resolve_via_staging(server, "/project/sub/foo.ivy")
-            == "/tmp/staging/foo.ivy"
-        )
-
-    def test_staging_returns_none(self):
-        from ivy_lsp.lsp.commands_helpers import _resolve_via_staging
-
-        server = MagicMock()
-        server.indexer.resolver.get_staged_path.return_value = None
-        assert (
-            _resolve_via_staging(server, "/project/sub/foo.ivy")
-            == "/project/sub/foo.ivy"
-        )
+        server.indexer.resolver = resolver
+        assert _runner_staging(server) == {
+            "staging_dir": "/tmp/staging",
+            "resolver": resolver,
+        }
 
     def test_no_indexer(self):
-        from ivy_lsp.lsp.commands_helpers import _resolve_via_staging
-
         server = MagicMock(spec=[])
-        assert _resolve_via_staging(server, "/project/foo.ivy") == "/project/foo.ivy"
+        assert _runner_staging(server) == {"staging_dir": None, "resolver": None}
 
     def test_indexer_is_none(self):
-        from ivy_lsp.lsp.commands_helpers import _resolve_via_staging
-
         server = MagicMock()
         server.indexer = None
-        assert _resolve_via_staging(server, "/project/foo.ivy") == "/project/foo.ivy"
+        assert _runner_staging(server) == {"staging_dir": None, "resolver": None}
 
 
-class TestShowModelUsesStaging:
-    @pytest.mark.asyncio
-    async def test_show_model_passes_staged_path(self):
-        server, registered = _make_registered_handlers()
-        server.indexer = MagicMock()
-        server.indexer.resolver.get_staged_path.return_value = "/tmp/staging/test.ivy"
+def _layered(tmp_path, name="test.ivy"):
+    """A source file in layer ``bgp`` whose staged copy is in the layer's dir.
 
-        params = _make_namedtuple_params(
-            {
-                "textDocument": {"uri": "file:///project/sub/test.ivy"},
-                "workDoneToken": None,
-            }
+    Returns ``(source, layer_dir, resolver)``. The flat root also holds a copy,
+    which a layered workspace must never compile through.
+    """
+    source_dir = tmp_path / "src"
+    layer_dir = tmp_path / "layer-bgp"
+    flat = tmp_path / "flat"
+    for d in (source_dir, layer_dir, flat):
+        d.mkdir()
+    source = source_dir / name
+    source.write_text("#lang ivy1.7\n")
+    (layer_dir / name).write_text("#lang ivy1.7\n")
+    (flat / name).write_text("#lang ivy1.7\n")
+    resolver = _plain_resolver(
+        staging_dir=str(flat),
+        file_to_layer={os.path.realpath(source): "bgp"},
+        partition_staging={"bgp": str(layer_dir)},
+    )
+    return source, layer_dir, resolver
+
+
+def _ok_subprocess():
+    return AsyncMock(
+        return_value=SubprocessResult(
+            success=True, message="OK", output_lines=["ok"], duration=0.5
         )
-
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
-            result = await registered["ivy/showModel"](params)
-
-        call_args = mock_exec.call_args[0]
-        assert "/tmp/staging/test.ivy" in call_args
-        assert "/project/sub/test.ivy" not in call_args
+    )
 
 
-class TestVerifyUsesStaging:
+class TestHandlersStageInTheFilesLayer:
+    """Each editor command runs Ivy in the file's layer directory.
+
+    It runs under this interpreter and answers in the shape the VS Code
+    extension reads.
+    """
+
     @pytest.mark.asyncio
-    async def test_verify_passes_staged_path(self):
+    async def test_verify(self, tmp_path):
+        source, layer_dir, resolver = _layered(tmp_path)
         server, registered = _make_registered_handlers()
+        server.indexer.resolver = resolver
         doc = MagicMock()
         doc.source = "#lang ivy1.7\n"
         doc.version = 1
         server.workspace.get_text_document.return_value = doc
-        server.parser = MagicMock()
-        server.indexer = MagicMock()
-        server.indexer.resolver.get_staged_path.return_value = "/tmp/staging/test.ivy"
-
         params = _make_namedtuple_params(
-            {
-                "textDocument": {"uri": "file:///project/sub/test.ivy"},
-                "workDoneToken": None,
-            }
+            {"textDocument": {"uri": source.as_uri()}, "workDoneToken": None}
         )
 
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
+        with patch(
+            "ivy_lsp.core.verification.run_ivy_subprocess", new=_ok_subprocess()
+        ) as run:
+            result = await registered["ivy/verify"](params)
 
-            await registered["ivy/verify"](params)
+        cmd = run.call_args[0][0]
+        assert cmd[0] == sys.executable
+        assert cmd[-1] == "test.ivy"
+        assert run.call_args.kwargs["cwd"] == str(layer_dir)
+        assert result["success"] is True
+        assert result["message"] == "OK"
+        assert result["output"] == ["ok"]
+        assert result["duration"] == 0.5
+        assert result["diagnosticCount"] == 0
 
-        call_args = mock_exec.call_args[0]
-        assert "/tmp/staging/test.ivy" in call_args
-        assert "/project/sub/test.ivy" not in call_args
-
-
-class TestCompileUsesStaging:
     @pytest.mark.asyncio
-    async def test_compile_passes_staged_path(self):
+    async def test_compile(self, tmp_path):
+        source, layer_dir, resolver = _layered(tmp_path)
         server, registered = _make_registered_handlers()
-        server.indexer = MagicMock()
-        server.indexer.resolver.get_staged_path.return_value = "/tmp/staging/test.ivy"
-
+        server.indexer.resolver = resolver
+        server.indexer._workspace_root = str(tmp_path)
         params = _make_namedtuple_params(
             {
-                "textDocument": {"uri": "file:///project/sub/test.ivy"},
+                "textDocument": {"uri": source.as_uri()},
                 "workDoneToken": None,
                 "target": "test",
             }
         )
 
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
+        with patch(
+            "ivy_lsp.core.verification.run_ivy_subprocess", new=_ok_subprocess()
+        ) as run:
+            result = await registered["ivy/compile"](params)
 
-            await registered["ivy/compile"](params)
+        cmd = run.call_args[0][0]
+        assert cmd[0] == sys.executable
+        assert cmd[-2:] == ["target=test", "test.ivy"]
+        assert run.call_args.kwargs["cwd"] == str(layer_dir)
+        # No include or library path beyond the server's own environment:
+        # ivyc names its z3, OpenSSL and Z3DIR directories itself.
+        env = run.call_args.kwargs["env"] or {}
+        assert env.get("CPLUS_INCLUDE_PATH") == os.environ.get("CPLUS_INCLUDE_PATH")
+        assert env.get("LIBRARY_PATH") == os.environ.get("LIBRARY_PATH")
+        assert result["success"] is True
+        assert result["output"] == ["ok"]
 
-        call_args = mock_exec.call_args[0]
-        assert "test.ivy" in call_args
-        assert "/project/sub/test.ivy" not in call_args
-        assert mock_exec.call_args.kwargs.get("cwd") == "/tmp/staging"
+    @pytest.mark.asyncio
+    async def test_show_model(self, tmp_path):
+        source, layer_dir, resolver = _layered(tmp_path)
+        server, registered = _make_registered_handlers()
+        server.indexer.resolver = resolver
+        params = _make_namedtuple_params(
+            {
+                "textDocument": {"uri": source.as_uri()},
+                "workDoneToken": None,
+                "isolate": "iso",
+            }
+        )
+
+        with patch(
+            "ivy_lsp.core.verification.run_ivy_subprocess", new=_ok_subprocess()
+        ) as run:
+            result = await registered["ivy/showModel"](params)
+
+        cmd = run.call_args[0][0]
+        assert cmd[0] == sys.executable
+        assert cmd[-2:] == ["isolate=iso", "test.ivy"]
+        assert run.call_args.kwargs["cwd"] == str(layer_dir)
+        assert result["success"] is True
+        assert result["isolate"] == "iso"
+
+
+class TestHandlersRefuseWithoutIvy:
+    """With Ivy not importable by this interpreter, no command starts Ivy."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "method, module",
+        [
+            ("ivy/verify", "ivy_check"),
+            ("ivy/compile", "ivy_to_cpp"),
+            ("ivy/showModel", "ivy_show"),
+        ],
+    )
+    async def test_refusal(self, _ivy_importable, method, module):
+        _ivy_importable.return_value = False
+        server, registered = _make_registered_handlers()
+        server.indexer.resolver = _plain_resolver()
+        params = _make_namedtuple_params(
+            {
+                "textDocument": {"uri": "file:///tests/test_quic.ivy"},
+                "workDoneToken": None,
+                "isolate": "iso",
+                "target": "test",
+            }
+        )
+
+        with patch("ivy_lsp.core.verification.run_ivy_subprocess") as run:
+            result = await registered[method](params)
+
+        run.assert_not_called()
+        _ivy_importable.assert_called_with(module)
+        assert result["success"] is False
+        assert result["message"] == (
+            f"ivy.{module} is not importable by this server's interpreter "
+            f"({sys.executable}). {method} runs Ivy in that interpreter, so "
+            "Ivy must be installed into it."
+        )
+        assert result["output"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -674,7 +736,7 @@ class TestShowModelRedirection:
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
-        server.indexer.resolver.get_staged_path.return_value = None
+        server.indexer.resolver = _plain_resolver()
         server.indexer.include_graph.get_transitive_includes.return_value = []
         server.indexer._cache = {}
 
@@ -696,8 +758,9 @@ class TestShowModelRedirection:
         assert result["success"] is True
         # The command should have been called with the test file, not the module
         call_args = mock_exec.call_args[0]
-        assert "/tests/test_quic.ivy" in call_args
-        assert "/modules/quic_packet.ivy" not in call_args
+        assert "test_quic.ivy" in call_args
+        assert "quic_packet.ivy" not in call_args
+        assert mock_exec.call_args.kwargs.get("cwd") == "/tests"
 
     @pytest.mark.asyncio
     async def test_show_model_no_redirect_for_test_file(self):
@@ -713,7 +776,7 @@ class TestShowModelRedirection:
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
-        server.indexer.resolver.get_staged_path.return_value = None
+        server.indexer.resolver = _plain_resolver()
 
         params = _make_namedtuple_params(
             {
@@ -732,7 +795,8 @@ class TestShowModelRedirection:
 
         assert result["success"] is True
         call_args = mock_exec.call_args[0]
-        assert "/tests/test_quic.ivy" in call_args
+        assert "test_quic.ivy" in call_args
+        assert mock_exec.call_args.kwargs.get("cwd") == "/tests"
 
     @pytest.mark.asyncio
     async def test_show_model_adds_coi_false_when_redirected_no_isolate(self):
@@ -754,7 +818,7 @@ class TestShowModelRedirection:
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
-        server.indexer.resolver.get_staged_path.return_value = None
+        server.indexer.resolver = _plain_resolver()
         server.indexer.include_graph.get_transitive_includes.return_value = []
         server.indexer._cache = {}
 
@@ -796,7 +860,7 @@ class TestShowModelRedirection:
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
-        server.indexer.resolver.get_staged_path.return_value = None
+        server.indexer.resolver = _plain_resolver()
         server.indexer.include_graph.get_transitive_includes.return_value = []
         server.indexer._cache = {}
 
@@ -852,7 +916,7 @@ class TestShowModelRedirection:
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
-        server.indexer.resolver.get_staged_path.return_value = None
+        server.indexer.resolver = _plain_resolver()
 
         params = _make_namedtuple_params(
             {
@@ -893,7 +957,7 @@ class TestVerifyRedirection:
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
-        server.indexer.resolver.get_staged_path.return_value = None
+        server.indexer.resolver = _plain_resolver()
         server.indexer.include_graph.get_transitive_includes.return_value = []
         server.indexer._cache = {}
 
@@ -920,7 +984,8 @@ class TestVerifyRedirection:
 
         assert result["success"] is True
         call_args = mock_exec.call_args[0]
-        assert "/tests/test_quic.ivy" in call_args
+        assert "test_quic.ivy" in call_args
+        assert mock_exec.call_args.kwargs.get("cwd") == "/tests"
 
     @pytest.mark.asyncio
     async def test_verify_adds_coi_false_when_redirected_no_isolate(self):
@@ -942,7 +1007,7 @@ class TestVerifyRedirection:
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
-        server.indexer.resolver.get_staged_path.return_value = None
+        server.indexer.resolver = _plain_resolver()
         server.indexer.include_graph.get_transitive_includes.return_value = []
         server.indexer._cache = {}
 
@@ -985,7 +1050,7 @@ class TestVerifyRedirection:
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
-        server.indexer.resolver.get_staged_path.return_value = None
+        server.indexer.resolver = _plain_resolver()
 
         doc = MagicMock()
         doc.source = "#lang ivy1.7\n"
@@ -1032,7 +1097,7 @@ class TestCompileRedirection:
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
-        server.indexer.resolver.get_staged_path.return_value = None
+        server.indexer.resolver = _plain_resolver()
 
         params = _make_namedtuple_params(
             {
@@ -1042,16 +1107,9 @@ class TestCompileRedirection:
             }
         )
 
-        with patch("asyncio.create_subprocess_exec") as mock_exec:
-            mock_proc = AsyncMock()
-            mock_proc.communicate.return_value = (b"ok\n", b"")
-            mock_proc.returncode = 0
-            mock_exec.return_value = mock_proc
-
+        compile_runner = AsyncMock(return_value=_runner_result())
+        with patch("ivy_lsp.lsp.commands.run_ivy_compile", new=compile_runner):
             result = await registered["ivy/compile"](params)
 
         assert result["success"] is True
-        call_args = mock_exec.call_args[0]
-        assert "test_quic.ivy" in call_args
-        assert "/modules/quic_packet.ivy" not in call_args
-        assert mock_exec.call_args.kwargs.get("cwd") == "/tests"
+        assert compile_runner.call_args[0][0] == "/tests/test_quic.ivy"
