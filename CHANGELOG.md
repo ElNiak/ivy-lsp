@@ -195,6 +195,22 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   sidecar cannot start for that reason logs the same text in its
   `MCP sidecar not available (...)` line, with no "missing dependency", and
   still serves without the sidecar.
+- `ivy_verify`'s cache no longer serves a run that timed out. It stored every
+  result and served it to any later `use_cache=True` call with the same file,
+  isolate, action and seed, whatever that call's `timeout`, so a timeout
+  answered the very retry its outcome advised (`retry_with_budget`). The
+  outcome contract gains `is_cacheable(outcome)`: True for PASS and for a
+  reason that states a fact about the model's bytes, which the cache's
+  freshness check guards (`check_failed`, `diagnostic_error`, `empty_scope`,
+  `no_obligations`, `unknown_action`, `counterexample`,
+  `trivial_obligations`, `compile_error`, `model_unavailable`); False for a
+  fact about the machine, the moment, the budget or the server's state
+  (`timeout`, `aborted` and every other reason). A result is stored only when
+  its outcome is cacheable; each fan-out run is stored on its own outcome, and
+  a fan-out's merged result only when every run is cacheable and none was
+  skipped for lack of budget. The result fingerprint ledger still records
+  every call, stored or not. The plugin's vendored copy of the contract
+  follows.
 
 ### Removed
 
