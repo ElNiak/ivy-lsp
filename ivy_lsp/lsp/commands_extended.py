@@ -387,6 +387,8 @@ def register_extended_commands(server: Any) -> None:
     # Code-lens commands — registered via server.feature() to avoid
     # executeCommandProvider.commands conflicts with vscode-languageclient v9+.
     _LENS_COMMANDS: Dict[str, Any] = {
+        # No client sends this request: the VS Code extension runs the command itself.
+        # Kept until it is decided whether another editor client is supported.
         "ivy.showActionRequirements": lambda p=None: _handle_show_action_requirements(
             server, p
         ),
