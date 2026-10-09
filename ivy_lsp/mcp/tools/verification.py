@@ -1992,7 +1992,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict:
         """Compiles an Ivy file to a test executable using ivyc. Runs inside Docker when configured, falls back to native.
 
-        Returns: {success: bool, diagnostics: [{file, line, severity, message}], executable_path — path to compiled binary}
+        Returns: {success: bool, diagnostics: [{file, line, severity, message, source}], executable_path — path to compiled binary}. A diagnostic's source is ivy_check (Ivy's front-end check), ivy_error (an Ivy error traceback), cpp_compiler (the host's C++ build of the generated code) or python_exception.
+
+        A result whose only error comes from cpp_compiler means the front-end check and C++ generation passed and the host's C++ build failed.
 
         Run before ivy_iut_test. For property checking without compilation, use ivy_verify instead.
 
