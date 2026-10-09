@@ -627,6 +627,14 @@ class McpServerState:
         def _prewarm_fn():
             import asyncio as _asyncio
 
+            # A stage that was not requested says so first, before the workspace load: the
+            # config has already decided it, and a reader of that stage's tokens then reads
+            # "off" at once rather than "building" while the load and the other stage run.
+            if not _prewarm_model:
+                logger.info("[INDEX-MODEL-SKIPPED] Model pre-warm not requested")
+            if not _prewarm_graph:
+                logger.info("[INDEX-GRAPH-SKIPPED] Graph pre-warm not requested")
+
             # --- Phase 1: load workspace context (must run before model/graph) ---
             try:
                 from ivy_lsp.core.workspace.context import WorkspaceContext
@@ -661,10 +669,12 @@ class McpServerState:
             # on both success and failure cannot be read, and its consumers end up matching
             # message prose they do not own. Three levels:
             #   start   [INDEX-PREWARM]                     a stage/the thread is starting
-            #   stage   [INDEX-{MODEL,GRAPH}-{READY,FAILED,DEADLINE,LATE}]
+            #   stage   [INDEX-{MODEL,GRAPH}-{READY,FAILED,DEADLINE,LATE,SKIPPED}]
             #           a reached stage ends in READY, in FAILED, or in DEADLINE followed later
             #           by LATE + READY or by FAILED. The builders log DEADLINE, LATE, FAILED
-            #           and the READY of a late landing from their own threads.
+            #           and the READY of a late landing from their own threads. A stage that
+            #           was not requested logs SKIPPED once, at the thread's start (above,
+            #           before the workspace load), and nothing else.
             #   thread  [MCP-PREWARM-{SKIPPED,DONE,FAILED}]  exactly one per run; LATE and READY
             #           may follow it (a build's timeout is a reporting deadline, not a kill)
             # A stage is "past its deadline" ONLY when that build's DEADLINE was logged: a build

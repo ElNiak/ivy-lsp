@@ -14,7 +14,9 @@ The vocabulary has three levels, and **one token asserts one outcome**:
   ``[INDEX-MODEL-DEADLINE]`` / ``[INDEX-MODEL-LATE]`` and their ``GRAPH`` twins. A reached stage ends
   in READY, in FAILED, or in DEADLINE followed later by LATE + READY or by FAILED (a build's
   timeout is a reporting deadline: the build runs on). The builders log DEADLINE, LATE, FAILED and
-  the READY of a late landing from their own threads.
+  the READY of a late landing from their own threads. A stage that was not requested logs
+  ``[INDEX-MODEL-SKIPPED]`` or ``[INDEX-GRAPH-SKIPPED]`` instead, once, at the thread's start and
+  before the workspace load, and nothing else: its reader needs no other token to say "off".
 * thread -- ``[MCP-PREWARM-SKIPPED]`` / ``[MCP-PREWARM-DONE]`` / ``[MCP-PREWARM-FAILED]``: exactly
   one per run. LATE and READY may follow it, when a stage was still running past its deadline.
 """
@@ -42,6 +44,8 @@ _MODEL_READY = "[INDEX-MODEL-READY]"
 _MODEL_FAILED = "[INDEX-MODEL-FAILED]"
 _GRAPH_READY = "[INDEX-GRAPH-READY]"
 _GRAPH_FAILED = "[INDEX-GRAPH-FAILED]"
+_MODEL_SKIPPED = "[INDEX-MODEL-SKIPPED]"
+_GRAPH_SKIPPED = "[INDEX-GRAPH-SKIPPED]"
 _SKIPPED = "[MCP-PREWARM-SKIPPED]"
 _DONE = "[MCP-PREWARM-DONE]"
 _FAILED = "[MCP-PREWARM-FAILED]"
@@ -59,6 +63,8 @@ _VOCABULARY = {
     _MODEL_FAILED,
     _GRAPH_READY,
     _GRAPH_FAILED,
+    _MODEL_SKIPPED,
+    _GRAPH_SKIPPED,
     _SKIPPED,
     _DONE,
     _FAILED,
@@ -160,18 +166,40 @@ def _assert_invariants(tokens: list[str]) -> None:
     assert all(
         t in (_MODEL_LATE, _MODEL_READY, _GRAPH_LATE, _GRAPH_READY) for t in after
     ), f"only LATE and READY may follow the thread-level token: {tokens}"
-    for family, ready, failed, deadline, late in (
-        ("model", _MODEL_READY, _MODEL_FAILED, _MODEL_DEADLINE, _MODEL_LATE),
-        ("graph", _GRAPH_READY, _GRAPH_FAILED, _GRAPH_DEADLINE, _GRAPH_LATE),
+    skipped = [t for t in tokens if t in (_MODEL_SKIPPED, _GRAPH_SKIPPED)]
+    assert (
+        tokens[: len(skipped)] == skipped
+    ), f"a stage's SKIPPED comes before every other token: {tokens}"
+    for family, ready, failed, deadline, late, skip in (
+        (
+            "model",
+            _MODEL_READY,
+            _MODEL_FAILED,
+            _MODEL_DEADLINE,
+            _MODEL_LATE,
+            _MODEL_SKIPPED,
+        ),
+        (
+            "graph",
+            _GRAPH_READY,
+            _GRAPH_FAILED,
+            _GRAPH_DEADLINE,
+            _GRAPH_LATE,
+            _GRAPH_SKIPPED,
+        ),
     ):
-        stage = [t for t in tokens if t in (ready, failed, deadline, late)]
+        stage = [t for t in tokens if t in (ready, failed, deadline, late, skip)]
         assert stage in (
             [],
+            [skip],
             [ready],
             [failed],
             [deadline, late, ready],
             [deadline, failed],
-        ), f"the {family} stage must end in READY, FAILED, or DEADLINE then LATE+READY or FAILED: {tokens}"
+        ), (
+            f"the {family} stage must be unreached, be SKIPPED, or end in READY, FAILED, or"
+            f" DEADLINE then LATE+READY or FAILED: {tokens}"
+        )
     if _DONE in tokens:
         assert not any(
             t.endswith("-FAILED]") for t in tokens
@@ -258,12 +286,15 @@ def test_a_raise_in_the_graph_stage_leaves_the_model_ready(make_state, caplog):
 
 
 def test_prewarm_disabled_is_skipped_not_done(make_state, caplog):
-    """With nothing requested the thread logs SKIPPED -- never DONE, which would claim stages ran."""
+    """With nothing requested the thread logs SKIPPED -- never DONE, which would claim stages ran.
+
+    Each stage logs its own SKIPPED first, so a reader of the model token never needs the thread's.
+    """
     state = make_state(prewarm_model=False, prewarm_graph=False)
 
     tokens = _prewarm_sentinels(state, caplog)
 
-    assert tokens == [_SKIPPED]
+    assert tokens == [_MODEL_SKIPPED, _GRAPH_SKIPPED, _SKIPPED]
     _assert_invariants(tokens)
 
 
@@ -271,15 +302,56 @@ def test_graph_only_prewarm_is_done_without_a_model_token(make_state, caplog):
     """DONE means every REQUESTED stage produced a value.
 
     With model pre-warm switched off it says nothing about a model, which is why the hooks read
-    ``[INDEX-MODEL-READY]`` and never DONE.
+    the model's own tokens and never DONE: here ``[INDEX-MODEL-SKIPPED]``, logged before the graph
+    stage starts, so the model reads "off" for the whole graph stage rather than "building".
     """
     state = make_state(prewarm_model=False, prewarm_graph=True)
     state.get_req_graph = AsyncMock(return_value=object())
 
     tokens = _prewarm_sentinels(state, caplog)
 
-    assert tokens == [_START, _GRAPH_READY, _DONE]
+    assert tokens == [_MODEL_SKIPPED, _START, _GRAPH_READY, _DONE]
     _assert_invariants(tokens)
+
+
+def test_model_only_prewarm_skips_the_graph_stage(make_state, caplog):
+    """The model twin: with graph pre-warm off the graph stage logs SKIPPED and is never started."""
+    state = make_state(prewarm_model=True, prewarm_graph=False)
+    state.get_model = AsyncMock(return_value=object())
+    state.get_req_graph = AsyncMock(return_value=object())
+
+    tokens = _prewarm_sentinels(state, caplog)
+
+    assert tokens == [_GRAPH_SKIPPED, _START, _MODEL_READY, _DONE]
+    _assert_invariants(tokens)
+    state.get_req_graph.assert_not_called()
+
+
+def test_a_skipped_stage_is_logged_before_the_workspace_load(
+    make_state, caplog, monkeypatch
+):
+    """The config decides a stage is off before anything is loaded, so its token comes first.
+
+    The workspace load can take a while on a large tree; a reader that waited for it would show the
+    model as "building" in the meantime.
+    """
+    from ivy_lsp.core.workspace.context import WorkspaceContext
+
+    original = WorkspaceContext.load.__func__
+    seen_at_load: list[str] = []
+
+    def _load(cls, root):
+        seen_at_load.extend(record.getMessage() for record in caplog.records)
+        return original(cls, root)
+
+    monkeypatch.setattr(WorkspaceContext, "load", classmethod(_load))
+    state = make_state(prewarm_model=False, prewarm_graph=False)
+
+    _prewarm_sentinels(state, caplog)
+
+    assert any(m.startswith(_MODEL_SKIPPED) for m in seen_at_load), seen_at_load
+    assert any(m.startswith(_GRAPH_SKIPPED) for m in seen_at_load), seen_at_load
+    assert not any(m.startswith(_SKIPPED) for m in seen_at_load), seen_at_load
 
 
 def test_every_sentinel_is_a_literal_from_the_vocabulary():
@@ -445,6 +517,7 @@ def test_a_graph_stage_past_its_deadline_moves_on_and_lands_late(make_state, cap
     tokens = [token for token, _ in pairs]
 
     assert tokens == [
+        _MODEL_SKIPPED,
         _START,
         _GRAPH_DEADLINE,
         _FAILED,
