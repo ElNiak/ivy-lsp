@@ -42,7 +42,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "faaa9cc93b92fd42bb13654a239dd3cfc8c5491ebb28b389ad3cb3ebfe8f3864"
+    "a365e61fdb39eef886c8aa74de9eddacdc49c51cece4c354d19865945dca4aa2"
 )
 
 PASS = "PASS"
@@ -133,6 +133,29 @@ _PARTIAL_REASONS = frozenset(
     {"timeout", "cancelled", "aborted", "memory_exhausted", "still_computing"}
 )
 
+#: Reasons a stored result may be served for. Each states a fact about the
+#: model's bytes -- the file and its includes -- which a cache's freshness check
+#: guards: while those bytes are unchanged, the fact still holds. Every other
+#: reason states a fact about the machine, the moment, the budget or the
+#: server's state (a timeout, an abort, a stale index, a missing environment),
+#: which can change while the bytes do not, so a result carrying one is never
+#: stored, and never handed back as a run that already happened. PASS carries no
+#: reason and is cacheable. Like ``partial``, this is a property of the reason,
+#: not the status: ``check_failed`` and ``gate_failed`` are both FAIL.
+_CACHEABLE_REASONS = frozenset(
+    {
+        "counterexample",
+        "check_failed",
+        "diagnostic_error",
+        "empty_scope",
+        "no_obligations",
+        "trivial_obligations",
+        "compile_error",
+        "unknown_action",
+        "model_unavailable",
+    }
+)
+
 
 class ContractViolation(ValueError):
     """An outcome that cannot be true. Raised at construction, not read."""
@@ -167,6 +190,24 @@ def is_partial(reason: str | None) -> bool:
         started, and False for a run that reached a verdict of its own.
     """
     return reason in _PARTIAL_REASONS
+
+
+def is_cacheable(outcome: dict) -> bool:
+    """Whether a result with this outcome may be stored and served again.
+
+    The one answer for every reader: a result cache deciding what to store,
+    and a caller deciding whether a finished run may stand in for a new one.
+
+    Args:
+        outcome: An outcome envelope, as :func:`make` builds it.
+
+    Returns:
+        True for PASS and for a reason in ``_CACHEABLE_REASONS``; False for
+        every other reason, and for a missing one on any status but PASS.
+    """
+    if outcome.get("status") == PASS:
+        return True
+    return outcome.get("reason") in _CACHEABLE_REASONS
 
 
 def evidence(

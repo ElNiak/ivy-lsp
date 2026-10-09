@@ -138,9 +138,10 @@ def _record_fingerprint(
         ctx: The tool context, for ``root`` and ``workspace_context``.
         relative_path: The path the caller asked about, used to place the
             protocol.
-        key: The `VerifyKey` the result was cached under,
+        key: The `VerifyKey` the result is keyed under,
             ``(abs_path, isolate, action, seed)`` (Engine Landing 67 R5).
-        entry: The cache entry holding the closure fingerprint.
+        entry: The cache entry built for the result, whether or not the
+            cache stored it, holding the closure fingerprint.
         tool: Name of the tool that produced *result*.
         result: The result being dated, read only for its status.
     """
@@ -1621,6 +1622,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # claimed, and the next caller for this file would then wait out
             # the full 60-second dedup poll for a run that had already died.
             runs: list[tuple[str, float, dict]] = []
+            skipped: list[str] = []
             try:
                 # Sampled before the run for the same reason as the digest
                 # above, and now also because fan-out needs the closure to find
@@ -1699,27 +1701,36 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     else:
                         fan_out_isolates = detected
 
-                def _store(key: VerifyKey, payload: dict) -> CacheEntry:
-                    """Cache one result. Caller must hold ``_verify_cache_lock``.
+                def _entry(payload: dict) -> CacheEntry:
+                    """Build the cache entry for one result, stored or not.
+
+                    The ledger dates every result from the entry built here,
+                    so a result the cache refuses is dated from the same
+                    fields an entry it keeps would carry.
 
                     Args:
-                        key: The result's `VerifyKey`, from `verify_cache_key`.
-                        payload: The result to cache (copied).
+                        payload: The result (copied).
 
                     Returns:
-                        The entry it stored, so the caller can persist its
-                        fingerprint without rebuilding one that might differ.
+                        The entry, carrying the result and its fingerprint.
                     """
-                    entry = CacheEntry(
+                    return CacheEntry(
                         result=dict(payload),
                         file_mtime=get_file_mtime(abs_path),
                         include_mtimes=dict(closure.mtimes),
                         content_sha=content_sha,
                         closure_complete=closure.complete,
                     )
+
+                def _store(key: VerifyKey, entry: CacheEntry) -> None:
+                    """Cache one entry. Caller must hold ``_verify_cache_lock``.
+
+                    Args:
+                        key: The result's `VerifyKey`, from `verify_cache_key`.
+                        entry: The entry `_entry` built for the result.
+                    """
                     _verify_cache[key] = entry
                     evict_oldest(_verify_cache)
-                    return entry
 
                 # Phase 2: Run subprocess WITHOUT holding lock. Every run of
                 # the call gets its seed (controller Ruling 16).
@@ -1805,27 +1816,56 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     # entries below never carry -- under the call's seed. A
                     # per-action sub-run is stored the way an explicit action=
                     # call stores one, so a later action= call is served it.
+                    # Each is stored only when its own outcome is cacheable,
+                    # computed with the arguments its merge computed it with.
+                    every_run_cacheable = True
                     for name, _budget, sub in runs:
                         if action_fan_out:
                             sub_key = verify_cache_key(
                                 abs_path, isolate, name, seed_key
                             )
+                            sub_outcome = _outcome.compute_verify_outcome(
+                                sub, isolate, requested_action=name
+                            )
                         else:
                             sub_key = verify_cache_key(abs_path, name, None, seed_key)
-                        _store(sub_key, sub)
-                    entry_stored = _store(cache_key, result)
+                            sub_outcome = _outcome.compute_verify_outcome(sub, name)
+                        if _outcome.is_cacheable(sub_outcome):
+                            _store(sub_key, _entry(sub))
+                        else:
+                            every_run_cacheable = False
 
-                    # Date the result the caller is about to receive. One
-                    # record per call, for the entry slot only: a fan-out's
-                    # sub-runs are cached individually, but the caller
-                    # received one result and it is that result a reader asks
-                    # about. Inside the lock, because the fingerprint must be
-                    # the entry that was actually stored.
+                    if fan_out_actions or fan_out_isolates:
+                        # The merged entry is stored only when every unit
+                        # reached a cacheable verdict. Its folded outcome cannot
+                        # decide this alone: a refutation in one unit outranks a
+                        # timeout in another, and a skipped unit has no outcome.
+                        cacheable = every_run_cacheable and not skipped
+                    else:
+                        cacheable = _outcome.is_cacheable(
+                            _outcome.compute_verify_outcome(
+                                result,
+                                isolate,
+                                requested_action=bare_action,
+                                known_actions=known_actions,
+                            )
+                        )
+                    entry = _entry(result)
+                    if cacheable:
+                        _store(cache_key, entry)
+
+                    # Date the result the caller is about to receive, whether
+                    # or not it was stored. One record per call, for the entry
+                    # slot only: a fan-out's sub-runs are cached individually,
+                    # but the caller received one result and it is that result
+                    # a reader asks about. Inside the lock, so the fingerprint
+                    # is the entry built from that result, under the same lock
+                    # that stores it.
                     _record_fingerprint(
                         ctx,
                         relative_path,
                         cache_key,
-                        entry_stored,
+                        entry,
                         tool="ivy_verify",
                         result=result,
                     )

@@ -71,3 +71,61 @@ def test_resolver_unavailable_is_an_incomplete_reason():
     )
     with pytest.raises(oc.ContractViolation, match="not a valid reason for ERROR"):
         oc.validate(oc.make("ivy_diagnostics", oc.ERROR, reason="resolver_unavailable"))
+
+
+#: Every reason's cacheability, written out here rather than read from the
+#: contract, so a reason added to REASONS_BY_STATUS without a decision on it
+#: fails the partition test below instead of defaulting either way.
+_CACHEABLE = frozenset(
+    {
+        "counterexample",
+        "check_failed",
+        "diagnostic_error",
+        "empty_scope",
+        "no_obligations",
+        "trivial_obligations",
+        "compile_error",
+        "unknown_action",
+        "model_unavailable",
+    }
+)
+_NOT_CACHEABLE = frozenset(
+    {
+        "gate_failed",
+        "no_evidence",
+        "timeout",
+        "cancelled",
+        "queue_timeout",
+        "aborted",
+        "memory_exhausted",
+        "still_computing",
+        "index_stale",
+        "index_unknown",
+        "resolver_unavailable",
+        "model_not_ready",
+        "file_not_found",
+        "environment_missing",
+        "permission_denied",
+        "schema_downgrade",
+        "lock_contended",
+        "ivy_install_mismatch",
+        "no_files_matched",
+        "internal_error",
+    }
+)
+
+
+def test_every_reason_is_decided_cacheable_or_not_exactly_once():
+    every = {(s, r) for s, reasons in oc.REASONS_BY_STATUS.items() for r in reasons}
+    assert not _CACHEABLE & _NOT_CACHEABLE
+    assert {r for _s, r in every} == _CACHEABLE | _NOT_CACHEABLE
+    for status, reason in every:
+        outcome = oc.make("ivy_verify", status, reason=reason)
+        assert oc.is_cacheable(outcome) is (reason in _CACHEABLE), reason
+
+
+def test_a_pass_is_cacheable():
+    outcome = oc.make(
+        "ivy_verify", oc.PASS, evidence_=oc.evidence("checks", evaluated=1)
+    )
+    assert oc.is_cacheable(outcome) is True
