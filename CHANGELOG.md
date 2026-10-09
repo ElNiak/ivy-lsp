@@ -17,6 +17,15 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- `ivy_compile`'s tool description names each diagnostic's `source`:
+  `ivy_check` (Ivy's front-end check), `ivy_error` (an Ivy error traceback),
+  `cpp_compiler` (the host's C++ build of the generated code) or
+  `python_exception`. It also says that a result whose only error comes from
+  `cpp_compiler` means the front-end check and C++ generation passed and the
+  host's C++ build failed, so a compile on a host that lacks a header the
+  generated code includes (`linux/if_packet.h` on macOS) reads apart from an
+  error in the model. Its two older sentences stay. Pinned by
+  `tests/test_compile_description.py`.
 - Migrated five raw-dict emit sites in `ivy_lsp/mcp/tools/diagnostics_tool.py`
   (lexer error, orphaned RFC tag, missing assertion bracket tag, missing
   `_finalize`, exported action without monitor) to construct
