@@ -19,7 +19,8 @@ import pytest
 
 from ivy_lsp.core.rfc.cache import RfcCache
 from ivy_lsp.core.rfc.fetcher import FetchError
-from ivy_lsp.core.rfc.service import RFC_OFFLINE_REFUSAL, RfcOfflineError, RfcService
+from ivy_lsp.core.rfc.service import RFC_OFFLINE_REFUSAL, RfcService
+from ivy_lsp.core.rfc.staleness import check_staleness
 from ivy_lsp.mcp.tools.rfc_tools import _rfc_get_impl
 from tests._silent_handlers import find_silent_broad_handlers
 from tests.helpers.mcp_helpers import get_mcp_app
@@ -205,39 +206,56 @@ class TestRecordCacheTiers:
 
 
 class TestStalenessMetadata:
+    """The RFC editor record check, seen through the staleness report."""
+
+    @staticmethod
+    async def _record_check(service: RfcService):
+        return await check_staleness(
+            "", "", rfc_number="4271", check_online=True, rfc_service=service
+        )
+
     @pytest.mark.asyncio
     async def test_failure_returns_empty_and_warns(self, caplog):
         """Ticket 13 ruling 1 via engine-landing 46: the {} contract stays, now visible."""
-        from ivy_lsp.core.rfc.staleness import _fetch_rfc_metadata
-
         with patch(SERVICE_FETCH, side_effect=FetchError("boom")):
             with caplog.at_level(logging.DEBUG, logger="ivy_lsp.core.rfc.staleness"):
-                assert await _fetch_rfc_metadata("4271", RfcService()) == {}
+                report = await self._record_check(RfcService())
         warnings = [
             r
             for r in caplog.records
             if r.name == "ivy_lsp.core.rfc.staleness" and r.levelno >= logging.WARNING
         ]
         assert warnings
+        # An empty selection, not a failed check: nothing is selected and no
+        # line says the check could not run.
+        assert report.checked_online is True
+        assert not report.is_stale
+        assert (report.obsoleted_by, report.updated_by, report.errata_ids) == (
+            "",
+            "",
+            [],
+        )
+        assert not any("Could not check RFC editor metadata" in i for i in report.info)
 
     @pytest.mark.asyncio
     async def test_success_keeps_the_same_selection(self):
         """Ticket 13 ruling 1 via engine-landing 46: same selection as before."""
-        from ivy_lsp.core.rfc.staleness import _fetch_rfc_metadata
-
         with patch(SERVICE_FETCH, return_value=RECORD):
-            assert await _fetch_rfc_metadata("4271", RfcService()) == {
-                "updated_by": ["RFC6286"],
-                "errata": ["https://www.rfc-editor.org/errata/rfc4271"],
-            }
+            report = await self._record_check(RfcService())
+        assert report.obsoleted_by == ""
+        assert not report.is_stale
+        assert "RFC6286" in report.updated_by
+        assert report.errata_ids == ["https://www.rfc-editor.org/errata/rfc4271"]
 
     @pytest.mark.asyncio
     async def test_refusal_is_raised_not_turned_into_an_empty_selection(self):
-        from ivy_lsp.core.rfc.staleness import _fetch_rfc_metadata
-
-        with patch(SERVICE_FETCH, side_effect=_must_not_fetch):
-            with pytest.raises(RfcOfflineError):
-                await _fetch_rfc_metadata("4271", RfcService(offline=True))
+        with patch(SERVICE_FETCH, side_effect=_must_not_fetch) as fetch:
+            report = await self._record_check(RfcService(offline=True))
+        fetch.assert_not_called()
+        assert report.checked_online is False
+        assert (
+            f"Could not check RFC editor metadata: {RFC_OFFLINE_REFUSAL}" in report.info
+        )
 
 
 class TestFetchRfcRecord:
