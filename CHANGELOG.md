@@ -17,6 +17,18 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- A call is delegated only to a Language Server holding the caller's workspace
+  selection. A sidecar's `/health` body now states
+  `"selection": {"group", "layers"}` (the layers empty for no workspace), once
+  it has restored its session's selection. The delegator keeps it with the
+  port at the polls it already makes and compares the layers in scope before
+  each send; when they differ, or the host states none, the call runs in the
+  delegator, the delegation record closes `not_sent` with the reason, and the
+  route line names both selections. A session that switches its selection
+  after its start therefore runs its delegable calls locally until it
+  relaunches, since a running Language Server keeps the selection it started
+  with. ADR 0001 has the addendum.
+
 - A sidecar whose `/health` body carries no `budgets` object is now reported
   when a delegator adopts it, at WARNING, the way a budget mismatch is: its
   budgets cannot be compared with this process's. Until now the client logged
