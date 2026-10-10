@@ -100,3 +100,36 @@ sets no starting workspace has every new session start with no workspace, which 
 whole-workspace start each time. This addendum does not cover what a running server does
 when its session switches, nor whether a call may be handed to a server holding another
 selection; both still behave as before.
+
+## Addendum, 2026-10-10 — a call goes only to a server holding the caller's selection
+
+**Context.** Once each session keeps its own selection, a Language Server a call is
+delegated to can hold another selection than the session that asks: a workspace slot's
+host belongs to another session, and a session's own Language Server keeps the selection
+it started with while the session's MCP server switches. A host analyses for its own
+selection only, so its answer to such a call is scoped wrong and reads like a right one.
+
+**Decision.** A call is delegated only to a server holding the caller's selection:
+
+- A Language Server's `/health` answer states its selection as
+  `"selection": {"group": <name or null>, "layers": [<sorted layer ids>]}`, the layers
+  empty when it holds no workspace. It states it only once it has restored its session's
+  selection; before that the key is absent.
+- The delegator keeps that answer with the port, read at the polls it already makes, and
+  compares before each send. Equal means the same layers in scope; the group's name, a
+  test a selection is scoped to, and where the selection came from are not compared,
+  because none of them changes what a server analyses.
+- Equal: the call is sent. Different, or a host that states no selection: the call is
+  not sent and runs in the delegator, its delegation record closes `not_sent` with the
+  reason, and the route line names both selections.
+- One rule for the session's own Language Server and for the workspace slot's host.
+
+Refused: delegating anyway and flagging the scope on the result, because a flag does not
+make the host's analysis the caller's; sending the caller's selection with the call,
+because the host holds analysis for its own selection only, and nothing about the caller
+is sent to a host.
+
+**Consequences.** Until a running server follows its session's switch, a session that
+switches after its start runs every delegable call in its MCP server until it relaunches,
+since its own Language Server keeps the selection it started with. A host on an older
+engine states no selection, so nothing is delegated to it.

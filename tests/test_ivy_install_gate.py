@@ -94,9 +94,12 @@ def _isolated(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     old_port = sidecar_client.get_sidecar_port()
     sidecar_client.set_sidecar_port(None)
+    # The host on 19847 holds no workspace, as the caller does: a call is sent.
+    sidecar_client.set_sidecar_host_selection(19847, {"group": None, "layers": []})
     reset_config()
     yield
     sidecar_client.set_sidecar_port(old_port)
+    sidecar_client.set_sidecar_host_selection(None, None)
     reset_config()
 
 

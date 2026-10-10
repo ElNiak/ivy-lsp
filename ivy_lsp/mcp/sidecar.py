@@ -355,6 +355,29 @@ def _remove_port_file(path: str, port: int) -> bool:
     return True
 
 
+def _host_selection(ctx: Any) -> dict | None:
+    """The selection the Language Server behind *ctx* holds, as ``/health`` states it.
+
+    Read live from the server's workspace context at each answer.
+
+    Args:
+        ctx: The sidecar's tool context.
+
+    Returns:
+        :func:`~ivy_lsp.core.workspace.active_workspace.selection_summary` of
+        the server's selection; ``None`` when *ctx* has no Language Server or
+        the server has not yet restored its session's selection, so that its
+        start-up default is never stated as a selection.
+    """
+    from ivy_lsp.core.workspace.active_workspace import selection_summary
+
+    server = getattr(ctx, "_lsp_server_ref", None)
+    context = getattr(server, "_workspace_context", None)
+    if context is None or not getattr(context, "selection_restored", False):
+        return None
+    return selection_summary(context.active_workspace)
+
+
 def _health_middleware_factory(
     ctx: Any, start_time: float, mcp_app: Any = None, owner_pid: int | None = None
 ) -> Any:
@@ -375,7 +398,10 @@ def _health_middleware_factory(
     port only when this field names its own parent. ``session_id`` is the
     session this process logs under, null when none resolved: a delegator's
     record of a call names the host's Session folder by it. It never chooses
-    a route.
+    a route. ``selection`` is the workspace selection this host holds,
+    ``{"group", "layers"}`` with the layers empty for no workspace, absent
+    until the host has restored its session's selection: a delegator sends a
+    call only to a host whose layers in scope equal its own.
 
     A failing model-status read logs on change only (engine-landing 61 R4):
     the first failure, and any failure that differs in type or message, logs
@@ -422,23 +448,25 @@ def _health_middleware_factory(
             len(await mcp_app.list_tools()) if mcp_app is not None else None
         )
         cfg = get_config()
-        body = _json.dumps(
-            {
-                "status": "ok",
-                "uptime_seconds": round(_time.monotonic() - start_time, 1),
-                "tools_registered": tools_registered,
-                "model_status": model_status,
-                "model_error": model_error,
-                "workspace_root": getattr(ctx, "root", ""),
-                "claude_code_pid": owner_pid,
-                "session_id": pinned_session_id(),
-                "budgets": {
-                    "tool_timeout_scale": cfg.tool_timeout_scale,
-                    "delegation_margin": cfg.delegation_margin,
-                    "effective_tool_timeouts": cfg.effective_tool_timeouts(),
-                },
-            }
-        ).encode()
+        health: dict[str, Any] = {
+            "status": "ok",
+            "uptime_seconds": round(_time.monotonic() - start_time, 1),
+            "tools_registered": tools_registered,
+            "model_status": model_status,
+            "model_error": model_error,
+            "workspace_root": getattr(ctx, "root", ""),
+            "claude_code_pid": owner_pid,
+            "session_id": pinned_session_id(),
+        }
+        selection = _host_selection(ctx)
+        if selection is not None:
+            health["selection"] = selection
+        health["budgets"] = {
+            "tool_timeout_scale": cfg.tool_timeout_scale,
+            "delegation_margin": cfg.delegation_margin,
+            "effective_tool_timeouts": cfg.effective_tool_timeouts(),
+        }
+        body = _json.dumps(health).encode()
         await send(
             {
                 "type": "http.response.start",

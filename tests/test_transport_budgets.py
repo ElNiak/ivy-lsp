@@ -24,6 +24,11 @@ class TestSidecarDelegationBudget:
             call = AsyncMock(return_value={"ok": True})
             with (
                 patch("ivy_lsp.mcp.tools.get_sidecar_port", return_value=4321),
+                # The host holds no workspace, as the caller does: it is sent.
+                patch(
+                    "ivy_lsp.mcp.tools.sidecar_host_selection",
+                    return_value={"group": None, "layers": []},
+                ),
                 patch("ivy_lsp.mcp.tools.call_sidecar_once", call),
             ):
                 await _try_sidecar_delegation(name, {}, budget)

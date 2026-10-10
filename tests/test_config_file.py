@@ -400,6 +400,11 @@ async def test_delegation_reads_the_file_budget(cfg_root):
     call = AsyncMock(return_value={"ok": True})
     with (
         patch("ivy_lsp.mcp.tools.get_sidecar_port", return_value=4321),
+        # The host holds no workspace, as the caller does: the call is sent.
+        patch(
+            "ivy_lsp.mcp.tools.sidecar_host_selection",
+            return_value={"group": None, "layers": []},
+        ),
         patch("ivy_lsp.mcp.tools.call_sidecar_once", call),
     ):
         result = await tools._try_sidecar_delegation(

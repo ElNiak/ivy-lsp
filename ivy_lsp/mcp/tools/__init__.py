@@ -406,10 +406,15 @@ def error_response(message: str) -> dict:
 # Markdown formatting layer
 # ---------------------------------------------------------------------------
 
+from ivy_lsp.core.workspace.active_workspace import (
+    describe_selection,
+    selection_summary,
+)
 from ivy_lsp.mcp.client import (
     LostInFlight,
     call_sidecar_once,
     get_sidecar_port,
+    sidecar_host_selection,
     sidecar_host_session,
     sidecar_route_rule,
 )
@@ -616,6 +621,48 @@ def _summarize_for_log(value: Any, max_len: int = 240) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _selection_mismatch(tool_name: str, port: int, ctx: Any) -> str | None:
+    """Why the host on *port* may not run this call, or ``None`` when it may.
+
+    A host holds analysis for its own selection only, so a call goes to it
+    only when its layers in scope equal this process's. The host's selection
+    is the one its ``/health`` stated at the monitor's last poll; this
+    process's is read now. A host that stated none is not sent the call.
+
+    Args:
+        tool_name: The tool being called, for the route line.
+        port: The held host's port.
+        ctx: This process's tool context; without a selection it holds no
+            workspace.
+
+    Returns:
+        The ``not_sent`` reason, after logging the route line; ``None`` when
+        the selections are equal.
+    """
+    own = selection_summary(getattr(ctx, "active_workspace", None))
+    host = sidecar_host_selection(port)
+    if host is None:
+        logger.debug(
+            "[TOOL-ROUTE] %s -> local (the host on port %s states no selection; "
+            "this session holds %s)",
+            tool_name,
+            port,
+            describe_selection(own),
+        )
+        return "the host states no workspace selection"
+    if set(host["layers"]) == set(own["layers"]):
+        return None
+    logger.debug(
+        "[TOOL-ROUTE] %s -> local (the host on port %s holds another selection: "
+        "%s; this session holds %s)",
+        tool_name,
+        port,
+        describe_selection(host),
+        describe_selection(own),
+    )
+    return "the host holds another workspace selection"
+
+
 async def _try_sidecar_delegation(
     tool_name: str,
     kwargs: dict,
@@ -636,6 +683,12 @@ async def _try_sidecar_delegation(
     process's ``_context`` and the route that ran it, and rendered again
     (:func:`_stamp_delegated`); a reply lost in flight is stamped too.
 
+    A call is sent only to a host whose selection, as its ``/health`` stated
+    it, holds the same layers in scope as this process's
+    (:func:`_selection_mismatch`); otherwise both rows are written, the end
+    row ``not_sent`` with the reason, and the call runs here. One rule for
+    the session's own Language Server and the workspace slot's host.
+
     Args:
         tool_name: The tool being called.
         kwargs: The call's arguments, forwarded unchanged.
@@ -643,8 +696,9 @@ async def _try_sidecar_delegation(
             what the sidecar's own ``safe_tool`` enforces on it.
         call: The call's arguments with the tool's own defaults filled in,
             read when this process shapes the result; *kwargs* when omitted.
-        ctx: This process's tool context, whose metadata the stamp carries;
-            ``None`` stamps the route alone.
+        ctx: This process's tool context, whose metadata the stamp carries
+            and whose selection the host's is compared with; ``None`` stamps
+            the route alone and holds no workspace.
 
     Once a sidecar is held for the call, this process records it in its own
     session's event file: a ``delegation_start`` row before the send and a
@@ -679,6 +733,12 @@ async def _try_sidecar_delegation(
     margin = cfg.delegation_margin
     deadline = runner_deadline + margin
     rule = sidecar_route_rule(port)
+    mismatch = _selection_mismatch(tool_name, port, ctx)
+    if mismatch is not None:
+        _DelegationRecord.open(cfg, tool_name, kwargs, port, rule).close(
+            "not_sent", reason=mismatch
+        )
+        return None
     # Whose server the call goes to: "own" is this session's Language Server,
     # "slot" the host that last took the workspace slot. The rule follows the
     # port, so a reader keyed on "(port N," still matches.

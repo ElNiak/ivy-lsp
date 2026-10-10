@@ -62,6 +62,9 @@ _sidecar_route: tuple[int, str] | None = None
 # The session id a host's /health answer named, kept with that host's port so
 # a reader never pairs one host's id with another host's port.
 _sidecar_host_session: tuple[int, str | None] | None = None
+# The selection a host's /health answer stated, kept with that host's port the
+# same way; None inside the pair when it stated none that can be read.
+_sidecar_host_selection: tuple[int, dict | None] | None = None
 
 
 def get_sidecar_client() -> Any | None:
@@ -133,6 +136,43 @@ def sidecar_host_session(port: int) -> str | None:
     field, or when the record is of another port.
     """
     record = _sidecar_host_session
+    return record[1] if record is not None and record[0] == port else None
+
+
+def _readable_selection(selection: Any) -> dict | None:
+    """*selection* as ``{"group", "layers"}`` when it has that shape, else ``None``."""
+    if not isinstance(selection, dict):
+        return None
+    group = selection.get("group")
+    layers = selection.get("layers")
+    if group is not None and not isinstance(group, str):
+        return None
+    if not isinstance(layers, list) or not all(isinstance(x, str) for x in layers):
+        return None
+    return {"group": group, "layers": sorted(layers)}
+
+
+def set_sidecar_host_selection(port: int | None, selection: Any) -> None:
+    """Record the selection the host on *port* stated in its ``/health``.
+
+    A delegator sends a call only to a host whose layers in scope equal its
+    own. A value without the ``{"group", "layers"}`` shape, ``None`` included,
+    is kept as a host that states no selection. ``port=None`` forgets the
+    record.
+    """
+    global _sidecar_host_selection
+    _sidecar_host_selection = (
+        None if port is None else (port, _readable_selection(selection))
+    )
+
+
+def sidecar_host_selection(port: int) -> dict | None:
+    """The selection the host on *port* stated, or ``None`` when it stated none.
+
+    ``None`` too when its ``/health`` predates the field, when the host had
+    not yet restored its selection, or when the record is of another port.
+    """
+    record = _sidecar_host_selection
     return record[1] if record is not None and record[0] == port else None
 
 

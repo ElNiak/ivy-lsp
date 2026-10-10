@@ -39,7 +39,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ivy_lsp.infra.config import starting_workspace
 from ivy_lsp.infra.observability.session import resolve_session_log_dir
@@ -516,6 +516,42 @@ def selection_at_start(ws: ActiveWorkspace, session_id: Optional[str]) -> str:
     if not session_id:
         line += " No session resolved, so a choice made now is kept in memory only."
     return line
+
+
+def selection_summary(ws: Optional[ActiveWorkspace]) -> Dict[str, Any]:
+    """What a selection holds in scope, as a host states it and a caller compares it.
+
+    The layers in scope are the selection's layers when it is set, else none:
+    a server holding no workspace analyses every file. The group's name is
+    stated beside them; tests, granularity and ``set_by`` change no scope and
+    are left out.
+
+    Args:
+        ws: The selection, or ``None`` for no workspace.
+
+    Returns:
+        ``{"group": <name or None>, "layers": [<sorted layer ids>]}``; empty
+        layers mean no workspace.
+    """
+    if ws is None or not ws.is_set():
+        return {"group": None, "layers": []}
+    return {"group": ws.active_group, "layers": sorted(ws.active_layers)}
+
+
+def describe_selection(summary: Mapping[str, Any]) -> str:
+    """A stated selection in words: its group, else its layers, else ``none``.
+
+    Args:
+        summary: A :func:`selection_summary` value.
+
+    Returns:
+        One short phrase for a log line.
+    """
+    layers = summary.get("layers") or []
+    if not layers:
+        return "none"
+    group = summary.get("group")
+    return str(group) if group else ", ".join(str(layer) for layer in layers)
 
 
 # ---------------------------------------------------------------------------

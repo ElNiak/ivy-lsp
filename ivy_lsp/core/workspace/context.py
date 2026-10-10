@@ -124,6 +124,9 @@ class WorkspaceContext:
         self.overlay = SessionOverlay()
         self.active_views: Dict[str, TestScopeView] = {}
         self.active_workspace: ActiveWorkspace = ActiveWorkspace.cleared()
+        # False until load_active_workspace has run: until then the cleared
+        # selection above is a default, not this session's selection.
+        self.selection_restored = False
 
     # -- Factory methods ----------------------------------------------------
 
@@ -245,7 +248,8 @@ class WorkspaceContext:
         The session's own selection file under this workspace root, else the
         starting workspace resolved against this root's groups, by the rule
         :func:`~ivy_lsp.core.workspace.active_workspace.restore_session_selection`
-        holds for every server.
+        holds for every server. Once it has run, ``selection_restored`` is
+        true: a sidecar's ``/health`` states the selection only from then on.
 
         Args:
             session_id: The session this process serves, or ``None``.
@@ -255,6 +259,7 @@ class WorkspaceContext:
             self.workspace_config.workspace_groups,
             session_id,
         )
+        self.selection_restored = True
 
     # -- Index loading (private) -------------------------------------------
 

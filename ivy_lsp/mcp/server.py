@@ -66,6 +66,16 @@ class _ServerProxy:
     workspace_root: str = ""  # H3: for relative path output
 
 
+def _keep_host_answer(port: int, health: dict) -> None:
+    """Keep what a qualifying host's ``/health`` says about it with its port.
+
+    The session id it logs under, for a delegated call's rows, and the
+    selection it holds, which a call is compared against before it is sent.
+    """
+    sidecar_client.set_sidecar_host_session(port, health.get("session_id"))
+    sidecar_client.set_sidecar_host_selection(port, health.get("selection"))
+
+
 async def _qualifying_route(
     ws_hash: str,
     workspace_root: str,
@@ -82,7 +92,10 @@ async def _qualifying_route(
 
     The session id the qualifying host's ``/health`` names is recorded with
     its port (:func:`~ivy_lsp.mcp.client.set_sidecar_host_session`), so a
-    delegated call's rows name the host's Session folder at no extra request.
+    delegated call's rows name the host's Session folder at no extra request;
+    so is the selection it states
+    (:func:`~ivy_lsp.mcp.client.set_sidecar_host_selection`), which a call is
+    compared against before it is sent.
 
     Args:
         ws_hash: The workspace hash both slots are keyed on.
@@ -103,7 +116,7 @@ async def _qualifying_route(
                 port, workspace_root, owner_pid, quiet=route == held
             )
             if health is not None:
-                sidecar_client.set_sidecar_host_session(port, health.get("session_id"))
+                _keep_host_answer(port, health)
                 return route
     port = sidecar_client.read_port_file(ws_hash=ws_hash)
     if port is not None:
@@ -112,7 +125,7 @@ async def _qualifying_route(
             port, workspace_root, quiet=route == held
         )
         if health is not None:
-            sidecar_client.set_sidecar_host_session(port, health.get("session_id"))
+            _keep_host_answer(port, health)
             return route
         logger.debug(
             "[SIDECAR-MONITOR] Workspace slot's port %d does not qualify", port

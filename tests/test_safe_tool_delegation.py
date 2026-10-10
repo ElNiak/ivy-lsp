@@ -15,6 +15,15 @@ from ivy_lsp.mcp.tools import (
     _try_sidecar_delegation,
 )
 
+
+@pytest.fixture(autouse=True)
+def _host_holds_no_workspace():
+    """The host on 19847 holds no workspace, as the caller does: a call is sent."""
+    sidecar_client.set_sidecar_host_selection(19847, {"group": None, "layers": []})
+    yield
+    sidecar_client.set_sidecar_host_selection(None, None)
+
+
 # ---------------------------------------------------------------------------
 # call_sidecar_once tests
 # ---------------------------------------------------------------------------

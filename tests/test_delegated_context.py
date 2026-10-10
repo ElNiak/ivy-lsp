@@ -82,6 +82,8 @@ def delegator(monkeypatch, tmp_path):
     old_route = sidecar_client.get_sidecar_route()
     sidecar_client.set_sidecar_route(None)
     sidecar_client.set_sidecar_host_session(None, None)
+    # The host on _PORT holds no workspace, as the caller does: a call is sent.
+    sidecar_client.set_sidecar_host_selection(_PORT, {"group": None, "layers": []})
     reset_config()
     reset_session_logger()
     reset_session_pin()
@@ -89,6 +91,7 @@ def delegator(monkeypatch, tmp_path):
     yield tmp_path
     sidecar_client.set_sidecar_route(old_route)
     sidecar_client.set_sidecar_host_session(None, None)
+    sidecar_client.set_sidecar_host_selection(None, None)
     reset_config()
     reset_session_logger()
     reset_session_pin()
