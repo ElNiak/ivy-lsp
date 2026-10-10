@@ -140,7 +140,7 @@ def detect_isolates_for_file(
     """
     if not symbols:
         return []
-    return [s["name"] for s in symbols if s.get("kind") in ("isolate", "extract")]
+    return [s["name"] for s in symbols if s.get("kind") == "isolate"]
 
 
 async def run_ivy_check(

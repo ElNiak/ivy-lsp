@@ -52,7 +52,7 @@ def test_detect_isolates_empty():
 
 
 def test_detect_isolates_filters_correctly():
-    """Only isolate/extract kinds are returned."""
+    """Only isolate kinds are returned; no producer emits an extract kind."""
     symbols = [
         {"name": "my_isolate", "kind": "isolate"},
         {"name": "my_extract", "kind": "extract"},
@@ -60,7 +60,7 @@ def test_detect_isolates_filters_correctly():
         {"name": "my_type", "kind": "type"},
     ]
     result = detect_isolates_for_file(symbols)
-    assert result == ["my_isolate", "my_extract"]
+    assert result == ["my_isolate"]
 
 
 @pytest.mark.asyncio

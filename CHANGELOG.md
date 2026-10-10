@@ -312,6 +312,10 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- The `extract` kind in the isolate selection that `ivy_verify` fans out
+  over. No producer emits a symbol of kind `extract`, so only `isolate` is
+  selected now. No production behaviour changes.
+
 - `IvyDiagnostic`'s check that `severity` is not `None`. No producer passes
   `None`: each passes a `DiagnosticSeverity` member or the field's default.
   A caller that passes `None` now gets a diagnostic with no severity instead
