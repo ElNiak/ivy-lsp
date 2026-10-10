@@ -210,8 +210,6 @@ _KEYS: tuple[_Key, ...] = (
     _Key("no_context_banner", "bool", "IVY_LSP_NO_CONTEXT_BANNER", False),
     # MCP server
     _Key("mcp_disable_upgrade", "bool", "IVY_MCP_DISABLE_UPGRADE", False),
-    _Key("docker_image", "opt_str", "IVY_DOCKER_IMAGE"),
-    _Key("base_path", "opt_str", "IVY_BASE_PATH"),
 )
 
 _KEYS_BY_NAME = {k.name: k for k in _KEYS}
@@ -463,8 +461,6 @@ class ServerConfig:
 
     # MCP server
     mcp_disable_upgrade: bool = False
-    docker_image: str | None = None
-    base_path: str | None = None
 
     def __post_init__(self) -> None:
         """Resolve the derived defaults from the effective worker counts."""

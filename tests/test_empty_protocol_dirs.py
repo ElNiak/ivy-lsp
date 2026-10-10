@@ -296,7 +296,7 @@ async def test_ivy_index_status_all_reports_them_empty(tree):
     from ivy_lsp.mcp.server import create_mcp_app
     from tests.helpers.mcp_helpers import extract_text
 
-    ctx = ToolContext(root=str(tree), staging_dir=None, executor=None, base_path=None)
+    ctx = ToolContext(root=str(tree), staging_dir=None)
     app = create_mcp_app(ctx)
 
     result = await app.call_tool("ivy_index", {"status": True, "protocol": "all"})

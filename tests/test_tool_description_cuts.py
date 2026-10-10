@@ -315,7 +315,7 @@ _STRIPPED_SCHEMAS = {
 @pytest.fixture(scope="module")
 def app():
     """The real FastMCP app, built once (registration only, no I/O)."""
-    ctx = ToolContext(root="/tmp/test-tool-description-cuts", executor=None)
+    ctx = ToolContext(root="/tmp/test-tool-description-cuts")
     return create_mcp_app(ctx)
 
 

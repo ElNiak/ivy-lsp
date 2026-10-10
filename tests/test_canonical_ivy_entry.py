@@ -61,7 +61,7 @@ def test_tool_context_defaults_to_no_known_stdlib_modules():
     """A bare ToolContext knows no stdlib modules; production passes the discovered set."""
     from ivy_lsp.mcp.context import ToolContext
 
-    ctx = ToolContext(root="/tmp", executor=None)
+    ctx = ToolContext(root="/tmp")
     assert ctx.stdlib_modules == frozenset()
 
 

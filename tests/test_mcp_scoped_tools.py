@@ -402,8 +402,6 @@ def _make_ctx(root: str, workspace_context=None):
     ctx = ToolContext(
         root=root,
         staging_dir=None,
-        executor=None,
-        base_path=None,
     )
     ctx.workspace_context = workspace_context
 

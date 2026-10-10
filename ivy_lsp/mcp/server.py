@@ -280,14 +280,11 @@ class McpServerState:
         resolver: Any = None,
         include_paths: list[str] | None = None,
         exclude_dirs: frozenset[str] = frozenset(),
-        executor: Any = None,
-        base_path: str | None = None,
     ):
         """Initialise server state from the same arguments ``start_mcp()`` receives."""
         # Workspace root
         self.root = root
         self.staging_dir = staging_dir
-        self.base_path = base_path
 
         # Config-driven timeouts/cooldowns
         _cfg = get_config()
@@ -358,9 +355,6 @@ class McpServerState:
         # Configured excludes only (DEFAULT_EXCLUDE_DIRS are basenames the walk
         # already prunes); trailing separators stripped, as the resolver does.
         self._exclude_paths = tuple(sorted(p.rstrip(os.sep) for p in exclude_dirs))
-
-        # Executor (Docker-aware compilation)
-        self.executor = executor
 
         # Stdlib modules — populated after construction via discover_stdlib_modules()
         self.discovered_stdlib: frozenset[str] = frozenset()
@@ -788,8 +782,6 @@ class McpServerState:
         ctx = ToolContext(
             root=self.root,
             staging_dir=self.staging_dir,
-            executor=self.executor,
-            base_path=self.base_path,
             stdlib_modules=self.discovered_stdlib,
         )
         # Wire up callables backed by this state's methods

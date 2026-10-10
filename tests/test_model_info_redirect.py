@@ -86,7 +86,7 @@ def _register(tmp_path, get_req_graph):
     case means to exercise.
     """
     (tmp_path / "model.ivy").write_text("#lang ivy1.7\n")
-    ctx = ToolContext(root=str(tmp_path), executor=None)
+    ctx = ToolContext(root=str(tmp_path))
     ctx.get_req_graph = get_req_graph
     mcp = _FakeMcp()
     verification.register_verification_tools(mcp, ctx)
@@ -233,7 +233,7 @@ async def test_detect_isolates_warns_on_a_path_it_cannot_read(tmp_path, caplog):
             return []
 
     model = _Model()
-    ctx = ToolContext(root=str(tmp_path), executor=None)
+    ctx = ToolContext(root=str(tmp_path))
     ctx.get_model_status = lambda: {"state": "ready"}
 
     async def _get_model():

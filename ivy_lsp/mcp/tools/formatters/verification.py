@@ -121,13 +121,6 @@ def _format_ivy_compile(data: dict) -> str:
     if target:
         parts.append(_kv("Target", f"`{target}`"))
 
-    fallback = data.get("fallback")
-    if fallback:
-        reason = data.get("fallback_reason", "")
-        parts.append(
-            f"\n> **Fallback**: Using {fallback}" + (f" ({reason})" if reason else "")
-        )
-
     diags = data.get("diagnostics", [])
     if diags:
         parts.append("")

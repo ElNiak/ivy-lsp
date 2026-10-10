@@ -501,17 +501,11 @@ def _main_impl(startup_t0: float) -> None:
             from ivy_lsp.mcp.startup import start_mcp
 
             workspace = None
-            docker_image = get_config().docker_image
-            base_path = get_config().base_path
             staging_dir = None
 
             for i, arg in enumerate(sys.argv):
                 if arg == "--workspace" and i + 1 < len(sys.argv):
                     workspace = sys.argv[i + 1]
-                elif arg == "--docker-image" and i + 1 < len(sys.argv):
-                    docker_image = sys.argv[i + 1]
-                elif arg == "--base-path" and i + 1 < len(sys.argv):
-                    base_path = sys.argv[i + 1]
                 elif arg == "--staging-dir" and i + 1 < len(sys.argv):
                     staging_dir = sys.argv[i + 1]
 
@@ -535,8 +529,6 @@ def _main_impl(startup_t0: float) -> None:
                     start_mcp(
                         workspace_root=ws_config.workspace_root,
                         ws_config=ws_config,
-                        docker_image=docker_image,
-                        base_path=base_path,
                         staging_dir=staging_dir,
                     )
                     break  # Clean exit

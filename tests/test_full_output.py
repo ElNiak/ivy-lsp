@@ -453,7 +453,7 @@ async def test_the_description_names_the_field(caller):
     from ivy_lsp.mcp.context import ToolContext
     from ivy_lsp.mcp.server import create_mcp_app
 
-    app = create_mcp_app(ToolContext(root=str(caller), executor=None))
+    app = create_mcp_app(ToolContext(root=str(caller)))
     tools = {t.name: t for t in await app.list_tools()}
     text = tools["ivy_verify"].description
     assert "full_output" in text

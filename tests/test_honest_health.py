@@ -107,7 +107,7 @@ async def test_tools_registered_matches_the_production_app():
     from ivy_lsp.mcp.context import ToolContext
     from ivy_lsp.mcp.server import create_mcp_app
 
-    app = create_mcp_app(ToolContext(root="/tmp/honest-health", executor=None))
+    app = create_mcp_app(ToolContext(root="/tmp/honest-health"))
     expected = len(await app.list_tools())
     handler = _health_middleware_factory(_Ctx("ready"), 0.0, mcp_app=app)
     assert (await _poll(handler))["tools_registered"] == expected

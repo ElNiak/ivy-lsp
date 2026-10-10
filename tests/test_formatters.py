@@ -434,20 +434,6 @@ class TestCompileFormatter:
         assert "Compilation: SUCCESS" in md
         assert "test" in md
 
-    def test_fallback(self):
-        md = format_tool_result(
-            "ivy_compile",
-            {
-                "success": True,
-                "duration_seconds": 10.0,
-                "diagnostics": [],
-                "fallback": "subprocess",
-                "fallback_reason": "Docker unavailable",
-            },
-        )
-        assert "Fallback" in md
-        assert "subprocess" in md
-
 
 # ---------------------------------------------------------------------------
 # ivy_diagnostics

@@ -100,7 +100,7 @@ def _register(tmp_path, *, probe_cache=None, isolates=(), source="#lang ivy1.7\n
     entry = tmp_path / "entry.ivy"
     entry.write_text(source)
     abs_path = str(entry)
-    ctx = ToolContext(root=str(tmp_path), executor=None)
+    ctx = ToolContext(root=str(tmp_path))
     if isolates:
         nodes = [_Node(name, "isolate") for name in isolates]
         model = _FakeModel({abs_path: nodes, os.path.realpath(abs_path): nodes})
@@ -1035,9 +1035,7 @@ async def test_a_per_action_run_journals_its_action(tmp_path, seed, expected):
 def app():
     from ivy_lsp.mcp.server import create_mcp_app
 
-    return create_mcp_app(
-        ToolContext(root="/tmp/test-per-action-verify", executor=None)
-    )
+    return create_mcp_app(ToolContext(root="/tmp/test-per-action-verify"))
 
 
 @pytest.mark.parametrize("name", ["action", "seed", "fan_out"])
@@ -1223,7 +1221,7 @@ async def _wire_call(tmp_path, seed):
     from ivy_lsp.mcp.server import create_mcp_app
 
     (tmp_path / "t.ivy").write_text("#lang ivy1.7\n")
-    app = create_mcp_app(ToolContext(root=str(tmp_path), executor=None))
+    app = create_mcp_app(ToolContext(root=str(tmp_path)))
     stub = _stub()
     with (
         patch.object(verification, "shared_ivy_check", stub),

@@ -135,9 +135,7 @@ class TestWorkspaceList:
 class TestHealth:
     @FINDERS
     async def test_health_carries_the_protocols_map(self, tree, finder):
-        ctx = ToolContext(
-            root=str(tree), staging_dir=None, executor=None, base_path=None
-        )
+        ctx = ToolContext(root=str(tree), staging_dir=None)
         ctx.find_ivy_files = finder
 
         result = await create_mcp_app(ctx).call_tool("ivy_status", {"mode": "health"})
@@ -146,9 +144,7 @@ class TestHealth:
         assert health.get("protocols") == EXPECTED
 
     async def test_health_still_reports_the_whole_workspace_file_count(self, tree):
-        ctx = ToolContext(
-            root=str(tree), staging_dir=None, executor=None, base_path=None
-        )
+        ctx = ToolContext(root=str(tree), staging_dir=None)
         ctx.find_ivy_files = _relative_finder
 
         result = await create_mcp_app(ctx).call_tool("ivy_status", {"mode": "health"})

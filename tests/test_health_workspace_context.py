@@ -86,9 +86,7 @@ class TestLoadFailureIsWarnedAndReported:
         monkeypatch.setenv("IVY_LSP_PREWARM_GRAPH", "0")
         reset_config()
         state = McpServerState(root=str(tmp_path))
-        ctx = ToolContext(
-            root=str(tmp_path), staging_dir=None, executor=None, base_path=None
-        )
+        ctx = ToolContext(root=str(tmp_path), staging_dir=None)
         try:
             with caplog.at_level(logging.WARNING, logger="ivy_lsp.mcp.server"):
                 state.prewarm(tool_context=ctx)
@@ -114,9 +112,7 @@ async def test_loaded_workspace_context_reports_loaded(tmp_path):
 
 
 async def test_never_loaded_reports_not_loaded(tmp_path):
-    ctx = ToolContext(
-        root=str(tmp_path), staging_dir=None, executor=None, base_path=None
-    )
+    ctx = ToolContext(root=str(tmp_path), staging_dir=None)
     assert ctx.workspace_context is None
     health = await _health(create_mcp_app(ctx))
     assert health["workspace_context"] == "unavailable (not loaded)"

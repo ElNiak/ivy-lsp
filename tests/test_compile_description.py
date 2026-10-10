@@ -22,7 +22,7 @@ pytestmark = pytest.mark.asyncio
 @pytest.fixture(scope="module")
 def app():
     """Build the real FastMCP app; ``create_mcp_app`` only registers tools."""
-    ctx = ToolContext(root="/tmp/test-compile-description", executor=None)
+    ctx = ToolContext(root="/tmp/test-compile-description")
     return create_mcp_app(ctx)
 
 

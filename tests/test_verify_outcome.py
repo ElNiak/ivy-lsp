@@ -253,9 +253,7 @@ def _mcp_app_with_stubbed_check(monkeypatch, tmp_path, result: dict):
         return dict(result)
 
     monkeypatch.setattr(verification, "shared_ivy_check", _stub)
-    ctx = mcp_server.ToolContext(
-        root=str(tmp_path), staging_dir=None, executor=None, base_path=None
-    )
+    ctx = mcp_server.ToolContext(root=str(tmp_path), staging_dir=None)
     ctx.workspace_context = None
     return mcp_server.create_mcp_app(ctx)
 

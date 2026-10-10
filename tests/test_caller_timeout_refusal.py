@@ -245,7 +245,7 @@ async def test_a_huge_negative_timeout_runs_with_the_budget_as_its_deadline():
 
 @pytest.mark.asyncio
 async def test_ivy_verify_timeout_field_states_the_ceiling():
-    app = create_mcp_app(ToolContext(root="/tmp/test-caller-timeout", executor=None))
+    app = create_mcp_app(ToolContext(root="/tmp/test-caller-timeout"))
     tools = {t.name: t for t in await app.list_tools()}
     description = tools["ivy_verify"].inputSchema["properties"]["timeout"][
         "description"

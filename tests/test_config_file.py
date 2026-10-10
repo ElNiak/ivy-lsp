@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import functools
+import inspect
 import logging
 import os
 import threading
@@ -26,8 +27,6 @@ _FILE_NAME = ".ivy-lsp.yaml"
 # Env names whose presence would change what a loader test reads.
 _ENV_PREFIXES = ("IVY_LSP_", "IVY_OBSERVABILITY_", "IVY_MCP_", "CLAUDE_PLUGIN_OPTION_")
 _ENV_NAMES = (
-    "IVY_DOCKER_IMAGE",
-    "IVY_BASE_PATH",
     "IVY_CANONICAL_ROOT",
     "IVY_WORKSPACE_ROOT",
     "IVY_SESSION_ID",
@@ -607,24 +606,6 @@ _NEW_KEYS = [
         "mcp_disable_upgrade: true\n",
         True,
     ),
-    (
-        "docker_image",
-        None,
-        "IVY_DOCKER_IMAGE",
-        "img:env",
-        "img:env",
-        "docker_image: img:file\n",
-        "img:file",
-    ),
-    (
-        "base_path",
-        None,
-        "IVY_BASE_PATH",
-        "/base/env",
-        "/base/env",
-        "base_path: /base/file\n",
-        "/base/file",
-    ),
 ]
 _NEW_KEY_IDS = [row[0] for row in _NEW_KEYS]
 
@@ -762,6 +743,31 @@ class TestKeyFloorsAndDerivedDefaults:
         monkeypatch.setenv("IVY_LSP_SESSIONS_DIR", "/var/own")
         cfg = _fresh()
         assert not hasattr(cfg, "sessions_dir")
+        assert not any("/var/own" in r.getMessage() for r in _cfg_records(caplog))
+
+    @pytest.mark.parametrize("name", ["docker_image", "base_path"])
+    def test_a_file_that_sets_a_docker_compile_key_gets_the_unknown_key_warning(
+        self, cfg_root, caplog, name
+    ):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        _write(cfg_root, f"{name}: /var/own\nmax_result_chars: 555\n")
+        cfg = _fresh()
+        assert cfg.max_result_chars == 555
+        assert not hasattr(cfg, name)
+        lines = _warnings_naming(caplog, cfg_root, f"unknown key '{name}' ignored")
+        assert len(lines) == 1, [r.getMessage() for r in lines]
+
+    @pytest.mark.parametrize(
+        "name, env",
+        [("docker_image", "IVY_DOCKER_IMAGE"), ("base_path", "IVY_BASE_PATH")],
+    )
+    def test_a_docker_compile_variable_is_not_read(
+        self, cfg_root, monkeypatch, caplog, name, env
+    ):
+        caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
+        monkeypatch.setenv(env, "/var/own")
+        cfg = _fresh()
+        assert not hasattr(cfg, name)
         assert not any("/var/own" in r.getMessage() for r in _cfg_records(caplog))
 
     def test_explicit_bulk_window_wins_over_the_derived_one(self, cfg_root):
@@ -946,15 +952,28 @@ class TestReadersHonourTheFile:
         resolved = resolve_session_log_dir("sess", observability_dir=None)
         assert resolved == Path("/file/obs/sessions/sess")
 
-    # The two readers below sit in code that only runs inside a launched server
-    # (``__main__``'s ``--mcp`` branch and ``start_mcp``), so these assert on the
-    # syntax tree that the reader takes the named attribute from ``get_config()``.
+    # The code below runs only inside a launched server (``__main__``'s ``--mcp``
+    # branch and ``start_mcp``), so these tests assert on its syntax tree and
+    # signature.
 
-    @pytest.mark.parametrize("name", ["docker_image", "base_path"])
-    def test_main_reads_docker_image_and_base_path_from_the_config(self, name):
+    def test_a_standalone_start_passes_no_docker_compile_setting(self):
         import ivy_lsp.__main__ as entry
+        from ivy_lsp.mcp.startup import start_mcp
 
-        assert _assigns_config_attribute(entry.__file__, name, name)
+        params = inspect.signature(start_mcp).parameters
+        assert "docker_image" not in params
+        assert "base_path" not in params
+        tree = ast.parse(Path(entry.__file__).read_text())
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "start_mcp"
+        ]
+        assert calls
+        passed = {kw.arg for call in calls for kw in call.keywords}
+        assert not passed & {"docker_image", "base_path"}, passed
 
     def test_start_mcp_reads_mcp_disable_upgrade_from_the_config(self):
         import ivy_lsp.mcp.startup as startup
@@ -983,21 +1002,10 @@ def _is_config_attribute(node: ast.AST, attribute: str) -> bool:
     )
 
 
-def _assigns_config_attribute(path: str, target: str, attribute: str) -> bool:
-    """True if the file assigns ``target = get_config().<attribute>``."""
-    tree = ast.parse(Path(path).read_text())
-    return any(
-        isinstance(node, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == target for t in node.targets)
-        and _is_config_attribute(node.value, attribute)
-        for node in ast.walk(tree)
-    )
-
-
 # Every setting reads through the loader: an env read of one of these names
 # outside infra/config.py is a second source of truth.
 _GUARDED_PREFIXES = ("IVY_LSP_", "IVY_OBSERVABILITY_", "IVY_MCP_")
-_GUARDED_NAMES = {"IVY_CANONICAL_ROOT", "IVY_DOCKER_IMAGE", "IVY_BASE_PATH"}
+_GUARDED_NAMES = {"IVY_CANONICAL_ROOT"}
 # Bootstrap keys (ruling 9): the log setup runs before the config exists.
 _BOOTSTRAP_READS = {
     "__main__.py": {

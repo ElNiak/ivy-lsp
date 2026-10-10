@@ -86,7 +86,7 @@ def _register(tmp_path, isolates, source="#lang ivy1.7\n", model_state="ready"):
     nodes = [_Node(name, "isolate") for name in isolates]
     model = _FakeModel({abs_path: nodes, os.path.realpath(abs_path): nodes})
 
-    ctx = ToolContext(root=str(tmp_path), executor=None)
+    ctx = ToolContext(root=str(tmp_path))
 
     async def _get_model():
         return model

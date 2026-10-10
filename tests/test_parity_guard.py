@@ -26,7 +26,7 @@ from ivy_lsp.mcp.tools import get_tool_metadata
 @pytest.fixture(scope="module")
 def app():
     """Build the real FastMCP app once; ``create_mcp_app`` only registers."""
-    ctx = ToolContext(root="/tmp/test-parity-guard", executor=None)
+    ctx = ToolContext(root="/tmp/test-parity-guard")
     return create_mcp_app(ctx)
 
 

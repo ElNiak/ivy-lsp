@@ -76,7 +76,7 @@ SHAPES = pytest.mark.parametrize(
 
 
 def _ctx(root, finder, excludes: tuple[str, ...] = ()) -> ToolContext:
-    ctx = ToolContext(root=str(root), staging_dir=None, executor=None, base_path=None)
+    ctx = ToolContext(root=str(root), staging_dir=None)
     ctx.find_ivy_files = finder
     ctx.get_exclude_paths = lambda: excludes
     return ctx
@@ -222,7 +222,7 @@ class TestNoMatchNamesTheActiveWorkspaceFilter:
         assert ctx.discovery_filtered_to_active() is expected
 
     def test_the_default_is_unfiltered(self):
-        ctx = ToolContext(root="/w", staging_dir=None, executor=None, base_path=None)
+        ctx = ToolContext(root="/w", staging_dir=None)
         assert ctx.discovery_filtered_to_active() is False
 
 
@@ -346,7 +346,7 @@ class TestExcludePathsRoute:
         assert sorted(ctx.get_exclude_paths()) == [DNS, HTTP]
 
     def test_the_default_is_no_excludes(self):
-        ctx = ToolContext(root="/w", staging_dir=None, executor=None, base_path=None)
+        ctx = ToolContext(root="/w", staging_dir=None)
         assert tuple(ctx.get_exclude_paths()) == ()
 
 

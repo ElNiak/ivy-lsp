@@ -37,8 +37,6 @@ pytestmark = pytest.mark.unit
 
 _ENV_PREFIXES = ("IVY_LSP_", "IVY_OBSERVABILITY_", "IVY_MCP_")
 _ENV_NAMES = (
-    "IVY_DOCKER_IMAGE",
-    "IVY_BASE_PATH",
     "IVY_CANONICAL_ROOT",
     "IVY_WORKSPACE_ROOT",
     "IVY_SESSION_ID",

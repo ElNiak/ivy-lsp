@@ -9,7 +9,7 @@ def test_include_resolver_direct_assignment():
     """Direct assignment via setter should be returned by the getter."""
     from ivy_lsp.mcp.context import ToolContext
 
-    ctx = ToolContext(root="/tmp", staging_dir=None, executor=None, base_path=None)
+    ctx = ToolContext(root="/tmp", staging_dir=None)
     resolver = MagicMock()
     ctx.include_resolver = resolver
     assert ctx.include_resolver is resolver
@@ -19,7 +19,7 @@ def test_include_resolver_defaults_to_none():
     """Without assignment or server ref, include_resolver should be None."""
     from ivy_lsp.mcp.context import ToolContext
 
-    ctx = ToolContext(root="/tmp", staging_dir=None, executor=None, base_path=None)
+    ctx = ToolContext(root="/tmp", staging_dir=None)
     assert ctx.include_resolver is None
 
 
@@ -27,7 +27,7 @@ def test_include_resolver_lazy_from_server_ref():
     """When _lsp_server_ref is set and indexer has a resolver, return it lazily."""
     from ivy_lsp.mcp.context import ToolContext
 
-    ctx = ToolContext(root="/tmp", staging_dir=None, executor=None, base_path=None)
+    ctx = ToolContext(root="/tmp", staging_dir=None)
 
     mock_resolver = MagicMock()
     mock_indexer = MagicMock()
@@ -43,7 +43,7 @@ def test_include_resolver_lazy_none_when_indexer_not_ready():
     """When server ref is set but indexer is None, return None."""
     from ivy_lsp.mcp.context import ToolContext
 
-    ctx = ToolContext(root="/tmp", staging_dir=None, executor=None, base_path=None)
+    ctx = ToolContext(root="/tmp", staging_dir=None)
 
     mock_server = MagicMock()
     mock_server._indexer = None
@@ -56,7 +56,7 @@ def test_include_resolver_direct_takes_precedence_over_lazy():
     """Direct assignment should take precedence over lazy resolution."""
     from ivy_lsp.mcp.context import ToolContext
 
-    ctx = ToolContext(root="/tmp", staging_dir=None, executor=None, base_path=None)
+    ctx = ToolContext(root="/tmp", staging_dir=None)
 
     direct_resolver = MagicMock(name="direct")
     lazy_resolver = MagicMock(name="lazy")
@@ -75,7 +75,7 @@ def test_include_resolver_lazy_picks_up_late_indexer():
     """If indexer initializes after context creation, lazy resolution picks it up."""
     from ivy_lsp.mcp.context import ToolContext
 
-    ctx = ToolContext(root="/tmp", staging_dir=None, executor=None, base_path=None)
+    ctx = ToolContext(root="/tmp", staging_dir=None)
 
     mock_server = MagicMock()
     mock_server._indexer = None

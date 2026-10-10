@@ -182,8 +182,6 @@ class ToolContext:
     """
 
     root: str
-    executor: Any
-    base_path: str | None = None
     staging_dir: str | None = _StagingDirDescriptor()  # type: ignore[assignment]
 
     # Callable helpers — assigned after construction inside start_mcp()
@@ -364,8 +362,6 @@ class ToolContext:
         ctx = cls(
             root=ws_root,
             staging_dir=None,
-            executor=None,
-            base_path=None,
             stdlib_modules=discovered_stdlib,
         )
 

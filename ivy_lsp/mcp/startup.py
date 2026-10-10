@@ -87,8 +87,6 @@ def start_mcp(
     workspace_root: str | None = None,
     semantic_model: Any = None,
     requirement_graph: Any = None,
-    docker_image: str | None = None,
-    base_path: str | None = None,
     staging_dir: str | None = None,
     _return_app: bool = False,
     ws_config: Any = None,
@@ -102,9 +100,6 @@ def start_mcp(
             for visualization tools. When provided, enables
             ivy_visualize (view="summary"|"requirements") and
             ivy_coverage (mode="gaps") MCP tools.
-        docker_image: Docker image for Ivy compilation (e.g. "panther_ivy:latest").
-            When set, compilation tools use Docker instead of native subprocess.
-        base_path: Base protocol-testing path for compile command generation.
         staging_dir: Optional staging directory for include resolution.
             When set, ivy_verify/ivy_compile/ivy_model_info resolve paths
             through this directory (flat symlinks for CWD-relative includes).
@@ -119,7 +114,7 @@ def start_mcp(
         phase="mcp",
         name="start_mcp",
         channel="mcp",
-        payload={"workspace_root": workspace_root, "docker_image": docker_image},
+        payload={"workspace_root": workspace_root},
     ):
         try:
             require_mcp_sdk()
@@ -210,22 +205,6 @@ def start_mcp(
         "mcp", workspace_root=getattr(ws_config, "workspace_root", None) or root
     )
 
-    # Create executor for Docker-aware compilation
-    executor = None
-    if docker_image:
-        try:
-            from panther_ivy.api.executor import (  # type: ignore[import-not-found]
-                IvyExecutor,
-            )
-
-            executor = IvyExecutor(docker_image=docker_image)
-            logger.info("Docker executor configured with image: %s", docker_image)
-        except ImportError:
-            logger.warning(
-                "panther_ivy.api.executor not available; "
-                "falling back to native subprocess"
-            )
-
     # --- Build McpServerState with all mutable state ---
 
     state = McpServerState(
@@ -236,8 +215,6 @@ def start_mcp(
         resolver=_resolver,
         include_paths=_include_paths,
         exclude_dirs=_extra_exclude_dirs,
-        executor=executor,
-        base_path=base_path,
     )
 
     ctx = state.build_tool_context()

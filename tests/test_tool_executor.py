@@ -22,8 +22,6 @@ def test_tool_context_accepts_executor():
         ctx = ToolContext(
             root="/tmp/test",
             staging_dir=None,
-            executor=None,
-            base_path=None,
             tool_executor=pool,
         )
         assert ctx.tool_executor is pool
@@ -36,8 +34,6 @@ def test_tool_context_executor_defaults_to_none():
     ctx = ToolContext(
         root="/tmp/test",
         staging_dir=None,
-        executor=None,
-        base_path=None,
     )
     assert ctx.tool_executor is None
 

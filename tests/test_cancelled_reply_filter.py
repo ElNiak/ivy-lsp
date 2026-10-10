@@ -53,8 +53,6 @@ _LOGGER = "ivy_lsp.mcp.cancelled_reply_filter"
 # Env names whose presence would change the budgets a test reads.
 _ENV_PREFIXES = ("IVY_LSP_", "IVY_OBSERVABILITY_", "IVY_MCP_", "CLAUDE_PLUGIN_OPTION_")
 _ENV_NAMES = (
-    "IVY_DOCKER_IMAGE",
-    "IVY_BASE_PATH",
     "IVY_CANONICAL_ROOT",
     "IVY_WORKSPACE_ROOT",
     "IVY_SESSION_ID",

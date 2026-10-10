@@ -27,7 +27,7 @@ import json
 import logging
 import os
 import sys
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from _silent_handlers import find_silent_broad_handlers
@@ -446,9 +446,7 @@ async def test_the_rendered_text_and_structured_content_both_carry_the_warning(
 
 
 async def _status(tmp_path, mode: str) -> dict:
-    ctx = ToolContext(
-        root=str(tmp_path), staging_dir=None, executor=None, base_path=None
-    )
+    ctx = ToolContext(root=str(tmp_path), staging_dir=None)
     result = await create_mcp_app(ctx).call_tool("ivy_status", {"mode": mode})
     return json.loads(extract_text(result))
 
@@ -548,9 +546,9 @@ async def _no_graph():
     return None
 
 
-def _verification_tools(tmp_path, executor=None) -> dict:
+def _verification_tools(tmp_path) -> dict:
     (tmp_path / "model.ivy").write_text("#lang ivy1.7\n")
-    ctx = ToolContext(root=str(tmp_path), executor=executor)
+    ctx = ToolContext(root=str(tmp_path))
     ctx.get_req_graph = _no_graph
     mcp = _FakeMcp()
     verification.register_verification_tools(mcp, ctx)
@@ -580,21 +578,7 @@ async def test_a_tool_whose_ivy_module_is_not_importable_is_environment_missing(
     assert f"ivy.{module}" in data["message"]
     assert sys.executable in data["message"]
     assert "not found on PATH" not in data["message"]
-
-
-async def test_ivy_compile_with_a_docker_executor_passes_the_importability_gate(
-    monkeypatch, tmp_path
-):
-    monkeypatch.setattr(
-        ivy_environment, "ivy_entry_origin", _origin_without("ivy_to_cpp")
-    )
-    handler = _verification_tools(tmp_path, executor=MagicMock())["ivy_compile"]
-
-    # A missing file stops the body at path validation, before any executor use.
-    data = _payload(await handler(relative_path="missing.ivy"))
-
-    assert data.get("outcome", {}).get("reason") != "environment_missing"
-    assert "File not found" in data["message"]
+    assert "Docker" not in data["message"]
 
 
 @pytest.mark.parametrize(

@@ -89,7 +89,7 @@ def app():
     ``create_mcp_app`` is pure registration (no prewarm, no I/O), so a
     module-scoped instance is safe to share across every test below.
     """
-    ctx = ToolContext(root="/tmp/test-tool-description-budget", executor=None)
+    ctx = ToolContext(root="/tmp/test-tool-description-budget")
     return create_mcp_app(ctx)
 
 

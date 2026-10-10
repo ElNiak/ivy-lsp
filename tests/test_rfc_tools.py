@@ -182,7 +182,7 @@ class TestIvyRfcOnlineFailure:
 class TestIvyRfcDescription:
     @pytest.mark.asyncio
     async def test_description_states_what_rfc_offline_mode_does(self, tmp_path):
-        app = create_mcp_app(ToolContext(root=str(tmp_path), executor=None))
+        app = create_mcp_app(ToolContext(root=str(tmp_path)))
         description = next(
             tool.description
             for tool in await app.list_tools()

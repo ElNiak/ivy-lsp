@@ -7,7 +7,7 @@ def test_ivy_status_capabilities_includes_staging_health_from_lazy_resolver():
     """When include_resolver is available via lazy lookup, staging_health appears."""
     from ivy_lsp.mcp.context import ToolContext
 
-    ctx = ToolContext(root="/tmp", staging_dir=None, executor=None, base_path=None)
+    ctx = ToolContext(root="/tmp", staging_dir=None)
 
     mock_resolver = MagicMock()
     mock_resolver.staging_health.return_value = {
@@ -38,7 +38,7 @@ def test_ivy_status_capabilities_no_staging_health_when_no_resolver():
     """When no resolver is available, staging_health call should not be attempted."""
     from ivy_lsp.mcp.context import ToolContext
 
-    ctx = ToolContext(root="/tmp", staging_dir=None, executor=None, base_path=None)
+    ctx = ToolContext(root="/tmp", staging_dir=None)
     assert ctx.include_resolver is None
 
 

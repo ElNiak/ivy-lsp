@@ -18,7 +18,7 @@ from ivy_lsp.core.verification import run_ivy_check as shared_ivy_check
 from ivy_lsp.core.verification import run_ivy_compile as shared_ivy_compile
 from ivy_lsp.core.verification import run_ivy_show as shared_ivy_show
 from ivy_lsp.infra.observability import trace_tool
-from ivy_lsp.infra.utils.ivy_output import extract_error_summary, parse_ivy_output
+from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
 from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_param
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import (
@@ -1990,7 +1990,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
         isolate: str | None = None,
         scope: str = "",
     ) -> dict:
-        """Compiles an Ivy file to a test executable using ivyc. Runs inside Docker when configured, falls back to native.
+        """Compiles an Ivy file to a test executable using ivyc, in this server's own interpreter.
 
         Returns: {success: bool, diagnostics: [{file, line, severity, message, source}], executable_path — path to compiled binary}. A diagnostic's source is ivy_check (Ivy's front-end check), ivy_error (an Ivy error traceback), cpp_compiler (the host's C++ build of the generated code) or python_exception.
 
@@ -2008,17 +2008,13 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 context has a matching scope, the scope name is included in
                 the result summary.  Empty string (default) = no scoping.
         """
-        # ivyc is ivy.ivy_to_cpp's entry. With an executor configured, this
-        # skips the local-module probe only: the Docker path below also needs
-        # ctx.base_path, and it may still fall back to the local subprocess
-        # (on ImportError, ConnectionError, OSError or RuntimeError).
-        if ctx.executor is None and not ivy_entry_importable("ivy_to_cpp"):
+        # ivyc is ivy.ivy_to_cpp's entry.
+        if not ivy_entry_importable("ivy_to_cpp"):
             return _typed(
                 error_response(
                     "ivy.ivy_to_cpp is not importable by this server's "
-                    f"interpreter ({sys.executable}), and no Docker image is "
-                    "configured. Without Docker, ivy_compile runs Ivy in that "
-                    "interpreter, so Ivy must be installed into it."
+                    f"interpreter ({sys.executable}). ivy_compile runs Ivy in "
+                    "that interpreter, so Ivy must be installed into it."
                 ),
                 "ivy_compile",
                 _outcome.ERROR,
@@ -2088,84 +2084,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     result=payload,
                 )
 
-            t0 = time.monotonic()
-            _docker_fallback_reason: str | None = None
-
-            if ctx.executor is not None and ctx.base_path is not None:
-                try:
-                    from pathlib import Path as P
-
-                    from panther_ivy.api.compiler import (  # type: ignore[import-not-found]
-                        generate_compile_commands,
-                    )
-
-                    compile_result = generate_compile_commands(
-                        ivy_file=P(abs_path),
-                        base_path=ctx.base_path,
-                    )
-
-                    start = time.monotonic()
-                    loop = asyncio.get_running_loop()
-                    setup_result = await loop.run_in_executor(
-                        ctx.tool_executor,
-                        lambda: ctx.executor.execute(
-                            compile_result.setup_commands,
-                            workspace_root=ctx.root,
-                            timeout=30,
-                        ),
-                    )
-                    if (
-                        hasattr(setup_result, "exit_code")
-                        and setup_result.exit_code != 0
-                    ):
-                        setup_fail = {
-                            "success": False,
-                            "message": f"Docker setup failed (exit {setup_result.exit_code})",
-                            "raw_output": getattr(setup_result, "stderr", ""),
-                            "duration_seconds": round(time.monotonic() - t0, 2),
-                        }
-                        _tt[0] = setup_fail
-                        return _tt[0]
-                    exec_result = await loop.run_in_executor(
-                        ctx.tool_executor,
-                        lambda: ctx.executor.execute(
-                            compile_result.compile_commands,
-                            workspace_root=ctx.root,
-                            timeout=300,
-                        ),
-                    )
-                    duration = time.monotonic() - start
-
-                    raw_output = (
-                        exec_result.stderr + "\n" + exec_result.stdout
-                    ).strip()
-                    diagnostics = parse_ivy_output(raw_output)
-                    compile_result_dict = {
-                        "success": exec_result.exit_code == 0
-                        and not any(d["severity"] == "error" for d in diagnostics),
-                        "diagnostics": diagnostics,
-                        "diagnostic_count": len(diagnostics),
-                        "error_summary": extract_error_summary(raw_output, diagnostics),
-                        "raw_output": raw_output,
-                        "target": exec_result.target,
-                        "duration_seconds": round(duration, 2),
-                    }
-                    inject_scope_metadata(compile_result_dict, scope, _resolved_scope)
-                    _date_compile(compile_result_dict)
-                    _tt[0] = compile_result_dict
-                    return _tt[0]
-                except ImportError:
-                    logger.debug(
-                        "panther_ivy.api not available; falling back to direct subprocess"
-                    )
-                except (ConnectionError, OSError, RuntimeError) as exc:
-                    logger.error(
-                        "Docker compile failed unexpectedly: %s",
-                        exc,
-                        exc_info=True,
-                    )
-                    _docker_fallback_reason = str(exc)
-
             result = await shared_ivy_compile(
                 filepath=abs_path,
                 workspace_root=ctx.root,
@@ -2174,10 +2092,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 staging_dir=ctx.staging_dir,
                 resolver=ctx.include_resolver,
             )
-
-            if _docker_fallback_reason:
-                result["fallback"] = "subprocess"
-                result["fallback_reason"] = _docker_fallback_reason
 
             inject_scope_metadata(result, scope, _resolved_scope)
 

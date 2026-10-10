@@ -734,7 +734,7 @@ class TestIncludeNearMiss:
         """
         from ivy_lsp.mcp.context import ToolContext
 
-        ctx = ToolContext(root="/tmp", staging_dir=None, executor=None, base_path=None)
+        ctx = ToolContext(root="/tmp", staging_dir=None)
         ctx.get_basename_cache = lambda: self.BASENAMES
 
         diags = ctx.check_structural_issues(

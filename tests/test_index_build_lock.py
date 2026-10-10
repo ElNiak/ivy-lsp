@@ -428,7 +428,7 @@ def test_a_raising_on_complete_is_a_warning_and_the_lock_is_released(
 def _tool_context(ws: Path):
     from ivy_lsp.mcp.context import ToolContext
 
-    return ToolContext(root=str(ws), staging_dir=None, executor=None, base_path=None)
+    return ToolContext(root=str(ws), staging_dir=None)
 
 
 async def _call(ctx, tool: str, **args: Any) -> dict[str, Any]:

@@ -5,12 +5,13 @@ Covers:
 - Per-isolate result caching from full verification output
 - Diagnostics layer error surfacing
 - ivy_verify wiring via MCP app (file-not-found, cache hit)
-- Docker compile fallback chain (mock)
+- ivy_compile's one route, the native compile (mock)
 - LRU cache eviction
 """
 
 import json
 import sys
+import types
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -66,37 +67,72 @@ class TestCacheMaxSize:
 
 
 # ---------------------------------------------------------------------------
-# Docker compile fallback mock test
+# ivy_compile's one route
 # ---------------------------------------------------------------------------
 
 
-class TestDockerCompileFallback:
-    @pytest.mark.asyncio
-    async def test_compile_falls_back_to_subprocess(self, tmp_path):
-        """ivy_compile falls back to subprocess when executor raises OSError."""
-        (tmp_path / "test.ivy").write_text("#lang ivy1.7\n\ntype cid\n")
-        mcp = get_mcp_app(workspace_root=str(tmp_path))
+class _CapturingMcp:
+    """Captures the handlers ``register_verification_tools`` registers."""
 
-        # Mock the subprocess fallback to return a known result
-        mock_result = {
-            "success": False,
+    def __init__(self) -> None:
+        self.tools: dict = {}
+
+    def tool(self, *args, **kwargs):
+        def _decorator(fn):
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return _decorator
+
+
+class TestCompileRunsNatively:
+    @pytest.mark.asyncio
+    async def test_a_context_carrying_an_executor_still_compiles_natively(
+        self, tmp_path, monkeypatch
+    ):
+        """An executor and a base path on the context are not a second route."""
+        from ivy_lsp.mcp.context import ToolContext
+        from ivy_lsp.mcp.tools import verification
+
+        (tmp_path / "test.ivy").write_text("#lang ivy1.7\n\ntype cid\n")
+        executor = MagicMock()
+        executor.execute.side_effect = OSError("no container runtime")
+        compiler = types.ModuleType("panther_ivy.api.compiler")
+        compiler.generate_compile_commands = MagicMock()
+        for name in ("panther_ivy", "panther_ivy.api"):
+            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+        monkeypatch.setitem(sys.modules, "panther_ivy.api.compiler", compiler)
+
+        ctx = ToolContext(root=str(tmp_path))
+        ctx.executor = executor
+        ctx.base_path = str(tmp_path)
+        mcp = _CapturingMcp()
+        verification.register_verification_tools(mcp, ctx)
+
+        native = {
+            "success": True,
             "diagnostics": [],
             "diagnostic_count": 0,
-            "error_summary": "ivyc not found",
+            "error_summary": "",
             "raw_output": "",
         }
-        with patch(
-            "ivy_lsp.mcp.tools.verification.shared_ivy_compile",
-            new_callable=AsyncMock,
-            return_value=mock_result,
+        with (
+            patch(_IMPORTABLE_PATCH, return_value=True),
+            patch(
+                "ivy_lsp.mcp.tools.verification.shared_ivy_compile",
+                new_callable=AsyncMock,
+                return_value=native,
+            ) as native_compile,
         ):
-            result = await mcp.call_tool("ivy_compile", {"relative_path": "test.ivy"})
-            text = extract_text(result)
-            data = json.loads(text)
-            # Should have gone through subprocess fallback
-            assert isinstance(data, dict)
-            # No Docker fallback reason since executor was None
-            assert "fallback_reason" not in data
+            result = await mcp.tools["ivy_compile"](relative_path="test.ivy")
+        data = getattr(result, "structuredContent", result)
+
+        native_compile.assert_awaited_once()
+        executor.execute.assert_not_called()
+        compiler.generate_compile_commands.assert_not_called()
+        assert data["success"] is True
+        assert "fallback" not in data
+        assert "fallback_reason" not in data
 
 
 # ---------------------------------------------------------------------------
