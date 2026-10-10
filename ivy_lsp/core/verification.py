@@ -256,9 +256,6 @@ async def run_ivy_check(
     return response
 
 
-#: The public-action probe's closed statuses (see :func:`probe_public_actions`).
-PROBE_STATUSES = frozenset({"ok", "timeout", "load_failed", "unparseable"})
-
 # Lines of the probe's output (the result line excluded) kept on every shape.
 _PROBE_TAIL_LINES = 40
 
@@ -296,7 +293,7 @@ async def probe_public_actions(
     Returns:
         A dict with exactly these keys, whatever the status:
 
-        - ``status``, one of :data:`PROBE_STATUSES`:
+        - ``status``, one of:
 
           - ``"ok"``: the file loaded, and ``isolates`` holds every isolate,
             including any whose ``create_isolate`` failed (see ``error``).

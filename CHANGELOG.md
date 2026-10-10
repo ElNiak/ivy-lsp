@@ -312,6 +312,11 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- `PROBE_STATUSES`, the public-action probe's status set in
+  `core/verification.py`. Only a test that compared it with a literal read
+  it; the probe's docstring still lists the four statuses, and the probe's
+  tests assert each one.
+
 - The `extract` kind in the isolate selection that `ivy_verify` fans out
   over. No producer emits a symbol of kind `extract`, so only `isolate` is
   selected now. No production behaviour changes.

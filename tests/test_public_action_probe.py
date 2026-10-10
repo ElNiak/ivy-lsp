@@ -31,7 +31,7 @@ from _silent_handlers import find_silent_broad_handlers
 
 from ivy_lsp.core import public_action_probe
 from ivy_lsp.core.public_action_probe import RESULT_MARKER, SKIP_REASONS
-from ivy_lsp.core.verification import PROBE_STATUSES, probe_public_actions
+from ivy_lsp.core.verification import probe_public_actions
 from ivy_lsp.infra.utils.async_subprocess import SubprocessResult
 
 pytestmark = pytest.mark.unit
@@ -90,10 +90,6 @@ def _ok_result(*lines: str, duration: float = 1.234) -> SubprocessResult:
 
 
 # -- the vocabulary -----------------------------------------------------------
-
-
-def test_status_vocabulary_is_closed():
-    assert PROBE_STATUSES == frozenset({"ok", "timeout", "load_failed", "unparseable"})
 
 
 def test_skip_vocabulary_is_closed_and_quotable():
