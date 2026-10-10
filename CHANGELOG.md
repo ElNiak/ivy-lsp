@@ -324,6 +324,21 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- `ivy_compile`'s Docker route. A standalone MCP server started with
+  `IVY_DOCKER_IMAGE` and `IVY_BASE_PATH`, or with `--docker-image` and
+  `--base-path`, built an executor from `panther_ivy.api` and compiled inside
+  a container, falling back to the native compile with `fallback` and
+  `fallback_reason` on the result. The route sent a host include path into
+  the container, so it could not compile a test as written. `ivy_compile` now
+  always compiles natively, in the server's own interpreter. The two settings,
+  the two arguments, `start_mcp`'s `docker_image` and `base_path` parameters,
+  the `executor` and `base_path` fields of the server state and of the tool
+  context, and the two result fields are gone, with the formatter's Fallback
+  line. A configuration file that still sets `docker_image` or `base_path`
+  gets the unknown-key warning; the two variables and the two arguments are
+  ignored; and the error for an `ivy.ivy_to_cpp` the server cannot import no
+  longer mentions a Docker image.
+
 - `PROBE_STATUSES`, the public-action probe's status set in
   `core/verification.py`. Only a test that compared it with a literal read
   it; the probe's docstring still lists the four statuses, and the probe's
