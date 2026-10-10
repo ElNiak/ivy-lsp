@@ -3,7 +3,7 @@
 Covers the routing of ``_ivy_generate_manifest`` / ``_ivy_extract_requirements_logic``
 through ``RfcAnalyzer`` for stable, per-section requirement identity (replacing the
 global positional counter and the period-blind ``_RFC_REQ_PATTERN`` regex), plus the
-abbreviation-hardening fix to ``_split_sentences``.
+abbreviation-hardening fix to the analyzer's sentence splitting.
 """
 
 from __future__ import annotations
@@ -17,7 +17,8 @@ IVY_ROOT = Path(__file__).resolve().parent.parent
 if str(IVY_ROOT) not in sys.path:
     sys.path.insert(0, str(IVY_ROOT))
 
-from ivy_lsp.core.rfc.analyzer import _split_sentences
+from ivy_lsp.core.rfc.analyzer import RfcAnalyzer
+from ivy_lsp.core.rfc.parser import RfcSection
 from ivy_lsp.mcp.tools.traceability_extraction import (
     _ivy_extract_requirements_logic,
     _ivy_generate_manifest,
@@ -89,45 +90,59 @@ class TestSplitSentencesAbbreviations:
 
     No split inside Section N.N / 0.5-RTT, plus the abbreviation hazard
     the task calls out explicitly.
+
+    The analyzer keeps only sentences that hold an RFC 2119 keyword, so every
+    sentence below holds one: a wrong split shows as a statement cut short at
+    the abbreviation, or as a statement too few or too many.
     """
+
+    @staticmethod
+    def _statements(text: str) -> list[str]:
+        section = RfcSection(number="1", title="Test", start_line=0, text=text)
+        found = RfcAnalyzer().extract_normative_statements(section, "rfc9000")
+        return [s.text for s in found]
 
     def test_section_reference_not_split(self):
         text = (
-            "This behavior is described in Section 4.7 of the base "
-            "specification. A second sentence follows."
+            "This behavior MUST follow Section 4.7 of the base "
+            "specification. A second sentence SHOULD follow."
         )
-        parts = _split_sentences(text)
+        parts = self._statements(text)
         assert len(parts) == 2
-        assert "Section 4.7" in parts[0]
+        assert "Section 4.7 of the base specification" in parts[0]
 
     def test_decimal_rtt_value_not_split(self):
         text = (
             "A server MAY accept 0.5-RTT data before completing the "
-            "handshake. Doing so carries replay risk."
+            "handshake. Doing so MAY carry replay risk."
         )
-        parts = _split_sentences(text)
+        parts = self._statements(text)
         assert len(parts) == 2
-        assert "0.5-RTT" in parts[0]
+        assert "0.5-RTT data before completing the handshake" in parts[0]
 
     def test_abbreviation_not_split_before_capitalized_word(self):
-        text = "Some fields are optional, i.e. Early Data is not required."
-        parts = _split_sentences(text)
+        text = "Some fields are OPTIONAL, i.e. Early Data is not required."
+        parts = self._statements(text)
         assert len(parts) == 1
         assert "Early Data" in parts[0]
 
     def test_eg_abbreviation_not_split_before_capitalized_word(self):
-        text = "Some errors are recoverable, e.g. Connection Migration failures."
-        parts = _split_sentences(text)
+        text = "Some errors MAY be recoverable, e.g. Connection Migration failures."
+        parts = self._statements(text)
         assert len(parts) == 1
+        assert "Connection Migration" in parts[0]
 
     def test_etc_abbreviation_not_split_before_capitalized_word(self):
-        text = "Many fields exist, headers, trailers, etc. Padding is one such field."
-        parts = _split_sentences(text)
+        text = (
+            "Many fields MUST exist, headers, trailers, etc. Padding is one such field."
+        )
+        parts = self._statements(text)
         assert len(parts) == 1
+        assert "Padding" in parts[0]
 
     def test_real_sentence_boundary_still_splits(self):
         text = "The sender MUST validate the token. The receiver MUST reject it."
-        parts = _split_sentences(text)
+        parts = self._statements(text)
         assert len(parts) == 2
 
 
