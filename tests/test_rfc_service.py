@@ -11,7 +11,7 @@ import pytest
 
 from ivy_lsp.core.rfc.service import RFC_OFFLINE_REFUSAL, RfcOfflineError, RfcService
 from ivy_lsp.core.rfc.types import RfcDocument
-from tests.helpers.fake_urlopen import URLOPEN
+from tests.helpers.fake_urlopen import URLOPEN, respond_with
 
 SAMPLE_RFC_TEXT = """\
 Network Working Group                                         Y. Rekhter
@@ -114,9 +114,6 @@ class TestRfcServiceLocalCache:
         assert doc.number == "rfc4271"
 
 
-# The fetcher's one network call (texts and records).
-NETWORK = "ivy_lsp.core.rfc.fetcher._fetch_url"
-
 DRAFT = "draft-ietf-quic-transport-34"
 URL = "https://example.com/specs/rfc.txt"
 
@@ -137,7 +134,7 @@ def _age_text_on_disk(cache_dir: str, rfc_id: str, seconds: float = 7200) -> Non
 
 async def _cache_then_age(cache_dir: str, source: str = "4271") -> None:
     """Fetch *source* through an online service, then age every cached text."""
-    with patch(NETWORK, return_value=SAMPLE_RFC_TEXT):
+    with patch(URLOPEN, side_effect=respond_with(SAMPLE_RFC_TEXT)):
         await RfcService(cache_dir=cache_dir).fetch_source(source)
     for rfc_id in os.listdir(cache_dir):
         _age_text_on_disk(cache_dir, rfc_id)
@@ -160,8 +157,9 @@ class TestRfcOfflineMode:
     @pytest.mark.asyncio
     async def test_aged_text_is_served(self):
         await _cache_then_age(self.tmpdir)
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             doc = await self.offline.get_rfc("4271")
+        network.assert_not_called()
         assert doc.number == "rfc4271"
         assert len(doc.sections) > 0
 
@@ -169,22 +167,24 @@ class TestRfcOfflineMode:
     async def test_aged_text_is_a_miss_online(self):
         await _cache_then_age(self.tmpdir)
         online = RfcService(cache_dir=self.tmpdir)
-        with patch(NETWORK, return_value=SAMPLE_RFC_TEXT) as network:
+        with patch(URLOPEN, side_effect=respond_with(SAMPLE_RFC_TEXT)) as network:
             await online.get_rfc("4271")
         assert network.call_count == 1
 
     @pytest.mark.asyncio
     async def test_miss_raises_the_refusal(self):
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             with pytest.raises(RfcOfflineError) as refused:
                 await self.offline.get_rfc("4271")
+        network.assert_not_called()
         assert str(refused.value) == RFC_OFFLINE_REFUSAL
 
     @pytest.mark.asyncio
     async def test_metadata_miss_raises_the_refusal(self):
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             with pytest.raises(RfcOfflineError):
                 await self.offline.get_rfc_metadata("4271")
+        network.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_search_raises_the_refusal(self):
@@ -202,7 +202,7 @@ class TestFetchSource:
 
     @pytest.mark.asyncio
     async def test_number_is_fetched_once_then_read_from_the_disk_cache(self):
-        with patch(NETWORK, return_value=SAMPLE_RFC_TEXT) as network:
+        with patch(URLOPEN, side_effect=respond_with(SAMPLE_RFC_TEXT)) as network:
             first = await self.service.fetch_source("4271")
             again = await RfcService(cache_dir=self.tmpdir).fetch_source("RFC4271")
         assert network.call_count == 1
@@ -216,7 +216,7 @@ class TestFetchSource:
 
     @pytest.mark.asyncio
     async def test_number_shares_its_entry_with_get_rfc(self):
-        with patch(NETWORK, return_value=SAMPLE_RFC_TEXT) as network:
+        with patch(URLOPEN, side_effect=respond_with(SAMPLE_RFC_TEXT)) as network:
             await self.service.get_rfc("4271")
             result = await RfcService(cache_dir=self.tmpdir).fetch_source("4271")
         assert network.call_count == 1
@@ -224,7 +224,7 @@ class TestFetchSource:
 
     @pytest.mark.asyncio
     async def test_draft_is_cached_under_its_name(self):
-        with patch(NETWORK, return_value=SAMPLE_RFC_TEXT) as network:
+        with patch(URLOPEN, side_effect=respond_with(SAMPLE_RFC_TEXT)) as network:
             result = await self.service.fetch_source(DRAFT)
             await RfcService(cache_dir=self.tmpdir).fetch_source(DRAFT)
         assert network.call_count == 1
@@ -233,7 +233,7 @@ class TestFetchSource:
 
     @pytest.mark.asyncio
     async def test_url_is_cached_under_a_key_with_no_path_in_it(self):
-        with patch(NETWORK, return_value=SAMPLE_RFC_TEXT) as network:
+        with patch(URLOPEN, side_effect=respond_with(SAMPLE_RFC_TEXT)) as network:
             result = await self.service.fetch_source(URL)
             await RfcService(cache_dir=self.tmpdir).fetch_source(URL)
         assert network.call_count == 1
@@ -245,7 +245,7 @@ class TestFetchSource:
 
     @pytest.mark.asyncio
     async def test_two_urls_get_two_entries(self):
-        with patch(NETWORK, return_value=SAMPLE_RFC_TEXT):
+        with patch(URLOPEN, side_effect=respond_with(SAMPLE_RFC_TEXT)):
             await self.service.fetch_source(URL)
             await self.service.fetch_source(URL + "?v=2")
         assert len(os.listdir(self.tmpdir)) == 2
@@ -254,10 +254,11 @@ class TestFetchSource:
     async def test_local_path_is_read_from_disk_with_the_mode_on(self, tmp_path):
         local = tmp_path / "rfc.txt"
         local.write_text("first text")
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             first = await self.offline.fetch_source(str(local))
             local.write_text("second text")
             second = await self.offline.fetch_source(str(local))
+        network.assert_not_called()
         assert first.text == "first text"
         assert first.source == str(local)
         assert second.text == "second text"
@@ -267,25 +268,28 @@ class TestFetchSource:
     async def test_local_directory_is_read_before_the_cache(self, tmp_path):
         (tmp_path / "rfc4271.txt").write_text("local directory text")
         service = RfcService(cache_dir=self.tmpdir, local_dir=tmp_path, offline=True)
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             result = await service.fetch_source("4271")
+        network.assert_not_called()
         assert result.text == "local directory text"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("source", ["4271", DRAFT, URL])
     async def test_offline_serves_an_aged_entry(self, source):
         await _cache_then_age(self.tmpdir, source)
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             result = await self.offline.fetch_source(source)
+        network.assert_not_called()
         assert result.text == SAMPLE_RFC_TEXT
         assert result.cached is True
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("source", ["4271", DRAFT, URL])
     async def test_offline_miss_raises_the_refusal(self, source):
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             with pytest.raises(RfcOfflineError):
                 await self.offline.fetch_source(source)
+        network.assert_not_called()
         assert os.listdir(self.tmpdir) == []
 
 
@@ -299,43 +303,52 @@ class TestFetchFresh:
 
     @pytest.mark.asyncio
     async def test_online_fetch_reads_and_writes_no_cache(self):
-        with patch(NETWORK, return_value=SAMPLE_RFC_TEXT):
+        with patch(URLOPEN, side_effect=respond_with(SAMPLE_RFC_TEXT)):
             await self.service.fetch_source("4271")
-        with patch(NETWORK, return_value="a newer text") as network:
+        with patch(URLOPEN, side_effect=respond_with("a newer text")) as network:
             fresh = await self.service.fetch_fresh("4271")
         assert network.call_count == 1
         assert fresh.text == "a newer text"
         # The cached text is still the one fetch_source stored.
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             cached = await self.service.fetch_source("4271")
+        network.assert_not_called()
         assert cached.text == SAMPLE_RFC_TEXT
 
     @pytest.mark.asyncio
     async def test_offline_refuses_although_the_text_is_cached(self):
         await _cache_then_age(self.tmpdir, "4271")
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             with pytest.raises(RfcOfflineError):
                 await self.offline.fetch_fresh("4271")
+        network.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_offline_local_path_is_read(self, tmp_path):
         local = tmp_path / "rfc.txt"
         local.write_text("local text")
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             result = await self.offline.fetch_fresh(str(local))
+        network.assert_not_called()
         assert result.text == "local text"
 
     @pytest.mark.asyncio
     async def test_online_record_is_fetched_although_one_is_cached(self):
-        with patch(NETWORK, return_value=json.dumps({"status": "PROPOSED STANDARD"})):
+        with patch(
+            URLOPEN,
+            side_effect=respond_with(json.dumps({"status": "PROPOSED STANDARD"})),
+        ):
             await self.service.get_rfc_metadata("4271")
-        with patch(NETWORK, return_value=json.dumps({"status": "HISTORIC"})) as network:
+        with patch(
+            URLOPEN, side_effect=respond_with(json.dumps({"status": "HISTORIC"}))
+        ) as network:
             record = await self.service.fetch_fresh_record("4271")
         assert network.call_count == 1
         assert record == {"status": "HISTORIC"}
 
     @pytest.mark.asyncio
     async def test_offline_record_is_refused(self):
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             with pytest.raises(RfcOfflineError):
                 await self.offline.fetch_fresh_record("4271")
+        network.assert_not_called()

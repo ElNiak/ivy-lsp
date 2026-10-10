@@ -17,9 +17,9 @@ import pytest
 
 from ivy_lsp.core.rfc.service import RFC_OFFLINE_REFUSAL
 from ivy_lsp.infra.config import reset_config
+from tests.helpers.fake_urlopen import URLOPEN, respond_with
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
-NETWORK = "ivy_lsp.core.rfc.fetcher._fetch_url"
 RFC_URL = "https://www.rfc-editor.org/rfc/rfc9000.txt"
 
 RFC_TEXT = """\
@@ -96,36 +96,38 @@ def _age_cached_texts(root) -> None:
 class TestExtractRequirementsFromASource:
     @pytest.mark.asyncio
     async def test_offline_miss_is_the_typed_refusal(self, app_with_mode):
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             payload = await _call(
                 app_with_mode(offline=True),
                 "ivy_extract_requirements",
                 rfc_source="9000",
             )
+        network.assert_not_called()
         _assert_refused(payload, "ivy_extract_requirements")
         assert "requirements" not in payload
 
     @pytest.mark.asyncio
     async def test_offline_serves_an_aged_cached_text(self, app_with_mode, tmp_path):
-        with patch(NETWORK, return_value=RFC_TEXT):
+        with patch(URLOPEN, side_effect=respond_with(RFC_TEXT)):
             online = await _call(
                 app_with_mode(offline=False),
                 "ivy_extract_requirements",
                 rfc_source="9000",
             )
         _age_cached_texts(tmp_path)
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             offline = await _call(
                 app_with_mode(offline=True),
                 "ivy_extract_requirements",
                 rfc_source="9000",
             )
+        network.assert_not_called()
         assert online["total"] >= 1
         assert offline["requirements"] == online["requirements"]
 
     @pytest.mark.asyncio
     async def test_online_second_server_reads_the_disk_cache(self, app_with_mode):
-        with patch(NETWORK, return_value=RFC_TEXT) as network:
+        with patch(URLOPEN, side_effect=respond_with(RFC_TEXT)) as network:
             for _ in range(2):
                 await _call(
                     app_with_mode(offline=False),
@@ -138,12 +140,13 @@ class TestExtractRequirementsFromASource:
     async def test_local_path_is_read_with_the_mode_on(self, app_with_mode, tmp_path):
         local = tmp_path / "rfc9000.txt"
         local.write_text(RFC_TEXT)
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             payload = await _call(
                 app_with_mode(offline=True),
                 "ivy_extract_requirements",
                 rfc_source=str(local),
             )
+        network.assert_not_called()
         assert payload["total"] >= 1
 
     @pytest.mark.asyncio
@@ -151,7 +154,7 @@ class TestExtractRequirementsFromASource:
         self, app_with_mode
     ):
         payloads = []
-        with patch(NETWORK, return_value=RFC_TEXT):
+        with patch(URLOPEN, side_effect=respond_with(RFC_TEXT)):
             for _ in range(2):
                 payloads.append(
                     await _call(
@@ -170,19 +173,20 @@ class TestExtractRequirementsFromASource:
 class TestManifestRefresh:
     @pytest.mark.asyncio
     async def test_offline_miss_is_the_typed_refusal(self, app_with_mode):
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             payload = await _call(
                 app_with_mode(offline=True),
                 "ivy_manifest",
                 mode="refresh",
                 rfc_source="9000",
             )
+        network.assert_not_called()
         _assert_refused(payload, "ivy_manifest")
         assert "new_requirements_found" not in payload
 
     @pytest.mark.asyncio
     async def test_offline_serves_an_aged_cached_text(self, app_with_mode, tmp_path):
-        with patch(NETWORK, return_value=RFC_TEXT):
+        with patch(URLOPEN, side_effect=respond_with(RFC_TEXT)):
             await _call(
                 app_with_mode(offline=False),
                 "ivy_manifest",
@@ -190,13 +194,14 @@ class TestManifestRefresh:
                 rfc_source="9000",
             )
         _age_cached_texts(tmp_path)
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             payload = await _call(
                 app_with_mode(offline=True),
                 "ivy_manifest",
                 mode="refresh",
                 rfc_source="9000",
             )
+        network.assert_not_called()
         assert payload["new_requirements_found"] >= 1
         assert payload["source_hash"] == RFC_HASH
 
@@ -204,13 +209,14 @@ class TestManifestRefresh:
     async def test_local_path_is_read_with_the_mode_on(self, app_with_mode, tmp_path):
         local = tmp_path / "rfc9000.txt"
         local.write_text(RFC_TEXT)
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             payload = await _call(
                 app_with_mode(offline=True),
                 "ivy_manifest",
                 mode="refresh",
                 rfc_source=str(local),
             )
+        network.assert_not_called()
         assert payload["new_requirements_found"] >= 1
 
 
@@ -223,13 +229,14 @@ class TestManifestStaleness:
 
     @pytest.mark.asyncio
     async def test_offline_report_says_neither_check_ran(self, app_with_mode):
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             payload = await _call(
                 app_with_mode(offline=True),
                 "ivy_manifest",
                 mode="staleness",
                 check_online=True,
             )
+        network.assert_not_called()
         (report,) = payload["reports"]
         assert report["info"] == [HASH_LINE, EDITOR_LINE]
         assert report["content_hash_match"] is None
@@ -240,20 +247,23 @@ class TestManifestStaleness:
     async def test_offline_report_omits_the_editor_line_when_not_asked(
         self, app_with_mode
     ):
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             payload = await _call(
                 app_with_mode(offline=True), "ivy_manifest", mode="staleness"
             )
+        network.assert_not_called()
         (report,) = payload["reports"]
         assert report["info"] == [HASH_LINE]
 
     @pytest.mark.asyncio
     async def test_online_report_compares_a_fresh_fetch(self, app_with_mode):
-        with patch(NETWORK, return_value=RFC_TEXT):
+        with patch(URLOPEN, side_effect=respond_with(RFC_TEXT)):
             same = await _call(
                 app_with_mode(offline=False), "ivy_manifest", mode="staleness"
             )
-        with patch(NETWORK, return_value=RFC_TEXT + "\nA later erratum.\n"):
+        with patch(
+            URLOPEN, side_effect=respond_with(RFC_TEXT + "\nA later erratum.\n")
+        ):
             changed = await _call(
                 app_with_mode(offline=False), "ivy_manifest", mode="staleness"
             )

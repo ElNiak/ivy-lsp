@@ -15,7 +15,7 @@ from ivy_lsp.mcp.tools.rfc_tools import (
     _rfc_search_impl,
     _rfc_section_impl,
 )
-from tests.helpers.fake_urlopen import URLOPEN
+from tests.helpers.fake_urlopen import URLOPEN, respond_with
 
 SAMPLE_RFC_TEXT = """\
 Network Working Group                                         Y. Rekhter
@@ -92,10 +92,6 @@ class TestIvyRfcSectionTool:
         assert any(r.target_section == "1" for r in refs)
 
 
-# The fetcher's one network call.
-NETWORK = "ivy_lsp.core.rfc.fetcher._fetch_url"
-
-
 def _ctx(service) -> SimpleNamespace:
     return SimpleNamespace(rfc_service=service)
 
@@ -134,23 +130,26 @@ class TestIvyRfcInOfflineMode:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("fmt", ["full", "sections", "metadata"])
     async def test_get_miss_is_the_typed_refusal(self, fmt):
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             result = await _rfc_get_impl("4271", fmt, _ctx(self.offline))
+        network.assert_not_called()
         _assert_refused(result)
 
     @pytest.mark.asyncio
     async def test_section_miss_is_the_typed_refusal(self):
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             result = await _rfc_section_impl("4271", "2", True, _ctx(self.offline))
+        network.assert_not_called()
         _assert_refused(result)
 
     @pytest.mark.asyncio
     async def test_cached_text_is_served_to_get_and_section(self):
-        with patch(NETWORK, return_value=SAMPLE_RFC_TEXT):
+        with patch(URLOPEN, side_effect=respond_with(SAMPLE_RFC_TEXT)):
             await RfcService(cache_dir=self.tmpdir).fetch_source("4271")
-        with patch(NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             got = await _rfc_get_impl("4271", "full", _ctx(self.offline))
             section = await _rfc_section_impl("4271", "2", True, _ctx(self.offline))
+        network.assert_not_called()
         assert got["status"] == "ok"
         assert len(got["sections"]) >= 3
         assert section["status"] == "ok"
@@ -165,7 +164,7 @@ class TestIvyRfcOnlineFailure:
 
     @pytest.mark.asyncio
     async def test_failed_get_is_an_untyped_failure(self):
-        with patch(NETWORK, side_effect=FetchError("boom")):
+        with patch(URLOPEN, side_effect=FetchError("boom")):
             result = await _rfc_get_impl("4271", "full", _ctx(self.service))
         assert result["success"] is False
         assert result["message"].startswith("Failed to fetch RFC 4271:")
@@ -173,7 +172,7 @@ class TestIvyRfcOnlineFailure:
 
     @pytest.mark.asyncio
     async def test_failed_section_is_an_untyped_failure(self):
-        with patch(NETWORK, side_effect=FetchError("boom")):
+        with patch(URLOPEN, side_effect=FetchError("boom")):
             result = await _rfc_section_impl("4271", "2", True, _ctx(self.service))
         assert result["success"] is False
         assert result["message"].startswith("Failed to fetch RFC 4271:")

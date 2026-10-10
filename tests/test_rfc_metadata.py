@@ -23,6 +23,7 @@ from ivy_lsp.core.rfc.service import RFC_OFFLINE_REFUSAL, RfcService
 from ivy_lsp.core.rfc.staleness import check_staleness
 from ivy_lsp.mcp.tools.rfc_tools import _rfc_get_impl
 from tests._silent_handlers import find_silent_broad_handlers
+from tests.helpers.fake_urlopen import URLOPEN, requested_url, respond_with
 from tests.helpers.mcp_helpers import get_mcp_app
 
 RECORD = {
@@ -261,21 +262,18 @@ class TestStalenessMetadata:
 class TestFetchRfcRecord:
     def test_returns_dict_from_the_record_url(self):
         """Ticket 13 ruling 1 via engine-landing 46: one raw record fetch."""
-        import json
-
         from ivy_lsp.core.rfc.fetcher import fetch_rfc_record
 
-        with patch(
-            "ivy_lsp.core.rfc.fetcher._fetch_url", return_value=json.dumps(RECORD)
-        ) as fetch:
+        with patch(URLOPEN, side_effect=respond_with(json.dumps(RECORD))) as network:
             assert fetch_rfc_record("4271") == RECORD
-        fetch.assert_called_once_with("https://www.rfc-editor.org/rfc/rfc4271.json")
+        network.assert_called_once()
+        assert requested_url(network) == "https://www.rfc-editor.org/rfc/rfc4271.json"
 
     def test_invalid_json_raises_fetch_error(self):
         """Ticket 13 ruling 1 via engine-landing 46: a bad body is a FetchError."""
         from ivy_lsp.core.rfc.fetcher import fetch_rfc_record
 
-        with patch("ivy_lsp.core.rfc.fetcher._fetch_url", return_value="<html>"):
+        with patch(URLOPEN, side_effect=respond_with("<html>")):
             with pytest.raises(FetchError):
                 fetch_rfc_record("4271")
 

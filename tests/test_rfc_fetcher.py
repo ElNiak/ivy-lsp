@@ -1,17 +1,12 @@
 """Tests for RFC fetcher module."""
 
+import hashlib
 import os
 import tempfile
 
 import pytest
 
-from ivy_lsp.core.rfc.fetcher import (
-    FetchError,
-    FetchResult,
-    _compute_hash,
-    fetch_rfc,
-    resolve_source,
-)
+from ivy_lsp.core.rfc.fetcher import FetchError, FetchResult, fetch_rfc, resolve_source
 
 
 class TestResolveSource:
@@ -52,14 +47,26 @@ class TestResolveSource:
 
 
 class TestComputeHash:
-    def test_consistent_hash(self):
-        h1 = _compute_hash("hello world")
-        h2 = _compute_hash("hello world")
+    """The content hash a fetch records, read from two local files."""
+
+    @staticmethod
+    async def _hashes(tmp_path, first: str, second: str) -> tuple[str, str]:
+        (tmp_path / "a.txt").write_text(first, encoding="utf-8")
+        (tmp_path / "b.txt").write_text(second, encoding="utf-8")
+        a = await fetch_rfc(str(tmp_path / "a.txt"))
+        b = await fetch_rfc(str(tmp_path / "b.txt"))
+        return a.content_hash, b.content_hash
+
+    @pytest.mark.asyncio
+    async def test_consistent_hash(self, tmp_path):
+        h1, h2 = await self._hashes(tmp_path, "hello world", "hello world")
         assert h1 == h2
         assert len(h1) == 64  # SHA-256 hex
 
-    def test_different_content_different_hash(self):
-        assert _compute_hash("hello") != _compute_hash("world")
+    @pytest.mark.asyncio
+    async def test_different_content_different_hash(self, tmp_path):
+        h1, h2 = await self._hashes(tmp_path, "hello", "world")
+        assert h1 != h2
 
 
 class TestFetchRfcLocal:
@@ -73,7 +80,10 @@ class TestFetchRfcLocal:
             result = await fetch_rfc(path)
             assert isinstance(result, FetchResult)
             assert result.text == content
-            assert result.content_hash == _compute_hash(content)
+            assert (
+                result.content_hash
+                == hashlib.sha256(content.encode("utf-8")).hexdigest()
+            )
             assert not result.cached
         finally:
             os.unlink(path)
