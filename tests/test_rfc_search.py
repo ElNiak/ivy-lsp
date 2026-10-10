@@ -1,12 +1,14 @@
 # tests/test_rfc_search.py
 """Tests for IETF Datatracker search client."""
 
+import json
 from unittest.mock import patch
 
 import pytest
 
 from ivy_lsp.core.rfc.search import DataTrackerClient
 from ivy_lsp.core.rfc.types import RfcSearchResult
+from tests.helpers.fake_urlopen import URLOPEN, respond_with
 
 MOCK_RESPONSE = {
     "meta": {"total_count": 2},
@@ -35,7 +37,7 @@ class TestDataTrackerClient:
 
     @pytest.mark.asyncio
     async def test_search_parses_results(self):
-        with patch("ivy_lsp.core.rfc.search._fetch_json", return_value=MOCK_RESPONSE):
+        with patch(URLOPEN, side_effect=respond_with(json.dumps(MOCK_RESPONSE))):
             results = await self.client.search("BGP", limit=5)
 
         assert len(results) == 2
@@ -46,7 +48,7 @@ class TestDataTrackerClient:
     @pytest.mark.asyncio
     async def test_search_empty_results(self):
         empty_response = {"meta": {"total_count": 0}, "objects": []}
-        with patch("ivy_lsp.core.rfc.search._fetch_json", return_value=empty_response):
+        with patch(URLOPEN, side_effect=respond_with(json.dumps(empty_response))):
             results = await self.client.search("nonexistent_xyz")
 
         assert results == []
@@ -54,7 +56,7 @@ class TestDataTrackerClient:
     @pytest.mark.asyncio
     async def test_search_caches_results(self):
         with patch(
-            "ivy_lsp.core.rfc.search._fetch_json", return_value=MOCK_RESPONSE
+            URLOPEN, side_effect=respond_with(json.dumps(MOCK_RESPONSE))
         ) as mock_fetch:
             await self.client.search("BGP", limit=5)
             results = await self.client.search("BGP", limit=5)
@@ -65,10 +67,7 @@ class TestDataTrackerClient:
 
     @pytest.mark.asyncio
     async def test_search_http_error(self):
-        with patch(
-            "ivy_lsp.core.rfc.search._fetch_json",
-            side_effect=OSError("Connection refused"),
-        ):
+        with patch(URLOPEN, side_effect=OSError("Connection refused")):
             results = await self.client.search("BGP")
 
         assert results == []

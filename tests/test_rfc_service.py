@@ -11,6 +11,7 @@ import pytest
 
 from ivy_lsp.core.rfc.service import RFC_OFFLINE_REFUSAL, RfcOfflineError, RfcService
 from ivy_lsp.core.rfc.types import RfcDocument
+from tests.helpers.fake_urlopen import URLOPEN
 
 SAMPLE_RFC_TEXT = """\
 Network Working Group                                         Y. Rekhter
@@ -113,9 +114,8 @@ class TestRfcServiceLocalCache:
         assert doc.number == "rfc4271"
 
 
-# The fetcher's one network call (texts and records) and the search client's.
+# The fetcher's one network call (texts and records).
 NETWORK = "ivy_lsp.core.rfc.fetcher._fetch_url"
-SEARCH_NETWORK = "ivy_lsp.core.rfc.search._fetch_json"
 
 DRAFT = "draft-ietf-quic-transport-34"
 URL = "https://example.com/specs/rfc.txt"
@@ -188,9 +188,10 @@ class TestRfcOfflineMode:
 
     @pytest.mark.asyncio
     async def test_search_raises_the_refusal(self):
-        with patch(SEARCH_NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             with pytest.raises(RfcOfflineError):
                 await self.offline.search("BGP")
+        network.assert_not_called()
 
 
 class TestFetchSource:

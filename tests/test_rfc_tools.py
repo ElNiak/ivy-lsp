@@ -15,6 +15,7 @@ from ivy_lsp.mcp.tools.rfc_tools import (
     _rfc_search_impl,
     _rfc_section_impl,
 )
+from tests.helpers.fake_urlopen import URLOPEN
 
 SAMPLE_RFC_TEXT = """\
 Network Working Group                                         Y. Rekhter
@@ -91,9 +92,8 @@ class TestIvyRfcSectionTool:
         assert any(r.target_section == "1" for r in refs)
 
 
-# The fetcher's one network call and the search client's.
+# The fetcher's one network call.
 NETWORK = "ivy_lsp.core.rfc.fetcher._fetch_url"
-SEARCH_NETWORK = "ivy_lsp.core.rfc.search._fetch_json"
 
 
 def _ctx(service) -> SimpleNamespace:
@@ -120,8 +120,9 @@ class TestIvyRfcSearchTool:
     @pytest.mark.asyncio
     async def test_offline_search_is_the_typed_refusal(self):
         service = RfcService(offline=True)
-        with patch(SEARCH_NETWORK, side_effect=_must_not_fetch):
+        with patch(URLOPEN, side_effect=_must_not_fetch) as network:
             result = await _rfc_search_impl("BGP", 10, _ctx(service))
+        network.assert_not_called()
         _assert_refused(result)
 
 
