@@ -48,6 +48,7 @@ dev = [
     "bandit[toml]",
     "pyright",
     "pre-commit",
+    "vulture==2.16",
 ]
 
 [project.scripts]
@@ -67,6 +68,23 @@ line-length = 88
 
 [tool.isort]
 profile = "black"
+
+[tool.vulture]
+# The dead-code scan. tests/test_vulture_findings_are_whitelisted.py holds its
+# findings equal to tests/_vulture_whitelist.py, so the whitelist only shrinks.
+paths = ["ivy_lsp", "tests"]
+min_confidence = 60
+# Called by registration, not by name: the LSP server's features, the MCP
+# server's tools, and pytest's fixtures.
+ignore_decorators = [
+    "@server.feature",
+    "@self.feature",
+    "@mcp.tool",
+    "@safe_tool",
+    "@pytest.fixture",
+]
+# Read by pytest by name.
+ignore_names = ["pytestmark", "pytest_*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
