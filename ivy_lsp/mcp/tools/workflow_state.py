@@ -70,6 +70,10 @@ _VALID_EVENT_TYPES = frozenset(
         "verify_result",
         "iut_result",
         "workflow_ended",
+        "ticket_opened",
+        "ticket_claimed",
+        "ticket_released",
+        "ticket_closed",
     }
 )
 # `context_switch` was retired 2026-09-21 (journal map ticket 07, ruling 6): no
@@ -126,9 +130,12 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
         "required": ("from", "to"),
         "optional": (),
     },
+    # The pointer row of a determination: its one-line gist and its id. Rows
+    # written before the pointer existed carry `context` and no id, and read
+    # back as free notes.
     "decision": {
-        "required": ("summary", "context"),
-        "optional": (),
+        "required": ("summary",),
+        "optional": ("determination_id", "context"),
     },
     "progress": {
         "required": (),
@@ -187,11 +194,33 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
         "required": ("outcome", "workflow", "last_phase"),
         "optional": ("idle_for_s", "detail"),
     },
+    # A ticket's four acts. Each row names the ticket, its home (the writer's
+    # `protocol` argument verbatim) and the act's closed facts; a release note
+    # and a close's detail stay in the ticket file. `record_id` is the cited
+    # question record on a `by: user` row; `reopened` is only ever `true`.
+    "ticket_opened": {
+        "required": ("ticket_id", "home", "kind", "effort_id", "by"),
+        "optional": ("record_id", "reopened"),
+    },
+    "ticket_claimed": {
+        "required": ("ticket_id", "home"),
+        "optional": (),
+    },
+    "ticket_released": {
+        "required": ("ticket_id", "home", "by", "holder_session_id"),
+        "optional": ("record_id",),
+    },
+    "ticket_closed": {
+        "required": ("ticket_id", "home", "word", "by", "cites"),
+        "optional": ("record_id",),
+    },
 }
 
 
-# Closed vocabularies, per field, for the fields a hook or the engine COMPUTES
-# (journal map ticket 07, ruling 2). Mirrors the plugin's
+# Closed vocabularies, per field (journal map ticket 07, ruling 2): a value
+# drawn from a fixed list is closed, whoever picks it -- a hook, the engine, a
+# model or a person; prose is free. A ticket's close word is picked by its
+# closer and is closed all the same, with no `unspecified` fallback. Mirrors the plugin's
 # `hooks/scripts/lib/workflow_state/context.py::_EVENT_VALUE_ENUMS`; the
 # plugin's tests/test_event_types_parity.py AST-parses both, so every member
 # is a string literal here too (the verify_result sets are pinned to
@@ -258,6 +287,26 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
             {"NO_VIOLATION_FOUND", "NON_COMPLIANT", "TESTER_CRASH", "IUT_CRASH"}
         ),
     },
+    "ticket_opened": {
+        "kind": frozenset({"question", "research", "work"}),
+        "by": frozenset(
+            {
+                "session",
+                "user",
+                "question_recorder",
+                "gate_tally_writer",
+                "determination_writer",
+                "withdrawal_writer",
+            }
+        ),
+    },
+    "ticket_released": {
+        "by": frozenset({"holder", "user"}),
+    },
+    "ticket_closed": {
+        "word": frozenset({"done", "out_of_scope", "abandoned"}),
+        "by": frozenset({"holder", "user"}),
+    },
 }
 
 # Free-text fields and their write-time caps (ticket 07, ruling 3): truncated
@@ -276,8 +325,14 @@ _TRUNCATION_MARKER = " …[truncated]"
 # that treats the field as a path never receives a heredoc (five archived G0b
 # rows hold one). Mirrors the plugin's `_FIELD_SHAPES`; parity is pinned by the
 # plugin's tests/test_journal_value_enums.py, so every entry stays a literal.
+# A list-valued field is checked element by element: each element that is not
+# a string, holds a newline or runs over the cap is written as None with a
+# warning naming its index, and the list itself is never dropped or capped.
+# `ticket_closed.cites` is such a list: each element is a record id or a path
+# to research findings.
 _FIELD_SHAPES: dict[str, dict[str, int]] = {
     "gate_dispatched": {"artifact": 1024},
+    "ticket_closed": {"cites": 1024},
 }
 
 #: The outcomes a clear may name (ticket 01, ruling 3); `unspecified` is the
@@ -314,6 +369,29 @@ def _validate_payload_values(
     # the field as a path is handed free text.
     for field, limit in _FIELD_SHAPES.get(event_type, {}).items():
         value = payload.get(field)
+        # A list-valued field (`ticket_closed.cites`) is checked per element:
+        # a malformed element is nulled with a warning naming its index, and
+        # the list is kept whole -- never dropped, never capped.
+        if isinstance(value, list):
+            checked = list(value)
+            for index, element in enumerate(value):
+                if not isinstance(element, str):
+                    why = "not a string"
+                elif "\n" in element:
+                    why = "contains a newline"
+                elif len(element) > limit:
+                    why = f"{len(element)} characters, over the {limit} cap"
+                else:
+                    continue
+                warnings.append(
+                    f"{event_type}.{field}[{index}] is malformed ({why}) -- "
+                    "written as null (journaling-writers.md §3)"
+                )
+                checked[index] = None
+            if checked != value:
+                payload = dict(payload)
+                payload[field] = checked
+            continue
         if isinstance(value, str) and ("\n" in value or len(value) > limit):
             why = (
                 "contains a newline"

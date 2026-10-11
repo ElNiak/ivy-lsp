@@ -281,6 +281,39 @@ _CLOSED_TYPE_PAYLOADS = [
     ("knowledge_captured", {"rule_file": "r", "summary": "s"}, "bogus_extra"),
     ("verify_result", {"status": "PASS", "isolate": "i"}, "bogus_extra"),
     ("iut_result", {"iut": "i", "verdict": "NO_VIOLATION_FOUND"}, "bogus_extra"),
+    (
+        "ticket_opened",
+        {
+            "ticket_id": "t-0123456789ab",
+            "home": "bgp",
+            "kind": "question",
+            "effort_id": None,
+            "by": "session",
+        },
+        "bogus_extra",
+    ),
+    ("ticket_claimed", {"ticket_id": "t-0123456789ab", "home": "bgp"}, "bogus_extra"),
+    (
+        "ticket_released",
+        {
+            "ticket_id": "t-0123456789ab",
+            "home": "bgp",
+            "by": "holder",
+            "holder_session_id": "s",
+        },
+        "note",
+    ),
+    (
+        "ticket_closed",
+        {
+            "ticket_id": "t-0123456789ab",
+            "home": "bgp",
+            "word": "done",
+            "by": "holder",
+            "cites": [],
+        },
+        "detail",
+    ),
 ]
 
 
@@ -390,7 +423,7 @@ async def test_get_journal_reads_legacy_rows_under_their_current_names(workflow_
 async def test_closed_type_extra_key_warns_and_still_writes(
     workflow_tool, event_type, payload, extra_key
 ):
-    """Every one of the 11 closed-payload event types enforces its key set.
+    """Every closed-payload event type enforces its key set.
 
     An extra key on any of these is a drift signal -- same warn-and-write
     treatment as a missing required field, never a dropped entry.
@@ -638,3 +671,188 @@ def test_closed_and_open_types_cover_the_full_registry() -> None:
         "_CLOSED_TYPE_PAYLOADS above nor in the registry's _OPEN_PAYLOAD_TYPES "
         "-- add a case to one of them"
     )
+
+
+# A ticket's open, claim, release and close each get a closed-payload row that
+# names the ticket and the act's closed facts; the prose stays in the ticket file.
+_TICKET_ROWS = [
+    (
+        "ticket_opened",
+        {
+            "ticket_id": "t-0123456789ab",
+            "home": "bgp",
+            "kind": "work",
+            "effort_id": "e-0123456789ab",
+            "by": "gate_tally_writer",
+        },
+    ),
+    (
+        "ticket_opened",
+        {
+            "ticket_id": "t-0123456789ab",
+            "home": "bgp",
+            "kind": "question",
+            "effort_id": None,
+            "by": "withdrawal_writer",
+            "reopened": True,
+        },
+    ),
+    ("ticket_claimed", {"ticket_id": "t-0123456789ab", "home": "bgp"}),
+    (
+        "ticket_released",
+        {
+            "ticket_id": "t-0123456789ab",
+            "home": "bgp",
+            "by": "user",
+            "holder_session_id": "s",
+            "record_id": "0123456789ab",
+        },
+    ),
+    (
+        "ticket_closed",
+        {
+            "ticket_id": "t-0123456789ab",
+            "home": "bgp",
+            "word": "out_of_scope",
+            "by": "holder",
+            "cites": ["d-0123456789ab", "research/findings.md"],
+        },
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type,payload", _TICKET_ROWS)
+async def test_a_ticket_row_with_its_documented_fields_writes_with_no_warning(
+    workflow_tool, event_type, payload
+):
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type=event_type,
+        state=json.dumps(payload),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert "warnings" not in result, result.get("warnings")
+    assert _journal_payloads(tmp_path)[-1] == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event_type,payload,field,value",
+    [
+        ("ticket_opened", _TICKET_ROWS[0][1], "kind", "chore"),
+        ("ticket_opened", _TICKET_ROWS[0][1], "by", "model"),
+        ("ticket_released", _TICKET_ROWS[3][1], "by", "session"),
+        ("ticket_closed", _TICKET_ROWS[4][1], "word", "unspecified"),
+        ("ticket_closed", _TICKET_ROWS[4][1], "by", "session"),
+    ],
+)
+async def test_a_ticket_row_value_outside_its_fixed_list_warns_and_is_written(
+    workflow_tool, event_type, payload, field, value
+):
+    """A value drawn from a fixed list is closed, whoever picks it.
+
+    A close word has no `unspecified` fallback, and a stray `by` is drift.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type=event_type,
+        state=json.dumps({**payload, field: value}),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    warnings = result.get("warnings") or []
+    assert any(
+        f"{event_type}.{field}={value!r}" in w and "closed" in w for w in warnings
+    ), warnings
+    assert _journal_payloads(tmp_path)[-1][field] == value
+
+
+@pytest.mark.asyncio
+async def test_each_malformed_cites_element_is_nulled_and_the_list_is_kept(
+    workflow_tool,
+):
+    """Each malformed `cites` element is nulled with a warning naming its index.
+
+    A heredoc, an over-cap string and a non-string are each written as null;
+    the other elements, and the list's length, are kept as given. Read back
+    from disk.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+    good = ["d-0123456789ab", "research/findings.md"]
+    cites = [good[0], "cat <<EOF\nx\nEOF", "p" * 1025, good[1], 7]
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="ticket_closed",
+        state=json.dumps({**_TICKET_ROWS[4][1], "cites": cites}),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    warnings = result.get("warnings") or []
+    for index in (1, 2, 4):
+        assert any(
+            f"ticket_closed.cites[{index}]" in w and "null" in w for w in warnings
+        ), (index, warnings)
+    assert not any("cites[0]" in w or "cites[3]" in w for w in warnings), warnings
+    assert _journal_payloads(tmp_path)[-1]["cites"] == [
+        good[0],
+        None,
+        None,
+        good[1],
+        None,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_close_citing_nothing_writes_an_empty_list_with_no_warning(
+    workflow_tool,
+):
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="ticket_closed",
+        state=json.dumps({**_TICKET_ROWS[4][1], "word": "abandoned", "cites": []}),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert "warnings" not in result, result.get("warnings")
+    assert _journal_payloads(tmp_path)[-1]["cites"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"summary": "s", "determination_id": "d-0123456789ab"},
+        {"summary": "s"},
+        {"summary": "s", "context": "written before the pointer existed"},
+    ],
+)
+async def test_a_decision_row_needs_only_its_summary(workflow_tool, payload):
+    """A `decision` row carrying only its summary draws no warning.
+
+    The pointer row is a one-line gist and the determination's id, with
+    `context` optional.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="decision",
+        state=json.dumps(payload),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert "warnings" not in result, result.get("warnings")
