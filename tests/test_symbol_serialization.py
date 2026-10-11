@@ -2,6 +2,7 @@
 
 from lsprotocol.types import SymbolKind
 
+from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 from ivy_lsp.core.parsing.symbols import IvySymbol
 
 
@@ -61,9 +62,6 @@ class TestIvySymbolSerialization:
         restored = IvySymbol.from_dict(sym.to_dict())
         assert restored.detail is None
         assert restored.file_path is None
-
-
-from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 
 
 class TestExportImportInfoSerialization:

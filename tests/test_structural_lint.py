@@ -5,6 +5,7 @@ import pytest
 from ivy_lsp.core.structural_lint import (
     check_commented_out_requires,
     check_duplicate_tags,
+    check_lowercase_params,
     check_structural_issues,
     check_unresolved_includes_raw,
 )
@@ -189,8 +190,6 @@ def test_intentional_comment_suppressed():
 
 
 # --- D5: Lowercase parameter tests ---
-
-from ivy_lsp.core.structural_lint import check_lowercase_params
 
 
 def test_lowercase_relation_param_flagged():

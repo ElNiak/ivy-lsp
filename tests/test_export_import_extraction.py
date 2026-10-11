@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from ivy_lsp.core.analysis.light_mode_extractor import extract_exports_imports_light
+from ivy_lsp.core.analysis.requirement_extractor import extract_exports_imports_full
 from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 
 
@@ -225,7 +226,6 @@ def _make_import_decl(names_and_lines):
 # Full-mode AST-based export/import extraction tests
 # ---------------------------------------------------------------------------
 
-from ivy_lsp.core.analysis.requirement_extractor import extract_exports_imports_full
 
 FILEPATH = "/test/file.ivy"
 

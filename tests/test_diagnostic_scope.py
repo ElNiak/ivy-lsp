@@ -1,5 +1,7 @@
 """Tests for workspace-scoped diagnostic filtering."""
 
+from unittest.mock import MagicMock
+
 import pytest
 
 from ivy_lsp.core.semantic.model import SemanticModel
@@ -91,9 +93,6 @@ class TestShadowDiagnosticScoping:
         diags = compute_semantic_diagnostics(model, filepath, source)
         shadow_diags = [d for d in diags if d.code == "ivy.include.shadowDeclaration"]
         assert len(shadow_diags) == 1
-
-
-from unittest.mock import MagicMock
 
 
 @pytest.mark.unit

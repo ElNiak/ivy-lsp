@@ -1,15 +1,9 @@
 """Tests for scoped code lenses (code_lens + ScopedRequirementModel)."""
 
 import os
-import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis.requirement_graph import (
     EdgeType,

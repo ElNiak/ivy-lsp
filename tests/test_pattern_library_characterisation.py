@@ -20,14 +20,7 @@ surface answers. It keeps its idiom-shaped patterns (`SERDES_INSTANCE_RE`,
 ones.
 """
 
-import sys
-from pathlib import Path
-
 import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis import pattern_library as pl
 

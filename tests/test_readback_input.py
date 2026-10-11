@@ -1,12 +1,5 @@
 """The auditor must never see the RFC tag that names the answer."""
 
-import sys
-from pathlib import Path
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
 from ivy_lsp.core.semantic.readback_input import build_blind_input
 
 SOURCE = """#lang ivy1.7

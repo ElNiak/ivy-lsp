@@ -2,16 +2,10 @@
 """Tests for ivy/setActiveTest and ivy/listTests commands."""
 
 import asyncio
-import sys
 from collections import namedtuple
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope

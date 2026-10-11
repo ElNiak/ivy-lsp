@@ -13,14 +13,7 @@ Each surface is a superset in a different direction, so none reduces to another
 and all three must be pinned here.
 """
 
-import sys
-from pathlib import Path
-
 import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis.requirement_graph import RequirementGraph, RequirementNode
 from ivy_lsp.core.semantic.nodes import RfcRequirement

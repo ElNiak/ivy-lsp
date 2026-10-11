@@ -7,14 +7,9 @@ Requires the ``ivy`` package for tokenization — tests skip when unavailable.
 """
 
 import os
-import sys
 from pathlib import Path
 
 import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from tests.conftest import MINIP_DIR, MINIP_STACK_DIR
 
