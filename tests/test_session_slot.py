@@ -11,11 +11,16 @@ reaper that removes the slots dead sessions left behind.
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import fnmatch
+import json
 import logging
 import os
+import socket
 import threading
 import types
+import urllib.request
 
 import pytest
 
@@ -286,37 +291,79 @@ class TestReaper:
         assert caplog.records == []
 
 
+def _free_port() -> int:
+    """A port no socket holds at the moment of the call."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _bind_errno(port: int) -> int | None:
+    """Bind *port* from a fresh socket, as a peer would; the errno, or None."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as exc:
+            return exc.errno
+    return None
+
+
+def _fake_start(monkeypatch, serve, seen: dict) -> None:
+    """Fake everything ``start_mcp_http_thread`` reaches but the bind and slots.
+
+    The bind is the real one, from a port no socket holds, so a test sees the
+    socket the start hands its sidecar. The fakes record into *seen*, which
+    also gets the port to request under ``"requested"``.
+    """
+    seen["reaped"] = threading.Event()
+
+    def _fake_reap(root, keep):
+        seen["reap"] = (root, keep)
+        seen["reaped"].set()
+
+    import ivy_lsp.mcp.context as context_mod
+    import ivy_lsp.mcp.server as server_mod
+
+    monkeypatch.setattr(
+        context_mod.ToolContext,
+        "from_lsp_server",
+        staticmethod(lambda _server: types.SimpleNamespace(root=_ROOT)),
+    )
+    monkeypatch.setattr(server_mod, "create_mcp_app", lambda _ctx: object())
+    monkeypatch.setattr(sidecar, "_serve_mcp_http", serve)
+    monkeypatch.setattr(sidecar, "_reap_session_slots", _fake_reap)
+    seen["requested"] = _free_port()
+
+
+def _started_lines(caplog) -> list[str]:
+    """The sidecar's own "started" lines: the INFO line and the milestone."""
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if "sidecar started on" in r.getMessage()
+        or "sidecar thread started" in r.getMessage()
+    ]
+
+
 class TestStartWritesTheSlots:
-    """``start_mcp_http_thread``, with the bind and the server faked."""
+    """``start_mcp_http_thread``, with the server faked."""
 
     @pytest.fixture
     def started(self, runtime_dir, monkeypatch):
-        seen: dict = {"reaped": threading.Event()}
+        seen: dict = {}
 
         async def _fake_serve(
-            mcp_app, port, workspace_root, ctx=None, ready_event=None, owner_pid=None
+            mcp_app, sock, workspace_root, ctx=None, start=None, owner_pid=None
         ):
             # No slot may exist before the port answers.
             seen["slots_at_bind"] = sorted(os.listdir(runtime_dir))
+            seen["port"] = sock.getsockname()[1]
             seen["owner_pid"] = owner_pid
-            ready_event.set()
+            # The port is held from the choice on: no peer can take it.
+            seen["peer_bind"] = _bind_errno(seen["port"])
+            start.serving()
 
-        def _fake_reap(root, keep):
-            seen["reap"] = (root, keep)
-            seen["reaped"].set()
-
-        import ivy_lsp.mcp.context as context_mod
-        import ivy_lsp.mcp.server as server_mod
-
-        monkeypatch.setattr(
-            context_mod.ToolContext,
-            "from_lsp_server",
-            staticmethod(lambda _server: types.SimpleNamespace(root=_ROOT)),
-        )
-        monkeypatch.setattr(server_mod, "create_mcp_app", lambda _ctx: object())
-        monkeypatch.setattr(sidecar, "_find_available_port", lambda _start: _PORT)
-        monkeypatch.setattr(sidecar, "_serve_mcp_http", _fake_serve)
-        monkeypatch.setattr(sidecar, "_reap_session_slots", _fake_reap)
+        _fake_start(monkeypatch, _fake_serve, seen)
         return seen
 
     def test_a_confirmed_host_writes_both_slots_after_the_bind(
@@ -324,23 +371,49 @@ class TestStartWritesTheSlots:
     ):
         monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: _PID)
 
-        thread, port, port_file, session_slot = sidecar.start_mcp_http_thread(object())
+        thread, port, port_file, session_slot = sidecar.start_mcp_http_thread(
+            object(), port=started["requested"]
+        )
         thread.join(timeout=10)
 
-        assert port == _PORT
+        assert port == started["port"]
         assert port_file == sidecar_client.port_file_path(_HASH)
         assert session_slot == sidecar_client.session_slot_path(_HASH, _PID)
-        assert open(port_file).read() == str(_PORT)
-        assert open(session_slot).read() == str(_PORT)
+        assert open(port_file).read() == str(port)
+        assert open(session_slot).read() == str(port)
         assert started["slots_at_bind"] == []
         assert started["owner_pid"] == _PID
+
+    def test_no_peer_can_bind_the_port_before_the_sidecar_serves(
+        self, started, monkeypatch
+    ):
+        monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: None)
+
+        thread, *_ = sidecar.start_mcp_http_thread(object(), port=started["requested"])
+        thread.join(timeout=10)
+
+        assert started["peer_bind"] == errno.EADDRINUSE
+
+    def test_the_started_lines_name_the_bound_port(self, started, monkeypatch, caplog):
+        monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: None)
+        caplog.set_level(logging.INFO, logger=_SIDECAR_LOGGER)
+
+        thread, port, *_ = sidecar.start_mcp_http_thread(
+            object(), port=started["requested"]
+        )
+        thread.join(timeout=10)
+
+        [line] = [m for m in _started_lines(caplog) if "sidecar started on" in m]
+        assert line.startswith(f"MCP HTTP sidecar started on 127.0.0.1:{port} ")
 
     def test_a_host_with_no_owner_writes_the_workspace_slot_only(
         self, started, runtime_dir, monkeypatch
     ):
         monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: None)
 
-        thread, _port, port_file, session_slot = sidecar.start_mcp_http_thread(object())
+        thread, _port, port_file, session_slot = sidecar.start_mcp_http_thread(
+            object(), port=started["requested"]
+        )
         thread.join(timeout=10)
 
         assert session_slot is None
@@ -354,9 +427,173 @@ class TestStartWritesTheSlots:
         monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: owner)
 
         thread, _port, _port_file, session_slot = sidecar.start_mcp_http_thread(
-            object()
+            object(), port=started["requested"]
         )
         thread.join(timeout=10)
 
         assert started["reaped"].wait(timeout=10)
         assert started["reap"] == (_ROOT, session_slot)
+
+
+async def _returns(sock):
+    """The serve logs its error and returns, as when uvicorn is missing."""
+
+
+async def _crashes(sock):
+    """A crash before serving, as a FastMCP without a Streamable HTTP app."""
+    raise AttributeError("streamable_http_app")
+
+
+async def _exits(sock):
+    """A lost bind, as uvicorn reports one: ``sys.exit(1)``."""
+    raise SystemExit(1)
+
+
+class TestAStartThatDoesNotServeWritesNoSlot:
+    """A sidecar that never serves leaves no slot naming its port."""
+
+    @pytest.mark.parametrize(
+        "end", [_returns, _crashes, _exits], ids=["returns", "crashes", "exits"]
+    )
+    def test_a_sidecar_that_ends_before_serving(
+        self, runtime_dir, monkeypatch, caplog, end
+    ):
+        seen: dict = {}
+
+        async def _fake_serve(
+            mcp_app, sock, workspace_root, ctx=None, start=None, owner_pid=None
+        ):
+            seen["port"] = sock.getsockname()[1]
+            await end(sock)
+
+        _fake_start(monkeypatch, _fake_serve, seen)
+        monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: _PID)
+        caplog.set_level(logging.INFO, logger=_SIDECAR_LOGGER)
+
+        with pytest.raises(
+            sidecar.SidecarNotServingError, match="ended before serving"
+        ):
+            sidecar.start_mcp_http_thread(object(), port=seen["requested"])
+
+        assert os.listdir(runtime_dir) == []
+        assert _started_lines(caplog) == []
+        assert not any("MCP-HTTP-READY" in r.getMessage() for r in caplog.records)
+        assert not seen["reaped"].is_set()
+        assert _bind_errno(seen["port"]) is None
+
+    def test_a_sidecar_not_serving_in_time_is_told_to_exit(
+        self, runtime_dir, monkeypatch
+    ):
+        seen: dict = {"told": threading.Event()}
+
+        async def _fake_serve(
+            mcp_app, sock, workspace_root, ctx=None, start=None, owner_pid=None
+        ):
+            # Serves only after the start gave up on it.
+            while not seen.get("gave_up"):
+                await asyncio.sleep(0.01)
+            seen["stays"] = start.serving()
+            seen["told"].set()
+
+        _fake_start(monkeypatch, _fake_serve, seen)
+        monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: _PID)
+        with pytest.raises(sidecar.SidecarNotServingError, match="not serving within"):
+            sidecar.start_mcp_http_thread(
+                object(), port=seen["requested"], ready_timeout_s=0.2
+            )
+        seen["gave_up"] = True
+
+        assert seen["told"].wait(timeout=10)
+        assert seen["stays"] is False
+        assert os.listdir(runtime_dir) == []
+        assert not seen["reaped"].is_set()
+
+
+class TestARealStart:
+    """uvicorn itself, on the socket the start bound."""
+
+    @pytest.fixture
+    def real_app(self, monkeypatch):
+        """A real FastMCP app behind the start; nothing else faked but the reaper."""
+        from mcp.server.fastmcp import FastMCP
+
+        import ivy_lsp.mcp.context as context_mod
+        import ivy_lsp.mcp.server as server_mod
+
+        monkeypatch.setattr(
+            context_mod.ToolContext,
+            "from_lsp_server",
+            staticmethod(lambda _server: types.SimpleNamespace(root=_ROOT)),
+        )
+        monkeypatch.setattr(
+            server_mod, "create_mcp_app", lambda _ctx: FastMCP("real-start")
+        )
+        monkeypatch.setattr(sidecar, "_reap_session_slots", lambda _root, _keep: None)
+        monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: _PID)
+
+    @pytest.mark.usefixtures("real_app")
+    def test_a_uvicorn_that_exits_at_startup_says_nothing_ready(
+        self, runtime_dir, monkeypatch, caplog
+    ):
+        import uvicorn
+
+        class _ExitsAtStartup(uvicorn.Server):
+            async def startup(self, sockets=None):
+                # What uvicorn does when its own bind fails.
+                raise SystemExit(1)
+
+        monkeypatch.setattr(uvicorn, "Server", _ExitsAtStartup)
+        caplog.set_level(logging.INFO, logger=_SIDECAR_LOGGER)
+
+        with pytest.raises(sidecar.SidecarNotServingError):
+            sidecar.start_mcp_http_thread(object(), port=_free_port())
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert not any("MCP-HTTP-READY" in m or "HTTP ready" in m for m in messages)
+        assert _started_lines(caplog) == []
+        assert os.listdir(runtime_dir) == []
+
+    @pytest.mark.usefixtures("real_app")
+    def test_it_serves_health_on_the_port_its_slots_name(
+        self, runtime_dir, monkeypatch, caplog
+    ):
+        import uvicorn
+
+        servers = []
+        peer_binds = []
+
+        class _Recorded(uvicorn.Server):
+            def __init__(self, config):
+                super().__init__(config)
+                servers.append(self)
+
+            async def startup(self, sockets=None):
+                # A peer tries the port where uvicorn would have bound it.
+                peer_binds.append(_bind_errno(self.config.port))
+                await super().startup(sockets)
+
+        monkeypatch.setattr(uvicorn, "Server", _Recorded)
+        caplog.set_level(logging.INFO, logger=_SIDECAR_LOGGER)
+
+        thread, port, port_file, session_slot = sidecar.start_mcp_http_thread(
+            object(), port=_free_port()
+        )
+        try:
+            url = f"http://127.0.0.1:{port}/health"
+            with urllib.request.urlopen(url, timeout=10) as response:
+                status, body = response.status, json.loads(response.read())
+        finally:
+            servers[0].should_exit = True
+            thread.join(timeout=10)
+
+        assert not thread.is_alive()
+        assert peer_binds == [errno.EADDRINUSE]
+        assert open(port_file).read() == str(port)
+        assert open(session_slot).read() == str(port)
+        assert (status, body["status"], body["claude_code_pid"]) == (200, "ok", _PID)
+        messages = [r.getMessage() for r in caplog.records]
+        ready = messages.index(
+            f"[MCP-HTTP-READY] Serving on http://127.0.0.1:{port}/mcp"
+        )
+        [started] = [i for i, m in enumerate(messages) if "sidecar started on" in m]
+        assert ready < started

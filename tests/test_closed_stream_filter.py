@@ -26,6 +26,7 @@ import asyncio
 import logging
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -394,8 +395,12 @@ async def test_the_sidecar_installs_the_filter_before_uvicorn_starts(
 
     monkeypatch.setattr(uvicorn, "Config", _config)
 
-    with pytest.raises(_Stop):
-        await sidecar_mod._serve_mcp_http(_App(), 0, "/nonexistent-root", ctx=None)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        with pytest.raises(_Stop):
+            await sidecar_mod._serve_mcp_http(
+                _App(), sock, "/nonexistent-root", ctx=None
+            )
 
     assert installed_at_config == [True]
 

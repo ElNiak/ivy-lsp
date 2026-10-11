@@ -30,6 +30,8 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("ivy_lsp/core/indexer/file_cache.py", "attribute", "row_factory"),
         ("ivy_lsp/core/public_action_probe.py", "attribute", "test_bottom"),
         ("ivy_lsp/lsp/workspace_symbols.py", "attribute", "container_name"),
+        ("ivy_lsp/mcp/sidecar.py", "attribute", "should_exit"),
+        ("tests/test_session_slot.py", "attribute", "should_exit"),
     ),
     "Reported dead, not yet ruled on": (
         ("ivy_lsp/core/analysis/impl_block_parser.py", "variable", "end_offset"),

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
 import types
@@ -40,6 +41,13 @@ UNUSABLE_TEXT = (
 MISSING_TEXT = (
     "MCP mode requires the 'mcp' package. Install with: pip install ivy-lsp[mcp]"
 )
+
+
+def _free_port() -> int:
+    """A port the system picks, clear of the range live sidecars hold."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 class _FailsOnAnotherModule:
@@ -282,7 +290,6 @@ class TestSidecarStart:
             "from_lsp_server",
             staticmethod(lambda _server: types.SimpleNamespace(root="/no-such-root")),
         )
-        monkeypatch.setattr(sidecar, "_find_available_port", lambda _start: 19999)
         return sidecar
 
     def test_an_unusable_mcp_stops_the_sidecar_start_with_its_error(
@@ -372,7 +379,7 @@ class TestSidecarStart:
 
         with pytest.raises(AttributeError, match="streamable_http_app"):
             await sidecar._serve_mcp_http(
-                self._fastmcp_without_streamable_http(sse_calls), 0, "/no-such-root"
+                self._fastmcp_without_streamable_http(sse_calls), None, "/no-such-root"
             )
 
         assert sse_calls == []
@@ -394,19 +401,20 @@ class TestSidecarStart:
             "create_mcp_app",
             lambda _ctx: self._fastmcp_without_streamable_http(sse_calls),
         )
-        monkeypatch.setattr(sidecar, "_find_available_port", lambda _start: 19999)
         monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: None)
+        written: list[int] = []
         monkeypatch.setattr(
-            sidecar, "_write_port_file", lambda _root, _port: "/no-such-root/port"
+            sidecar, "_write_port_file", lambda _root, port: written.append(port)
         )
         monkeypatch.setattr(sidecar, "_reap_session_slots", lambda _root, _keep: None)
         caplog.set_level(logging.ERROR, logger="ivy_lsp.mcp.sidecar")
 
-        thread, *_ = sidecar.start_mcp_http_thread(object())
-        thread.join(timeout=10)
+        with pytest.raises(sidecar.SidecarNotServingError):
+            sidecar.start_mcp_http_thread(object(), port=_free_port())
 
         [crash] = [
             r for r in caplog.records if r.getMessage() == "MCP HTTP sidecar crashed"
         ]
         assert crash.exc_info[0] is AttributeError
         assert sse_calls == []
+        assert written == []

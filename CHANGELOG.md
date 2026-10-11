@@ -272,6 +272,21 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A Language Server's MCP sidecar no longer writes a port slot for a port it
+  does not serve. It chose its port with a probe that bound and closed it, and
+  uvicorn bound it later, so a peer could take the port in between; uvicorn's
+  failed bind then ended the sidecar thread, and the server still wrote the
+  workspace slot and the session slot for that port and logged it as started.
+  The port is now bound before the thread starts and handed to uvicorn
+  (`_bind_available_port`, `serve(sockets=[sock])`), and the slots are written
+  only once uvicorn serves. A sidecar that ends before serving (uvicorn
+  missing, a crash, an exit), or does not serve within
+  `start_mcp_http_thread(ready_timeout_s=10.0)`, writes no slot, and the start
+  raises `SidecarNotServingError`; one that serves after the start gave up is
+  told to exit. The server then logs one WARNING, "MCP sidecar not started
+  (<reason>) — MCP tools will not be served via HTTP; no port slot written".
+  `[MCP-HTTP-READY]` and the "MCP HTTP ready" milestone are logged once uvicorn
+  serves, no longer before it binds.
 - Index pool workers no longer outlive their server. A server stopped by a
   signal ends in `os._exit`, which skips the pool's own shutdown, and an idle
   spawn-mode worker then waited on its queue forever, re-parented to PID 1

@@ -47,6 +47,8 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_MCP_PORT = 19847
 _PORT_RETRY_RANGE = 10
+#: How long a start waits for its sidecar to serve before giving up on it.
+_READY_TIMEOUT_S = 10.0
 
 #: The SDK logger that reports a crashed Streamable HTTP session
 #: (``mcp/server/streamable_http_manager.py``).
@@ -165,16 +167,80 @@ def _install_closed_stream_filter() -> _ClosedStreamFilter:
     return installed
 
 
-def _find_available_port(start: int) -> int:
-    """Find an available port starting from *start*, trying up to +10."""
+class SidecarNotServingError(RuntimeError):
+    """The sidecar did not reach serving, so no slot was written for its port."""
+
+
+class _SidecarStart:
+    """The race between a sidecar reaching serving and its start giving up.
+
+    Exactly one side wins. The sidecar thread calls ``serving()`` once uvicorn
+    has started; the starting thread calls ``give_up()`` when the sidecar ended
+    first or did not serve in time. A sidecar that starts serving after the
+    start gave up is told to exit, so no sidecar serves without its slots and
+    no slot names a sidecar that does not serve.
+    """
+
+    def __init__(self) -> None:
+        self._race = threading.Lock()
+        self._serving = False
+        self._given_up = False
+        self.settled = threading.Event()
+
+    def serving(self) -> bool:
+        """Report that uvicorn has started.
+
+        Returns:
+            True when the start still waits for this sidecar; False when it
+            gave up, and the sidecar must exit.
+        """
+        with self._race:
+            if not self._given_up:
+                self._serving = True
+            outcome = self._serving
+        self.settled.set()
+        return outcome
+
+    def ended(self) -> None:
+        """Report that the sidecar thread is finishing, however it finishes."""
+        self.settled.set()
+
+    def give_up(self) -> bool:
+        """Give up on a sidecar that is not serving.
+
+        Returns:
+            True when the sidecar is not serving, so the start gave up; False
+            when it already serves, so the start goes on.
+        """
+        with self._race:
+            if not self._serving:
+                self._given_up = True
+            return self._given_up
+
+
+def _bind_available_port(start: int) -> socket.socket:
+    """Bind 127.0.0.1 on the first free port from *start* to *start* + 10.
+
+    The socket stays bound and is handed to uvicorn, so no other process can
+    take the port between this choice and the sidecar serving on it.
+
+    Args:
+        start: The first port to try.
+
+    Returns:
+        The bound socket, not yet listening.
+
+    Raises:
+        RuntimeError: If every port in the range is taken.
+    """
     for offset in range(_PORT_RETRY_RANGE + 1):
-        port = start + offset
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.bind(("127.0.0.1", port))
-                return port
+            sock.bind(("127.0.0.1", start + offset))
         except OSError:
+            sock.close()
             continue
+        return sock
     raise RuntimeError(
         f"No available port found in range {start}-{start + _PORT_RETRY_RANGE}"
     )
@@ -482,6 +548,8 @@ def _health_middleware_factory(
 def start_mcp_http_thread(
     lsp_server: Any,
     port: int = 0,
+    *,
+    ready_timeout_s: float = _READY_TIMEOUT_S,
 ) -> tuple[threading.Thread, int, str, str | None]:
     """Start the MCP HTTP sidecar in a daemon thread.
 
@@ -489,6 +557,8 @@ def start_mcp_http_thread(
         lsp_server: The IvyLanguageServer instance to bridge.
         port: Desired port (0 = use default 19847). Auto-increments
             on conflict up to +10.
+        ready_timeout_s: How long to wait for the sidecar to serve before
+            giving up on it.
 
     Returns:
         (thread, actual_port, port_file_path, session_slot_path) — the daemon
@@ -499,6 +569,8 @@ def start_mcp_http_thread(
 
     Raises:
         RuntimeError: If no port is available or dependencies are missing.
+        SidecarNotServingError: If the sidecar ended before serving, or did
+            not serve within *ready_timeout_s*. No slot is written then.
     """
     from ivy_lsp.mcp.context import ToolContext
     from ivy_lsp.mcp.server import create_mcp_app
@@ -521,8 +593,6 @@ def start_mcp_http_thread(
         if port <= 0:
             port = _DEFAULT_MCP_PORT
 
-        actual_port = _find_available_port(port)
-
         # Where the server class import would fail: an installed mcp the
         # engine cannot use says so; a missing one fails as it always has.
         require_mcp_sdk()
@@ -532,9 +602,13 @@ def start_mcp_http_thread(
         # answer, so no delegator can see the port without its owner.
         owner_pid = _confirmed_claude_parent()
 
-        # Readiness barrier: port file is written only after uvicorn binds,
-        # preventing health-check race conditions.
-        ready_event = threading.Event()
+        # Held from here until uvicorn serves on it: no peer can take the
+        # port between the choice and the bind.
+        sock = _bind_available_port(port)
+        actual_port = sock.getsockname()[1]
+
+        # Slots are written only once uvicorn serves on the port.
+        start = _SidecarStart()
 
         def _run_sidecar():
             """Entry point for the daemon thread — runs its own event loop."""
@@ -544,17 +618,20 @@ def start_mcp_http_thread(
                 loop.run_until_complete(
                     _serve_mcp_http(
                         mcp_app,
-                        actual_port,
+                        sock,
                         ctx.root,
                         ctx=ctx,
-                        ready_event=ready_event,
+                        start=start,
                         owner_pid=owner_pid,
                     )
                 )
             except Exception:
                 logger.error("MCP HTTP sidecar crashed", exc_info=True)
             finally:
-                ready_event.set()  # unblock main thread even on crash
+                # Closed before the start hears: a start that gives up finds
+                # its port already free.
+                sock.close()
+                start.ended()
                 loop.close()
 
         thread = threading.Thread(
@@ -564,11 +641,12 @@ def start_mcp_http_thread(
         )
         thread.start()
 
-        # Wait for uvicorn to actually bind the port before writing the port file
-        if not ready_event.wait(timeout=10.0):
-            logger.warning(
-                "MCP sidecar did not become ready within 10s; "
-                "writing port file anyway"
+        settled = start.settled.wait(timeout=ready_timeout_s)
+        if start.give_up():
+            raise SidecarNotServingError(
+                "the sidecar thread ended before serving"
+                if settled
+                else f"not serving within {ready_timeout_s:g} s"
             )
         workspace_slot = _write_port_file(ctx.root, actual_port)
         session_slot = (
@@ -604,20 +682,20 @@ def start_mcp_http_thread(
 
 async def _serve_mcp_http(
     mcp_app: Any,
-    port: int,
+    sock: socket.socket,
     workspace_root: str,
     ctx: Any = None,
-    ready_event: threading.Event | None = None,
+    start: _SidecarStart | None = None,
     owner_pid: int | None = None,
 ) -> None:
     """Run the FastMCP app via uvicorn's Streamable HTTP transport.
 
     Args:
         mcp_app: The FastMCP app to serve.
-        port: The port to bind on 127.0.0.1.
+        sock: The socket bound on 127.0.0.1 that uvicorn serves on.
         workspace_root: The workspace root, for the ready milestone.
         ctx: The tool context ``/health`` reports from.
-        ready_event: Set once uvicorn has bound the port.
+        start: Told once uvicorn serves; a start that gave up makes it exit.
         owner_pid: The Claude Code process this host serves, which ``/health``
             reports; ``None`` when it serves none.
     """
@@ -672,6 +750,7 @@ async def _serve_mcp_http(
 
     # Before the server exists, so no session can crash unfiltered.
     _install_closed_stream_filter()
+    port = sock.getsockname()[1]
     config = uvicorn.Config(
         app=_health_middleware,
         host="127.0.0.1",
@@ -682,21 +761,22 @@ async def _serve_mcp_http(
     server = uvicorn.Server(config)
 
     async def _signal_ready() -> None:
-        """Poll uvicorn until it starts, then signal the readiness event."""
+        """Poll uvicorn until it serves, then tell the start, or exit."""
         while not server.started:
             await asyncio.sleep(0.05)
-        if ready_event is not None:
-            ready_event.set()
+        if start is not None and not start.serving():
+            server.should_exit = True
+            return
+        logger.info("[MCP-HTTP-READY] Serving on http://127.0.0.1:%d/mcp", port)
+        log_phase(
+            logger,
+            category=LogCategory.MILESTONE,
+            phase="mcp-sidecar",
+            message="MCP HTTP ready",
+            data={"port": port, "workspace_root": workspace_root},
+            level=logging.INFO,
+        )
 
     asyncio.create_task(_signal_ready())
 
-    logger.info("[MCP-HTTP-READY] Serving on http://127.0.0.1:%d/mcp", port)
-    log_phase(
-        logger,
-        category=LogCategory.MILESTONE,
-        phase="mcp-sidecar",
-        message="MCP HTTP ready",
-        data={"port": port, "workspace_root": workspace_root},
-        level=logging.INFO,
-    )
-    await server.serve()
+    await server.serve(sockets=[sock])

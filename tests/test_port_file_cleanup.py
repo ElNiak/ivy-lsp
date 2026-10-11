@@ -155,6 +155,33 @@ class TestServerKeepsTheExactPath:
 
         assert server.mcp_sidecar_port_file is None
 
+    def test_a_sidecar_that_does_not_serve_is_named_once_and_never_started(
+        self, monkeypatch, caplog
+    ):
+        from ivy_lsp.lsp.server import IvyLanguageServer
+        from ivy_lsp.mcp.sidecar import SidecarNotServingError
+
+        def _not_serving(lsp_server, port=0):
+            raise SidecarNotServingError("the sidecar thread ended before serving")
+
+        monkeypatch.setattr("ivy_lsp.mcp.sidecar.start_mcp_http_thread", _not_serving)
+        caplog.set_level(logging.INFO, logger="ivy_lsp.lsp.server")
+        server = IvyLanguageServer()
+
+        server.start_mcp_sidecar()
+
+        records = [r for r in caplog.records if r.name == "ivy_lsp.lsp.server"]
+        assert [(r.levelno, r.getMessage(), r.exc_info) for r in records] == [
+            (
+                logging.WARNING,
+                "MCP sidecar not started (the sidecar thread ended before serving) "
+                "— MCP tools will not be served via HTTP; no port slot written",
+                None,
+            )
+        ]
+        assert server.mcp_sidecar_port_file is None
+        assert server.mcp_sidecar_session_slot is None
+
     def test_start_records_the_written_path_and_port(self, fake_sidecar):
         from ivy_lsp.lsp.server import IvyLanguageServer
 

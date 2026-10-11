@@ -163,7 +163,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.mcp.server", "_write_protocol_models"),
             ("ivy_lsp.mcp.sidecar", "_ClosedStreamFilter"),
             ("ivy_lsp.mcp.sidecar", "_confirmed_claude_parent"),
-            ("ivy_lsp.mcp.sidecar", "_find_available_port"),
             ("ivy_lsp.mcp.sidecar", "_health_middleware_factory"),
             ("ivy_lsp.mcp.sidecar", "_install_closed_stream_filter"),
             ("ivy_lsp.mcp.sidecar", "_reap_session_slots"),

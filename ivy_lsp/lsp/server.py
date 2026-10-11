@@ -26,6 +26,7 @@ from ivy_lsp.lsp.bulk_orchestrator import BulkOrchestrationMixin
 from ivy_lsp.lsp.server_setup import ServerSetupMixin
 from ivy_lsp.lsp.ui.status import ServerStateTracker
 from ivy_lsp.mcp.sdk_requirement import UnusableMcpError
+from ivy_lsp.mcp.sidecar import SidecarNotServingError
 
 if TYPE_CHECKING:
     from ivy_lsp.core.compilation.compiler_manager import CompilerManager
@@ -340,6 +341,13 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
             logger.info(
                 "MCP sidecar not available (missing dependency: %s) — "
                 "MCP tools will not be served via HTTP",
+                exc,
+            )
+        except SidecarNotServingError as exc:
+            # The sidecar thread has logged its own error, with the traceback.
+            logger.warning(
+                "MCP sidecar not started (%s) — MCP tools will not be served "
+                "via HTTP; no port slot written",
                 exc,
             )
         except Exception:
