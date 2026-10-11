@@ -1,7 +1,5 @@
 """Server state tracking: OperationTracker, IndexingState, ServerStateTracker."""
 
-import pytest
-
 from ivy_lsp.lsp.ui.status import (
     IndexingState,
     OperationRecord,

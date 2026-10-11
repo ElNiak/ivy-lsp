@@ -1,6 +1,5 @@
 """Tests for LSP navigation fixes (C6, C7, H4, H5, H6)."""
 
-import re
 import sys
 from pathlib import Path
 

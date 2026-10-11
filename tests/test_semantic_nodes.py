@@ -1,7 +1,5 @@
 """Tests for semantic model node and edge types."""
 
-import pytest
-
 from ivy_lsp.core.analysis.requirement_graph import (
     ActionNode,
     EdgeType,

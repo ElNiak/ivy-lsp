@@ -13,10 +13,9 @@ server-level wrapper ``_start_bulk_compilation_via_pipeline`` that:
 
 from __future__ import annotations
 
-import os
 import threading
 import types
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline

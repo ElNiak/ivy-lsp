@@ -6,8 +6,6 @@ from unittest.mock import patch
 
 from lsprotocol.types import SymbolKind
 
-from ivy_lsp.core.parsing.symbols import IvySymbol
-
 # ---------------------------------------------------------------------------
 # Fake AST types for mocking ivy.ivy_ast
 # ---------------------------------------------------------------------------

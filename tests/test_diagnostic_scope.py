@@ -1,7 +1,6 @@
 """Tests for workspace-scoped diagnostic filtering."""
 
 import pytest
-from lsprotocol import types as lsp
 
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import SymbolNode

@@ -49,7 +49,7 @@ def test_no_scoping_returns_all(workspace):
 
 def test_include_paths_filters(workspace):
     """IVY_LSP_INCLUDE_PATHS restricts to listed subdirectories."""
-    from ivy_lsp.infra.utils.ivy_output import DEFAULT_EXCLUDE_DIRS, find_ivy_files
+    from ivy_lsp.infra.utils.ivy_output import find_ivy_files
 
     include_paths = ["protocol-testing"]
     all_files = find_ivy_files(str(workspace))

@@ -10,10 +10,7 @@ Verifies:
 
 from __future__ import annotations
 
-import os
 import threading
-
-import pytest
 
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.workspace.detection import WorkspaceLayer

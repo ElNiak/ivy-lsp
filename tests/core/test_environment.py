@@ -3,8 +3,6 @@
 import os
 from unittest.mock import patch
 
-import pytest
-
 from ivy_lsp.core.environment import detect_z3_dir
 
 

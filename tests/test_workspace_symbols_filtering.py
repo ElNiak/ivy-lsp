@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 
-import pytest
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.parsing.symbols import IvySymbol

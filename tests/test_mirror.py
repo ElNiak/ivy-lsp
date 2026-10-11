@@ -1,7 +1,5 @@
 """Tests for Mirror, MirrorId, and MirrorRegistry."""
 
-import os
-
 import pytest
 
 from ivy_lsp.core.analysis.mirror import Mirror, MirrorId, MirrorRegistry, MirrorRole

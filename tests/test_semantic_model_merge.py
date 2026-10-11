@@ -1,7 +1,5 @@
 """Tests for SemanticModel.merge_from() — merging per-protocol models."""
 
-import pytest
-
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.model import SemanticModel
 

@@ -2,8 +2,6 @@
 
 import os
 
-import pytest
-
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 
 

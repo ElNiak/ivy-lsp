@@ -3,8 +3,6 @@
 import threading
 import time
 
-import pytest
-
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 
 

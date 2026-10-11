@@ -3,7 +3,6 @@
 import sys
 from pathlib import Path
 
-import pytest
 from lsprotocol.types import Position, SymbolKind
 
 IVY_ROOT = Path(__file__).resolve().parent.parent

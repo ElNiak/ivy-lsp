@@ -6,8 +6,6 @@ when testFile is not explicitly provided.
 
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 
 class TestResolveScopeFilePath:
     """Unit tests for _resolve_scope filePath derivation."""

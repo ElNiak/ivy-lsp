@@ -3,8 +3,6 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 from ivy_lsp.core.analysis.light_mode_extractor import extract_exports_imports_light
 from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 

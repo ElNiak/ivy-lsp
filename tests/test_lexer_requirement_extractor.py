@@ -3,8 +3,6 @@
 Mirrors test_light_mode_extractor.py test cases to verify parity.
 """
 
-import pytest
-
 from ivy_lsp.core.analysis.lexer_requirement_extractor import extract_requirements_lexer
 from ivy_lsp.core.analysis.requirement_graph import RequirementNode
 

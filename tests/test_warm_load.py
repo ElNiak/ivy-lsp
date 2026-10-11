@@ -2,10 +2,7 @@
 
 from unittest.mock import MagicMock
 
-from lsprotocol.types import SymbolKind
-
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
-from ivy_lsp.core.parsing.symbols import IvySymbol
 
 
 class TestWarmLoad:

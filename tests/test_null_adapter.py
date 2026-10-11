@@ -1,7 +1,5 @@
 """Tests for null (no-op) adapter implementations."""
 
-import pytest
-
 from ivy_lsp.core.adapters.null_adapter import (
     NullAstEnrichmentAdapter,
     NullCompilerAdapter,

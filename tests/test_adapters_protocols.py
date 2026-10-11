@@ -1,7 +1,5 @@
 """Tests for adapter protocol definitions."""
 
-import pytest
-
 from ivy_lsp.core.adapters.protocols import (
     CompileError,
     CompileResult,

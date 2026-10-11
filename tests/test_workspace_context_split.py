@@ -1,9 +1,5 @@
 """Tests for WorkspaceContext.detect_only / load_indexes split."""
 
-import os
-
-import pytest
-
 from ivy_lsp.core.workspace.context import WorkspaceContext
 
 

@@ -5,8 +5,6 @@ RequirementNode instances and assignment writes from Ivy source
 text using regex + brace-depth tracking, without the full Ivy parser.
 """
 
-import pytest
-
 from ivy_lsp.core.analysis.light_mode_extractor import extract_requirements_light
 from ivy_lsp.core.analysis.requirement_graph import RequirementNode
 

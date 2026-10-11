@@ -7,7 +7,6 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from lsprotocol import types as lsp
 from lsprotocol.types import DiagnosticSeverity
 
 IVY_ROOT = Path(__file__).resolve().parent.parent

@@ -4,7 +4,6 @@ Verifies that ``fallback_scan`` extracts symbol declarations from Ivy source
 using only lexer tokens when the full parser is unavailable or fails.
 """
 
-import pytest
 from lsprotocol.types import SymbolKind
 
 

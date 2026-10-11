@@ -1,7 +1,5 @@
 """Tests for TestScope computation and role detection."""
 
-import pytest
-
 from ivy_lsp.core.analysis.test_scope import TestScope, detect_test_role
 
 

@@ -1,7 +1,5 @@
 """Tests for NCT classification enums and functions."""
 
-import pytest
-
 from ivy_lsp.core.analysis.requirement_graph import RequirementNode
 from ivy_lsp.core.analysis.test_scope import (
     ActionClassification,

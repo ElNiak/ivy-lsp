@@ -6,7 +6,6 @@ substring matching, respects result limits, and converts to LSP
 ``WorkspaceSymbol`` with correct URIs and ranges.
 """
 
-import pytest
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.parsing.symbols import IvySymbol

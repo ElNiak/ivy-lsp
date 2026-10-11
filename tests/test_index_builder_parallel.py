@@ -316,8 +316,6 @@ class TestResolverSerialization:
         After roundtrip, the restored resolver must route includes to the
         correct per-layer staging directories.
         """
-        import os
-
         from ivy_lsp.core.indexer.include_resolver import IncludeResolver
         from ivy_lsp.core.workspace.detection import WorkspaceLayer
 

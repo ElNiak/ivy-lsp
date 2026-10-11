@@ -4,11 +4,10 @@ import os
 import tempfile
 from unittest.mock import MagicMock
 
-import pytest
 from lsprotocol.types import SymbolKind
 
 from ivy_lsp.core.indexer.workspace_indexer import IndexerStats, WorkspaceIndexer
-from ivy_lsp.core.parsing.symbols import IncludeGraph, IvySymbol, SymbolTable
+from ivy_lsp.core.parsing.symbols import IvySymbol
 
 
 def _make_indexer(workspace_root="/tmp/test"):

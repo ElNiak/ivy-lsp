@@ -1,7 +1,6 @@
 """Tests for Z3DIR injection and workspace file staging in run_ivy_compile."""
 
 import os
-from pathlib import Path
 
 from ivy_lsp.core.verification import (
     _containment_warning,

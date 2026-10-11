@@ -1,6 +1,5 @@
 """Tests for deep index progress tracking data structures."""
 
-import threading
 import time
 from unittest.mock import MagicMock, patch
 

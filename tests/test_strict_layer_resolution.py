@@ -1,7 +1,5 @@
 """Tests for strict layer resolution — no cross-layer proximity fallback."""
 
-import os
-
 import pytest
 
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver

@@ -1,6 +1,5 @@
 """Tests for MCP semantic tools (Task 15)."""
 
-import json
 import re
 
 

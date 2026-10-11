@@ -2,8 +2,6 @@
 
 from unittest.mock import MagicMock
 
-from lsprotocol import types as lsp
-
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
 from ivy_lsp.lsp.ui.code_lens import compute_code_lenses

@@ -2,7 +2,6 @@
 
 from unittest.mock import MagicMock, patch
 
-from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 
 

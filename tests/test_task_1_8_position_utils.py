@@ -1,6 +1,5 @@
 """Tests for Task 1.8: Position Utilities."""
 
-import pytest
 from lsprotocol.types import Position, Range
 
 # ---------------------------------------------------------------------------

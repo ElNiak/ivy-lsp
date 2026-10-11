@@ -2,8 +2,6 @@
 
 import os
 
-import pytest
-
 from ivy_lsp.core.parsing.symbols import IncludeGraph
 from ivy_lsp.core.workspace.context import FileChange, StalenessInfo
 from ivy_lsp.infra.utils.hashing import file_sha256

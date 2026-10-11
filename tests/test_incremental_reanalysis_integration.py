@@ -1,7 +1,5 @@
 """Integration test: verify incremental T1/T2 re-analyzes only changed files."""
 
-import pytest
-
 from ivy_lsp.core.parsing.symbols import IncludeGraph
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import TypeNode

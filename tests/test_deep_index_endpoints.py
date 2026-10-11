@@ -1,9 +1,8 @@
 """Tests for ivy/deepIndexProgress and ivy/testFeatureMatrix handlers."""
 
-import threading
 from unittest.mock import MagicMock
 
-from ivy_lsp.core.indexer.workspace_indexer import DeepIndexProgress, FileIndexStatus
+from ivy_lsp.core.indexer.workspace_indexer import FileIndexStatus
 from ivy_lsp.lsp.ui.monitoring import (
     handle_deep_index_progress,
     handle_test_feature_matrix,

@@ -3,17 +3,11 @@
 import pytest
 
 from ivy_lsp.core.analysis.requirement_graph import (
-    ActionNode,
     EdgeType,
     RequirementGraph,
     RequirementNode,
-    StateVarNode,
 )
-from ivy_lsp.core.analysis.test_scope import (
-    ExportImportInfo,
-    ScopedRequirementModel,
-    TestScope,
-)
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
 
 
 def _make_req(

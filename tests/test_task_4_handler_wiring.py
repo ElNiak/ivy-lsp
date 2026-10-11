@@ -3,7 +3,6 @@
 import sys
 from pathlib import Path
 
-import pytest
 from lsprotocol import types as lsp
 
 IVY_ROOT = Path(__file__).resolve().parent.parent

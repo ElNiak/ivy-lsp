@@ -14,8 +14,6 @@ from types import SimpleNamespace
 from typing import Any, List
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 from ivy_lsp.core.adapters.ast_enrichment_adapter import (
     AstEnrichmentAdapter,
     _extract_line,
