@@ -20,6 +20,7 @@ import yaml
 from ivy_lsp.infra.utils.async_subprocess import register_pid, unregister_pid
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.context import _validate_path
+from ivy_lsp.mcp.tools import preserved
 from ivy_lsp.mcp.tools._helpers import identifier_problem
 
 logger = logging.getLogger(__name__)
@@ -471,7 +472,9 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict[str, Any]:
         """Runs an Ivy test against an IUT via PANTHER's experiment pipeline.
 
-        Returns: {verdict: pass|fail|timeout|error, outcome — the contract envelope derived from verdict, test_name, iut_name, logs: str, duration_s, output_dir, experiment_summary, error}
+        Returns: {verdict: pass|fail|timeout|error, outcome — the contract envelope derived from verdict, test_name, iut_name, logs: str, duration_s, output_dir, experiment_summary, error, preserved_output}
+
+        The returned texts keep only their tails. preserved_output names the run's whole stdout, stderr and IUT logs, kept as one document in the protocol's preserved-output store ({digest, size, sub_kind, protocol}), or says why none was kept.
 
         Run ivy_compile first to verify the test compiles. Use ivy_diagnostics mode=full to check for model issues before testing.
 
@@ -695,5 +698,8 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
             "experiment_summary": summary,
             "error": stderr if verdict in ("error", "timeout") else None,
         }
+        preserved.keep_tool_output(
+            payload, ctx, protocol, preserved.iut_document(stdout, stderr, iut_logs)
+        )
         payload["outcome"] = _verdict_outcome(payload)
         return payload

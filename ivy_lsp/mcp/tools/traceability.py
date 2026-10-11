@@ -11,6 +11,7 @@ Extraction and manifest tools live in ``traceability_extraction.py``.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -21,7 +22,12 @@ from pydantic import Field
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.infra.utils.source_masking import mask_non_code
 from ivy_lsp.mcp import outcome as _outcome
-from ivy_lsp.mcp.tools import error_response, inject_scope_metadata, safe_tool
+from ivy_lsp.mcp.tools import (
+    error_response,
+    inject_scope_metadata,
+    preserved,
+    safe_tool,
+)
 from ivy_lsp.mcp.tools._helpers import (
     apply_scope_filter,
     build_viz_params,
@@ -979,6 +985,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         Run ivy_index first to populate the semantic model. Use ivy_extract_requirements to load manifests before first matrix/stats run.
 
         IMPORTANT: point relative_path at a test entry point for NCT-aligned results -- a test resolves to its transitive include closure, which is the scope the methodology is defined over. A directory scopes to everything beneath it, and any other file scopes to itself.
+
+        Every result also carries preserved_output: the uncut result, before max_items and compact, kept never rotated in the named protocol's preserved-output store ({digest, size, sub_kind, protocol}), or why none was kept. A protocol inferred from relative_path names no home.
         """
         # Resolve a named scope -> relative_path when one is provided
         _resolved_scope = None
@@ -1033,8 +1041,22 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             refusal = validated_identifier_or_error("protocol", protocol)
             if refusal is not None:
                 return _tc.finish(refusal)
+
+        def _preserve_uncut(result_dict: Any) -> None:
+            """Preserve a mode's result before its cuts, as sorted-key JSON.
+
+            Only the protocol the call named gives a home, never one inferred
+            from ``relative_path``. Sorted keys make equal results equal bytes.
+            """
+            if isinstance(result_dict, dict):
+                content = json.dumps(result_dict, sort_keys=True, default=str)
+                preserved.keep_tool_output(
+                    result_dict, ctx, protocol, content.encode("utf-8")
+                )
+
         if mode == "matrix":
             result_dict = await _ivy_traceability_matrix(relative_path, protocol)
+            _preserve_uncut(result_dict)
             if max_items > 0:
                 matrix = result_dict.get("matrix", [])
                 if len(matrix) > max_items:
@@ -1045,6 +1067,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return _tc.finish(result_dict)
         elif mode == "gaps":
             result_dict = await _ivy_coverage_gaps(relative_path, protocol)
+            _preserve_uncut(result_dict)
             if max_items > 0:
                 for key, trunc_key, total_key in (
                     (
@@ -1080,6 +1103,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return _tc.finish(result_dict)
         elif mode == "diff":
             result_dict = await _ivy_coverage_diff(relative_path, protocol)
+            _preserve_uncut(result_dict)
             if max_items > 0:
                 for key in ("new_gaps", "recovered"):
                     items = result_dict.get(key, [])
@@ -1093,6 +1117,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             result_dict = await _ivy_requirement_coverage(
                 relative_path, protocol=protocol
             )
+            _preserve_uncut(result_dict)
             if compact:
                 result_dict.pop("_uncovered_ids_full", None)
                 result_dict.pop("_covered_ids", None)

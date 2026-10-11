@@ -44,6 +44,19 @@ RECORD_ID_RE = re.compile(r"^[dte]-[0-9a-f]{12}$")
 #: The home's record lock: a sidecar in the state directory, one fixed name.
 RECORD_LOCK_NAME = "records.lock"
 
+#: The preserved-output store: ``<state>/preserved/<sub-kind>/<sha256 hex>``,
+#: never rotated, each file written once and named by its content's digest.
+PRESERVED_DIR = "preserved"
+
+#: The closed sub-kinds of a preserved output, one directory each.
+PRESERVED_SUB_KINDS: tuple[str, ...] = (
+    "prompt",
+    "ai_output",
+    "agent_reply",
+    "tool_output",
+    "dossier",
+)
+
 RECORD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
     "determination": {
         "required": (

@@ -24,6 +24,7 @@ from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import (
     error_response,
     inject_scope_metadata,
+    preserved,
     safe_tool,
     tool_phase,
 )
@@ -1406,9 +1407,11 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict:
         """Runs ivy_check on an Ivy file to verify formal properties.
 
-        Returns: {success, diagnostics: [{file, line, severity, message}], check_results, cached, duration_seconds, warnings?, journal_event_ids?, journal_protocol_dir?, full_output?}
+        Returns: {success, diagnostics: [{file, line, severity, message}], check_results, cached, duration_seconds, warnings?, journal_event_ids?, journal_protocol_dir?, full_output?, preserved_output?}
 
         When raw_output is left out (compact) or cut, full_output is the path of a file in the session's folder holding the checker's whole output (its list of checks, not a trace), or says why none was kept.
+
+        preserved_output names the run's whole output kept, never rotated, in the protocol's preserved-output store ({digest, size, sub_kind, protocol}), or says why none was kept.
 
         Run ivy_compile first to catch compilation errors. For fast structural lint, use ivy_diagnostics mode=structural.
 
@@ -1989,10 +1992,11 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
         target: str = "test",
         isolate: str | None = None,
         scope: str = "",
+        protocol: str | None = None,
     ) -> dict:
         """Compiles an Ivy file to a test executable using ivyc, in this server's own interpreter.
 
-        Returns: {success: bool, diagnostics: [{file, line, severity, message, source}], executable_path — path to compiled binary}. A diagnostic's source is ivy_check (Ivy's front-end check), ivy_error (an Ivy error traceback), cpp_compiler (the host's C++ build of the generated code) or python_exception.
+        Returns: {success: bool, diagnostics: [{file, line, severity, message, source}], executable_path — path to compiled binary, raw_output, preserved_output}. preserved_output names the run's whole output kept in the protocol's preserved-output store ({digest, size, sub_kind, protocol}), or says why none was kept. A diagnostic's source is ivy_check (Ivy's front-end check), ivy_error (an Ivy error traceback), cpp_compiler (the host's C++ build of the generated code) or python_exception.
 
         A result whose only error comes from cpp_compiler means the front-end check and C++ generation passed and the host's C++ build failed.
 
@@ -2007,6 +2011,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             scope: Optional test scope name.  When set and the workspace
                 context has a matching scope, the scope name is included in
                 the result summary.  Empty string (default) = no scoping.
+            protocol: The home whose preserved-output store keeps this run's
+                whole output: the workflow's protocol, or "plugin". Never
+                derived from relative_path; omitted means nothing is kept.
         """
         # ivyc is ivy.ivy_to_cpp's entry.
         if not ivy_entry_importable("ivy_to_cpp"):
@@ -2094,6 +2101,10 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             )
 
             inject_scope_metadata(result, scope, _resolved_scope)
+
+            raw = result.get("raw_output")
+            if isinstance(raw, str):
+                preserved.keep_tool_output(result, ctx, protocol, raw.encode("utf-8"))
 
             _date_compile(result)
             _tt[0] = result

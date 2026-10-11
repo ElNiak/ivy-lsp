@@ -437,7 +437,7 @@ async def _cleanup_sidecar(client: Any) -> None:
         logger.warning("[SIDECAR-CLEANUP] Cleanup failed (non-fatal): %s", exc)
 
 
-from ivy_lsp.mcp.tools import full_output
+from ivy_lsp.mcp.tools import full_output, preserved
 from ivy_lsp.mcp.tools.formatters import format_error, format_tool_result, has_formatter
 from ivy_lsp.mcp.tools.formatters.primitives import _format_context_banner
 
@@ -838,6 +838,27 @@ def _verify_call(fn: Any, kwargs: dict) -> dict:
     return dict(bound.arguments)
 
 
+def _preserve_local_verify(result: dict, ctx: Any, call: dict) -> None:
+    """Preserve a verify run's whole output in the home the call named.
+
+    A fresh run, a fan-out's merged run and a cache hit all carry the
+    checker's whole ``raw_output`` here; a cache hit preserves the same bytes
+    again, which names the file already there. An empty ``raw_output`` came
+    from no check (a refusal by the cached probe, a fan-out that ran nothing),
+    so the result gets no field.
+
+    Args:
+        result: The tool's result, changed in place.
+        ctx: The tool context, for the workspace root.
+        call: The call's arguments with the tool's defaults (`_verify_call`).
+    """
+    raw = result.get("raw_output")
+    if isinstance(raw, str) and raw:
+        preserved.keep_tool_output(
+            result, ctx, call.get("protocol"), raw.encode("utf-8")
+        )
+
+
 def _shape_local_verify(result: dict, mcp_ctx: Any, call: dict) -> None:
     """Apply ``compact`` and the cut to a verify result this process ran.
 
@@ -976,6 +997,9 @@ def _stamp_delegated(
         kept = _shape_delegated_verify(data, call)
         if kept is not None:
             fields["full_output"] = kept
+    # The host preserves; this side only passes its field on, or says none came.
+    if tool_name in preserved.PRESERVING_TOOLS and preserved.FIELD not in data:
+        data[preserved.FIELD] = preserved.REASON_NO_FIELD
     data["_context"] = {**_context_for(ctx, data), **route}
     rendered = _format_result(tool_name, data)
     text = rendered if isinstance(rendered, str) else json.dumps(data, default=str)
@@ -1710,9 +1734,13 @@ def safe_tool(_fn=None, *, ctx=None):
                     sem.release()
 
                 # A verify result's compact strip and cut, after the run and
-                # every cache hit alike, before either rendering reads it.
+                # every cache hit alike, before either rendering reads it. The
+                # whole output is preserved first, on the server that ran the
+                # check, before a delegator's hand-back can trim it.
                 if tool_name == "ivy_verify" and isinstance(result, dict):
-                    _shape_local_verify(result, mcp_ctx, _verify_call(fn, kwargs))
+                    verify_call = _verify_call(fn, kwargs)
+                    _preserve_local_verify(result, ctx, verify_call)
+                    _shape_local_verify(result, mcp_ctx, verify_call)
 
                 # Before _format_result, so the rendered text and
                 # structuredContent both carry the install warning.
@@ -1937,6 +1965,7 @@ def safe_tool(_fn=None, *, ctx=None):
             "_attach_install_warning": _attach_install_warning,
             "_with_install_warning": _with_install_warning,
             "_verify_call": _verify_call,
+            "_preserve_local_verify": _preserve_local_verify,
             "_shape_local_verify": _shape_local_verify,
             "_context_for": _context_for,
             "json": json,

@@ -29,9 +29,10 @@ the output back, and nothing is kept for it.
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 from typing import Any
+
+from ivy_lsp.mcp.tools import preserved
 
 #: The result field naming the file, or saying why none was kept.
 FULL_OUTPUT_FIELD = "full_output"
@@ -419,15 +420,4 @@ def write_once(folder: Path, content: bytes) -> Path:
     Raises:
         OSError: The folder could not be made or the file not written.
     """
-    path = folder / file_name(content)
-    if path.exists():
-        return path.resolve()
-    folder.mkdir(parents=True, exist_ok=True)
-    tmp = folder / f".{path.name}.{os.getpid()}.tmp"
-    try:
-        tmp.write_bytes(content)
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
-    return path.resolve()
+    return preserved.write_once(folder, file_name(content), content)

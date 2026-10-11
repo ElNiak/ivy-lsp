@@ -573,6 +573,8 @@ async def test_an_unmarked_refusal_keeps_nothing_and_is_not_shaped(caller):
     result, _stub = await _delegate(refusal)
     data = dict(result.structuredContent)
     data.pop("_context")
+    # The one field a delegator adds: no preservation field came back.
+    assert data.pop("preserved_output").startswith("not preserved: the server")
     assert data == refusal.structuredContent
     assert _every_kept_file(caller) == []
 
