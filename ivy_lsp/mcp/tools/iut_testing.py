@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -16,6 +17,7 @@ from typing import Any
 
 import yaml
 
+from ivy_lsp.infra.utils.async_subprocess import register_pid, unregister_pid
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.context import _validate_path
 from ivy_lsp.mcp.tools._helpers import identifier_problem
@@ -27,7 +29,31 @@ _CONFIG_TEMPLATE = {
     "docker": {"force_build_docker_image": False, "use_buildx": True},
 }
 
-_KNOWN_PROTOCOLS = {"quic", "bgp", "coap", "minip"}
+_PANTHER_ROOT_SEARCH_LEVELS = 8
+
+
+def _discovered_protocols(protocols_dir: str) -> list[str]:
+    """List the protocol directories under *protocols_dir*, sorted.
+
+    Names starting with ``_`` or ``.`` (``__pycache__``) and plain files
+    (``__init__.py``) are not protocols.
+
+    Args:
+        protocols_dir: ``<panther_root>/panther/plugins/protocols/client_server``.
+
+    Returns:
+        The sorted protocol names; empty when the directory is missing.
+    """
+    try:
+        entries = os.listdir(protocols_dir)
+    except OSError:
+        return []
+    return sorted(
+        name
+        for name in entries
+        if not name.startswith(("_", "."))
+        and os.path.isdir(os.path.join(protocols_dir, name))
+    )
 
 
 def _validate_inputs(
@@ -48,15 +74,13 @@ def _validate_inputs(
     if problem:
         return problem
 
-    protocol_dir = os.path.join(
-        root, "panther", "plugins", "protocols", "client_server", protocol
+    protocols_dir = os.path.join(
+        root, "panther", "plugins", "protocols", "client_server"
     )
+    protocol_dir = os.path.join(protocols_dir, protocol)
     if not os.path.isdir(protocol_dir):
-        hint = (
-            f" Known protocols: {', '.join(sorted(_KNOWN_PROTOCOLS))}"
-            if _KNOWN_PROTOCOLS
-            else ""
-        )
+        known = _discovered_protocols(protocols_dir)
+        hint = f" Known protocols: {', '.join(known)}" if known else ""
         return f"Protocol '{protocol}' not found at {protocol_dir}.{hint}"
 
     iut_dir = os.path.join(
@@ -129,6 +153,10 @@ def _build_experiment_config(
     return config
 
 
+class _NoTestsInConfigError(ValueError):
+    """A user config lists no tests; the message names only the path."""
+
+
 def _prepare_user_config(config_path: str, test_name: str, timeout: int) -> dict:
     """Load a user-provided config and override test_name and timeout."""
     if not os.path.isfile(config_path):
@@ -138,7 +166,7 @@ def _prepare_user_config(config_path: str, test_name: str, timeout: int) -> dict
 
     tests = config.get("tests", [])
     if not tests:
-        raise ValueError(f"No tests found in config at {config_path}")
+        raise _NoTestsInConfigError(f"No tests found in config at {config_path}")
 
     test_entry = tests[0]
     services = test_entry.get("services", {})
@@ -151,30 +179,17 @@ def _prepare_user_config(config_path: str, test_name: str, timeout: int) -> dict
     return config
 
 
-def _find_output_dir_deterministic(root: str, run_id: str) -> str | None:
-    """Find the output directory by deterministic run_id path."""
-    candidate = os.path.join(root, "outputs", f"ivy-iut-{run_id}")
-    return candidate if os.path.isdir(candidate) else None
-
-
-def _find_output_dir_by_timestamp(root: str, start_time: float) -> str | None:
-    """Find the newest output directory created after start_time.
-
-    Args:
-        root: Project root directory.
-        start_time: Wall-clock timestamp from time.time(), compared against
-            filesystem st_mtime. Do NOT pass time.monotonic().
-    """
-    outputs_base = os.path.join(root, "outputs")
-    if not os.path.isdir(outputs_base):
+def _newest_subdir(base: str, since: float = 0.0) -> str | None:
+    """Return the newest child directory of *base* modified at or after *since*."""
+    if not os.path.isdir(base):
         return None
 
     candidates: list[tuple[Path, float]] = []
-    for entry in Path(outputs_base).iterdir():
+    for entry in Path(base).iterdir():
         if not entry.is_dir():
             continue
         mtime = entry.stat().st_mtime
-        if mtime >= start_time:
+        if mtime >= since:
             candidates.append((entry, mtime))
 
     if not candidates:
@@ -182,6 +197,41 @@ def _find_output_dir_by_timestamp(root: str, start_time: float) -> str | None:
 
     newest = max(candidates, key=lambda pair: pair[1])
     return str(newest[0])
+
+
+def _find_output_dir_deterministic(root: str, run_id: str) -> str | None:
+    """Find the experiment directory PANTHER created for a generated config.
+
+    The generated config sets ``paths.output_dir`` to ``outputs/ivy-iut-<run_id>``;
+    PANTHER creates one ``<timestamp>`` experiment directory inside it, and that
+    directory holds ``experiment_summary.json``.
+
+    Args:
+        root: The PANTHER root, the ``cwd`` of ``panther run``.
+        run_id: The run id baked into the generated config.
+
+    Returns:
+        The newest child of the run's output directory, or None.
+    """
+    return _newest_subdir(os.path.join(root, "outputs", f"ivy-iut-{run_id}"))
+
+
+def _find_output_dir_by_timestamp(
+    root: str, start_time: float, output_dir: str = "outputs"
+) -> str | None:
+    """Find the newest output directory created after start_time.
+
+    Args:
+        root: The PANTHER root, the ``cwd`` of ``panther run``.
+        start_time: Wall-clock timestamp from time.time(), compared against
+            filesystem st_mtime. Do NOT pass time.monotonic().
+        output_dir: The config's ``paths.output_dir``, joined onto *root*; an
+            absolute value stays absolute.
+
+    Returns:
+        The newest directory under it created since *start_time*, or None.
+    """
+    return _newest_subdir(os.path.join(root, output_dir), start_time)
 
 
 def _load_experiment_summary(output_dir: str | None) -> dict | None:
@@ -327,7 +377,7 @@ def _verdict_outcome(result: dict[str, Any]) -> dict:
     return out
 
 
-def _resolve_panther_root(workspace_root: str) -> str:
+def _resolve_panther_root(workspace_root: str) -> str | None:
     """Walk up from *workspace_root* to the PANTHER repository root.
 
     The MCP server's workspace root is the ``panther_ivy`` tester submodule,
@@ -346,19 +396,44 @@ def _resolve_panther_root(workspace_root: str) -> str:
     Returns:
         The absolute path of the nearest ancestor (starting with
         *workspace_root* itself) that contains a ``panther/plugins``
-        directory, or the resolved *workspace_root* when none is found
-        within 8 levels.
+        directory, or None when none is found within 8 levels. It never
+        returns the start directory as a stand-in: every later lookup is
+        rooted here, so a wrong root would only fail somewhere less obvious.
     """
-    start = os.path.realpath(workspace_root)
-    candidate = start
-    for _ in range(8):
+    candidate = os.path.realpath(workspace_root)
+    for _ in range(_PANTHER_ROOT_SEARCH_LEVELS):
         if os.path.isdir(os.path.join(candidate, "panther", "plugins")):
             return candidate
         parent = os.path.dirname(candidate)
         if parent == candidate:
             break
         candidate = parent
-    return start
+    return None
+
+
+def _panther_root_missing_message(workspace_root: str) -> str:
+    """Describe a failed :func:`_resolve_panther_root` search.
+
+    Args:
+        workspace_root: The directory the search started from.
+
+    Returns:
+        A message naming the resolved start directory and the number of
+        levels searched: 8, or fewer if the filesystem root came first.
+    """
+    start = os.path.realpath(workspace_root)
+    levels = 1
+    candidate = start
+    while levels < _PANTHER_ROOT_SEARCH_LEVELS:
+        parent = os.path.dirname(candidate)
+        if parent == candidate:
+            break
+        candidate = parent
+        levels += 1
+    return (
+        f"PANTHER root not found: no directory containing panther/plugins in "
+        f"{levels} level(s) searched upward from {start}."
+    )
 
 
 def _resolve_panther_bin(workspace_root: str) -> str | None:
@@ -368,7 +443,7 @@ def _resolve_panther_bin(workspace_root: str) -> str | None:
     within 8 ancestor directories.
     """
     candidate = os.path.realpath(workspace_root)
-    for _ in range(8):
+    for _ in range(_PANTHER_ROOT_SEARCH_LEVELS):
         panther_bin = os.path.join(candidate, ".venv", "bin", "panther")
         if os.path.isfile(panther_bin) and os.access(panther_bin, os.X_OK):
             return panther_bin
@@ -407,11 +482,30 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
             test_name: Ivy test file name without .ivy extension.
             iut_name: Registered IUT plugin name (e.g., "frr_bgp").
             version: Protocol version (default: protocol's default version).
-            timeout: Total timeout in seconds (default: 120).
+            timeout: Total timeout in seconds (default: 120). A value above
+                     the tool's effective budget (360 s by default;
+                     tool_timeouts.ivy_iut_test in .ivy-lsp.yaml raises it)
+                     is refused.
             extra_params: Override version_config values.
             config_path: Path to existing experiment config YAML. Overrides
                          generated config when provided.
         """
+        # ctx.root is the tester submodule, not the repository. Plugin lookups,
+        # the `panther run` cwd and the output lookup all need the repo root
+        # above it, so it is resolved before anything else.
+        panther_root = _resolve_panther_root(ctx.root)
+        if panther_root is None:
+            message = _panther_root_missing_message(ctx.root)
+            refusal_outcome = _outcome.make(
+                "ivy_iut_test",
+                _outcome.ERROR,
+                reason="environment_missing",
+                detail=message,
+            )
+            refusal_outcome["partial"] = _outcome.is_partial(refusal_outcome["reason"])
+            _outcome.validate(refusal_outcome)
+            return {"success": False, "error": message, "outcome": refusal_outcome}
+
         panther_bin = _resolve_panther_bin(ctx.root) or shutil.which("panther")
         if not panther_bin:
             return {
@@ -425,10 +519,8 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
 
         run_id = str(uuid.uuid4())[:8]
         using_user_config = config_path is not None
-
-        # ctx.root is the tester submodule, not the repository. Plugin lookups
-        # and the `panther run` cwd below both need the repo root above it.
-        panther_root = _resolve_panther_root(ctx.root)
+        # The value _validate_inputs checks is the value PANTHER receives.
+        protocol = protocol.strip().lower()
 
         if not using_user_config:
             validation_error = _validate_inputs(
@@ -467,16 +559,24 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
                     extra_params=extra_params,
                 )
         except (FileNotFoundError, ValueError) as exc:
-            # _prepare_user_config's own messages carry only the path
-            # ("Config file not found: <path>", "No tests found in config at
-            # <path>"); a YAMLError is neither of these types.
             shutil.rmtree(tmp_dir, ignore_errors=True)
             logger.warning(
                 "[ivy_iut_test] config_path=%r unusable (%s)",
                 config_path,
                 type(exc).__name__,
             )
-            return {"success": False, "error": str(exc)}
+            if isinstance(exc, (FileNotFoundError, _NoTestsInConfigError)):
+                # _prepare_user_config's own messages carry only the path
+                # ("Config file not found: <path>", "No tests found in config
+                # at <path>").
+                return {"success": False, "error": str(exc)}
+            # Any other ValueError comes from reading the file: a decode error
+            # quotes a byte and its offset, a YAML tag's constructor quotes the
+            # tagged value. Name the argument and the type only.
+            return {
+                "success": False,
+                "error": f"Config error in 'config_path': {type(exc).__name__}",
+            }
         except Exception as exc:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             # The type only, never str(exc): a YAML problem mark quotes the
@@ -515,17 +615,20 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
         t0 = time.monotonic()
         proc = None
         try:
+            command = [panther_bin, "run", "--config", final_config_path]
             proc = await asyncio.create_subprocess_exec(
-                panther_bin,
-                "run",
-                "--config",
-                final_config_path,
+                *command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 # Repo root, not ctx.root: the generated config's
                 # `plugin_dir: panther/plugins` is relative to the cwd.
                 cwd=panther_root,
+                # Its own session, so the shutdown sweep's group kill reaches
+                # `panther run`'s children. The timeout below still kills the
+                # leader alone.
+                start_new_session=(sys.platform != "win32"),
             )
+            register_pid(proc.pid, " ".join(command))
             stdout_bytes, stderr_bytes = await asyncio.wait_for(
                 proc.communicate(), timeout=timeout
             )
@@ -554,12 +657,24 @@ def register_iut_testing_tools(mcp: Any, ctx: Any) -> None:
             stderr = str(exc)
             verdict = "error"
         finally:
+            # Only a child that has exited leaves the registry. One still
+            # running here was cancelled mid-run; it stays registered so the
+            # shutdown sweep still reaches its session.
+            if proc is not None and proc.returncode is not None:
+                unregister_pid(proc.pid)
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+        # PANTHER writes relative to its cwd, the repo root.
         if not using_user_config:
-            output_dir = _find_output_dir_deterministic(ctx.root, run_id)
+            output_dir = _find_output_dir_deterministic(panther_root, run_id)
         else:
-            output_dir = _find_output_dir_by_timestamp(ctx.root, wall_start)
+            paths = config.get("paths")
+            configured = paths.get("output_dir") if isinstance(paths, dict) else None
+            output_dir = _find_output_dir_by_timestamp(
+                panther_root,
+                wall_start,
+                configured if isinstance(configured, str) and configured else "outputs",
+            )
 
         summary = _load_experiment_summary(output_dir)
         iut_logs = _collect_iut_logs(output_dir)
