@@ -26,7 +26,9 @@ dependencies = [
     "pygls>=2.0",
     "lsprotocol",
     "panther_ms_ivy",
-    "z3-solver",
+    # Exact on purpose: a z3 release can change what Ivy proves. Move the
+    # pin only after re-running Ivy's checks on the new release.
+    "z3-solver==5.1.0.0",
     "pyyaml>=6.0",
     'exceptiongroup>=1.0.0; python_version < "3.11"',
 ]
