@@ -123,10 +123,11 @@ def handle_record(
 
     Returns:
         On success ``success``, ``protocol_dir``, ``act``, ``record_id`` (the
-        ticket or effort acted on), ``ticket_id`` on a ticket act,
-        ``journal_event_ids`` (empty when no row was written) and any
-        ``warnings``. A refusal is an ``error_response`` naming the reason; it
-        writes nothing.
+        ticket or effort acted on), ``ticket_id`` on a ticket act, ``at`` (the
+        act's one timestamp, carried by every field it wrote, so the stamping
+        hook fills only this act's null session fields), ``journal_event_ids``
+        (empty when no row was written) and any ``warnings``. A refusal is an
+        ``error_response`` naming the reason; it writes nothing.
     """
     if act not in _ACTS:
         return error_response(f"Unknown act {act!r}. Valid: {', '.join(_ACTS)}.")
@@ -174,6 +175,7 @@ def handle_record(
         "protocol_dir": protocol_dir,
         "act": act,
         "record_id": rid,
+        "at": a.now,
         "journal_event_ids": a.event_ids,
     }
     if kind == "ticket":

@@ -781,3 +781,61 @@ async def test_a_directory_read_skips_a_stray_temporary(tool):
 
     result = await _act(fn, "close_effort", effort_id=eid, by="user", record_id=QREC)
     assert result["success"] is True
+
+
+# ---------------------------------------------------------------------------
+# the act's timestamp, returned for the stamping hook
+# ---------------------------------------------------------------------------
+
+
+async def test_every_ticket_act_returns_the_timestamp_it_wrote(tool):
+    fn, tmp = tool
+    opened = await _act(fn, "open_ticket", kind="question", text="Which marker?")
+    tid = opened["ticket_id"]
+    assert opened["at"] == _record(tmp, "tickets", tid)["opened_at"]
+
+    claimed = await _act(fn, "claim", ticket_id=tid)
+    assert claimed["at"] == _record(tmp, "tickets", tid)["claim"]["at"]
+
+    noted = await _act(fn, "note", ticket_id=tid, text="read the spec")
+    assert noted["at"] == _record(tmp, "tickets", tid)["notes"][-1]["at"]
+
+    amended = await _act(fn, "amend_ticket", ticket_id=tid, text="Which tag?")
+    assert amended["at"] == _record(tmp, "tickets", tid)["history"][-1]["at"]
+
+    released = await _act(fn, "release", ticket_id=tid, note="half done")
+    ticket = _record(tmp, "tickets", tid)
+    assert released["at"] == ticket["notes"][-1]["at"] == ticket["history"][-1]["at"]
+
+    await _act(fn, "claim", ticket_id=tid)
+    closed = await _act(
+        fn, "close", ticket_id=tid, word="done", cites=["d-0123456789ab"]
+    )
+    close = _record(tmp, "tickets", tid)["close"]
+    assert closed["at"] == close["at"] == close["citations"][0]["attached_at"]
+
+
+async def test_every_effort_act_returns_the_timestamp_it_wrote(tool):
+    fn, tmp = tool
+    opened = await _act(fn, "open_effort", goal="g", by="user", record_id=QREC)
+    eid = opened["record_id"]
+    assert opened["at"] == _record(tmp, "efforts", eid)["opened_at"]
+
+    amended = await _act(fn, "amend_effort", effort_id=eid, fog="f", note="n")
+    effort = _record(tmp, "efforts", eid)
+    assert amended["at"] == effort["notes"][-1]["at"] == effort["history"][-1]["at"]
+
+    goal = await _act(
+        fn, "set_goal", effort_id=eid, goal="h", by="user", record_id=QREC
+    )
+    assert goal["at"] == _record(tmp, "efforts", eid)["history"][-1]["at"]
+
+    closed = await _act(fn, "close_effort", effort_id=eid, by="user", record_id=QREC)
+    assert closed["at"] == _record(tmp, "efforts", eid)["closed_at"]
+
+
+async def test_a_refused_act_returns_no_timestamp(tool):
+    fn, _tmp = tool
+    refused = await _act(fn, "claim", ticket_id="t-000000000000")
+    assert refused["success"] is False
+    assert "at" not in refused
