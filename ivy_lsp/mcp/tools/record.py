@@ -1,7 +1,7 @@
-"""The record action: one act on a home's lifecycle record, its tickets and efforts.
+"""The record action: one act on a home's record, its determinations, tickets and efforts.
 
-``ivy_workflow_state(action="record", act=...)`` dispatches here. Each ticket or
-effort is one YAML file in the home's state directory (see
+``ivy_workflow_state(action="record", act=...)`` dispatches here. Each
+determination, ticket or effort is one YAML file in the home's state directory (see
 :mod:`ivy_lsp.mcp.tools.record_schema`). Every act runs inside the home's record
 lock: it reads what it checks, refuses or writes the record file through a
 ``.tmp`` temporary and a rename, and then, for a ticket's open, claim, release
@@ -20,12 +20,24 @@ An act made for the user (``by: "user"``) is written by the model after the
 user's answer, and must cite that answer's question record (``record_id``);
 the engine refuses one that cites none. Opening, closing or re-aiming an
 effort and deferring a work ticket are the user's acts only.
+
+A determination written here is the model's own choice, or a question a tool
+result settled (``decider``: ``model`` or ``tool``). A user's determination is
+the question recorder's, from the question's framing, and a gate's is the gate
+tally writer's, so neither decider is taken. The determination's session id and
+AI stamp are written null for the stamping hook; its source version stamp is
+computed here. A determination is amended in place and keeps what it displaced:
+a later ``determine`` naming ``supersedes`` supersedes heads of the same home,
+``withdraw`` takes the model's answer back and opens its question again, and
+``correct`` replaces the subject. Each writes everything inside one hold of the
+record lock, the determination's pointer row (``decision``) last.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -36,8 +48,10 @@ from ivy_lsp.mcp.tools import error_response
 from ivy_lsp.mcp.tools._helpers import identifier_problem
 from ivy_lsp.mcp.tools.journal_locking import record_lock
 from ivy_lsp.mcp.tools.record_schema import (
+    PRESERVED_SUB_KINDS,
     RECORD_ID_RE,
     RECORD_KINDS,
+    RECORD_SCHEMA,
     RECORD_VALUE_ENUMS,
     is_record_file_name,
     new_record_id,
@@ -47,6 +61,7 @@ from ivy_lsp.mcp.tools.workflow_state import (
     _dump_yaml_atomic,
     _ensure_state_dir,
     _journal_entry,
+    _read_active_state,
     _resolve_protocol_dir,
     _state_dir,
     _validate_payload_values,
@@ -75,6 +90,9 @@ class _Act:
     now: str
     warnings: list[str] = field(default_factory=list)
     event_ids: list[str] = field(default_factory=list)
+    #: Result fields beyond the common ones, such as the tickets a
+    #: determination opened, for the stamping hook and the caller.
+    extra: dict = field(default_factory=dict)
 
     @property
     def author(self) -> str | None:
@@ -123,11 +141,15 @@ def handle_record(
 
     Returns:
         On success ``success``, ``protocol_dir``, ``act``, ``record_id`` (the
-        ticket or effort acted on), ``ticket_id`` on a ticket act, ``at`` (the
-        act's one timestamp, carried by every field it wrote, so the stamping
-        hook fills only this act's null session fields), ``journal_event_ids``
-        (empty when no row was written) and any ``warnings``. A refusal is an
-        ``error_response`` naming the reason; it writes nothing.
+        determination, ticket or effort acted on), ``ticket_id`` on a ticket
+        act, ``at`` (the act's one timestamp, carried by every field it wrote,
+        so the stamping hook fills only this act's null session fields),
+        ``journal_event_ids`` (empty when no row was written) and any
+        ``warnings``. A determination act adds ``determination_id`` and, when
+        it wrote them, ``superseded_ids`` (the heads a supersession marked),
+        ``gap_ticket_ids`` (one question ticket per gap) and
+        ``question_ticket_id`` (the ticket a withdrawal reopened or opened). A
+        refusal is an ``error_response`` naming the reason; it writes nothing.
     """
     if act not in _ACTS:
         return error_response(f"Unknown act {act!r}. Valid: {', '.join(_ACTS)}.")
@@ -180,6 +202,7 @@ def handle_record(
     }
     if kind == "ticket":
         result["ticket_id"] = rid
+    result.update(a.extra)
     if a.warnings:
         result["warnings"] = a.warnings
     return result
@@ -595,7 +618,507 @@ def _amend_effort(a: _Act) -> tuple[str, str]:
     return "effort", effort["id"]
 
 
+# ---------------------------------------------------------------------------
+# Determinations and amendments
+# ---------------------------------------------------------------------------
+
+#: The deciders this action writes a determination for.
+_DECIDERS = ("model", "tool")
+#: Who writes a determination of each decider this action does not take.
+_OTHER_WRITERS = {
+    "user": "the question recorder, from the question's framing",
+    "gate": "the gate tally writer, at the fan-out's completing return",
+}
+#: The citation kinds that hold a tool's own result; a tool determination
+#: cites one of them as the result that settled its question.
+_SETTLING_KINDS = ("journal_row", "preserved_output")
+#: Each citation kind this action takes: its pointer's required and optional
+#: keys. Whether a pointer resolves is checked later, by the readers.
+_POINTER_KEYS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "journal_row": (frozenset({"home", "event_id"}), frozenset()),
+    "question_record": (frozenset({"row_id"}), frozenset({"log", "home"})),
+    "determination": (frozenset({"home", "id"}), frozenset()),
+    "file": (frozenset({"path"}), frozenset({"commit", "lines", "dirty", "digest"})),
+    "preserved_output": (frozenset({"digest", "size", "sub_kind"}), frozenset()),
+}
+_GIT_TIMEOUT_S = 2.0
+
+
+def _not_for_user(a: _Act) -> None:
+    if a.by == "user":
+        raise _Refused(
+            "a user's determination, withdrawal or correction is written by the "
+            "question recorder, from the question's framing"
+        )
+
+
+def _optional_text(a: _Act, key: str) -> str | None:
+    value = a.fields.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise _Refused(f"'{key}' must be a non-empty string when given")
+    return value
+
+
+def _subject(value: Any, *, required: bool = False) -> dict | None:
+    """A subject as the schema shapes it: ``{kind, value[, file]}``."""
+    if value is None:
+        if required:
+            raise _Refused("'subject' is required: {kind, value[, file]}")
+        return None
+    shape = RECORD_SCHEMA["subject"]
+    keys = set(value) if isinstance(value, dict) else set()
+    if not (
+        isinstance(value, dict)
+        and set(shape["required"]) <= keys <= set(shape["required"] + shape["optional"])
+        and all(isinstance(v, str) and v.strip() for v in value.values())
+    ):
+        raise _Refused(
+            f"'subject' is {{kind, value[, file]}} with non-empty strings; got {value!r}"
+        )
+    kinds = RECORD_VALUE_ENUMS["subject.kind"]
+    if value["kind"] not in kinds:
+        raise _Refused(
+            f"'subject' kind must be one of {', '.join(kinds)}; got {value['kind']!r}"
+        )
+    return dict(value)
+
+
+def _alternatives(value: Any) -> list[dict]:
+    if value is None:
+        return []
+    shape = RECORD_SCHEMA["alternative"]
+    allowed = set(shape["required"] + shape["optional"])
+    if not isinstance(value, list):
+        raise _Refused(
+            "'alternatives' must be a list of {text[, argument][, recommended]}"
+        )
+    alternatives = []
+    for item in value:
+        if not (
+            isinstance(item, dict)
+            and set(item) <= allowed
+            and isinstance(item.get("text"), str)
+            and item["text"].strip()
+            and isinstance(item.get("argument", ""), str)
+            and isinstance(item.get("recommended", False), bool)
+        ):
+            raise _Refused(
+                f"an alternative is {{text[, argument][, recommended]}}; got {item!r}"
+            )
+        alternatives.append(dict(item))
+    if sum(alt.get("recommended") is True for alt in alternatives) > 1:
+        raise _Refused("at most one alternative is marked recommended")
+    return alternatives
+
+
+def _pointer_problem(kind: str, pointer: dict) -> str | None:
+    """Why a pointer's values do not fit its kind, or None."""
+    for key, value in pointer.items():
+        if key == "size":
+            ok = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        elif key == "dirty":
+            ok = isinstance(value, bool)
+        else:
+            ok = isinstance(value, str) and bool(value.strip())
+        if not ok:
+            return f"a {kind} citation's '{key}' is malformed: {value!r}"
+    if kind == "determination" and not (
+        RECORD_ID_RE.fullmatch(pointer["id"]) and pointer["id"].startswith("d-")
+    ):
+        return (
+            f"a determination citation names a determination id; got {pointer['id']!r}"
+        )
+    if kind == "preserved_output" and pointer["sub_kind"] not in PRESERVED_SUB_KINDS:
+        return (
+            "a preserved_output citation's sub_kind must be one of "
+            f"{', '.join(PRESERVED_SUB_KINDS)}; got {pointer['sub_kind']!r}"
+        )
+    return None
+
+
+def _citations(a: _Act, value: Any) -> list[dict]:
+    """Citation objects for a determination, each attached at the act's time."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise _Refused("'citations' must be a list of {kind, pointer[, note]}")
+    citations = []
+    for item in value:
+        if not (
+            isinstance(item, dict)
+            and {"kind", "pointer"} <= set(item) <= {"kind", "pointer", "note"}
+        ):
+            raise _Refused(f"a citation is {{kind, pointer[, note]}}; got {item!r}")
+        kind, pointer = item["kind"], item["pointer"]
+        if kind == "certification_check":
+            raise _Refused(
+                "a certification_check citation is not taken yet; cite what the "
+                "check rests on by its own kind"
+            )
+        if kind not in _POINTER_KEYS:
+            raise _Refused(
+                f"a citation's kind must be one of {', '.join(_POINTER_KEYS)}; "
+                f"got {kind!r}"
+            )
+        required, optional = _POINTER_KEYS[kind]
+        if not (
+            isinstance(pointer, dict)
+            and required <= set(pointer) <= required | optional
+        ):
+            raise _Refused(
+                f"a {kind} citation's pointer takes {', '.join(sorted(required))}"
+                + (f" and optionally {', '.join(sorted(optional))}" if optional else "")
+                + f"; got {pointer!r}"
+            )
+        problem = _pointer_problem(kind, pointer)
+        if problem is not None:
+            raise _Refused(problem)
+        citation = a.citation(kind, dict(pointer))
+        if "note" in item:
+            if not isinstance(item["note"], str):
+                raise _Refused(f"a citation's note is a string; got {item['note']!r}")
+            citation["note"] = item["note"]
+        citations.append(citation)
+    return citations
+
+
+def _gaps(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if not (
+        isinstance(value, list)
+        and all(isinstance(gap, str) and gap.strip() for gap in value)
+    ):
+        raise _Refused(f"'gaps' must be a list of non-empty strings; got {value!r}")
+    return list(value)
+
+
+def _git(cwd: str, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=_GIT_TIMEOUT_S,
+    ).stdout.strip()
+
+
+def _source_stamp(a: _Act, subject: dict | None) -> dict:
+    """The commit and path of the subject's file, and whether it is dirty.
+
+    A requirement tag or a file and symbol uses the file the subject names,
+    relative to the workspace root; a plugin topic uses the plugin root. A
+    stamp the engine cannot compute is written null, with a warning.
+    """
+    stamp: dict[str, Any] = {"commit": None, "path": None, "dirty": None}
+    if subject is None:
+        a.warnings.append("source stamp not computed: the determination has no subject")
+        return stamp
+    if subject["kind"] == "plugin_topic":
+        target = os.environ.get("CLAUDE_PLUGIN_ROOT", "").strip()
+        if not target:
+            a.warnings.append(
+                "source stamp not computed: the plugin root is not visible to the "
+                "engine (CLAUDE_PLUGIN_ROOT is unset)"
+            )
+            return stamp
+        cwd = target
+    else:
+        name = subject.get("file")
+        if not name:
+            a.warnings.append(
+                f"source stamp not computed: the subject {subject['value']!r} names no file"
+            )
+            return stamp
+        target = os.path.join(getattr(a.ctx, "root", None) or "", name)
+        cwd = os.path.dirname(target)
+    try:
+        if not os.path.exists(target):
+            raise FileNotFoundError(f"no such file: {target}")
+        top = _git(cwd, "rev-parse", "--show-toplevel")
+        path = os.path.relpath(os.path.realpath(target), os.path.realpath(top))
+        stamp = {
+            "commit": _git(top, "rev-parse", "HEAD"),
+            "path": path,
+            "dirty": bool(_git(top, "status", "--porcelain", "--", path)),
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        a.warnings.append(f"source stamp not computed for {target}: {exc}")
+    return stamp
+
+
+def _determination_of(a: _Act) -> dict:
+    """The determination the act names by ``determination_id``."""
+    return _read(a.state_dir, "determination", a.fields.get("determination_id"))
+
+
+def _has_entry(record: dict, kind: str) -> bool:
+    return any(entry.get("kind") == kind for entry in record.get("history") or [])
+
+
+def _heads(a: _Act, decider: str) -> list[dict]:
+    """The determinations a supersession names, each checked as a head it may supersede.
+
+    Only a head is named (one no supersession has named yet; a withdrawn one
+    is a head), only in this home, and only under the authority rule: a
+    decider supersedes its own kind, and the model may also supersede an
+    answer the user typed themselves.
+    """
+    value = a.fields.get("supersedes")
+    if value is None:
+        return []
+    if not isinstance(value, list) or not value:
+        raise _Refused("'supersedes' must be a non-empty list of determination ids")
+    heads: list[dict] = []
+    for ref in value:
+        rid = ref
+        if isinstance(ref, dict) and set(ref) == {"home", "id"}:
+            if ref["home"] != a.home:
+                raise _Refused(
+                    f"{ref['home']}/{ref['id']} is in another home; a supersession "
+                    f"names determinations of its own home ({a.home}) only"
+                )
+            rid = ref["id"]
+        target = _read(a.state_dir, "determination", rid)
+        if any(head["id"] == target["id"] for head in heads):
+            raise _Refused(f"{target['id']} is named twice in 'supersedes'")
+        if _has_entry(target, "supersession"):
+            raise _Refused(
+                f"{target['id']} is not a head: a supersession already names it"
+            )
+        theirs = target.get("decider")
+        typed = theirs == "user" and bool(target.get("own_answer"))
+        if theirs != decider and not (decider == "model" and typed):
+            raise _Refused(
+                f"a {decider} determination may not supersede {target['id']}, whose "
+                f"decider is {theirs}: a decider supersedes its own kind, and the "
+                "model also an answer the user typed"
+            )
+        heads.append(target)
+    return heads
+
+
+def _open_question(
+    a: _Act, text: str, subject: dict | None, opener: dict, by: str
+) -> str:
+    """Open a question ticket a determination's writer owes, and its row."""
+    tid = new_record_id("ticket")
+    ticket: dict[str, Any] = {
+        "id": tid,
+        "kind": "question",
+        "text": text,
+        "opened_at": a.now,
+        "opened_by": by,
+        "blockers": [],
+        "notes": [],
+        "history": [],
+        "opener": opener,
+    }
+    if subject is not None:
+        ticket["subject"] = subject
+    _write(a.state_dir, "ticket", ticket)
+    _row(
+        a,
+        "ticket_opened",
+        {
+            "ticket_id": tid,
+            "home": a.home,
+            "kind": "question",
+            "effort_id": None,
+            "by": by,
+        },
+    )
+    return tid
+
+
+def _determine(a: _Act) -> tuple[str, str]:
+    _not_for_user(a)
+    decider = a.fields.get("decider")
+    if decider not in _DECIDERS:
+        if decider in _OTHER_WRITERS:
+            raise _Refused(
+                f"a {decider} determination is written by {_OTHER_WRITERS[decider]}; "
+                f"this action's decider is one of {', '.join(_DECIDERS)}"
+            )
+        raise _Refused(
+            f"'decider' must be one of {', '.join(_DECIDERS)}; got {decider!r}"
+        )
+    question, answer = a.text("question"), a.text("answer")
+    summary = a.text("summary")
+    subject = _subject(a.fields.get("subject"))
+    alternatives = _alternatives(a.fields.get("alternatives"))
+    rationale = _optional_text(a, "rationale") or "not given"
+    discrepancy = _optional_text(a, "open_discrepancy")
+    citations = _citations(a, a.fields.get("citations"))
+    if decider == "tool" and not any(c["kind"] in _SETTLING_KINDS for c in citations):
+        raise _Refused(
+            "a tool determination cites the result that settled it: a "
+            f"{' or '.join(_SETTLING_KINDS)} citation"
+        )
+    gaps = _gaps(a.fields.get("gaps"))
+    heads = _heads(a, decider)
+
+    did = new_record_id("determination")
+    active = _read_active_state(a.state_dir) or {}
+    determination: dict[str, Any] = {
+        "id": did,
+        "timestamp": a.now,
+        "session_id": None,
+        "workflow": active.get("workflow"),
+        "phase": active.get("phase"),
+        "subject": subject,
+        "question": question,
+        "alternatives": alternatives,
+        "answer": answer,
+        "rationale": rationale,
+        "decider": decider,
+        "ai_stamp": None,
+        "source_stamp": _source_stamp(a, subject),
+        "citations": citations,
+        "history": [],
+    }
+    if discrepancy is not None:
+        determination["open_discrepancy"] = discrepancy
+    _write(a.state_dir, "determination", determination)
+    for head in heads:
+        head["history"].append(
+            {
+                "kind": "supersession",
+                "at": a.now,
+                "by": None,
+                "reason": rationale,
+                "superseded_by": did,
+            }
+        )
+        _write(a.state_dir, "determination", head)
+    opener = {"kind": "determination", "home": a.home, "id": did}
+    gap_ids = [
+        _open_question(a, gap, subject, opener, "determination_writer") for gap in gaps
+    ]
+    _row(a, "decision", {"summary": summary, "determination_id": did})
+
+    a.extra["determination_id"] = did
+    if heads:
+        a.extra["superseded_ids"] = [head["id"] for head in heads]
+    if gap_ids:
+        a.extra["gap_ticket_ids"] = gap_ids
+    return "determination", did
+
+
+def _closed_citing(ticket: dict, home: str, did: str) -> bool:
+    close = ticket.get("close")
+    if ticket.get("kind") != "question" or not isinstance(close, dict):
+        return False
+    return any(
+        c.get("kind") == "determination"
+        and c.get("pointer") == {"home": home, "id": did}
+        for c in close.get("citations") or []
+    )
+
+
+def _withdraw(a: _Act) -> tuple[str, str]:
+    _not_for_user(a)
+    target = _determination_of(a)
+    did = target["id"]
+    if target.get("decider") != "model":
+        raise _Refused(
+            f"this action withdraws as the model, and may not withdraw {did}, whose "
+            f"decider is {target.get('decider')}"
+        )
+    if _has_entry(target, "withdrawal"):
+        raise _Refused(f"{did} is already withdrawn; a withdrawal is final")
+    if _has_entry(target, "supersession"):
+        raise _Refused(
+            f"{did} is superseded; only a determination still standing is withdrawn"
+        )
+    entry: dict[str, Any] = {
+        "kind": "withdrawal",
+        "at": a.now,
+        "by": None,
+        "reason": _optional_text(a, "reason") or "not given",
+    }
+    citations = _citations(a, a.fields.get("citations"))
+    if citations:
+        entry["citations"] = citations
+    target["history"].append(entry)
+    _write(a.state_dir, "determination", target)
+
+    reopened = [t for t in _tickets(a.state_dir) if _closed_citing(t, a.home, did)]
+    for ticket in reopened:
+        displaced = {"close": ticket.pop("close")}
+        if "claim" in ticket:
+            displaced["claim"] = ticket.pop("claim")
+        ticket["history"].append(
+            {
+                "kind": "reopen",
+                "at": a.now,
+                "by": None,
+                "reason": f"its answer, {did}, was withdrawn",
+                "displaced": displaced,
+            }
+        )
+        _write(a.state_dir, "ticket", ticket)
+        _row(
+            a,
+            "ticket_opened",
+            {
+                "ticket_id": ticket["id"],
+                "home": a.home,
+                "kind": "question",
+                "effort_id": ticket.get("effort"),
+                "by": "withdrawal_writer",
+                "reopened": True,
+            },
+        )
+    if len(reopened) > 1:
+        a.warnings.append(
+            f"{len(reopened)} closed question tickets cited {did}; all were reopened: "
+            + ", ".join(t["id"] for t in reopened)
+        )
+    if reopened:
+        tid = reopened[0]["id"]
+    else:
+        opener = {"kind": "determination", "home": a.home, "id": did}
+        tid = _open_question(
+            a, target["question"], target.get("subject"), opener, "withdrawal_writer"
+        )
+    a.extra.update(determination_id=did, question_ticket_id=tid)
+    return "determination", did
+
+
+def _correct(a: _Act) -> tuple[str, str]:
+    _not_for_user(a)
+    target = _determination_of(a)
+    did = target["id"]
+    if target.get("decider") not in _DECIDERS:
+        raise _Refused(
+            f"this action may not correct {did}, whose decider is "
+            f"{target.get('decider')}: a user's subject is corrected through the "
+            "question recorder, and a gate's is never corrected"
+        )
+    subject = _subject(a.fields.get("subject"), required=True)
+    target["history"].append(
+        {
+            "kind": "correction",
+            "at": a.now,
+            "by": None,
+            "reason": _optional_text(a, "reason") or "not given",
+            "displaced": target.get("subject"),
+        }
+    )
+    target["subject"] = subject
+    _write(a.state_dir, "determination", target)
+    a.extra["determination_id"] = did
+    return "determination", did
+
+
 _ACTS = {
+    "determine": _determine,
+    "withdraw": _withdraw,
+    "correct": _correct,
     "open_ticket": _open_ticket,
     "claim": _claim,
     "release": _release,

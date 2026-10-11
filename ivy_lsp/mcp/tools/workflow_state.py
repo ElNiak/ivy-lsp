@@ -748,6 +748,9 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         ] = None,
         act: Annotated[
             Literal[
+                "determine",
+                "withdraw",
+                "correct",
                 "open_ticket",
                 "claim",
                 "release",
@@ -780,7 +783,17 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
                 "open_effort, close_effort and set_goal are the user's; "
                 "open_effort and set_goal take `goal`, and close_effort is "
                 "refused while a ticket of the effort is open. amend_effort "
-                "takes `fog` and/or `note`."
+                "takes `fog` and/or `note`. determine writes a determination: "
+                "`decider` (model or tool; a user's or a gate's is not taken "
+                "here), `question`, `answer`, `summary` (the pointer row's "
+                "gist), optional `subject` ({kind, value[, file]}), "
+                "`alternatives`, `rationale`, `open_discrepancy`, `citations` "
+                "([{kind, pointer[, note]}]; a tool determination cites a "
+                "journal_row or preserved_output), `gaps` (one question ticket "
+                "each) and `supersedes` (heads of this home it supersedes). "
+                "withdraw takes `determination_id` and optional `reason`, and "
+                "reopens or opens its question ticket; correct takes "
+                "`determination_id` and the new `subject`."
             ),
         ] = None,
         event_type: Annotated[

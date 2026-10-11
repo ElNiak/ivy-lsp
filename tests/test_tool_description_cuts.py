@@ -155,6 +155,9 @@ _STRIPPED_SCHEMAS = {
                 "anyOf": [
                     {
                         "enum": [
+                            "determine",
+                            "withdraw",
+                            "correct",
                             "open_ticket",
                             "claim",
                             "release",
