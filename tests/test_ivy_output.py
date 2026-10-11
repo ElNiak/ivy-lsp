@@ -388,7 +388,7 @@ def test_format_ivy_errors_large_list_groups_by_category():
     """Large list (> 10) groups errors by category with counts."""
     errors = []
     for i in range(8):
-        errors.append((f"dup_{i}", (f"/f1.ivy", i), (f"/f2.ivy", i)))
+        errors.append((f"dup_{i}", ("/f1.ivy", i), ("/f2.ivy", i)))
     for i in range(5):
         errors.append((f"unresolved_{i}", None, None))
     result = format_ivy_errors(errors)
@@ -403,7 +403,7 @@ def test_format_ivy_errors_large_list_truncates_samples():
     """Sample names are truncated to 5 entries."""
     errors = []
     for i in range(20):
-        errors.append((f"sym_{i}", (f"/f1.ivy", i), (f"/f2.ivy", i)))
+        errors.append((f"sym_{i}", ("/f1.ivy", i), ("/f2.ivy", i)))
     result = format_ivy_errors(errors)
     assert "20 errors" in result
     assert "..." in result
