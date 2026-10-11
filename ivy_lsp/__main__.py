@@ -28,7 +28,10 @@ from ivy_lsp.infra.observability import (
     enable_package_instrumentation,
     log_phase,
 )
-from ivy_lsp.infra.utils.async_subprocess import kill_all_registered
+from ivy_lsp.infra.utils.async_subprocess import (
+    kill_all_registered,
+    kill_multiprocessing_children,
+)
 from ivy_lsp.mcp.client import set_sidecar_client, set_sidecar_port
 from ivy_lsp.mcp.sdk_requirement import UnusableMcpError
 from ivy_lsp.mcp.sidecar import _remove_port_file
@@ -225,12 +228,16 @@ def _unlink_quietly(path: str) -> None:
 
 
 def _cleanup_and_exit(actions: list[Callable[[], Any]], exit_code: int) -> None:
-    """Kill registered subprocesses, run the cleanup actions, and terminate.
+    """Kill subprocesses and pool workers, run the cleanup actions, and terminate.
 
     Uses os._exit() to avoid the threading deadlock that occurs when
     SystemExit is raised during interpreter finalization. Avoids
     logging.shutdown() which can itself deadlock if a daemon thread
     holds a logging lock when the signal arrives.
+
+    ``os._exit`` also skips the ``concurrent.futures`` exit hook, so the
+    ``multiprocessing`` children (index pool workers, the compile worker) are
+    killed here; a pool running at exit was otherwise left behind as orphans.
 
     The ``finally`` makes the exit unconditional: whatever
     ``kill_all_registered`` or an action raises, the process still ends with
@@ -244,6 +251,7 @@ def _cleanup_and_exit(actions: list[Callable[[], Any]], exit_code: int) -> None:
     """
     try:
         kill_all_registered()
+        kill_multiprocessing_children()
         for action in actions:
             action()
     finally:

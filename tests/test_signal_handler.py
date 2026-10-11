@@ -363,6 +363,9 @@ class TestCleanupAndExit:
             raise _Exited(code)
 
         monkeypatch.setattr(entry, "kill_all_registered", lambda: calls.append("kill"))
+        monkeypatch.setattr(
+            entry, "kill_multiprocessing_children", lambda: calls.append("children")
+        )
         monkeypatch.setattr(entry, "os", _OsProxy(_exit=_exit))
 
         with pytest.raises(_Exited) as exited:
@@ -371,7 +374,7 @@ class TestCleanupAndExit:
             )
 
         assert exited.value.code == 143
-        assert calls == ["kill", "first", "second"]
+        assert calls == ["kill", "children", "first", "second"]
 
     def test_reaches_os_exit_when_an_action_raises(self, monkeypatch):
         import ivy_lsp.__main__ as entry
@@ -388,13 +391,18 @@ class TestCleanupAndExit:
         # Never the real kill_all_registered: it SIGKILLs the process group of
         # every PID in a process-wide registry other tests may have filled.
         monkeypatch.setattr(entry, "kill_all_registered", lambda: calls.append("kill"))
+        # Never the real one either: it SIGKILLs this process's multiprocessing
+        # children, which other tests may own.
+        monkeypatch.setattr(
+            entry, "kill_multiprocessing_children", lambda: calls.append("children")
+        )
         monkeypatch.setattr(entry, "os", _OsProxy(_exit=_exit))
 
         with pytest.raises(_Exited) as exited:
             entry._cleanup_and_exit([_failing_action], 130)
 
         assert exited.value.code == 130
-        assert calls == ["kill", "action"]
+        assert calls == ["kill", "children", "action"]
 
 
 class TestSignalledChild:

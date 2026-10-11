@@ -247,6 +247,15 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- Index pool workers no longer outlive their server. A server stopped by a
+  signal ends in `os._exit`, which skips the pool's own shutdown, and an idle
+  spawn-mode worker then waited on its queue forever, re-parented to PID 1
+  and holding its dead session's log open. Each worker now waits on its
+  `multiprocessing` parent's sentinel and exits once the parent is gone,
+  including a parent killed while the worker was still importing
+  (`exit_when_parent_dies`, started by `worker_init`), and the server's exit
+  path SIGKILLs its `multiprocessing` children by PID first
+  (`kill_multiprocessing_children`).
 - `ivy_verify`'s cut `raw_output` no longer ends with "full output in
   /tmp/ivy-lsp-latest.log": nothing wrote that file. The note now names the
   full output file, or says why none was kept.

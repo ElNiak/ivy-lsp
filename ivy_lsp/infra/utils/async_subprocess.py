@@ -78,6 +78,37 @@ def kill_all_registered() -> int:
     return killed
 
 
+def kill_multiprocessing_children() -> int:
+    """SIGKILL every live ``multiprocessing`` child of this process.
+
+    Covers what :func:`kill_all_registered` cannot: ``ProcessPoolExecutor``
+    index workers and the compile worker. The server's exit path ends in
+    ``os._exit``, which skips the ``concurrent.futures`` exit hook, so without
+    this a pool running at exit is left behind as orphans. Each child is
+    killed by its own PID, never its process group: spawn children share the
+    server's group, which may be the launcher's own.
+
+    Safe to call from signal handlers (no logging, no async).
+    Returns the number of processes successfully signalled.
+    """
+    import multiprocessing
+
+    try:
+        children = multiprocessing.active_children()
+    except (OSError, RuntimeError, ValueError):
+        return 0
+    killed = 0
+    for child in children:
+        if child.pid is None:
+            continue
+        try:
+            os.kill(child.pid, signal.SIGKILL)
+            killed += 1
+        except OSError:
+            pass
+    return killed
+
+
 def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
     """Kill a process and its entire process group."""
     pid = proc.pid
