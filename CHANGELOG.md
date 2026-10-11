@@ -17,6 +17,12 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- `pending_dispatch` and `workflow_resumed` are no longer registered journal event
+  types. `ivy_workflow_state(action="append_journal")` refuses either as an unknown
+  event type, as it refuses `context_switch`: after a SOUND plan gate the plugin's
+  orchestrator now dispatches in the same turn, so nothing writes the pair. Archived
+  rows of both stay readable through `get_journal`, and a `pending_dispatch` written
+  under its old `reason` field reads back as written. Mirrors the plugin's registry.
 - A call is delegated only to a Language Server holding the caller's workspace
   selection. A sidecar's `/health` body now states
   `"selection": {"group", "layers"}` (the layers empty for no workspace), once
