@@ -1,0 +1,608 @@
+"""The record action: one act on a home's lifecycle record, its tickets and efforts.
+
+``ivy_workflow_state(action="record", act=...)`` dispatches here. Each ticket or
+effort is one YAML file in the home's state directory (see
+:mod:`ivy_lsp.mcp.tools.record_schema`). Every act runs inside the home's record
+lock: it reads what it checks, refuses or writes the record file through a
+``.tmp`` temporary and a rename, and then, for a ticket's open, claim, release
+or close, appends that act's journal row inside the same hold. A failed row
+warns and does not undo the act: the record file is the record. An effort's
+acts write no journal row.
+
+The engine has no session identity. A claim's session, and the author of a
+session's note, release or amendment, are written null; the plugin's stamping
+hook fills them from the ids this action returns. Refusing an act on a ticket
+another session has claimed is the plugin's caller check, not this module's:
+the engine refuses only what it can judge without knowing its caller, such as a
+second claim or a claim of a blocked ticket.
+
+An act made for the user (``by: "user"``) is written by the model after the
+user's answer, and must cite that answer's question record (``record_id``);
+the engine refuses one that cites none. Opening, closing or re-aiming an
+effort and deferring a work ticket are the user's acts only.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+import yaml
+
+from ivy_lsp.mcp.tools import error_response
+from ivy_lsp.mcp.tools._helpers import identifier_problem
+from ivy_lsp.mcp.tools.journal_locking import record_lock
+from ivy_lsp.mcp.tools.record_schema import (
+    RECORD_ID_RE,
+    RECORD_KINDS,
+    RECORD_VALUE_ENUMS,
+    is_record_file_name,
+    new_record_id,
+)
+from ivy_lsp.mcp.tools.workflow_state import (
+    _append_journal_entries,
+    _dump_yaml_atomic,
+    _ensure_state_dir,
+    _journal_entry,
+    _resolve_protocol_dir,
+    _state_dir,
+    _validate_payload_values,
+    _write_destination,
+)
+
+_BY = ("session", "user")
+_TICKET_KINDS = RECORD_VALUE_ENUMS["ticket.kind"]
+_CLOSE_WORDS = RECORD_VALUE_ENUMS["close.word"]
+#: Ticket kinds whose done close must cite what settled them.
+_CITED_ON_DONE = ("question", "research")
+
+
+class _Refused(Exception):
+    """An act refused before anything is written; the message says why."""
+
+
+@dataclass
+class _Act:
+    ctx: Any
+    home: str
+    state_dir: str
+    fields: dict
+    by: str
+    record_id: str | None
+    now: str
+    warnings: list[str] = field(default_factory=list)
+    event_ids: list[str] = field(default_factory=list)
+
+    @property
+    def author(self) -> str | None:
+        """A note's or history entry's author: ``user``, or null for the stamp."""
+        return "user" if self.by == "user" else None
+
+    def user_citations(self) -> list[dict]:
+        """The user's question record, cited by every act made for the user."""
+        if self.by != "user":
+            return []
+        return [self.citation("question_record", {"row_id": self.record_id})]
+
+    def citation(self, kind: str, pointer: dict) -> dict:
+        return {
+            "kind": kind,
+            "pointer": pointer,
+            "attached_at": self.now,
+            "attached_by": self.author,
+            "at_settling": True,
+        }
+
+    def text(self, key: str) -> str:
+        value = self.fields.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise _Refused(f"act needs '{key}': a non-empty string")
+        return value
+
+    def user_only(self, what: str) -> None:
+        if self.by != "user":
+            raise _Refused(
+                f"{what} is the user's act: pass by='user' and the record_id of "
+                "the question record holding the user's answer"
+            )
+
+
+def handle_record(
+    ctx: Any, protocol: str | None, act: str | None, state: str | dict | None
+) -> dict:
+    """Run one record act on the home ``protocol`` names.
+
+    Args:
+        ctx: The tool context; its workspace root locates the homes.
+        protocol: The home: a protocol name or ``plugin``. Required.
+        act: One of :data:`_ACTS`.
+        state: The act's fields, a dict or a JSON object string.
+
+    Returns:
+        On success ``success``, ``protocol_dir``, ``act``, ``record_id`` (the
+        ticket or effort acted on), ``ticket_id`` on a ticket act,
+        ``journal_event_ids`` (empty when no row was written) and any
+        ``warnings``. A refusal is an ``error_response`` naming the reason; it
+        writes nothing.
+    """
+    if act not in _ACTS:
+        return error_response(f"Unknown act {act!r}. Valid: {', '.join(_ACTS)}.")
+    fields: Any = state if state is not None else {}
+    if isinstance(fields, str):
+        try:
+            fields = json.loads(fields) if fields.strip() else {}
+        except json.JSONDecodeError as exc:
+            return error_response(f"Invalid JSON in 'state' (the act's fields): {exc}")
+    if not isinstance(fields, dict):
+        return error_response("'state' (the act's fields) must be a JSON object.")
+
+    by = fields.get("by", "session")
+    if by not in _BY:
+        return error_response(f"'by' must be one of {', '.join(_BY)}; got {by!r}.")
+    record_id = fields.get("record_id")
+    if by == "user" and not (isinstance(record_id, str) and record_id.strip()):
+        return error_response(
+            "A user's act must cite the user's answer: pass 'record_id', the id of "
+            "the question record holding it."
+        )
+
+    protocol_dir, refusal = _write_destination(ctx, protocol)
+    if refusal is not None:
+        return refusal
+    assert protocol_dir is not None and protocol is not None
+
+    a = _Act(
+        ctx=ctx,
+        home=protocol,
+        state_dir=_ensure_state_dir(protocol_dir),
+        fields=fields,
+        by=by,
+        record_id=record_id if by == "user" else None,
+        now=datetime.now(timezone.utc).isoformat(),
+    )
+    try:
+        with record_lock(a.state_dir):
+            kind, rid = _ACTS[act](a)
+    except _Refused as exc:
+        return error_response(f"{act} refused: {exc}")
+
+    result: dict[str, Any] = {
+        "success": True,
+        "protocol_dir": protocol_dir,
+        "act": act,
+        "record_id": rid,
+        "journal_event_ids": a.event_ids,
+    }
+    if kind == "ticket":
+        result["ticket_id"] = rid
+    if a.warnings:
+        result["warnings"] = a.warnings
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Reading and writing records
+# ---------------------------------------------------------------------------
+
+
+def _record_path(state_dir: str, kind: str, rid: Any) -> str:
+    prefix, directory = RECORD_KINDS[kind]
+    if not (
+        isinstance(rid, str) and RECORD_ID_RE.fullmatch(rid) and rid.startswith(prefix)
+    ):
+        raise _Refused(f"{rid!r} is not a {kind} id ({prefix} and 12 hex characters)")
+    return os.path.join(state_dir, directory, f"{rid}.yaml")
+
+
+def _read(state_dir: str, kind: str, rid: Any) -> dict:
+    path = _record_path(state_dir, kind, rid)
+    try:
+        with open(path, encoding="utf-8") as f:
+            record = yaml.safe_load(f)
+    except FileNotFoundError:
+        raise _Refused(f"no {kind} {rid} in this home") from None
+    except (OSError, yaml.YAMLError) as exc:
+        raise _Refused(f"{kind} {rid} is unreadable: {exc}") from None
+    if not isinstance(record, dict):
+        raise _Refused(f"{kind} {rid} is unreadable: not a mapping")
+    return record
+
+
+def _write(state_dir: str, kind: str, record: dict) -> None:
+    _dump_yaml_atomic(_record_path(state_dir, kind, record["id"]), record)
+
+
+def _tickets(state_dir: str) -> list[dict]:
+    """Every readable ticket of a home; a directory read takes only record names."""
+    directory = os.path.join(state_dir, RECORD_KINDS["ticket"][1])
+    try:
+        names = sorted(os.listdir(directory))
+    except FileNotFoundError:
+        return []
+    tickets = []
+    for name in names:
+        if not is_record_file_name(name):
+            continue
+        try:
+            tickets.append(_read(state_dir, "ticket", name[: -len(".yaml")]))
+        except _Refused:
+            continue
+    return tickets
+
+
+def _row(a: _Act, event_type: str, payload: dict) -> None:
+    """Append a ticket act's journal row inside the record-lock hold.
+
+    A failed row warns and does not undo the act.
+    """
+    if a.by == "user":
+        payload["record_id"] = a.record_id
+    payload = _validate_payload_values(event_type, payload, a.warnings)
+    entry = _journal_entry(a.state_dir, event_type, payload)
+    try:
+        _append_journal_entries(a.state_dir, [entry], a.warnings)
+    except Exception as exc:  # noqa: BLE001 -- the record already landed
+        a.warnings.append(f"{event_type} journal row not written: {exc}")
+        return
+    a.event_ids.append(entry["event_id"])
+
+
+def _blockers(value: Any) -> list[dict]:
+    if not isinstance(value, list):
+        raise _Refused("'blockers' must be a list of {home, id}")
+    blockers = []
+    for item in value:
+        if not (isinstance(item, dict) and set(item) == {"home", "id"}):
+            raise _Refused(f"a blocker is {{home, id}}; got {item!r}")
+        problem = identifier_problem("home", item["home"])
+        if problem is not None:
+            raise _Refused(problem)
+        _record_path("", "ticket", item["id"])
+        blockers.append({"home": item["home"], "id": item["id"]})
+    return blockers
+
+
+def _open_blockers(a: _Act, ticket: dict) -> list[str]:
+    """The blockers of ``ticket`` not known to be closed, as ``home/id``.
+
+    A blocker in another home is read, never locked or written. One that cannot
+    be read counts as open: a claim is never taken past an unknown blocker.
+    """
+    still_open = []
+    for blocker in ticket.get("blockers") or []:
+        home, bid = blocker.get("home"), blocker.get("id")
+        if home == a.home:
+            state_dir = a.state_dir
+        else:
+            home_dir = _resolve_protocol_dir(a.ctx, home)
+            state_dir = _state_dir(home_dir) if home_dir else None
+        try:
+            closed = state_dir is not None and "close" in _read(
+                state_dir, "ticket", bid
+            )
+        except _Refused:
+            closed = False
+        if not closed:
+            still_open.append(f"{home}/{bid}")
+    return still_open
+
+
+def _cites(a: _Act, value: Any) -> tuple[list[dict], list[str]]:
+    """Citation objects for a close, and the strings its journal row keeps.
+
+    A determination id cites that determination in this home; any other string
+    is a findings path, cited as a file. A ticket or effort id has no citation
+    kind: it is left out of the record with a warning.
+    """
+    if value is None:
+        return [], []
+    if not (isinstance(value, list) and all(isinstance(c, str) for c in value)):
+        raise _Refused("'cites' must be a list of strings")
+    objects = []
+    for cite in value:
+        if RECORD_ID_RE.fullmatch(cite):
+            if cite.startswith("d-"):
+                objects.append(
+                    a.citation("determination", {"home": a.home, "id": cite})
+                )
+            else:
+                a.warnings.append(
+                    f"cite {cite} left out of the close: a ticket or effort id "
+                    "has no citation kind"
+                )
+        elif cite.strip():
+            objects.append(a.citation("file", {"path": cite}))
+    return objects, list(value)
+
+
+def _history(a: _Act, kind: str, displaced: Any, reason: str) -> dict:
+    entry = {
+        "kind": kind,
+        "at": a.now,
+        "by": a.author,
+        "reason": reason,
+        "displaced": displaced,
+    }
+    if a.by == "user":
+        entry["citations"] = a.user_citations()
+    return entry
+
+
+def _ticket_of(a: _Act) -> dict:
+    """The ticket the act names by ``ticket_id``."""
+    return _read(a.state_dir, "ticket", a.fields.get("ticket_id"))
+
+
+# ---------------------------------------------------------------------------
+# Ticket acts
+# ---------------------------------------------------------------------------
+
+
+def _open_ticket(a: _Act) -> tuple[str, str]:
+    kind = a.fields.get("kind")
+    if kind not in _TICKET_KINDS:
+        raise _Refused(
+            f"'kind' must be one of {', '.join(_TICKET_KINDS)}; got {kind!r}"
+        )
+    text = a.text("text")
+    blockers = _blockers(a.fields.get("blockers", []))
+    effort = a.fields.get("effort")
+    if effort is not None:
+        _read(a.state_dir, "effort", effort)
+    deferred = a.fields.get("deferred", False)
+    if deferred:
+        a.user_only("opening a ticket already deferred")
+
+    tid = new_record_id("ticket")
+    ticket: dict[str, Any] = {
+        "id": tid,
+        "kind": kind,
+        "text": text,
+        "opened_at": a.now,
+        "opened_by": a.by,
+        "blockers": blockers,
+        "notes": [],
+        "history": [],
+    }
+    if effort is not None:
+        ticket["effort"] = effort
+    if a.by == "user":
+        ticket["opened_citations"] = a.user_citations()
+    if deferred:
+        ticket["deferral"] = {"on": a.now[:10], "citations": a.user_citations()}
+    _write(a.state_dir, "ticket", ticket)
+    _row(
+        a,
+        "ticket_opened",
+        {
+            "ticket_id": tid,
+            "home": a.home,
+            "kind": kind,
+            "effort_id": effort,
+            "by": a.by,
+        },
+    )
+    return "ticket", tid
+
+
+def _claim(a: _Act) -> tuple[str, str]:
+    if a.by == "user":
+        raise _Refused("a claim is a session's; the user does not claim")
+    ticket = _ticket_of(a)
+    tid = ticket["id"]
+    if "close" in ticket:
+        raise _Refused(f"ticket {tid} is closed")
+    if "claim" in ticket:
+        raise _Refused(
+            f"ticket {tid} is already claimed, since {ticket['claim'].get('at')}"
+        )
+    still_open = _open_blockers(a, ticket)
+    if still_open:
+        raise _Refused(f"ticket {tid} is blocked by {', '.join(still_open)}")
+    ticket["claim"] = {"session_id": None, "at": a.now}
+    _write(a.state_dir, "ticket", ticket)
+    _row(a, "ticket_claimed", {"ticket_id": tid, "home": a.home})
+    return "ticket", tid
+
+
+def _release(a: _Act) -> tuple[str, str]:
+    note = a.text("note")
+    ticket = _ticket_of(a)
+    tid = ticket["id"]
+    if "close" in ticket:
+        raise _Refused(f"ticket {tid} is closed")
+    if "claim" not in ticket:
+        raise _Refused(f"ticket {tid} is not claimed")
+    claim = ticket.pop("claim")
+    ticket["notes"].append({"by": a.author, "at": a.now, "text": note})
+    ticket["history"].append(_history(a, "release", claim, note))
+    _write(a.state_dir, "ticket", ticket)
+    _row(
+        a,
+        "ticket_released",
+        {
+            "ticket_id": tid,
+            "home": a.home,
+            "by": "user" if a.by == "user" else "holder",
+            "holder_session_id": claim.get("session_id"),
+        },
+    )
+    return "ticket", tid
+
+
+def _close(a: _Act) -> tuple[str, str]:
+    word = a.fields.get("word")
+    if word not in _CLOSE_WORDS:
+        raise _Refused(
+            f"'word' must be one of {', '.join(map(repr, _CLOSE_WORDS))}; got {word!r}"
+        )
+    ticket = _ticket_of(a)
+    tid = ticket["id"]
+    if "close" in ticket:
+        raise _Refused(
+            f"ticket {tid} is already closed ({ticket['close'].get('word')})"
+        )
+    citations, cites = _cites(a, a.fields.get("cites"))
+    if word == "done" and ticket.get("kind") in _CITED_ON_DONE and not citations:
+        raise _Refused(
+            f"a done close of a {ticket.get('kind')} ticket cites what settled it: "
+            "pass 'cites' (the determination id, or the findings path)"
+        )
+    close: dict[str, Any] = {
+        "by": "user" if a.by == "user" else "holder",
+        "at": a.now,
+        "word": word,
+        "citations": citations + a.user_citations(),
+    }
+    detail = a.fields.get("detail")
+    if detail is not None:
+        close["detail"] = detail
+    ticket["close"] = close
+    _write(a.state_dir, "ticket", ticket)
+    _row(
+        a,
+        "ticket_closed",
+        {
+            "ticket_id": tid,
+            "home": a.home,
+            "word": word.replace(" ", "_"),
+            "by": close["by"],
+            "cites": cites,
+        },
+    )
+    return "ticket", tid
+
+
+def _note(a: _Act) -> tuple[str, str]:
+    text = a.text("text")
+    ticket = _ticket_of(a)
+    ticket["notes"].append({"by": a.author, "at": a.now, "text": text})
+    _write(a.state_dir, "ticket", ticket)
+    return "ticket", ticket["id"]
+
+
+def _amend_ticket(a: _Act) -> tuple[str, str]:
+    changes: dict[str, Any] = {}
+    if "text" in a.fields:
+        changes["text"] = a.text("text")
+    if "blockers" in a.fields:
+        changes["blockers"] = _blockers(a.fields["blockers"])
+    if not changes:
+        raise _Refused("nothing to change: pass 'text' and/or 'blockers'")
+    reason = a.fields.get("reason") or "not given"
+    ticket = _ticket_of(a)
+    for key, value in changes.items():
+        ticket["history"].append(_history(a, key, ticket.get(key), reason))
+        ticket[key] = value
+    _write(a.state_dir, "ticket", ticket)
+    return "ticket", ticket["id"]
+
+
+def _defer(a: _Act) -> tuple[str, str]:
+    a.user_only("deferring a ticket")
+    ticket = _ticket_of(a)
+    if ticket.get("kind") != "work":
+        raise _Refused(
+            f"only a work ticket is deferred; {ticket['id']} is a "
+            f"{ticket.get('kind')} ticket"
+        )
+    ticket["deferral"] = {"on": a.now[:10], "citations": a.user_citations()}
+    _write(a.state_dir, "ticket", ticket)
+    return "ticket", ticket["id"]
+
+
+# ---------------------------------------------------------------------------
+# Effort acts (no journal rows)
+# ---------------------------------------------------------------------------
+
+
+def _open_effort(a: _Act) -> tuple[str, str]:
+    a.user_only("opening an effort")
+    goal = a.text("goal")
+    fog = a.fields.get("fog", "")
+    if not isinstance(fog, str):
+        raise _Refused("'fog' must be a string")
+    eid = new_record_id("effort")
+    _write(
+        a.state_dir,
+        "effort",
+        {
+            "id": eid,
+            "goal": goal,
+            "fog": fog,
+            "notes": [],
+            "opened_at": a.now,
+            "opened_by": "user",
+            "opened_citations": a.user_citations(),
+            "history": [],
+        },
+    )
+    return "effort", eid
+
+
+def _close_effort(a: _Act) -> tuple[str, str]:
+    a.user_only("closing an effort")
+    effort = _read(a.state_dir, "effort", a.fields.get("effort_id"))
+    eid = effort["id"]
+    if "closed_at" in effort:
+        raise _Refused(f"effort {eid} is already closed")
+    still_open = [
+        t["id"]
+        for t in _tickets(a.state_dir)
+        if t.get("effort") == eid and "close" not in t
+    ]
+    if still_open:
+        raise _Refused(
+            f"effort {eid} still holds open tickets {', '.join(still_open)}: close "
+            "each, or move it out, first"
+        )
+    effort.update(
+        closed_at=a.now, closed_by="user", closed_citations=a.user_citations()
+    )
+    _write(a.state_dir, "effort", effort)
+    return "effort", eid
+
+
+def _set_goal(a: _Act) -> tuple[str, str]:
+    a.user_only("changing an effort's goal")
+    goal = a.text("goal")
+    effort = _read(a.state_dir, "effort", a.fields.get("effort_id"))
+    effort["history"].append(_history(a, "goal", effort.get("goal"), "not given"))
+    effort["goal"] = goal
+    _write(a.state_dir, "effort", effort)
+    return "effort", effort["id"]
+
+
+def _amend_effort(a: _Act) -> tuple[str, str]:
+    fog = a.fields.get("fog")
+    if fog is not None and not isinstance(fog, str):
+        raise _Refused("'fog' must be a string")
+    note = a.text("note") if "note" in a.fields else None
+    if fog is None and note is None:
+        raise _Refused("nothing to change: pass 'fog' and/or 'note'")
+    effort = _read(a.state_dir, "effort", a.fields.get("effort_id"))
+    if fog is not None:
+        effort["history"].append(_history(a, "fog", effort.get("fog"), "not given"))
+        effort["fog"] = fog
+    if note is not None:
+        effort["notes"].append({"by": a.author, "at": a.now, "text": note})
+    _write(a.state_dir, "effort", effort)
+    return "effort", effort["id"]
+
+
+_ACTS = {
+    "open_ticket": _open_ticket,
+    "claim": _claim,
+    "release": _release,
+    "close": _close,
+    "note": _note,
+    "amend_ticket": _amend_ticket,
+    "defer": _defer,
+    "open_effort": _open_effort,
+    "close_effort": _close_effort,
+    "set_goal": _set_goal,
+    "amend_effort": _amend_effort,
+}

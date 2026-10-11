@@ -253,7 +253,7 @@ _MCP_INSTRUCTIONS = (
     "ivy_rfc (mode: get|search|section); "
     "ivy_workspace (action: set|get|list|clear), "
     "ivy_workflow_state (action: set|get|clear|get_build|set_build|"
-    "append_journal|get_journal), "
+    "append_journal|get_journal|record), "
     "ivy_iut_test (run a test against an implementation under test)."
 )
 

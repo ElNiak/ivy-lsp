@@ -707,6 +707,7 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
                 "set_build",
                 "append_journal",
                 "get_journal",
+                "record",
             ],
             Field(
                 description="The operation to run; the description gives each "
@@ -732,8 +733,8 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
             str | None,
             Field(
                 description="The workflow's home: a protocol name (e.g. "
-                '"bgp") or "plugin". Required by set, clear, append_journal '
-                "and set_build, which refuse and write nothing without it; "
+                '"bgp") or "plugin". Required by set, clear, append_journal, '
+                "set_build and record, which refuse and write nothing without it; "
                 "reads fall back to the active workspace."
             ),
         ] = None,
@@ -741,7 +742,45 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
             str | dict | None,
             Field(
                 description='JSON-encoded dict. For action="set_build": the '
-                'build state. For action="append_journal": the event payload.'
+                'build state. For action="append_journal": the event payload. '
+                'For action="record": the act\'s fields.'
+            ),
+        ] = None,
+        act: Annotated[
+            Literal[
+                "open_ticket",
+                "claim",
+                "release",
+                "close",
+                "note",
+                "amend_ticket",
+                "defer",
+                "open_effort",
+                "close_effort",
+                "set_goal",
+                "amend_effort",
+            ]
+            | None,
+            Field(
+                description='For action="record": the act on the home\'s '
+                "lifecycle record. Its fields go in `state`: `ticket_id` or "
+                '`effort_id` for an existing record; `by` ("session", the '
+                'default, or "user"); and for a user\'s act `record_id`, the '
+                "id of the question record holding the user's answer, without "
+                "which the act is refused. open_ticket takes `kind` (question, "
+                "research, work), `text`, optional `effort`, `blockers` "
+                "([{home, id}]) and, for the user only, `deferred`. claim "
+                "takes nothing more and is refused on a claimed, closed or "
+                "blocked ticket. release takes a `note`. close takes `word` "
+                '("done", "out of scope", "abandoned"), optional `detail` and '
+                "`cites` (determination ids or findings paths); a done close "
+                "of a question or research ticket must cite. note takes "
+                "`text`. amend_ticket takes `text` and/or `blockers`, optional "
+                "`reason`. defer (user only) marks a work ticket deferred. "
+                "open_effort, close_effort and set_goal are the user's; "
+                "open_effort and set_goal take `goal`, and close_effort is "
+                "refused while a ticket of the effort is open. amend_effort "
+                "takes `fog` and/or `note`."
             ),
         ] = None,
         event_type: Annotated[
@@ -793,6 +832,7 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         - get_build / set_build — the build-state dict
         - append_journal — one event
         - get_journal — the last N entries
+        - record — one act on the home's tickets or efforts (``act``)
 
         Use set at workflow start, append_journal for progress events,
         get_journal to resume after session break.
@@ -815,10 +855,15 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
             return _handle_append_journal(ctx, protocol, event_type, state)
         elif action == "get_journal":
             return _handle_get_journal(ctx, protocol, last_n)
+        elif action == "record":
+            # Imported here: the record module builds on this module's helpers.
+            from ivy_lsp.mcp.tools.record import handle_record
+
+            return handle_record(ctx, protocol, act, state)
         else:
             return error_response(
                 f"Unknown action '{action}'. Valid: set, get, clear, "
-                "get_build, set_build, append_journal, get_journal."
+                "get_build, set_build, append_journal, get_journal, record."
             )
 
 
@@ -1159,34 +1204,14 @@ def _handle_append_journal(
 
     state_path = _ensure_state_dir(protocol_dir)
 
-    active = _read_active_state(state_path)
-    workflow = active.get("workflow") if active else None
-    phase = active.get("phase") if active else None
-
-    ts = datetime.now(timezone.utc).isoformat()
-    # event_id mirrors hooks/scripts/lib/workflow_state/schema.py::new_event_id.
-    # Deliberately duplicated rather than shared: separate packages, separate
-    # processes. Cross-repo agreement is enforced by the plugin's
-    # tests/test_event_types_parity.py envelope check.
-    entry = {
-        "ts": ts,
-        "type": event_type,
-        "workflow": workflow,
-        "phase": phase,
-        "payload": payload,
-        "event_id": uuid4().hex[:12],
-        # Written null: the engine has no session identity. The plugin's
-        # PostToolUse hook `record/journal-stamp.py` stamps this row under
-        # journal_lock, keyed by the event_id returned below (journal map 02).
-        "session_id": None,
-    }
+    entry = _journal_entry(state_path, event_type, payload)
     journal_size, rotated = _append_journal_entries(state_path, [entry], warnings)
 
     logger.info("Journal event appended: %s in %s", event_type, protocol_dir)
     result: dict[str, Any] = {
         "success": True,
         "protocol_dir": protocol_dir,
-        "ts": ts,
+        "ts": entry["ts"],
         "event_id": entry["event_id"],
         "journal_event_ids": [entry["event_id"]],
         "journal_size": journal_size,
@@ -1195,6 +1220,27 @@ def _handle_append_journal(
     if warnings:
         result["warnings"] = warnings
     return result
+
+
+def _journal_entry(state_path: str, event_type: str, payload: dict) -> dict:
+    """Build one journal envelope, its workflow and phase read from the active flag."""
+    active = _read_active_state(state_path)
+    # event_id mirrors hooks/scripts/lib/workflow_state/schema.py::new_event_id.
+    # Deliberately duplicated rather than shared: separate packages, separate
+    # processes. Cross-repo agreement is enforced by the plugin's
+    # tests/test_event_types_parity.py envelope check.
+    return {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "type": event_type,
+        "workflow": active.get("workflow") if active else None,
+        "phase": active.get("phase") if active else None,
+        "payload": payload,
+        "event_id": uuid4().hex[:12],
+        # Written null: the engine has no session identity. The plugin's
+        # PostToolUse hook `record/journal-stamp.py` stamps this row under
+        # journal_lock, keyed by the event_id the writer returns (journal map 02).
+        "session_id": None,
+    }
 
 
 def _append_journal_entries(

@@ -119,6 +119,7 @@ _STRIPPED_SCHEMAS = {
                     "set_build",
                     "append_journal",
                     "get_journal",
+                    "record",
                 ],
                 "title": "Action",
                 "type": "string",
@@ -146,6 +147,29 @@ _STRIPPED_SCHEMAS = {
                 ],
                 "default": None,
                 "title": "State",
+            },
+            "act": {
+                "anyOf": [
+                    {
+                        "enum": [
+                            "open_ticket",
+                            "claim",
+                            "release",
+                            "close",
+                            "note",
+                            "amend_ticket",
+                            "defer",
+                            "open_effort",
+                            "close_effort",
+                            "set_goal",
+                            "amend_effort",
+                        ],
+                        "type": "string",
+                    },
+                    {"type": "null"},
+                ],
+                "default": None,
+                "title": "Act",
             },
             "event_type": {
                 "anyOf": [{"type": "string"}, {"type": "null"}],
@@ -457,7 +481,14 @@ class TestEveryParameterIsDescribed:
     async def test_workflow_state_protocol_field_states_the_write_contract(self, app):
         tool = await _tool(app, "ivy_workflow_state")
         text = tool.inputSchema["properties"]["protocol"]["description"]
-        for fragment in ("plugin", "set", "clear", "append_journal", "set_build"):
+        for fragment in (
+            "plugin",
+            "set",
+            "clear",
+            "append_journal",
+            "set_build",
+            "record",
+        ):
             assert fragment in text
 
     @pytest.mark.asyncio

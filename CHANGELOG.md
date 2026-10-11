@@ -186,6 +186,25 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Added
 
+- `ivy_workflow_state(action="record", act=...)` writes a home's tickets and efforts:
+  one YAML file each under `.panther-ivy/tickets/` and `.panther-ivy/efforts/`, every
+  write inside the home's record lock. A ticket is opened, claimed, released (with a
+  note), closed (`done`, `out of scope` or `abandoned`), noted, amended or deferred; an
+  effort is opened, closed, re-aimed or has its fog and notes amended. The engine refuses
+  a second claim, a claim of a closed ticket or of one whose blocker is not closed (a
+  blocker in another home is read, and one that cannot be read counts as open), a release
+  with no note, a done close of a question or research ticket that cites nothing, an
+  effort close while one of its tickets is open, and any act made for the user that does
+  not cite the user's question record; deferring a work ticket and the effort's open,
+  close and goal are the user's alone. A close's cites become citation objects (a
+  determination id, or a findings path cited as a file), and its journal row keeps the
+  strings. A ticket's open, claim, release and close each append their `ticket_*` row
+  inside the record-lock hold and return its id in `journal_event_ids`; a row that fails
+  to write is a warning and does not undo the act. Session fields are written null for
+  the plugin's stamping hook. Refusing an act on a ticket another session holds is the
+  plugin's caller check, not the engine's. The logic lives in
+  `ivy_lsp/mcp/tools/record.py`; the journal envelope both writers build is now one
+  helper in `workflow_state.py`.
 - Two new positive assertions in
   `test_audit_fence_regex_catches_both_shapes` covering the false-positive
   shapes that motivated the regex tightening: `(file, line)` location
