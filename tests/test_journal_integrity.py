@@ -157,8 +157,8 @@ async def test_append_quarantines_corrupt_journal_instead_of_overwriting(bgp_too
 
     result = await tool_fn(
         action="append_journal",
-        event_type="pending_dispatch",
-        state=json.dumps({"target_workflow": "refine", "detail": "scoped done"}),
+        event_type="phase_transition",
+        state=json.dumps({"from": "init", "to": "compile"}),
         protocol="bgp",
     )
 
@@ -169,7 +169,7 @@ async def test_append_quarantines_corrupt_journal_instead_of_overwriting(bgp_too
 
     entries = yaml.safe_load(_journal(state_dir).read_text())
     assert len(entries) == 1
-    assert entries[0]["type"] == "pending_dispatch"
+    assert entries[0]["type"] == "phase_transition"
     assert any(
         "corrupt-" in w for w in result.get("warnings", [])
     ), f"the operator must be told where the bytes went; got {result}"
@@ -200,8 +200,8 @@ async def test_append_re_reads_when_a_peer_quarantined_first(bgp_tool, monkeypat
 
     result = await tool_fn(
         action="append_journal",
-        event_type="pending_dispatch",
-        state=json.dumps({"target_workflow": "refine", "detail": "scoped done"}),
+        event_type="phase_transition",
+        state=json.dumps({"from": "init", "to": "compile"}),
         protocol="bgp",
     )
 

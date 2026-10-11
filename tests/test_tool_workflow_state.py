@@ -123,8 +123,8 @@ async def test_set_persists_full_data_to_file(workflow_tool):
     assert data["phase"] == "scoped"
     assert "started" in data
     # Regression guard for the journaling-contract.md §4 invariant: the YAML
-    # carries the 4-field current-state schema only; composition history
-    # lives in the workflow-journal pending_dispatch / workflow_resumed pair.
+    # carries the 4-field current-state schema only; what ran before lives in
+    # the workflow journal.
     # last_activity mirrors the plugin-side hooks/scripts/lib/workflow_state/
     # active.py schema (panther-ivy-plugin) so is_workflow_stale's SessionStart
     # cleanup reads a genuine activity signal regardless of which surface

@@ -66,9 +66,7 @@ _VALID_EVENT_TYPES = frozenset(
         "gate_dispatched",
         "gate_verdict",
         "plan_approved",
-        "workflow_resumed",
         "knowledge_captured",
-        "pending_dispatch",
         "verify_result",
         "iut_result",
         "workflow_ended",
@@ -78,13 +76,18 @@ _VALID_EVENT_TYPES = frozenset(
 # writer since 2026-04-28 on either surface. Its archived rows stay readable;
 # this set is consulted only on the write path.
 #
+# `pending_dispatch` and `workflow_resumed` were retired the same way, with the
+# orchestrator's last instruction to write them: after a SOUND plan gate it
+# sets the plan's workflow and dispatches in the same turn. Their archived
+# rows stay readable, and are read back exactly as written.
+#
 # `session_end` became `turn_end` on 2026-09-21 (journal map ticket 13): the
 # plugin's writer is a Stop hook, so the row lands on every turn end while a
 # workflow is active and never meant "the session ended". Old rows are not
 # rewritten; `_alias_legacy_entry` reads them back as `turn_end` in
 # `_handle_get_journal` -- at the read door, never in `_load_entries`, so a
-# rotation re-dumps them as written. Same ticket: `pending_dispatch.reason`
-# became `detail`, and `session_start.stale_cleared` was retired.
+# rotation re-dumps them as written. Same ticket: `session_start.stale_cleared`
+# was retired.
 
 # Event types whose payload keys are open-ended evidence rather than a
 # closed field list: `progress` was already exempt (contract §3 declares
@@ -166,21 +169,9 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
         "required": ("workflow", "phase_before_plan", "plan_file"),
         "optional": ("supersedes",),
     },
-    "workflow_resumed": {
-        "required": (
-            "workflow",
-            "phase_after_resume",
-            "source_pending_dispatch_event_id",
-        ),
-        "optional": ("g0_cycle",),
-    },
     "knowledge_captured": {
         "required": ("rule_file", "summary"),
         "optional": ("g6_cycle", "kept_count", "dropped_count"),
-    },
-    "pending_dispatch": {
-        "required": ("target_workflow", "detail"),
-        "optional": ("phase_hint", "source_workflow", "source_phase"),
     },
     "verify_result": {
         "required": ("status", "isolate"),
@@ -1198,12 +1189,13 @@ def _rotate_journal(state_path: str, entries: list[dict], warnings: list[str]) -
 
 
 def _alias_legacy_entry(entry: dict) -> dict:
-    """Read a pre-2026-09-21 journal row under its current field names.
+    """Read a pre-2026-09-21 journal row under its current type name.
 
     Journal map ticket 13 renamed the turn-end row (``session_end`` ->
-    ``turn_end``) and ``pending_dispatch``'s free-text field (``reason`` ->
-    ``detail``). The 306 existing rows are a record and are not rewritten;
-    this maps them at the read door instead. Deliberately NOT applied in
+    ``turn_end``). The existing rows are a record and are not rewritten;
+    this maps them at the read door instead. A row of a retired type
+    (``pending_dispatch``, ``workflow_resumed``, ``context_switch``) is read
+    back exactly as written. Deliberately NOT applied in
     ``_load_entries``: ``rotate_journal`` reads through that and dumps the
     kept half back, so an alias there would rewrite history on rotation.
     Mirrors the plugin's ``schema.py::alias_legacy_entry``.
@@ -1212,24 +1204,11 @@ def _alias_legacy_entry(entry: dict) -> dict:
         The entry unchanged when nothing applies; otherwise a shallow copy
         with the current names, so the caller's list is never mutated.
     """
-    if not isinstance(entry, dict):
+    if not isinstance(entry, dict) or entry.get("type") != "session_end":
         return entry
-    changed = None
-    if entry.get("type") == "session_end":
-        changed = dict(entry)
-        changed["type"] = "turn_end"
-    if entry.get("type") == "pending_dispatch":
-        payload = entry.get("payload")
-        if (
-            isinstance(payload, dict)
-            and "reason" in payload
-            and "detail" not in payload
-        ):
-            changed = changed or dict(entry)
-            new_payload = dict(payload)
-            new_payload["detail"] = new_payload.pop("reason")
-            changed["payload"] = new_payload
-    return changed if changed is not None else entry
+    changed = dict(entry)
+    changed["type"] = "turn_end"
+    return changed
 
 
 def _handle_get_journal(

@@ -92,8 +92,8 @@ async def test_conforming_payload_writes_with_no_warning(workflow_tool):
 
     result = await tool_fn(
         action="append_journal",
-        event_type="pending_dispatch",
-        state=json.dumps({"target_workflow": "refine", "detail": "scoped done"}),
+        event_type="phase_transition",
+        state=json.dumps({"from": "init", "to": "compile"}),
         protocol="bgp",
     )
 
@@ -194,19 +194,21 @@ async def test_detail_over_the_cap_is_truncated_with_a_marker(workflow_tool):
 async def test_known_type_missing_required_field_warns_and_still_writes(
     workflow_tool,
 ):
-    """pending_dispatch without 'detail' still writes, with a warning naming it."""
+    """phase_transition without 'to' still writes, with a warning naming it."""
     tool_fn, ctx, tmp_path = workflow_tool
 
     result = await tool_fn(
         action="append_journal",
-        event_type="pending_dispatch",
-        state=json.dumps({"target_workflow": "refine"}),
+        event_type="phase_transition",
+        state=json.dumps({"from": "init"}),
         protocol="bgp",
     )
 
     assert result["success"] is True
     assert "warnings" in result
-    assert any("detail" in w for w in result["warnings"])
+    assert any(
+        "phase_transition payload missing required to" in w for w in result["warnings"]
+    ), result["warnings"]
     assert result["journal_size"] == 1
 
     journal_file = (
@@ -257,82 +259,6 @@ async def test_presence_not_truthiness_null_value_does_not_warn(workflow_tool):
     assert "warnings" not in result
 
 
-@pytest.mark.asyncio
-async def test_workflow_resumed_references_the_consumed_dispatch_by_event_id(
-    workflow_tool,
-):
-    """The consumed pending_dispatch is named by event_id, not a list index.
-
-    A list position is renumbered by rotation and was never a journal
-    position anyway (the orchestrator reads a last-N window). The old
-    integer key is now an undocumented extra and must warn.
-    """
-    tool_fn, ctx, tmp_path = workflow_tool
-
-    good = await tool_fn(
-        action="append_journal",
-        event_type="workflow_resumed",
-        state=json.dumps(
-            {
-                "workflow": "refine",
-                "phase_after_resume": "init",
-                "source_pending_dispatch_event_id": "0123456789ab",
-            }
-        ),
-        protocol="bgp",
-    )
-    assert good["success"] is True
-    assert "warnings" not in good
-
-    stale = await tool_fn(
-        action="append_journal",
-        event_type="workflow_resumed",
-        state=json.dumps(
-            {
-                "workflow": "refine",
-                "phase_after_resume": "init",
-                "source_pending_dispatch_index": 0,
-            }
-        ),
-        protocol="bgp",
-    )
-    assert stale["success"] is True
-    warnings = stale.get("warnings", [])
-    assert any("source_pending_dispatch_event_id" in w for w in warnings), warnings
-    assert any("source_pending_dispatch_index" in w for w in warnings), warnings
-
-
-@pytest.mark.asyncio
-async def test_pending_dispatch_plan_file_extra_key_warns_and_still_writes(
-    workflow_tool,
-):
-    """pending_dispatch.plan_file is plan_approved's field, not its own.
-
-    This is the real drift the guard exists to catch: a producer copied
-    plan_file onto the wrong event type. The entry must still be written
-    (warn-and-write, not reject-and-drop) with the extra key named.
-    """
-    tool_fn, ctx, tmp_path = workflow_tool
-
-    result = await tool_fn(
-        action="append_journal",
-        event_type="pending_dispatch",
-        state=json.dumps(
-            {
-                "target_workflow": "refine",
-                "reason": "scoped done",
-                "plan_file": "/protocol-testing/bgp/PLAN.md",
-            }
-        ),
-        protocol="bgp",
-    )
-
-    assert result["success"] is True
-    assert "warnings" in result
-    assert any("plan_file" in w for w in result["warnings"])
-    assert result["journal_size"] == 1
-
-
 # Every _VALID_EVENT_TYPES member except the four open-payload evidence
 # carriers (progress, gate_verdict, decision, error). Hard-coded rather than
 # imported from the registry under test: importing it here would make the
@@ -352,30 +278,17 @@ _CLOSED_TYPE_PAYLOADS = [
         {"workflow": "w", "phase_before_plan": "p", "plan_file": "f"},
         "dispatch_shape",
     ),
-    (
-        "workflow_resumed",
-        {
-            "workflow": "refine",
-            "phase_after_resume": "init",
-            "source_pending_dispatch_event_id": "0123456789ab",
-        },
-        "bogus_extra",
-    ),
     ("knowledge_captured", {"rule_file": "r", "summary": "s"}, "bogus_extra"),
-    (
-        "pending_dispatch",
-        {"target_workflow": "refine", "detail": "x"},
-        "dispatch_shape",
-    ),
     ("verify_result", {"status": "PASS", "isolate": "i"}, "bogus_extra"),
     ("iut_result", {"iut": "i", "verdict": "NO_VIOLATION_FOUND"}, "bogus_extra"),
 ]
 
 
-# Journal map ticket 13 (2026-09-21): `session_end` -> `turn_end`,
-# `pending_dispatch.reason` -> `detail`. Rows already on disk are a record and
-# are read back under the current names at the read door (`get_journal`),
-# never rewritten.
+# Journal map ticket 13 (2026-09-21): `session_end` -> `turn_end`. Rows already
+# on disk are a record and are read back under the current names at the read
+# door (`get_journal`), never rewritten. A row of a retired type, here a
+# `pending_dispatch` written under its old `reason` field, is read back exactly
+# as written.
 _LEGACY_ROWS = """\
 - ts: '2026-09-03T00:00:00+00:00'
   type: session_end
@@ -413,8 +326,46 @@ async def test_session_end_is_no_longer_a_registered_type(workflow_tool):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event_type,payload",
+    [
+        ("pending_dispatch", {"target_workflow": "refine", "detail": "d"}),
+        (
+            "workflow_resumed",
+            {
+                "workflow": "refine",
+                "phase_after_resume": "0",
+                "source_pending_dispatch_event_id": "0123456789ab",
+            },
+        ),
+    ],
+)
+async def test_the_retired_hand_off_pair_is_refused(workflow_tool, event_type, payload):
+    """Nothing is instructed to write the pair, so neither type is registered.
+
+    After a SOUND plan gate the orchestrator dispatches in the same turn, so no
+    hand-off waits for a later turn and no consume-marker pairs with one.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type=event_type,
+        state=json.dumps(payload),
+        protocol="bgp",
+    )
+
+    assert result["success"] is False
+    assert event_type in result["message"]
+    journal_file = (
+        tmp_path / "protocol-testing" / "bgp" / ".panther-ivy" / "workflow-journal.yaml"
+    )
+    assert not journal_file.exists()
+
+
+@pytest.mark.asyncio
 async def test_get_journal_reads_legacy_rows_under_their_current_names(workflow_tool):
-    """Old rows come back as `turn_end` / `detail`; the file is untouched."""
+    """Old rows: `session_end` reads as `turn_end`, a retired type as written."""
     tool_fn, ctx, tmp_path = workflow_tool
     journal_file = (
         tmp_path / "protocol-testing" / "bgp" / ".panther-ivy" / "workflow-journal.yaml"
@@ -428,7 +379,7 @@ async def test_get_journal_reads_legacy_rows_under_their_current_names(workflow_
     assert [e["type"] for e in result["entries"]] == ["turn_end", "pending_dispatch"]
     assert result["entries"][1]["payload"] == {
         "target_workflow": "review",
-        "detail": "post-G0-SOUND",
+        "reason": "post-G0-SOUND",
     }
     assert result["total"] == 2
     assert journal_file.read_text() == _LEGACY_ROWS
