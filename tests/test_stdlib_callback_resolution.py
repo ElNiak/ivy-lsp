@@ -221,7 +221,7 @@ class TestBothBuildersResolveIncludesIdentically:
     def test_with_no_resolver_neither_builder_consults_any_callback(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """With none, no parser is built and every file says ``resolver_unavailable``."""
+        """With none, no parser is built; every file says ``resolver_unavailable``."""
         built = self._spies(monkeypatch)
 
         records = self._build_both(tmp_path, None)

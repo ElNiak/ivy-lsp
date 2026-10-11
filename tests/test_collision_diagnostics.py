@@ -131,7 +131,8 @@ class TestCollisionClassification:
 
     def test_results_sorted_errors_first(self):
         """Results are sorted: errors first, then warnings, then info."""
-        # Set up: intra-layer (error), cross-layer active (warning), cross-boundary (info)
+        # Set up: intra-layer (error), cross-layer active (warning), cross-boundary
+        # (info)
         # intra-layer: both aaa.ivy files in quic layer
         f1 = os.path.realpath("/ws/quic/aaa.ivy")
         f2 = os.path.realpath("/ws/quic/subdir/aaa.ivy")
@@ -168,7 +169,7 @@ class TestCollisionClassification:
         assert severities[2] == "info"
 
     def test_collision_result_has_required_fields(self):
-        """Each collision entry has basename, paths, layers, severity, classification."""
+        """Each collision has basename, paths, layers, severity, classification."""
         f1 = os.path.realpath("/ws/quic/types.ivy")
         f2 = os.path.realpath("/ws/quic/subdir/types.ivy")
         collision_map = {"types.ivy": [f1, f2]}
@@ -232,7 +233,7 @@ class TestCollisionDiagnosticsMCPTool:
 
     @pytest.mark.asyncio
     async def test_invalid_mode_returns_error(self, tmp_path):
-        """ivy_diagnostics with an unknown mode is rejected by FastMCP arg validation."""
+        """ivy_diagnostics with an unknown mode fails FastMCP argument validation."""
         import mcp.server.fastmcp.exceptions as mcp_exc
 
         (tmp_path / "types.ivy").write_text("#lang ivy1.7\n\ntype cid\n")

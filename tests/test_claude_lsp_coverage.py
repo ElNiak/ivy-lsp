@@ -312,6 +312,7 @@ class TestCallHierarchyCoverage:
         fp = str(tmp_path / "conn.ivy")
         result = get_outgoing_calls(indexer, "connect", fp)
         # connect's body references conn_seen and connected_to
-        # These are relations/functions, which may or may not be in the action symbol table
+        # These are relations/functions, which may or may not be in the action symbol
+        # table
         # The test verifies the function runs without error
         assert isinstance(result, list)

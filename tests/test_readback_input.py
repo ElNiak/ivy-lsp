@@ -20,12 +20,14 @@ action open_msg(h: hold_time) = {
 # The majority shape in the real corpus (68 occurrences vs. 30 for the
 # leading-comment shape above): the tag sits on the same line as the code
 # it annotates.
-SAME_LINE_SOURCE = """#lang ivy1.7
-
-action open_msg(h: hold_time) = {
-    require h = 0 | h >= 3; # [rfc4271:4.2.2] Hold Time MUST be zero or at least three seconds
-}
-"""
+SAME_LINE_SOURCE = (
+    "#lang ivy1.7\n"
+    "\n"
+    "action open_msg(h: hold_time) = {\n"
+    "    require h = 0 | h >= 3;"
+    " # [rfc4271:4.2.2] Hold Time MUST be zero or at least three seconds\n"
+    "}\n"
+)
 
 # A standalone RFC-tagged comment followed by a blank line and no code at
 # all -- a section header, not an annotation. `_annotated_code`'s look-ahead

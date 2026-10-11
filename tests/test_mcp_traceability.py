@@ -99,7 +99,9 @@ class TestIvyGenerateManifest:
             {
                 "mode": "manifest",
                 "rfc_name": "RFC9999",
-                "rfc_text": "The sender MUST send ACK frames. The receiver SHOULD validate.",
+                "rfc_text": (
+                    "The sender MUST send ACK frames. The receiver SHOULD validate."
+                ),
                 "protocol": "test_proto",
             },
         )

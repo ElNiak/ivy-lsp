@@ -908,7 +908,7 @@ class TestMixinKindPropagation:
         assert mixer_reqs[0].mixin_kind == "after"
 
     def test_non_mixer_requirements_tagged_direct(self):
-        """Requirements in a regular action body (not a mixer) get mixin_kind='direct'."""
+        """Requirements in an action body (not a mixer) get mixin_kind='direct'."""
         from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
 
         req = _make_requirement_action("RequiresAction", "valid(x)")

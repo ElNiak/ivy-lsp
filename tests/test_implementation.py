@@ -163,8 +163,13 @@ class TestGoToImplementation:
         ws = _make_workspace(
             tmp_path,
             {
-                "types.ivy": "#lang ivy1.7\n\ntype cid\n\naction connect(src:cid, dst:cid)\n",
-                "monitor.ivy": "#lang ivy1.7\n\ninclude types\n\nbefore connect {\n    require src ~= dst;\n}\n",
+                "types.ivy": (
+                    "#lang ivy1.7\n\ntype cid\n\naction connect(src:cid, dst:cid)\n"
+                ),
+                "monitor.ivy": (
+                    "#lang ivy1.7\n\ninclude types\n\n"
+                    "before connect {\n    require src ~= dst;\n}\n"
+                ),
             },
         )
         indexer = _index(ws)

@@ -1,4 +1,4 @@
-"""Tests for server state tracking: OperationTracker, IndexingState, ServerStateTracker."""
+"""Server state tracking: OperationTracker, IndexingState, ServerStateTracker."""
 
 import pytest
 
@@ -141,7 +141,7 @@ class TestServerStateTracker:
 
 
 class TestStatusDictAtomicity:
-    """H4: get_active() must be called before acquiring self._lock to avoid nested locking."""
+    """H4: get_active() must run before self._lock is taken, to avoid nested locking."""
 
     def test_active_ops_computed_before_lock(self):
         """get_active() must NOT be called while self._lock is held.

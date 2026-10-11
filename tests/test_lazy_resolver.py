@@ -105,7 +105,7 @@ def test_from_lsp_server_stores_server_ref():
 
 
 def test_from_lsp_server_lazy_resolver_with_late_indexer():
-    """from_lsp_server context should pick up resolver from a late-initializing indexer."""
+    """from_lsp_server context picks up the resolver of a late-initializing indexer."""
     from ivy_lsp.mcp.context import ToolContext
 
     mock_server = MagicMock()

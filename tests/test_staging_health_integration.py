@@ -1,4 +1,4 @@
-"""Integration test: ivy_status mode=capabilities returns staging_health via lazy resolver."""
+"""Integration: ivy_status mode=capabilities gives staging_health via lazy resolver."""
 
 from unittest.mock import MagicMock
 

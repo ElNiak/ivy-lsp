@@ -79,7 +79,7 @@ class TestExecuteCommandDispatch:
             assert cmd in features, f"{cmd} not registered via server.feature()"
 
     def test_lens_commands_not_in_execute_command_provider(self):
-        """CodeLens commands must NOT be in server.command() (avoids duplicate registration)."""
+        """CodeLens commands must NOT be in server.command() (double registration)."""
         _, _, commands = _register_commands()
 
         for cmd in LENS_COMMANDS:

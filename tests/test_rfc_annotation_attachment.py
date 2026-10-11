@@ -65,7 +65,10 @@ class TestCounted:
         assert "rfc4271:6.8.1" in _tags(src)
 
     def test_assignment_line_counts_as_code(self):
-        src = "#lang ivy1.7\naction a = {\n    m.marker := ones; # [rfc4271:4.1:marker]\n}\n"
+        src = (
+            "#lang ivy1.7\naction a = {\n"
+            "    m.marker := ones; # [rfc4271:4.1:marker]\n}\n"
+        )
         assert "rfc4271:4.1:marker" in _tags(src)
 
 
@@ -83,7 +86,8 @@ class TestNotCounted:
         src = (
             "#lang ivy1.7\n"
             "#   1. Offset is a varint, and [rfc9000:16] Table 4 caps it.\n"
-            "#      Making [rfc9000:19.8.2] genuinely testable requires model changes.\n"
+            "#      Making [rfc9000:19.8.2] genuinely testable requires model "
+            "changes.\n"
         )
         got = _tags(src)
         assert "rfc9000:19.8.2" not in got

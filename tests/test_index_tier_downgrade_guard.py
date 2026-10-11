@@ -58,7 +58,10 @@ class TestExistingTierLookup:
         assert IndexBuilder._existing_default_tier(str(index_dir)) is None
 
 
-SAMPLE_IVY = "#lang ivy1.7\n\ntype packet\n\nrelation seen(P:packet)\n\nafter init {\n    seen(P) := false\n}\n"
+SAMPLE_IVY = (
+    "#lang ivy1.7\n\ntype packet\n\nrelation seen(P:packet)\n\n"
+    "after init {\n    seen(P) := false\n}\n"
+)
 
 
 @pytest.fixture

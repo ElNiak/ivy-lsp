@@ -28,7 +28,7 @@ def _make_indexer(workspace_root="/fake/workspace"):
 
 class TestSelectiveInvalidation:
     def test_compute_test_scopes_with_dirty_files_preserves_unaffected_cache(self):
-        """When dirty_files is provided, only affected mirror-scope entries are cleared."""
+        """Given dirty_files, only affected mirror-scope entries are cleared."""
         indexer = _make_indexer()
         indexer._file_export_imports = {
             "/fake/test_a.ivy": ExportImportInfo(

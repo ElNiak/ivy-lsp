@@ -194,7 +194,7 @@ class TestSetActiveWorkspace:
         assert all(r is not None for r in results)
 
     def test_build_layered_staging_accepts_layers_param(self, tmp_path):
-        """build_layered_staging(layers=...) uses provided layers, not self._workspace_layers."""
+        """build_layered_staging(layers=X) uses X, not self._workspace_layers."""
         quic_dir = tmp_path / "protocol-testing" / "quic" / "quic_stack"
         apt_dir = tmp_path / "protocol-testing" / "apt" / "apt_stack"
         quic_dir.mkdir(parents=True)

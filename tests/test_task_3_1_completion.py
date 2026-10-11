@@ -89,7 +89,10 @@ class TestDotAccessCompletion:
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
         from ivy_lsp.lsp.completion import get_completions
 
-        src = "#lang ivy1.7\nobject bit = {\n    type this\n    individual zero:bit\n    individual one:bit\n}\n"
+        src = (
+            "#lang ivy1.7\nobject bit = {\n    type this\n"
+            "    individual zero:bit\n    individual one:bit\n}\n"
+        )
         (tmp_path / "a.ivy").write_text(src)
         parser = IvyParserWrapper()
         resolver = IncludeResolver(str(tmp_path))

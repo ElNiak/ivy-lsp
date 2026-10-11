@@ -40,7 +40,8 @@ def _create_protocol_workspace(tmp_path, protocol="minip"):
     )
     # File 2: valid with include
     (prot_dir / f"{protocol}_conn.ivy").write_text(
-        f"#lang ivy1.7\n\ninclude {protocol}_types\n\nrelation connected(X:cid, Y:cid)\n"
+        f"#lang ivy1.7\n\ninclude {protocol}_types\n\n"
+        "relation connected(X:cid, Y:cid)\n"
     )
     # File 3: valid test file with export and monitor
     (prot_dir / f"{protocol}_test_basic.ivy").write_text(
@@ -64,7 +65,7 @@ def _create_protocol_workspace(tmp_path, protocol="minip"):
 class TestQualityGateMinimal:
     @pytest.mark.asyncio
     async def test_minimal_gate_all_pass(self, tmp_path):
-        """Minimal gate passes when all files have #lang, includes resolve, and >= 3 files."""
+        """Minimal gate passes: every file has #lang, includes resolve, >= 3 files."""
         ws = _create_protocol_workspace(tmp_path)
         mcp = get_mcp_app(workspace_root=str(ws))
         result = await mcp.call_tool(

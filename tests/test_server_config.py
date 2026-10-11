@@ -134,7 +134,7 @@ class TestServerConfigFromEnv:
         assert cfg.workspace_hint == "proto"
 
     def test_the_retired_root_name_is_not_read(self):
-        """``IVY_LSP_WORKSPACE`` is no key: every root reader takes ``workspace_root``."""
+        """``IVY_LSP_WORKSPACE`` is no key: root readers take ``workspace_root``."""
         with patch.dict(os.environ, {"IVY_LSP_WORKSPACE": "/tmp/ws"}, clear=True):
             cfg = ServerConfig.load()
         assert not hasattr(cfg, "workspace")

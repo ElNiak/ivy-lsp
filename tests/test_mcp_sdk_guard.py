@@ -2,13 +2,13 @@
 
 mcp 2 removed ``mcp.server.fastmcp``, and its release ships a stub that raises
 ``ModuleNotFoundError`` with that module's name. The check reads the error's ``name``:
-``mcp`` when the package is absent, a name under ``mcp.`` when the installed release lacks
-its own module. Any other failure passes on exactly as the import raised it.
+``mcp`` when the package is absent, a name under ``mcp.`` when the installed release
+lacks its own module. Any other failure passes on exactly as the import raised it.
 
 An installed release that lacks the module is faked the way CPython documents:
 ``sys.modules[name] = None`` makes the next import of ``name`` raise
-``ModuleNotFoundError`` with that ``name``. An absent mcp is faked by a finder that finds
-no module under ``mcp``, because ``sys.modules["mcp"] = None`` fails the import on
+``ModuleNotFoundError`` with that ``name``. An absent mcp is faked by a finder that
+finds no module under ``mcp``, because ``sys.modules["mcp"] = None`` fails the import on
 ``mcp.server`` instead, as a broken install would, unless an earlier test imported it.
 """
 
@@ -304,7 +304,7 @@ class TestSidecarStart:
 
     @staticmethod
     def _server_lines(monkeypatch, caplog, error):
-        """Start a server's sidecar with a start that raises *error*; return its lines."""
+        """Start a server's sidecar whose start raises *error*; return its lines."""
         from ivy_lsp.lsp.server import IvyLanguageServer
 
         def _failing_start(lsp_server, port=0):

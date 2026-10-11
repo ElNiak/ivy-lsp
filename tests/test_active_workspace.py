@@ -330,7 +330,7 @@ class TestFromTestFile:
     def test_from_test_file_with_depends_on(
         self, simple_file_to_layer, workspace_layers_list
     ):
-        """Fallback for unknown group includes depends_on layers from workspace_layers."""
+        """Unknown-group fallback includes depends_on layers from workspace_layers."""
         file_to_layer = dict(simple_file_to_layer)
         file_to_layer["/workspace/extra/extra_file.ivy"] = "quic_tests"
 

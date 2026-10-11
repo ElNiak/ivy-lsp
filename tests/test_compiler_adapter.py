@@ -98,7 +98,7 @@ class TestBackgroundCallbackGuarantee:
 
 class TestCompilerSession:
     def test_session_context_manager(self):
-        """CompilerSession can enter/exit without crashing regardless of ivy availability."""
+        """CompilerSession enters and exits without crashing, with or without ivy."""
         try:
             with CompilerSession():
                 pass

@@ -655,7 +655,7 @@ class TestNativeBlockStringLiterals:
 
 
 class TestBracketTagsMatchRfcAnnotationsParser:
-    """Ensure regex path produces same bracket tags as rfc_annotations.parse_rfc_tags."""
+    """Regex path produces the same bracket tags as rfc_annotations.parse_rfc_tags."""
 
     def test_bracket_tags_match_rfc_annotations_parser(self):
         """Bracket tags extracted by the regex path must equal parse_rfc_tags output.

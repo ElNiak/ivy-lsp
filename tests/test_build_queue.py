@@ -1,14 +1,15 @@
-"""One build at a time: ``LazyAsyncBuilder`` builds queue on the process-wide build lock.
+"""One build at a time: ``LazyAsyncBuilder`` builds queue on the process-wide lock.
 
-Engine-landing ticket 26 (map #9's 32 ruling 3, read through 68 Q1, Q2, Q7 and Q8). A builder given
-the build-lock gate marks itself busy at once but has no clock and no generation until its thread
-acquires the lock: meanwhile ``get_status()`` reads ``queued``, naming the build it waits behind.
-At acquisition the build stamps its generation, starts its reporting-deadline clock and logs one
-plain INFO line naming the holder it waited behind, the wait, and the budget whose clock starts now.
+Engine-landing ticket 26 (map #9's 32 ruling 3, read through 68 Q1, Q2, Q7 and Q8). A
+builder given the build-lock gate marks itself busy at once but has no clock and no
+generation until its thread acquires the lock: meanwhile ``get_status()`` reads
+``queued``, naming the build it waits behind. At acquisition the build stamps its
+generation, starts its reporting-deadline clock and logs one plain INFO line naming the
+holder it waited behind, the wait, and the budget whose clock starts now.
 
-Every test here uses the real process-wide gate. The autouse ``_build_lock_is_free`` fixture fails a
-test fast -- instead of hanging it -- when a build leaked by another test still holds the lock, and
-fails the test that leaks one.
+Every test here uses the real process-wide gate. The autouse ``_build_lock_is_free``
+fixture fails a test fast -- instead of hanging it -- when a build leaked by another
+test still holds the lock, and fails the test that leaks one.
 """
 
 from __future__ import annotations
@@ -45,7 +46,8 @@ from tests.test_mcp_prewarm_sentinels import make_state as make_prewarm_state
 
 pytestmark = pytest.mark.unit
 
-# Imported fixtures register under the names they are bound to here; listed so linters keep them.
+# Imported fixtures register under the names they are bound to here; listed so linters
+# keep them.
 _FIXTURES = (
     _capture_info,
     _track_deadline_threads,
@@ -60,12 +62,13 @@ _SERVER_LOGGER = "ivy_lsp.mcp.server"
 _ACQUIRED_RE = (
     r"(?P<subject>\w+) build acquired the build lock after waiting (?P<wait>\d+\.\d) s "
     r"(?:behind (?P<behind>\S+)|\(no other build held it\)); "
-    r"(?:its (?P<budget>[\d.]+) s reporting deadline starts now|it has no reporting deadline)"
+    r"(?:its (?P<budget>[\d.]+) s reporting deadline starts now|"
+    r"it has no reporting deadline)"
 )
 
 
-# Release events of every build a test holds; set at teardown so a failing test cannot leave a
-# build -- and with it the process-wide build lock -- held for the next one.
+# Release events of every build a test holds; set at teardown so a failing test cannot
+# leave a build -- and with it the process-wide build lock -- held for the next one.
 _HELD: list[threading.Event] = []
 
 
@@ -92,7 +95,8 @@ def _build_lock_is_free(_track_deadline_threads, _track_prewarm_threads):
     except AssertionError:
         pytest.fail(
             "the build lock was still held when this test started "
-            f"(holder: {parser_session.build_lock_holder()}); a build leaked by an earlier test"
+            f"(holder: {parser_session.build_lock_holder()}); "
+            "a build leaked by an earlier test"
         )
     _HELD.clear()
     yield
@@ -106,7 +110,7 @@ def _build_lock_is_free(_track_deadline_threads, _track_prewarm_threads):
 
 
 def _own_records(caplog) -> list[logging.LogRecord]:
-    """Records from this test's threads only (the current one and the ones it started)."""
+    """Records from this test's threads only: the current one and those it started."""
     own = {t.ident for t in _DEADLINE_STARTED} | {threading.get_ident()}
     return [r for r in caplog.records if r.thread in own]
 
@@ -125,7 +129,7 @@ def _starting_with(caplog, prefix: str) -> list[logging.LogRecord]:
 
 
 def _gated_builder(build, *, holder: str, subject: str, budget: float | None):
-    """A ``LazyAsyncBuilder`` on the real build-lock gate, logging like the server's builders."""
+    """A ``LazyAsyncBuilder`` on the real build-lock gate, logging as servers do."""
     from ivy_lsp.core.parsing.parser_session import ivy_build_gate
     from ivy_lsp.infra.utils.lazy_builder import LazyAsyncBuilder
 
@@ -145,7 +149,7 @@ def _gated_builder(build, *, holder: str, subject: str, budget: float | None):
 
 
 def _hold_first(budget: float = 30.0):
-    """Start build A (holder ``semantic_model``) and wait until it holds the build lock."""
+    """Start build A (holder ``semantic_model``); wait until it holds the lock."""
     build_a = _gated("A")
     builder_a = _gated_builder(
         build_a, holder="semantic_model", subject="BuildA", budget=budget
@@ -156,7 +160,7 @@ def _hold_first(budget: float = 30.0):
 
 
 def _queue_second(budget: float = _BUDGET):
-    """Start build B (holder ``requirement_graph``) behind A; wait until it reads ``queued``."""
+    """Start B (holder ``requirement_graph``) behind A, and wait for ``queued``."""
     build_b = _gated("B")
     builder_b = _gated_builder(
         build_b, holder="requirement_graph", subject="BuildB", budget=budget
@@ -166,7 +170,7 @@ def _queue_second(budget: float = _BUDGET):
     return build_b, builder_b
 
 
-# --- serialisation and the clock (32 r3, 68 Q2) ----------------------------------------
+# --- serialisation and the clock (32 r3, 68 Q2) ---------------------------------------
 
 
 def test_a_second_build_queues_behind_the_first_and_its_clock_starts_at_acquisition(
@@ -183,7 +187,8 @@ def test_a_second_build_queues_behind_the_first_and_its_clock_starts_at_acquisit
     assert round(status["waited_s"], 1) == status["waited_s"]
     assert build_b.calls == 0
 
-    # The queue outlasts B's budget three times over: B has no clock yet, so no DEADLINE.
+    # The queue outlasts B's budget three times over: B has no clock yet, so no
+    # DEADLINE.
     time.sleep(_BUDGET * 3)
     assert build_b.calls == 0
     assert builder_b.get_status()["state"] == "queued"
@@ -208,7 +213,8 @@ def test_a_second_build_queues_behind_the_first_and_its_clock_starts_at_acquisit
     assert builder_b.value == "B"
     (late,) = _starting_with(caplog, "[BuildB-LATE]")
     landed_at = int(re.search(r"landed at (\d+) s", late.getMessage())[1])
-    # LATE's elapsed time counts from acquisition, not from the queue (which lasted >= 0.6 s).
+    # LATE's elapsed time counts from acquisition, not from the queue (which lasted >=
+    # 0.6 s).
     assert landed_at < 1
 
 
@@ -255,7 +261,7 @@ def test_a_queued_status_with_nobody_holding_the_lock_names_no_one(monkeypatch):
     assert (builder_a.value, builder_b.value) == ("A", "B")
 
 
-# --- get_or_wait treats queued as busy ---------------------------------------------------
+# --- get_or_wait treats queued as busy ------------------------------------------------
 
 
 def test_get_or_wait_on_a_queued_build_returns_none_and_starts_nothing():
@@ -274,7 +280,7 @@ def test_get_or_wait_on_a_queued_build_returns_none_and_starts_nothing():
     assert builder_b.value == "B"
 
 
-# --- the generation is stamped at acquisition (68 Q8) -----------------------------------
+# --- the generation is stamped at acquisition (68 Q8) ---------------------------------
 
 
 def test_a_build_invalidated_while_queued_adopts_the_current_generation_and_lands(
@@ -314,7 +320,7 @@ def test_a_build_invalidated_while_queued_adopts_the_current_generation_and_land
 
 
 def test_a_running_build_invalidated_after_acquisition_is_still_superseded(caplog):
-    """68 Q8 narrows 51 r4 to running builds; a running gated build is superseded as before."""
+    """68 Q8 limits 51 r4 to running builds; one that is gated is still superseded."""
     build_b = _gated("B")
     builder_b = _gated_builder(
         build_b, holder="requirement_graph", subject="BuildB", budget=30.0
@@ -336,7 +342,7 @@ def test_a_running_build_invalidated_after_acquisition_is_still_superseded(caplo
     assert len(superseded) == 1 and superseded[0].levelno == logging.WARNING
 
 
-# --- the acquisition line (68 Q7, reading R1) -------------------------------------------
+# --- the acquisition line (68 Q7, reading R1) -----------------------------------------
 
 
 def test_an_uncontended_build_logs_its_acquisition_line_with_no_wait(caplog):
@@ -390,7 +396,7 @@ def test_a_build_with_no_budget_says_it_has_no_reporting_deadline(caplog):
 
 
 def test_a_builder_without_a_gate_behaves_as_before(caplog):
-    """No gate: no queue, no acquisition line, the generation and clock stamped at the start."""
+    """No gate: no queue, no acquisition line; generation and clock stamped at start."""
     from ivy_lsp.infra.utils.lazy_builder import LazyAsyncBuilder
 
     build = _gated("A")
@@ -411,7 +417,7 @@ def test_a_builder_without_a_gate_behaves_as_before(caplog):
     ]
 
 
-# --- McpServerState: both builders on the gate, no cross-wait ---------------------------
+# --- McpServerState: both builders on the gate, no cross-wait -------------------------
 
 
 def test_a_queued_graph_build_never_blocks_the_model_build_holding_the_lock(make_state):
@@ -426,7 +432,8 @@ def test_a_queued_graph_build_never_blocks_the_model_build_holding_the_lock(make
     state._build_model = model
     state._build_requirement_graph = _graph
 
-    # make_state's teardown joins before _build_lock_is_free releases: release here on failure.
+    # make_state's teardown joins before _build_lock_is_free releases: release here on
+    # failure.
     try:
         assert asyncio.run(state.get_model_or_none(0.0)) is None
         assert model.started.wait(5)
@@ -462,17 +469,17 @@ def test_a_model_build_queued_behind_the_graph_names_requirement_graph(make_stat
     _join_builder_threads()
 
 
-# --- the replaced third test (68's departure on plan task 26 Step 1) --------------------
+# --- the replaced third test (68's departure on plan task 26 Step 1) ------------------
 
 
 def test_past_the_model_deadline_the_graph_stage_starts_but_its_build_queues(
     make_prewarm_state, caplog
 ):
-    """The pre-warm moves on at the model's DEADLINE (51 r1); the graph *build* waits its turn.
+    """The pre-warm moves on at the model's DEADLINE (51 r1); the graph *build* queues.
 
-    68 replaces plan task 26's third test ("the graph pre-warm starts only after the model thread
-    exits"): past the model's deadline the graph *stage* starts, and the graph build's acquisition
-    line follows the model thread's landing.
+    68 replaces plan task 26's third test ("the graph pre-warm starts only after the
+    model thread exits"): past the model's deadline the graph *stage* starts, and the
+    graph build's acquisition line follows the model thread's landing.
     """
     state = make_prewarm_state()
     state._model_builder._timeout = _BUDGET
@@ -512,7 +519,8 @@ def test_past_the_model_deadline_the_graph_stage_starts_but_its_build_queues(
                     )
                     break
                 time.sleep(0.01)
-            # Held a while longer, past the model's budget again: the queue never starts a clock.
+            # Held a while longer, past the model's budget again: the queue never starts
+            # a clock.
             time.sleep(_BUDGET * 2)
         finally:
             release.set()
@@ -559,7 +567,7 @@ def test_past_the_model_deadline_the_graph_stage_starts_but_its_build_queues(
     assert graph_calls == [1]
 
 
-# --- queued consumers (68 Q2, "queued consumers") -----------------------------------------
+# --- queued consumers (68 Q2, "queued consumers") -------------------------------------
 
 
 class _QueuedContext:
@@ -648,7 +656,7 @@ def test_the_readiness_gate_keeps_its_building_wording():
     )
 
 
-# --- ticket 16 ruling 1 -------------------------------------------------------------------
+# --- ticket 16 ruling 1 ---------------------------------------------------------------
 
 
 @pytest.mark.parametrize(

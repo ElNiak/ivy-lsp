@@ -173,7 +173,7 @@ class TestIvyDiagnostics:
 class TestErrorPaths:
     @pytest.mark.asyncio
     async def test_structural_nonexistent_file(self, tmp_path):
-        """ivy_diagnostics(mode='structural') with nonexistent file -> success: False."""
+        """ivy_diagnostics(mode='structural') on a missing file -> success: False."""
         mcp = get_mcp_app(workspace_root=str(tmp_path))
         result = await mcp.call_tool(
             "ivy_diagnostics",

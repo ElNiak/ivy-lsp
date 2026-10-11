@@ -474,7 +474,7 @@ class TestAnUnchangedOpenIsRecognised:
 
     @staticmethod
     def _reindex_then_analyse(indexer, path: str) -> int:
-        """Re-index *path* as an event does and return the reading its analysis follows."""
+        """Re-index *path* as an event does; return the reading its analysis follows."""
         indexer.reindex_own_file(path, indexer.next_reindex_generation(path))
         return indexer.reindex_clock()
 

@@ -167,7 +167,9 @@ class TestOutgoingCalls:
         ws = _make_workspace(
             tmp_path,
             {
-                "proto.ivy": "#lang ivy1.7\n\ntype cid\n\naction connect(src:cid, dst:cid)\n",
+                "proto.ivy": (
+                    "#lang ivy1.7\n\ntype cid\n\naction connect(src:cid, dst:cid)\n"
+                ),
             },
         )
         indexer = _index(ws)

@@ -471,7 +471,9 @@ class TestExtractTypeInfoIntegration:
 
         # First decl will break because defines() raises
         bad_decl = _FakeTypeDecl()
-        bad_decl.defines = MagicMock(side_effect=RuntimeError("boom"))  # type: ignore[attr-defined]
+        bad_decl.defines = MagicMock(  # type: ignore[attr-defined]
+            side_effect=RuntimeError("boom")
+        )
 
         good_decl = _as_type_decl("ok_sort", line=5)
 
@@ -494,7 +496,7 @@ class TestTypeAnnotationNaming:
     """M6: name should be short leaf, qualified_name should be full path."""
 
     def test_dotted_type_name_splits_correctly(self):
-        """For 'quic.frame_type', name should be 'frame_type', qualified_name 'quic.frame_type'."""
+        """'quic.frame_type': name 'frame_type', qualified_name 'quic.frame_type'."""
         adapter = AstEnrichmentAdapter()
         decl = _make_type_decl("quic.frame_type", line=5)
         annotations: List[TypeAnnotation] = []

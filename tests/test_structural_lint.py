@@ -278,7 +278,10 @@ def test_missing_after_init_relation():
 
 
 def test_relation_with_after_init_ok():
-    source = "#lang ivy1.7\nrelation conn_seen(C:cid)\nafter init {\n    conn_seen(C) := false;\n}\n"
+    source = (
+        "#lang ivy1.7\nrelation conn_seen(C:cid)\n"
+        "after init {\n    conn_seen(C) := false;\n}\n"
+    )
     issues = check_structural_issues(source, "/fake/test.ivy")
     codes = [i.code for i in issues]
     assert "ivy.state.missingInit" not in codes
@@ -339,7 +342,10 @@ def test_unguarded_action():
 
 
 def test_guarded_action_ok():
-    source = "#lang ivy1.7\naction send(S:cid) = {\n    require connected(S);\n    sent(S) := true;\n}\n"
+    source = (
+        "#lang ivy1.7\naction send(S:cid) = {\n"
+        "    require connected(S);\n    sent(S) := true;\n}\n"
+    )
     issues = check_structural_issues(source, "/fake/test.ivy")
     codes = [i.code for i in issues]
     assert "ivy.action.unguardedWrite" not in codes
@@ -541,7 +547,7 @@ def test_unmatched_closing_brace_carries_offending_col():
 
 
 def test_unmatched_opening_brace_carries_unclosed_count():
-    """Simplify D: opening-brace site stays line-only but populates data['unclosed_count']."""
+    """Simplify D: opening-brace site is line-only but sets data['unclosed_count']."""
     source = "#lang ivy1.7\nobject foo = {\nobject bar = {\n"
     issues = check_structural_issues(source, "/fake/test.ivy")
     d = _diag_by_code(issues, "ivy.syntax.unmatchedBrace")

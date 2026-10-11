@@ -1,10 +1,11 @@
 """Phase 1 reports its progress by phase, and the milestone counts the files it scanned.
 
-panther-ivy-plugin's LSP readiness writers read the last ``[INDEX-PROGRESS] <phase> k/N`` line of
-this session's LSP log into the statusline's ``lsp:idx <phase> k/N`` (Statusline Repair map,
-ticket 21). The line is a cross-repository contract: its token is pinned by the plugin's
-``TestReadinessTokensMatchTheEngine`` and its shape by ``_PROGRESS_LINE`` below, mirrored by the
-plugin's ``_PROGRESS_RE``.
+panther-ivy-plugin's LSP readiness writers read the last
+``[INDEX-PROGRESS] <phase> k/N`` line of this session's LSP log into the statusline's
+``lsp:idx <phase> k/N`` (Statusline Repair map, ticket 21). The line is a
+cross-repository contract: its token is pinned by the plugin's
+``TestReadinessTokensMatchTheEngine`` and its shape by ``_PROGRESS_LINE`` below,
+mirrored by the plugin's ``_PROGRESS_RE``.
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ def _workspace(tmp_path, n):
 
 
 def _progress(caplog):
-    """Every ``[INDEX-PROGRESS]`` record, as ``(phase, k, n)``; fails on a malformed one."""
+    """Each ``[INDEX-PROGRESS]`` record as ``(phase, k, n)``; malformed ones fail."""
     out = []
     for record in caplog.records:
         message = record.getMessage()
@@ -96,7 +97,7 @@ def test_an_empty_scan_logs_nothing(caplog):
 
 
 def test_the_parallel_path_reports_its_scan_then_its_merge(tmp_path, caplog):
-    """The merge loop resolves every include: about half the window, so it is counted too."""
+    """The merge loop resolves each include: about half the window, so it counts too."""
     files, resolver = _workspace(tmp_path, 45)
     indexer = WorkspaceIndexer(str(tmp_path), FallbackOnlyParser(), resolver)
     caplog.set_level(logging.INFO, logger=_INDEXER_LOGGER)
@@ -140,7 +141,7 @@ def test_the_sequential_path_reports_one_merge_pass(tmp_path, caplog):
 
 
 def test_the_sequential_scan_still_indexes_every_file(tmp_path):
-    """The loop body moved into a method; the symbols, statuses and cache it fills must not move."""
+    """Loop body now a method: the symbols, statuses and cache it fills stay put."""
     files, resolver = _workspace(tmp_path, 6)
     indexer = WorkspaceIndexer(str(tmp_path), FallbackOnlyParser(), resolver)
     indexer._fast_index_sequential(files, fallback_scan)
@@ -182,7 +183,7 @@ def test_a_cached_file_with_requirements_is_not_read_again(tmp_path):
 
 
 def test_the_milestone_counts_scanned_files_not_the_cache(tmp_path, caplog):
-    """``Indexed 500 of 646 files`` was the file cache's capacity (500), not the scan."""
+    """``Indexed 500 of 646 files`` was the file cache capacity (500), not the scan."""
     from ivy_lsp.lsp.server import IvyLanguageServer
 
     _, resolver = _workspace(tmp_path, 8)

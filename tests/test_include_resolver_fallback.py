@@ -8,7 +8,7 @@ from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 
 
 def test_collision_guard_blocks_when_layers_active(tmp_path):
-    """When layers are active, colliding basenames do NOT fall through to workspace root."""
+    """With layers active, colliding basenames do NOT fall through to workspace root."""
     ws = tmp_path / "workspace"
     ws.mkdir()
 
@@ -38,7 +38,7 @@ def test_collision_guard_blocks_when_layers_active(tmp_path):
 
 
 def test_collision_guard_still_blocks_flat_staging_for_collisions(tmp_path):
-    """Colliding basename should NOT resolve via flat staging (skips to workspace root)."""
+    """Colliding basename skips flat staging and falls through to workspace root."""
     ws = tmp_path / "workspace"
     ws.mkdir()
 

@@ -36,9 +36,10 @@ async def test_consolidated_tool_injects_mode_into_result(
     mcp = get_mcp_app(workspace_root=str(tmp_path))
     result = await mcp.call_tool(tool_name, payload)
     data = json.loads(extract_text(result))
-    assert (
-        data.get(key) == expected
-    ), f"{tool_name} with {payload} must return {key}={expected!r}, got {data.get(key)!r}"
+    assert data.get(key) == expected, (
+        f"{tool_name} with {payload} must return {key}={expected!r}, "
+        f"got {data.get(key)!r}"
+    )
 
 
 @pytest.mark.asyncio

@@ -97,9 +97,11 @@ def test_audit_fence_regex_catches_both_shapes():
     assert (
         RAW_DICT_PATTERN.search(internal_record) is None
     ), "non-diagnostic append-dicts must not match"
-    assert (
-        RAW_DICT_PATTERN.search(location_anchor) is None
-    ), "(file, line) location anchors must not match — they are coverage records, not diagnostics"
-    assert (
-        RAW_DICT_PATTERN.search(correlation_record) is None
-    ), "correlation records carrying nested (file, line) must not match — they are propagation analysis output, not diagnostics"
+    assert RAW_DICT_PATTERN.search(location_anchor) is None, (
+        "(file, line) location anchors must not match — they are coverage records, "
+        "not diagnostics"
+    )
+    assert RAW_DICT_PATTERN.search(correlation_record) is None, (
+        "correlation records carrying nested (file, line) must not match — they are "
+        "propagation analysis output, not diagnostics"
+    )

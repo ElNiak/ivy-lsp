@@ -78,7 +78,10 @@ class TestMaskContent:
 
 class TestBraceCounterStaysSilent:
     def test_unbalanced_cpp_in_a_native_block(self):
-        src = '#lang ivy1.7\nobject o = {\n  <<< impl\n  char *s = "}}}";  // }\n  >>>\n}\n'
+        src = (
+            "#lang ivy1.7\nobject o = {\n  <<< impl\n"
+            '  char *s = "}}}";  // }\n  >>>\n}\n'
+        )
         assert "ivy.syntax.unmatchedBrace" not in _codes(src)
 
     def test_brace_in_an_ivy_comment(self):

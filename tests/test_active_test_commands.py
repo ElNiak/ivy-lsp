@@ -200,7 +200,7 @@ class TestSetActiveTestHandler:
         assert model.get_active_scope().tester_role == "server"
 
     def test_set_unknown_after_known_returns_error(self, scoped_server):
-        """Setting unknown test after a known one must fail, not silently keep the old."""
+        """Setting unknown test after known one must fail, not silently keep the old."""
         server, registered, model = scoped_server
         params_valid = _make_namedtuple_params(
             {
@@ -555,7 +555,7 @@ class TestActiveDocumentChanged:
 
 
 class TestNoneParamsGuards:
-    """Verify all custom handlers survive params=None (pygls deserialization edge case)."""
+    """All custom handlers survive params=None (a pygls deserialization edge case)."""
 
     def test_set_active_test_none_params(self):
         server, registered = _make_registered_handlers()

@@ -58,7 +58,7 @@ def test_file_has_no_silent_broad_handlers(relpath):
 
 
 def test_tool_context_defaults_to_no_known_stdlib_modules():
-    """A bare ToolContext knows no stdlib modules; production passes the discovered set."""
+    """A bare ToolContext knows no stdlib modules; production passes discovered ones."""
     from ivy_lsp.mcp.context import ToolContext
 
     ctx = ToolContext(root="/tmp")

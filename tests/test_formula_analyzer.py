@@ -82,11 +82,14 @@ class TestExtractStateVarReferencesText:
     def test_none_formula_text(self):
         """None is falsy, should return empty list."""
         # The function checks ``if not formula_text``, so None works.
-        result = extract_state_var_references_text(None, {"sent_pkt"})  # type: ignore[arg-type]
+        result = extract_state_var_references_text(
+            None,  # type: ignore[arg-type]
+            {"sent_pkt"},
+        )
         assert result == []
 
     def test_suffix_middle_segment_matching(self):
-        """Known var 'ack.sent_pkt' matches middle-to-end suffix of 'frame.ack.sent_pkt'.
+        """Known 'ack.sent_pkt' matches middle-to-end suffix of 'frame.ack.sent_pkt'.
 
         Suffix matching allows inner segments to match against longer dotted paths.
         """

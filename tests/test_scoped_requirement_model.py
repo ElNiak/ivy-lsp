@@ -219,7 +219,7 @@ class TestScopedNctCounts:
         assert entries == []
 
     def test_multiple_kinds_same_action(self):
-        """An exported action with both require+before and ensure+before gets separate NCT tags.
+        """Exported action with require+before and ensure+before: one NCT tag each.
 
         Per-requirement NCT tags: require+before=ASSUMPTION, ensure+before=GUARANTEE.
         """
@@ -314,7 +314,7 @@ class TestScopedNctCounts:
         assert entries == []
 
     def test_imported_action_outside_include_closure_excluded(self):
-        """Imported action requirements in files outside include_closure are excluded."""
+        """Imported action requirements in files outside include_closure are dropped."""
         model = ScopedRequirementModel()
         req = _make_req("/outside.ivy", 10, "require", "x > 0", "tls.handshake")
         model.add_requirement(req)

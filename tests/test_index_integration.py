@@ -326,7 +326,8 @@ class TestStalenessDetection:
 
         assert idx.staleness.status == "stale_minor", (
             f"Expected stale_minor, got {idx.staleness.status} "
-            f"(changed={idx.staleness.changed_files}, total={idx.staleness.total_files})"
+            f"(changed={idx.staleness.changed_files}, "
+            f"total={idx.staleness.total_files})"
         )
         assert idx.staleness.changed_files == 1
 

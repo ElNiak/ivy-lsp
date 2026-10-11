@@ -1,4 +1,4 @@
-"""Tests for coverage_hints.compute_coverage_hints -- action-centric unguarded writes."""
+"""Tests for coverage_hints.compute_coverage_hints: action-centric unguarded writes."""
 
 from unittest.mock import MagicMock
 
@@ -81,7 +81,7 @@ def test_unguarded_action_names_variables():
 
 
 def test_duplicate_writes_deduplicated():
-    """Same var written twice in one action appears only once in the action-centric message."""
+    """A var written twice in one action appears once in the action-centric message."""
     g = _make_graph_with_unguarded_action()
     # Add a second write of 'sent_pkt' at a different line in the same action
     g.add_edge(f"{FILEPATH}:14:write:sent_pkt", EdgeType.WRITES, "sent_pkt")
@@ -172,7 +172,7 @@ def test_multiple_actions_line_bucketing():
 
 
 def test_structural_unguarded_action_suppressed_with_graph():
-    """When graph is available, structural 'ivy.action.unguardedWrite' is filtered out."""
+    """With a graph, the structural 'ivy.action.unguardedWrite' is filtered out."""
     source = "#lang ivy1.7\naction send(S:cid) = {\n    sent(S) := true;\n}\n"
     indexer = MagicMock()
     indexer.requirement_graph = RequirementGraph()

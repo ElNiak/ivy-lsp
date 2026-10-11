@@ -26,7 +26,7 @@ class TestCodeActionImport:
 
 class TestMissingLangHeader:
     def test_quickfix_inserts_lang_header(self):
-        """A diagnostic with code 'ivy.syntax.missingLangHeader' produces an insert action."""
+        """An 'ivy.syntax.missingLangHeader' diagnostic produces an insert action."""
         from ivy_lsp.lsp.code_action import compute_code_actions
 
         diag = Diagnostic(
@@ -54,7 +54,7 @@ class TestMissingLangHeader:
 
 class TestUnresolvedInclude:
     def test_quickfix_removes_include_line(self):
-        """A diagnostic with code 'ivy.module.unresolvedInclude' produces a remove action."""
+        """An 'ivy.module.unresolvedInclude' diagnostic produces a remove action."""
         from ivy_lsp.lsp.code_action import compute_code_actions
 
         diag = Diagnostic(

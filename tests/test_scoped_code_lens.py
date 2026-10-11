@@ -123,7 +123,10 @@ class TestNoActiveScopeFallsBack:
 
     def test_no_active_scope_shows_all_actions(self, scoped_graph):
         """Both quic.send and quic.recv lenses appear when no scope is active."""
-        source = "before quic.send {\n    require x > 0;\n}\nbefore quic.recv {\n    require y > 0;\n}\n"
+        source = (
+            "before quic.send {\n    require x > 0;\n}\n"
+            "before quic.recv {\n    require y > 0;\n}\n"
+        )
         indexer = _make_indexer(graph=scoped_graph)
         lenses = compute_code_lenses(indexer, _abs("shared.ivy"), source)
         titles = [l.command.title for l in lenses if l.command]
@@ -168,7 +171,10 @@ class TestActiveScopeFiltersLenses:
     def test_mixed_source_only_exported_gets_lens(self, scoped_graph):
         """Source with both actions: only exported action gets a lens."""
         scoped_graph.set_active_test(_abs("test_a.ivy"))
-        source = "before quic.send {\n    require x > 0;\n}\nbefore quic.recv {\n    ensure acked;\n}\n"
+        source = (
+            "before quic.send {\n    require x > 0;\n}\n"
+            "before quic.recv {\n    ensure acked;\n}\n"
+        )
         indexer = _make_indexer(graph=scoped_graph)
         lenses = compute_code_lenses(indexer, _abs("shared.ivy"), source)
         titles = [l.command.title for l in lenses if l.command]
@@ -177,7 +183,10 @@ class TestActiveScopeFiltersLenses:
 
     def test_switching_scope_changes_lenses(self, scoped_graph):
         """Switching from scope A to scope B changes which actions get lenses."""
-        source = "before quic.send {\n    require x > 0;\n}\nbefore quic.recv {\n    ensure acked;\n}\n"
+        source = (
+            "before quic.send {\n    require x > 0;\n}\n"
+            "before quic.recv {\n    ensure acked;\n}\n"
+        )
         indexer = _make_indexer(graph=scoped_graph)
 
         # Scope A: only quic.send
@@ -196,7 +205,10 @@ class TestActiveScopeFiltersLenses:
 
     def test_clearing_scope_restores_global_lenses(self, scoped_graph):
         """set_active_test(None) restores unscoped behavior."""
-        source = "before quic.send {\n    require x > 0;\n}\nbefore quic.recv {\n    ensure acked;\n}\n"
+        source = (
+            "before quic.send {\n    require x > 0;\n}\n"
+            "before quic.recv {\n    ensure acked;\n}\n"
+        )
         indexer = _make_indexer(graph=scoped_graph)
 
         scoped_graph.set_active_test(_abs("test_a.ivy"))
@@ -241,7 +253,10 @@ class TestScopedStateVarReads:
 
         scoped_graph.set_active_test(_abs("test_a.ivy"))
 
-        source = "before quic.send {\n    require connected;\n}\nbefore quic.recv {\n    ensure acked;\n}\n"
+        source = (
+            "before quic.send {\n    require connected;\n}\n"
+            "before quic.recv {\n    ensure acked;\n}\n"
+        )
         indexer = _make_indexer(graph=scoped_graph)
         lenses = compute_code_lenses(indexer, fp_shared, source)
 
@@ -309,7 +324,10 @@ class TestNctCodeLensLabels:
         ), f"Expected [ASSUMPTION] in titles: {titles}"
 
     def test_nct_label_format_per_requirement_tags(self):
-        """Labels show per-requirement NCT: require+before=[ASSUMPTION], ensure+before=[GUARANTEE]."""
+        """Labels show per-requirement NCT tags.
+
+        require+before=[ASSUMPTION], ensure+before=[GUARANTEE].
+        """
         model = ScopedRequirementModel()
         req1 = _make_req(_abs("/f.ivy"), 10, "require", "x > 0", "quic.send")
         req2 = _make_req(_abs("/f.ivy"), 20, "ensure", "y > 0", "quic.send")
@@ -329,7 +347,10 @@ class TestNctCodeLensLabels:
         model.set_active_test(_abs("/test.ivy"))
 
         indexer = _make_indexer(graph=model)
-        source = "before quic.send {\n    require x > 0;\n}\nafter quic.send {\n    ensure y > 0;\n}\n"
+        source = (
+            "before quic.send {\n    require x > 0;\n}\n"
+            "after quic.send {\n    ensure y > 0;\n}\n"
+        )
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
         titles = [l.command.title for l in lenses if l.command]
         assert any(

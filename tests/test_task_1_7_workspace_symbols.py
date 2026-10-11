@@ -366,7 +366,7 @@ class TestSearchSymbolsRelevanceSorting:
         assert result[0].qualified_name == "cid"
 
     def test_prefix_before_substring(self):
-        """Query 'frame' returns 'frame_type' (prefix) before 'quic_frame' (substring)."""
+        """Query 'frame' ranks 'frame_type' (prefix) before 'quic_frame' (substring)."""
         flat = [
             self._make_flat("quic_frame"),
             self._make_flat("frame_type"),

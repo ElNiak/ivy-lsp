@@ -1,4 +1,4 @@
-"""Extended LSP navigation tests (goToDefinition, findReferences, hover, documentSymbol).
+"""Extended LSP navigation: goToDefinition, findReferences, hover, documentSymbol.
 
 Tests the core LSP feature functions directly (not through the server),
 covering scenarios from the testing plan Parts 1A-1E.
@@ -69,7 +69,8 @@ class TestGoToDefinitionSimple:
         """Dotted name lookup fails, falls back to last component."""
         result = _FakeSymbolResult("/a/conn.ivy", 5, 0, 5, 4)
         indexer = _make_indexer()
-        # First call with "quic_stack.send" returns empty, second with "send" returns result
+        # First call with "quic_stack.send" returns empty, second with "send" returns
+        # result
         indexer.lookup_symbol.side_effect = [[], [result]]
         source = "#lang ivy1.7\n\nquic_stack.send\n".split("\n")
         pos = lsp.Position(line=2, character=12)  # on "send" part

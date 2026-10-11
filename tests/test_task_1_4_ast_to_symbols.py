@@ -714,9 +714,10 @@ export send
 """
         symbols = _parse_and_convert(source)
         export_syms = [s for s in symbols if s.kind == SymbolKind.Event]
-        assert (
-            len(export_syms) >= 1
-        ), f"Expected at least 1 Event symbol, got: {[(s.name, s.kind) for s in symbols]}"
+        assert len(export_syms) >= 1, (
+            "Expected at least 1 Event symbol, got: "
+            f"{[(s.name, s.kind) for s in symbols]}"
+        )
         # Name should be 'send', not 'export send'
         assert (
             export_syms[0].name == "send"
@@ -791,9 +792,10 @@ class TestAttributeDecl:
         source = "#lang ivy1.7\n\nattribute radix = 16\n"
         symbols = _parse_and_convert(source)
         sym = _find_symbol(symbols, "radix", SymbolKind.Constant)
-        assert (
-            sym is not None
-        ), f"Expected Constant symbol 'radix', got: {[(s.name, s.kind) for s in symbols]}"
+        assert sym is not None, (
+            "Expected Constant symbol 'radix', got: "
+            f"{[(s.name, s.kind) for s in symbols]}"
+        )
         assert sym.kind == SymbolKind.Constant
 
     def test_attribute_detail_contains_value(self):

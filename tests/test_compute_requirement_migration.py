@@ -189,7 +189,7 @@ class TestRelatedLocationShape:
 
 
 class TestCanonicalCodes:
-    """Spot-check that the three emitted codes are exactly the expected canonical ones."""
+    """Spot-check that the three emitted codes are exactly the canonical ones."""
 
     def test_nomonitor_code_value(self, tmp_path):
         graph = RequirementGraph()

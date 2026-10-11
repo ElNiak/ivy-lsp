@@ -1,4 +1,4 @@
-"""Inline pattern checks (_finalize, exported-action monitor) inside compute_diagnostics.
+"""Inline pattern checks (_finalize, exported-action monitor) in compute_diagnostics.
 
 The pattern checks now emit IvyDiagnostic with registered codes.
 The function returns List[lsp.Diagnostic]; the check is that the
@@ -26,7 +26,8 @@ pytestmark = pytest.mark.unit
 
 # Source that:
 #  - triggers _finalize check  (file named "test_*", has export action, no _finalize)
-#  - triggers noMonitor check  (action foo defined AND exported, no before/after monitor)
+#  - triggers noMonitor check  (action foo defined AND exported, no before/after
+#    monitor)
 SOURCE_EXPORT_NO_MONITOR_NO_FINALIZE = (
     "#lang ivy1.7\n" "action foo = { }\n" "export action foo\n"
 )
@@ -42,7 +43,7 @@ def _make_parse_result_success() -> MagicMock:
 
 
 def test_missing_finalize_emits_registered_code(tmp_path: Path):
-    """_finalize check must produce a diagnostic with code ivy.action.missingFinalize."""
+    """The _finalize check must produce an ivy.action.missingFinalize diagnostic."""
     f = tmp_path / "test_foo.ivy"
     f.write_text(SOURCE_EXPORT_NO_MONITOR_NO_FINALIZE)
 
