@@ -122,8 +122,8 @@ class TestRunIvySubprocess:
         )
         assert result.success is True
         lines = result.output_lines
-        assert any("err" in l for l in lines)
-        assert any("out" in l for l in lines)
+        assert any("err" in line for line in lines)
+        assert any("out" in line for line in lines)
 
 
 # ---------------------------------------------------------------------------

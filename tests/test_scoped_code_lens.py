@@ -122,7 +122,7 @@ class TestNoActiveScopeFallsBack:
         )
         indexer = _make_indexer(graph=scoped_graph)
         lenses = compute_code_lenses(indexer, _abs("shared.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert len(titles) == 2
 
     def test_plain_requirement_graph_ignores_scoping(self):
@@ -148,7 +148,7 @@ class TestActiveScopeFiltersLenses:
         source = "before quic.send {\n    require connected;\n}\n"
         indexer = _make_indexer(graph=scoped_graph)
         lenses = compute_code_lenses(indexer, _abs("shared.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert len(titles) == 1
         assert "2 require" in titles[0]  # req_a1 + req_s1
 
@@ -158,7 +158,7 @@ class TestActiveScopeFiltersLenses:
         source = "before quic.recv {\n    ensure acked;\n}\n"
         indexer = _make_indexer(graph=scoped_graph)
         lenses = compute_code_lenses(indexer, _abs("shared.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert len(titles) == 0
 
     def test_mixed_source_only_exported_gets_lens(self, scoped_graph):
@@ -170,7 +170,7 @@ class TestActiveScopeFiltersLenses:
         )
         indexer = _make_indexer(graph=scoped_graph)
         lenses = compute_code_lenses(indexer, _abs("shared.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert len(titles) == 1
         assert "require" in titles[0]
 
@@ -185,14 +185,14 @@ class TestActiveScopeFiltersLenses:
         # Scope A: only quic.send
         scoped_graph.set_active_test(_abs("test_a.ivy"))
         lenses_a = compute_code_lenses(indexer, _abs("shared.ivy"), source)
-        titles_a = [l.command.title for l in lenses_a if l.command]
+        titles_a = [lens.command.title for lens in lenses_a if lens.command]
         assert len(titles_a) == 1
         assert "require" in titles_a[0]
 
         # Scope B: only quic.recv
         scoped_graph.set_active_test(_abs("test_b.ivy"))
         lenses_b = compute_code_lenses(indexer, _abs("shared.ivy"), source)
-        titles_b = [l.command.title for l in lenses_b if l.command]
+        titles_b = [lens.command.title for lens in lenses_b if lens.command]
         assert len(titles_b) == 1
         assert "ensure" in titles_b[0]
 
@@ -254,7 +254,7 @@ class TestScopedStateVarReads:
         lenses = compute_code_lenses(indexer, fp_shared, source)
 
         # Only quic.send lens should appear, reading 1 state var (sv_conn)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert len(titles) == 1
         assert "reads 1 state var" in titles[0]
 
@@ -286,7 +286,7 @@ class TestNctCodeLensLabels:
         indexer = _make_indexer(graph=model)
         source = "before quic.send {\n    require x > 0;\n}\n"
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert any(
             "[ASSUMPTION]" in t for t in titles
         ), f"Expected [ASSUMPTION] in titles: {titles}"
@@ -311,7 +311,7 @@ class TestNctCodeLensLabels:
         indexer = _make_indexer(graph=model)
         source = "before tls.handshake {\n    require tls_ready;\n}\n"
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert any(
             "[ASSUMPTION]" in t for t in titles
         ), f"Expected [ASSUMPTION] in titles: {titles}"
@@ -345,7 +345,7 @@ class TestNctCodeLensLabels:
             "after quic.send {\n    ensure y > 0;\n}\n"
         )
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert any(
             "require [ASSUMPTION]" in t and "ensure [GUARANTEE]" in t for t in titles
         ), f"Expected per-requirement NCT format in titles: {titles}"
@@ -360,7 +360,7 @@ class TestNctCodeLensLabels:
         indexer = _make_indexer(graph=model)
         source = "before quic.send {\n    require x > 0;\n}\n"
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         for t in titles:
             assert "[GUARANTEE]" not in t, f"Unexpected NCT tag in unscoped lens: {t}"
             assert "[ASSUMPTION]" not in t, f"Unexpected NCT tag in unscoped lens: {t}"
@@ -385,7 +385,7 @@ class TestNctCodeLensLabels:
         indexer = _make_indexer(graph=model)
         source = "before internal.action {\n    require x > 0;\n}\n"
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         assert (
             len(titles) == 0
         ), f"Internal action should produce no lens, got: {titles}"
@@ -400,7 +400,7 @@ class TestNctCodeLensLabels:
         indexer = _make_indexer(graph=graph)
         source = "before quic.send {\n    require x > 0;\n}\n"
         lenses = compute_code_lenses(indexer, _abs("/f.ivy"), source)
-        titles = [l.command.title for l in lenses if l.command]
+        titles = [lens.command.title for lens in lenses if lens.command]
         for t in titles:
             assert (
                 "[GUARANTEE]" not in t

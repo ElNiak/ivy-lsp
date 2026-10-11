@@ -43,7 +43,9 @@ class TestRfcTagLenses:
         lenses = compute_code_lenses(indexer, "test.ivy", source, model)
 
         rfc_lenses = [
-            l for l in lenses if "RFC:" in (l.command.title if l.command else "")
+            lens
+            for lens in lenses
+            if "RFC:" in (lens.command.title if lens.command else "")
         ]
         assert len(rfc_lenses) == 1
         assert "rfc9000:4.1" in rfc_lenses[0].command.title
@@ -64,7 +66,9 @@ class TestRfcTagLenses:
         lenses = compute_code_lenses(indexer, "test.ivy", source, model)
 
         rfc_lenses = [
-            l for l in lenses if "RFC:" in (l.command.title if l.command else "")
+            lens
+            for lens in lenses
+            if "RFC:" in (lens.command.title if lens.command else "")
         ]
         assert len(rfc_lenses) == 1
         assert "[rfc9000:99.1]" in rfc_lenses[0].command.title
@@ -102,10 +106,10 @@ class TestCoverageSummaryLens:
         lenses = compute_code_lenses(indexer, "test.ivy", source, model)
 
         coverage_lenses = [
-            l
-            for l in lenses
-            if l.range.start.line == 0
-            and "covered" in (l.command.title if l.command else "")
+            lens
+            for lens in lenses
+            if lens.range.start.line == 0
+            and "covered" in (lens.command.title if lens.command else "")
         ]
         assert len(coverage_lenses) == 1
         assert "RFC9000: 1/2 covered" in coverage_lenses[0].command.title
@@ -117,9 +121,9 @@ class TestCoverageSummaryLens:
         lenses = compute_code_lenses(indexer, "test.ivy", source, model)
 
         coverage_lenses = [
-            l
-            for l in lenses
-            if l.range.start.line == 0
-            and "covered" in (l.command.title if l.command else "")
+            lens
+            for lens in lenses
+            if lens.range.start.line == 0
+            and "covered" in (lens.command.title if lens.command else "")
         ]
         assert len(coverage_lenses) == 0

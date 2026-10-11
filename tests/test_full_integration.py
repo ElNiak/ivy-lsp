@@ -349,7 +349,9 @@ class TestCodeLensIntegration:
 
         lenses = compute_code_lenses(indexer, "test.ivy", "#lang ivy1.7\n", model)
         coverage = [
-            l for l in lenses if "covered" in (l.command.title if l.command else "")
+            lens
+            for lens in lenses
+            if "covered" in (lens.command.title if lens.command else "")
         ]
         assert len(coverage) == 1
         assert "RFC9000: 0/1 covered" in coverage[0].command.title
