@@ -71,9 +71,9 @@ async def _call(mcp, tool: str, args: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 
-async def test_a_verify_run_and_its_cache_hit_carry_one_pointer(caller):
-    _bgp_workspace(caller)
-    mcp = get_mcp_app(workspace_root=str(caller))
+async def test_a_verify_run_and_its_cache_hit_carry_one_pointer(tmp_path):
+    _bgp_workspace(tmp_path)
+    mcp = get_mcp_app(workspace_root=str(tmp_path))
     call = {"relative_path": _REL, "use_cache": True, "protocol": "bgp"}
     stub = _copies_of(_run(_LONG))
     with patch(_CHECKER_PATCH, stub), patch(_IMPORTABLE_PATCH, return_value=True):
@@ -83,21 +83,21 @@ async def test_a_verify_run_and_its_cache_hit_carry_one_pointer(caller):
     assert stub.await_count == 1 and cached["cached"] is True
     assert fresh["preserved_output"] == cached["preserved_output"]
     assert fresh["preserved_output"]["protocol"] == "bgp"
-    home = caller / "protocol-testing" / "bgp"
+    home = tmp_path / "protocol-testing" / "bgp"
     assert _bytes_of(home, fresh["preserved_output"]) == _LONG.encode()
     assert "raw_output" not in fresh, "the compact strip still applies"
 
 
-async def test_a_verify_run_naming_no_protocol_preserves_nothing(caller):
-    _bgp_workspace(caller)
-    mcp = get_mcp_app(workspace_root=str(caller))
+async def test_a_verify_run_naming_no_protocol_preserves_nothing(tmp_path):
+    _bgp_workspace(tmp_path)
+    mcp = get_mcp_app(workspace_root=str(tmp_path))
     with (
         patch(_CHECKER_PATCH, _copies_of(_run(_LONG))),
         patch(_IMPORTABLE_PATCH, return_value=True),
     ):
         data = await _call(mcp, "ivy_verify", {"relative_path": _REL})
     _not_preserved(data["preserved_output"], "no protocol named")
-    assert list(caller.rglob("preserved")) == []
+    assert list(tmp_path.rglob("preserved")) == []
 
 
 def _verify_host(root: Path, raw: str):
@@ -107,20 +107,20 @@ def _verify_host(root: Path, raw: str):
     return safe_tool(ivy_verify, ctx=MockToolContext(root=str(root)))
 
 
-async def test_the_host_preserves_before_handing_a_delegator_a_cut(caller):
-    home = caller / "protocol-testing" / "bgp"
+async def test_the_host_preserves_before_handing_a_delegator_a_cut(tmp_path):
+    home = tmp_path / "protocol-testing" / "bgp"
     home.mkdir(parents=True)
     meta = {"ivy-lsp/full-output": {"max_file_bytes": 200}}
-    result = await _verify_host(caller, _LONG)(
+    result = await _verify_host(tmp_path, _LONG)(
         relative_path=_REL, protocol="bgp", mcp_ctx=_ctx(meta, over_http=True)
     )
     assert len(result["raw_output"].encode()) < len(_LONG.encode())
     assert _bytes_of(home, result["preserved_output"]) == _LONG.encode()
 
 
-async def test_a_verify_result_no_check_produced_carries_no_field(caller):
-    (caller / "protocol-testing" / "bgp").mkdir(parents=True)
-    result = await _verify_host(caller, "")(
+async def test_a_verify_result_no_check_produced_carries_no_field(tmp_path):
+    (tmp_path / "protocol-testing" / "bgp").mkdir(parents=True)
+    result = await _verify_host(tmp_path, "")(
         relative_path=_REL, protocol="bgp", mcp_ctx=_ctx(None, over_http=False)
     )
     assert "preserved_output" not in result
@@ -138,9 +138,9 @@ _COMPILED = {
 }
 
 
-async def _compile(caller, **args) -> dict:
-    _bgp_workspace(caller)
-    mcp = get_mcp_app(workspace_root=str(caller))
+async def _compile(tmp_path, **args) -> dict:
+    _bgp_workspace(tmp_path)
+    mcp = get_mcp_app(workspace_root=str(tmp_path))
 
     async def _one(**_kwargs):
         return dict(_COMPILED)
@@ -152,28 +152,28 @@ async def _compile(caller, **args) -> dict:
         return await _call(mcp, "ivy_compile", {"relative_path": _REL, **args})
 
 
-async def test_a_compile_naming_its_protocol_preserves_its_output_whole(caller):
-    data = await _compile(caller, protocol="bgp")
-    home = caller / "protocol-testing" / "bgp"
+async def test_a_compile_naming_its_protocol_preserves_its_output_whole(tmp_path):
+    data = await _compile(tmp_path, protocol="bgp")
+    home = tmp_path / "protocol-testing" / "bgp"
     assert _bytes_of(home, data["preserved_output"]) == _COMPILED["raw_output"].encode()
     assert data["raw_output"] == _COMPILED["raw_output"]
 
 
-async def test_a_compile_naming_no_protocol_preserves_nothing(caller):
-    data = await _compile(caller)
+async def test_a_compile_naming_no_protocol_preserves_nothing(tmp_path):
+    data = await _compile(tmp_path)
     _not_preserved(data["preserved_output"], "no protocol named")
 
 
-async def test_a_compile_whose_protocol_names_no_home_preserves_nothing(caller):
-    data = await _compile(caller, protocol="quic")
+async def test_a_compile_whose_protocol_names_no_home_preserves_nothing(tmp_path):
+    data = await _compile(tmp_path, protocol="quic")
     _not_preserved(data["preserved_output"], "names no home")
 
 
-async def test_the_compile_tool_takes_an_optional_protocol(caller):
+async def test_the_compile_tool_takes_an_optional_protocol(tmp_path):
     from ivy_lsp.mcp.context import ToolContext
     from ivy_lsp.mcp.server import create_mcp_app
 
-    app = create_mcp_app(ToolContext(root=str(caller)))
+    app = create_mcp_app(ToolContext(root=str(tmp_path)))
     tool = {t.name: t for t in await app.list_tools()}["ivy_compile"]
     assert "protocol" in tool.inputSchema["properties"]
     assert "protocol" not in tool.inputSchema.get("required", [])
@@ -310,7 +310,7 @@ def test_an_iut_refusal_before_the_run_carries_no_field(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-async def _delegate(caller, tool: str, structured: dict) -> dict:
+async def _delegate(tmp_path, tool: str, structured: dict) -> dict:
     _hold_host()
     reply = CallToolResult(
         content=[TextContent(type="text", text="rendered by the host")],
@@ -324,24 +324,26 @@ async def _delegate(caller, tool: str, structured: dict) -> dict:
 
 
 @pytest.mark.parametrize("tool", _FOUR)
-async def test_a_hosts_field_is_passed_on_as_it_came(caller, tool):
+async def test_a_hosts_field_is_passed_on_as_it_came(tmp_path, tool):
     pointer = {
         "digest": "ab" * 32,
         "size": 3,
         "sub_kind": "tool_output",
         "protocol": "bgp",
     }
-    data = await _delegate(caller, tool, {"success": True, "preserved_output": pointer})
+    data = await _delegate(
+        tmp_path, tool, {"success": True, "preserved_output": pointer}
+    )
     assert data["preserved_output"] == pointer
 
 
 @pytest.mark.parametrize("tool", _FOUR)
-async def test_a_host_result_with_no_field_says_none_came_back(caller, tool):
-    data = await _delegate(caller, tool, {"success": True})
+async def test_a_host_result_with_no_field_says_none_came_back(tmp_path, tool):
+    data = await _delegate(tmp_path, tool, {"success": True})
     _not_preserved(data["preserved_output"], "returned no preservation field")
     assert data["preserved_output"] == preserved.REASON_NO_FIELD
 
 
-async def test_another_tools_delegated_result_gains_no_field(caller):
-    data = await _delegate(caller, "ivy_model_info", {"success": True})
+async def test_another_tools_delegated_result_gains_no_field(tmp_path):
+    data = await _delegate(tmp_path, "ivy_model_info", {"success": True})
     assert "preserved_output" not in data
