@@ -517,6 +517,20 @@ class TestEveryParameterIsDescribed:
             assert fragment in text
 
     @pytest.mark.asyncio
+    async def test_workflow_state_state_field_states_the_hand_kept_rule(self, app):
+        tool = await _tool(app, "ivy_workflow_state")
+        text = tool.inputSchema["properties"]["state"]["description"]
+        for fragment in (
+            "`decisions`",
+            "`layers`",
+            "`tracks`",
+            "`open_items`",
+            "kept",
+            "refused",
+        ):
+            assert fragment in text
+
+    @pytest.mark.asyncio
     async def test_coverage_relative_path_field_carries_the_full_resolution_rule(
         self, app
     ):

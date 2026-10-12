@@ -329,6 +329,156 @@ async def test_set_build_persists_state_to_file(workflow_tool):
 
 
 # ---------------------------------------------------------------------------
+# set_build: the four hand-kept blocks stay exactly as written
+# ---------------------------------------------------------------------------
+
+_HAND_KEPT = {
+    "decisions": ["Track 1 before Track 2", "New sections: 4.1, 6.4"],
+    "layers": {"bgp_fsm": {"file": "bgp_stack/bgp_fsm.ivy", "status": "exists"}},
+    "open_items": ["RESOLVED: every gate owed on the collision work"],
+    "tracks": {"track1_annotations": {"status": "complete", "targets": 11}},
+}
+_SCAFFOLD = {"methodology": "nct", "protocol": "bgp", "workflow": "build"}
+
+
+def _build_file(tmp_path: Path) -> Path:
+    return tmp_path / "protocol-testing" / "bgp" / ".panther-ivy" / "build-state.yaml"
+
+
+def _seed_build_state(tmp_path: Path, state: dict) -> bytes:
+    """Write *state* the way the engine's dumper does; return the bytes."""
+    path = _build_file(tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(state, default_flow_style=False))
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("key", sorted(_HAND_KEPT))
+@pytest.mark.asyncio
+async def test_set_build_keeps_an_omitted_hand_kept_block_as_written(
+    workflow_tool, key
+):
+    tool_fn, ctx, tmp_path = workflow_tool
+    _seed_build_state(tmp_path, {**_HAND_KEPT, **_SCAFFOLD})
+    state = {k: v for k, v in _HAND_KEPT.items() if k != key}
+    state.update(_SCAFFOLD, methodology="nact", effort="e-0123456789ab")
+
+    result = await tool_fn(action="set_build", protocol="bgp", state=json.dumps(state))
+
+    assert result["success"] is True
+    text = _build_file(tmp_path).read_text()
+    assert yaml.safe_dump({key: _HAND_KEPT[key]}, default_flow_style=False) in text
+    on_disk = yaml.safe_load(text)
+    assert on_disk == {**_HAND_KEPT, **state}
+
+
+@pytest.mark.asyncio
+async def test_set_build_accepts_hand_kept_blocks_sent_unchanged(workflow_tool):
+    tool_fn, ctx, tmp_path = workflow_tool
+    _seed_build_state(tmp_path, {**_HAND_KEPT, **_SCAFFOLD})
+    state = {**_HAND_KEPT, **_SCAFFOLD, "methodology": "nsct"}
+
+    result = await tool_fn(action="set_build", protocol="bgp", state=json.dumps(state))
+
+    assert result["success"] is True
+    assert yaml.safe_load(_build_file(tmp_path).read_text()) == state
+
+
+@pytest.mark.parametrize("key", sorted(_HAND_KEPT))
+@pytest.mark.asyncio
+async def test_set_build_refuses_a_changed_hand_kept_block(workflow_tool, key):
+    tool_fn, ctx, tmp_path = workflow_tool
+    before = _seed_build_state(tmp_path, {**_HAND_KEPT, **_SCAFFOLD})
+    state = {**_HAND_KEPT, **_SCAFFOLD, key: ["something else"]}
+
+    result = await tool_fn(action="set_build", protocol="bgp", state=json.dumps(state))
+
+    assert result["success"] is False
+    assert f"`{key}`" in result["message"]
+    assert "stays exactly as written" in result["message"]
+    assert _build_file(tmp_path).read_bytes() == before
+
+
+@pytest.mark.parametrize("key", sorted(_HAND_KEPT))
+@pytest.mark.asyncio
+async def test_set_build_refuses_a_hand_kept_key_the_file_lacks(workflow_tool, key):
+    tool_fn, ctx, tmp_path = workflow_tool
+    before = _seed_build_state(tmp_path, dict(_SCAFFOLD))
+    state = {**_SCAFFOLD, key: []}
+
+    result = await tool_fn(action="set_build", protocol="bgp", state=json.dumps(state))
+
+    assert result["success"] is False
+    assert f"`{key}`" in result["message"]
+    assert _build_file(tmp_path).read_bytes() == before
+
+
+@pytest.mark.parametrize("key", sorted(_HAND_KEPT))
+@pytest.mark.asyncio
+async def test_set_build_refuses_a_hand_kept_key_in_a_home_without_build_state(
+    workflow_tool, key
+):
+    tool_fn, ctx, tmp_path = workflow_tool
+    state = {**_SCAFFOLD, key: _HAND_KEPT[key]}
+
+    result = await tool_fn(action="set_build", protocol="bgp", state=json.dumps(state))
+
+    assert result["success"] is False
+    assert f"`{key}`" in result["message"]
+    assert not (tmp_path / "protocol-testing" / "bgp" / ".panther-ivy").exists()
+
+
+@pytest.mark.asyncio
+async def test_set_build_names_every_offending_key_in_one_refusal(workflow_tool):
+    tool_fn, ctx, tmp_path = workflow_tool
+    state = {**_SCAFFOLD, **_HAND_KEPT}
+
+    result = await tool_fn(action="set_build", protocol="bgp", state=json.dumps(state))
+
+    assert result["success"] is False
+    for key in _HAND_KEPT:
+        assert f"`{key}`" in result["message"]
+
+
+@pytest.mark.asyncio
+async def test_set_build_writes_effort_and_the_scaffold_keys_with_no_hand_kept_block(
+    workflow_tool,
+):
+    tool_fn, ctx, tmp_path = workflow_tool
+    state = {
+        **_SCAFFOLD,
+        "started": "2026-04-14T15:28:00Z",
+        "effort": "e-0123456789ab",
+    }
+
+    result = await tool_fn(action="set_build", protocol="bgp", state=json.dumps(state))
+
+    assert result["success"] is True
+    assert yaml.safe_load(_build_file(tmp_path).read_text()) == state
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["decisions: [never closed\n", "- a list, not a mapping\n"],
+    ids=["unparseable", "not-a-mapping"],
+)
+@pytest.mark.asyncio
+async def test_set_build_refuses_over_an_unreadable_build_state(workflow_tool, content):
+    tool_fn, ctx, tmp_path = workflow_tool
+    path = _build_file(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text(content)
+
+    result = await tool_fn(
+        action="set_build", protocol="bgp", state=json.dumps(dict(_SCAFFOLD))
+    )
+
+    assert result["success"] is False
+    assert "build-state.yaml" in result["message"]
+    assert path.read_text() == content
+
+
+# ---------------------------------------------------------------------------
 # clear: response is minimal
 # ---------------------------------------------------------------------------
 

@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 _STATE_DIR = ".panther-ivy"
 _ACTIVE_WORKFLOW_FILE = "active-workflow"
 _BUILD_STATE_FILE = "build-state.yaml"
+# The build state's hand-kept blocks: set_build keeps each exactly as written.
+_HAND_KEPT_BUILD_KEYS = ("decisions", "layers", "open_items", "tracks")
 _JOURNAL_FILE = "workflow-journal.yaml"
 _JOURNAL_ARCHIVE_DIR = "journal-archive"
 
@@ -749,7 +751,10 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
             str | dict | None,
             Field(
                 description='JSON-encoded dict. For action="set_build": the '
-                'build state. For action="append_journal": the event payload. '
+                "build state, which replaces the file; leave out `decisions`, "
+                "`layers`, `tracks` and `open_items` and the blocks on disk are "
+                "kept, since a change to one is refused. "
+                'For action="append_journal": the event payload. '
                 'For action="record": the act\'s fields.'
             ),
         ] = None,
@@ -888,7 +893,8 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         - set — start a workflow (workflow, phase, protocol)
         - get — the active flag
         - clear — end it with an ``outcome``
-        - get_build / set_build — the build-state dict
+        - get_build / set_build — the build-state dict; set_build keeps the
+          hand-kept blocks a state leaves out and refuses a change to one
         - append_journal — one event
         - get_journal — the last N entries
         - record — one act on the home's tickets or efforts (``act``)
@@ -1160,6 +1166,66 @@ def _handle_get_build(ctx: Any, protocol: str | None) -> dict:
     }
 
 
+def _keep_hand_kept_blocks(
+    filepath: str, state: dict
+) -> tuple[dict | None, dict | None]:
+    """Carry the file's hand-kept blocks into *state*, or refuse the write.
+
+    A hand-kept block stays exactly as written. A state that leaves one out
+    keeps the block on disk; a state that changes one, or names one the file
+    never had, is refused.
+
+    Args:
+        filepath: The home's ``build-state.yaml``; it need not exist.
+        state: The build state the caller asked to write.
+
+    Returns:
+        ``(merged, None)`` when the write may go ahead, else ``(None, refusal)``.
+        A file that cannot be read cannot say which blocks it holds, so it is
+        never written over.
+    """
+    try:
+        with open(filepath, encoding="utf-8") as f:
+            on_disk = yaml.safe_load(f)
+    except FileNotFoundError:
+        on_disk = None
+    except (OSError, yaml.YAMLError) as exc:
+        reason = " ".join(str(exc).split())
+        return None, error_response(
+            f"set_build refuses to write over {_BUILD_STATE_FILE}: it cannot be "
+            f"read ({reason}), so the hand-kept blocks it may hold would be lost. "
+            "Repair the file by hand. Nothing was written."
+        )
+    if on_disk is None:
+        on_disk = {}
+    if not isinstance(on_disk, dict):
+        return None, error_response(
+            f"set_build refuses to write over {_BUILD_STATE_FILE}: its top level "
+            f"is a {type(on_disk).__name__}, not a mapping, so the hand-kept "
+            "blocks it may hold would be lost. Repair the file by hand. Nothing "
+            "was written."
+        )
+
+    merged = dict(state)
+    offending = []
+    for key in _HAND_KEPT_BUILD_KEYS:
+        if key not in state:
+            if key in on_disk:
+                merged[key] = on_disk[key]
+        elif key not in on_disk or state[key] != on_disk[key]:
+            offending.append(key)
+    if offending:
+        names = ", ".join(f"`{key}`" for key in offending)
+        noun = "block" if len(offending) == 1 else "blocks"
+        return None, error_response(
+            f"set_build refuses a change to the hand-kept {names} {noun}: a "
+            "hand-kept block stays exactly as written, and a build state without "
+            "one never gains it. Leave the key out of `state` to keep what is on "
+            "disk. Nothing was written."
+        )
+    return merged, None
+
+
 def _handle_set_build(
     ctx: Any, protocol: str | None, state_json: str | dict | None
 ) -> dict:
@@ -1183,9 +1249,16 @@ def _handle_set_build(
         return refusal
     assert protocol_dir is not None
 
-    state_path = _ensure_state_dir(protocol_dir)
-    filepath = os.path.join(state_path, _BUILD_STATE_FILE)
-    _dump_yaml_atomic(filepath, state_dict)
+    # Checked before the state directory is made, so a refused write leaves a
+    # home that had none without one.
+    filepath = os.path.join(_state_dir(protocol_dir), _BUILD_STATE_FILE)
+    merged, refusal = _keep_hand_kept_blocks(filepath, state_dict)
+    if refusal is not None:
+        return refusal
+    assert merged is not None
+
+    _ensure_state_dir(protocol_dir)
+    _dump_yaml_atomic(filepath, merged)
 
     logger.info("Build state written in %s", protocol_dir)
     return {
