@@ -156,7 +156,6 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
     "gate_dispatched": {
         "required": ("gate", "trigger", "artifact"),
         "optional": (
-            "layer",
             "methodology",
             "artifacts",
             "tool_name",

@@ -652,6 +652,34 @@ async def test_gate_dispatched_preserved_output_is_a_documented_key(workflow_too
 
 
 @pytest.mark.asyncio
+async def test_gate_dispatched_layer_is_an_extra_key_now(workflow_tool):
+    """A build's blueprint is work tickets, so no gate row names a layer.
+
+    A writer that still sends ``layer`` is drift, flagged the closed-type
+    way: warned, and the row is written.
+    """
+    tool_fn, _ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="gate_dispatched",
+        state=json.dumps(
+            {
+                "gate": "g2",
+                "trigger": "t",
+                "artifact": "bgp/bgp_fsm.ivy",
+                "layer": "bgp_fsm",
+            }
+        ),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert any("layer" in w for w in result.get("warnings", [])), result
+    assert _journal_payloads(tmp_path)[-1]["layer"] == "bgp_fsm"
+
+
+@pytest.mark.asyncio
 async def test_gate_dispatched_g6_batch_fields_are_documented(workflow_tool):
     """Hook-review ticket 33, the user's ruling 1 at landing (2026-09-22).
 
