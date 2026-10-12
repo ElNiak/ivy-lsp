@@ -17,6 +17,10 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- `gate_dispatched` takes an optional `preserved_output`: a verification or
+  trace-analysis gate's dispatch row carries the judged run's preserved output, the
+  pointer or the reason nothing was kept, which the plugin's gate tally writer cites
+  in the gate's determination. Mirrors the plugin's registry.
 - `pending_dispatch` and `workflow_resumed` are no longer registered journal event
   types. `ivy_workflow_state(action="append_journal")` refuses either as an unknown
   event type, as it refuses `context_switch`: after a SOUND plan gate the plugin's

@@ -617,6 +617,41 @@ async def test_gate_dispatched_observed_action_is_capped_free_text(workflow_tool
 
 
 @pytest.mark.asyncio
+async def test_gate_dispatched_preserved_output_is_a_documented_key(workflow_tool):
+    """A G4 or G5 dispatch carries the judged run's preserved output.
+
+    The gate's determination cites the tool output the critics judged, and the
+    dispatch row is where it is found; the pointer or the reason it is absent
+    is written as given, with no extra-key warning.
+    """
+    tool_fn, _ctx, tmp_path = workflow_tool
+    pointer = {
+        "digest": "ab" * 32,
+        "size": 7,
+        "sub_kind": "tool_output",
+        "protocol": "bgp",
+    }
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="gate_dispatched",
+        state=json.dumps(
+            {
+                "gate": "g4",
+                "trigger": "t",
+                "artifact": "bgp/bgp_test.ivy",
+                "preserved_output": pointer,
+            }
+        ),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert "warnings" not in result
+    assert _journal_payloads(tmp_path)[-1]["preserved_output"] == pointer
+
+
+@pytest.mark.asyncio
 async def test_gate_dispatched_g6_batch_fields_are_documented(workflow_tool):
     """Hook-review ticket 33, the user's ruling 1 at landing (2026-09-22).
 

@@ -166,6 +166,10 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
             "candidate_count",
             "since_ts",
             "turn_end_ts",
+            # G4 and G5: the judged run's preserved output, copied from the
+            # tool result by the plugin's dispatch hooks, which the gate's
+            # determination cites.
+            "preserved_output",
         ),
     },
     "gate_verdict": {
