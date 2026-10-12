@@ -20,8 +20,8 @@ from tests.test_tool_workflow_state import MockToolContext, _register_and_captur
 
 _FOOTER = (
     "Cannot see: questions asked without a framing · determinations refused for "
-    "naming no home · dismissed questions · rulings and gate verdicts from before "
-    "the record began"
+    "naming no home · questions dismissed in a session that ended without its end "
+    "hook · rulings and gate verdicts from before the record began"
 )
 
 

@@ -546,7 +546,7 @@ async def test_the_limitations_block_carries_the_fixed_cannot_see_list_and_store
     for item in (
         "questions asked without a framing",
         "determinations refused for naming no home",
-        "dismissed questions",
+        "questions dismissed in a session that ended without its end hook",
         "rulings and gate verdicts from before the record began",
     ):
         assert item in limitations

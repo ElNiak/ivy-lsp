@@ -42,7 +42,7 @@ DIRTY_NOT_COMPARED = "dirty at settling, not compared"
 CANNOT_SEE: tuple[str, ...] = (
     "questions asked without a framing",
     "determinations refused for naming no home",
-    "dismissed questions",
+    "questions dismissed in a session that ended without its end hook",
     "rulings and gate verdicts from before the record began",
 )
 
