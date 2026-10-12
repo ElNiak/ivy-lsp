@@ -40,12 +40,15 @@ class TestIndexSubcommand:
         mock_sys.stderr = sys.stderr
         mock_sys.exit = sys.exit
 
-        with patch("ivy_lsp.lsp.index_builder.cli_index", return_value=1):
+        # 3 is a code the real cli_index never returns (only 0 or 1), so the
+        # exit code can only have come from the patched call
+        with patch("ivy_lsp.lsp.index_builder.cli_index", return_value=3) as mock_cli:
             with pytest.raises(SystemExit) as exc_info:
                 from ivy_lsp.__main__ import main
 
                 main()
-            assert exc_info.value.code == 1
+            assert exc_info.value.code == 3
+            mock_cli.assert_called_once_with(["protocol-testing/quic/"])
 
 
 class TestDetectSubcommand:

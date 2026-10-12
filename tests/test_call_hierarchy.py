@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from lsprotocol import types as lsp
 
+from ivy_lsp.core.parsing.symbols import is_monitor_symbol
 from ivy_lsp.lsp.navigation.call_hierarchy import (
     get_incoming_calls,
     get_outgoing_calls,
@@ -123,15 +124,28 @@ class TestIncomingCalls:
         assert "process" in caller_names
 
     @pytest.mark.unit
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason=(
+            "the regex fallback skips every declaration line of 'connect', and"
+            " lookup_symbol returns the before block's header with the action's,"
+            " so the block's only mention is dropped before the monitor exemption"
+            " can admit it"
+        ),
+    )
     def test_before_is_incoming_caller(self, tmp_path):
         ws = _make_workspace(tmp_path, {"proto.ivy": SAMPLE_SOURCE})
         indexer = _index(ws)
         filepath = str(tmp_path / "proto.ivy")
         result = get_incoming_calls(indexer, "connect", filepath)
-        # "before connect" block should appear as an incoming caller
-        # The before block's symbol name is "connect" (the monitor target)
-        # It should show up as a caller since it references "connect"
-        assert len(result) >= 1
+        # The "before connect" block (header on line 10) is an incoming caller.
+        # It is keyed on being a monitor and on its line, not on its name:
+        # this fallback names it "connect", the semantic model "connect[before2]".
+        assert any(
+            is_monitor_symbol(call.from_.detail) and call.from_.range.start.line == 10
+            for call in result
+        )
 
     @pytest.mark.unit
     def test_no_callers_returns_empty(self, tmp_path):
