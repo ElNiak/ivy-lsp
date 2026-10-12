@@ -20,6 +20,7 @@ import yaml
 
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
+from ivy_lsp.mcp.tools.record_schema import RECORD_VALUE_ENUMS
 from tests.test_tool_workflow_state import (  # noqa: E402
     MockToolContext,
     _register_and_capture,
@@ -343,6 +344,19 @@ async def test_the_record_act_description_names_open_tickets_new_fields(tmp_path
 
     assert "`subject`" in clause and "{kind, value[, file]}" in clause
     assert "`citations`" in clause and "{path, commit[, lines]}" in clause
+
+
+async def test_every_subject_the_record_act_describes_names_its_kinds(tmp_path):
+    app = create_mcp_app(ToolContext(root=str(tmp_path)))
+    [tool] = [t for t in await app.list_tools() if t.name == "ivy_workflow_state"]
+    text = tool.inputSchema["properties"]["act"]["description"]
+    shape = "`subject` ({kind, value[, file]}"
+    kinds = "kind one of " + ", ".join(RECORD_VALUE_ENUMS["subject.kind"])
+    starts = [i for i in range(len(text)) if text.startswith(shape, i)]
+
+    assert len(starts) == 2, "open_ticket's subject and determine's"
+    for start in starts:
+        assert text[start + len(shape) :].startswith(", " + kinds + ")")
 
 
 async def test_a_ticket_file_is_written_through_a_tmp_temporary(tool, monkeypatch):
