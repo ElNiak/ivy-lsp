@@ -190,6 +190,42 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Added
 
+- `ivy_workflow_state(action="standing")` returns a home's Standing report, derived
+  afresh on every call and never kept: what is still undecided (open question and
+  research tickets, each open effort's fog), what is still to do (open work tickets),
+  and who decided the rest (one line per current answer, with counts by decider and by
+  Contribution, the latest gate determination per subject and gate with how many came
+  before, and a prompt where two current answers share a subject). A ticket line shows
+  its standing, frontier and deferred marks, its claim's age and each blocker's
+  standing; a blocker in another home is read for its standing only. `effort_id`
+  narrows to one effort, whose answers are reached only through its question tickets'
+  closes; `limit` shortens each section and the report says how many lines it left out
+  of which. A fixed footer names what the record cannot see and the home's store size.
+  The result is the report's text plus `counts` and `left_out`.
+- `ivy_workflow_state(action="dossier")` writes a home's Derivation dossier, rendered by
+  code: each subject's current answer, then every determination on its chain oldest
+  first, word for word in fenced blocks under a `Source:` caption, with what each one
+  cites. Every pointer is resolved again; a write-time "unresolved" is kept apart from
+  "unresolvable now", and a journal row's stored payload copy is flagged when the live
+  row differs. Each block is compared byte-exact with its source and the result is
+  written into the header, beside the generation time, the PANTHER and plugin commits
+  with dirty marks, and the body's digest. A preserved output up to 64 KiB is inlined
+  and a larger one carried beside the dossier. The b1–b5 cells read "no AI output
+  cited", a stored check's result, or "not recorded: no check was written". Gaps are
+  rendered and counted, never refused. `effort_id` or `subject_prefix` narrows the
+  range. Each run is kept in the preserved-output store under the `dossier` sub-kind
+  and exported, with every preserved output it references, into a dated directory under
+  `.panther-ivy/dossiers/`; it returns the location, digest, size and counts. A run that
+  names no home writes nothing.
+- Both read a home through one reader of derived state (`record_reader.py`): ticket
+  standing and the frontier, current answers and chains, Contribution derived by one
+  table, the gate a gate determination settled (from its cited `gate_verdict` row), and
+  whether a determination's file has changed since it settled (its bytes at the stamped
+  commit against the file today). The pointer resolver (`pointer_resolver.py`) reads
+  what a citation names: a journal row in its home's live journal or archive, a
+  preserved output checked against its digest and size, a determination, a file at its
+  commit and line range, or a question row in a session's Question record or a home's
+  Question history.
 - `ivy_workflow_state(action="record", act=...)` writes a home's tickets and efforts:
   one YAML file each under `.panther-ivy/tickets/` and `.panther-ivy/efforts/`, every
   write inside the home's record lock. A ticket is opened, claimed, released (with a

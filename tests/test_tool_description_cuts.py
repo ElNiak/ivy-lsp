@@ -123,6 +123,8 @@ _STRIPPED_SCHEMAS = {
                     "append_journal",
                     "get_journal",
                     "record",
+                    "standing",
+                    "dossier",
                 ],
                 "title": "Action",
                 "type": "string",
@@ -192,6 +194,21 @@ _STRIPPED_SCHEMAS = {
                 "anyOf": [{"type": "string"}, {"type": "null"}],
                 "default": None,
                 "title": "Detail",
+            },
+            "effort_id": {
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "default": None,
+                "title": "Effort Id",
+            },
+            "subject_prefix": {
+                "anyOf": [{"type": "string"}, {"type": "null"}],
+                "default": None,
+                "title": "Subject Prefix",
+            },
+            "limit": {
+                "anyOf": [{"type": "integer"}, {"type": "null"}],
+                "default": None,
+                "title": "Limit",
             },
         },
         "required": ["action"],
@@ -494,6 +511,7 @@ class TestEveryParameterIsDescribed:
             "append_journal",
             "set_build",
             "record",
+            "dossier",
         ):
             assert fragment in text
 

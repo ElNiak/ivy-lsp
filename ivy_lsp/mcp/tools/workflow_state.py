@@ -712,6 +712,8 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
                 "append_journal",
                 "get_journal",
                 "record",
+                "standing",
+                "dossier",
             ],
             Field(
                 description="The operation to run; the description gives each "
@@ -738,8 +740,9 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
             Field(
                 description="The workflow's home: a protocol name (e.g. "
                 '"bgp") or "plugin". Required by set, clear, append_journal, '
-                "set_build and record, which refuse and write nothing without it; "
-                "reads fall back to the active workspace."
+                "set_build, record and dossier, which refuse and write nothing "
+                "without it; reads, standing included, fall back to the active "
+                "workspace."
             ),
         ] = None,
         state: Annotated[
@@ -835,6 +838,29 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
                 "parsed."
             ),
         ] = None,
+        effort_id: Annotated[
+            str | None,
+            Field(
+                description='For action="standing" or "dossier": narrow to this '
+                "effort of the home (its goal, fog and out-of-scope list, its "
+                "tickets, and the answers its question tickets' closes cite)."
+            ),
+        ] = None,
+        subject_prefix: Annotated[
+            str | None,
+            Field(
+                description='For action="dossier": narrow to the subjects whose '
+                "value starts with this text, e.g. a requirement tag's prefix."
+            ),
+        ] = None,
+        limit: Annotated[
+            int | None,
+            Field(
+                description='For action="standing": the most lines each section '
+                "shows. The report always says how many lines it left out of "
+                "which section; without it, every line is shown."
+            ),
+        ] = None,
     ) -> dict:
         """Manages workflow state files for multi-session build tracking.
 
@@ -850,6 +876,10 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
         - append_journal — one event
         - get_journal — the last N entries
         - record — one act on the home's tickets or efforts (``act``)
+        - standing — the Standing report: what is still undecided, what is
+          still to do, and who decided the rest, with counts per section
+        - dossier — the Derivation dossier: the home's determinations
+          reproduced word for word, kept and exported; returns where
 
         Use set at workflow start, append_journal for progress events,
         get_journal to resume after session break.
@@ -877,10 +907,21 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
             from ivy_lsp.mcp.tools.record import handle_record
 
             return handle_record(ctx, protocol, act, state)
+        elif action == "standing":
+            # Imported here: the report's reader builds on this module's helpers.
+            from ivy_lsp.mcp.tools.standing_report import handle_standing
+
+            return handle_standing(ctx, protocol, effort_id, limit)
+        elif action == "dossier":
+            # Imported here: the dossier's reader builds on this module's helpers.
+            from ivy_lsp.mcp.tools.dossier import handle_dossier
+
+            return handle_dossier(ctx, protocol, effort_id, subject_prefix)
         else:
             return error_response(
                 f"Unknown action '{action}'. Valid: set, get, clear, "
-                "get_build, set_build, append_journal, get_journal, record."
+                "get_build, set_build, append_journal, get_journal, record, "
+                "standing, dossier."
             )
 
 
