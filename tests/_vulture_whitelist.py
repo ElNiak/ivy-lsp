@@ -143,7 +143,6 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("tests/helpers/lsp_helpers.py", "function", "parse_to_symbols"),
         ("tests/test_compile_queue_manager.py", "variable", "lvl"),
         ("tests/test_rfc_annotations.py", "variable", "excluded_but_still_missing"),
-        ("tests/test_status.py", "variable", "id2"),
         ("tests/test_workspace_indexer_scoping.py", "import", "ExitStack"),
     ),
 }

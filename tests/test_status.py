@@ -75,7 +75,7 @@ class TestOperationTracker:
     def test_multiple_active_operations(self):
         tracker = OperationTracker()
         id1 = tracker.record_start("verify", "a.ivy")
-        id2 = tracker.record_start("compile", "b.ivy")
+        tracker.record_start("compile", "b.ivy")
         assert len(tracker.get_active()) == 2
         tracker.record_end(id1, success=True, message="OK", duration=1.0)
         assert len(tracker.get_active()) == 1

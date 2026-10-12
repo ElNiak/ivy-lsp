@@ -137,7 +137,7 @@ class TestSetActiveWorkspace:
         assert "apt_core" in all_layers_after  # Still there — not cleared
 
         # But resolve() should NOT find apt files
-        result = resolver.resolve("apt_time", str(apt_dir / "dummy.ivy"))
+        resolver.resolve("apt_time", str(apt_dir / "dummy.ivy"))
         # apt_time is in apt_core layer staging, but resolve() filters it out
         # (it may still find it via same-dir or workspace-root fallback though)
         assert resolver._active_layers == {"quic"}

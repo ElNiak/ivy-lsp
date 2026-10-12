@@ -200,9 +200,7 @@ class TestGoToImplementation:
         filepath = str(tmp_path / "proto.ivy")
         lines = Path(filepath).read_text().split("\n")
         # Cursor on "cid" — a type, not an action
-        result = goto_implementation(
-            indexer, filepath, lsp.Position(line=2, character=5), lines
-        )
+        goto_implementation(indexer, filepath, lsp.Position(line=2, character=5), lines)
         # Should either return None or fall back to definition
         # (goToDefinition for types returns the type declaration)
         # Both are acceptable.

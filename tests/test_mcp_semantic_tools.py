@@ -96,7 +96,6 @@ class TestTraceabilityMatrix:
         )
         model.add_node(req)
 
-        annotations = model.get_nodes_by_type(type(req))  # RfcRequirement type
         # No annotations, so nothing covered
         assert len(model.get_nodes_by_type(type(req))) == 1
 

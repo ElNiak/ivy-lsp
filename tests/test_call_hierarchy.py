@@ -129,7 +129,6 @@ class TestIncomingCalls:
         filepath = str(tmp_path / "proto.ivy")
         result = get_incoming_calls(indexer, "connect", filepath)
         # "before connect" block should appear as an incoming caller
-        caller_names = [call.from_.name for call in result]
         # The before block's symbol name is "connect" (the monitor target)
         # It should show up as a caller since it references "connect"
         assert len(result) >= 1
