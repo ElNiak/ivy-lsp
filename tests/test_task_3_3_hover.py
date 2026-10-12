@@ -1,13 +1,6 @@
 """Tests for Task 3.3: Hover Feature."""
 
-import sys
-from pathlib import Path
-
 from lsprotocol.types import Position, SymbolKind
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 
 class TestHoverImport:

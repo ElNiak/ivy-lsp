@@ -12,13 +12,6 @@ The cases below pin both directions -- the noise stays silent, and a real unmatc
 brace is still reported, including one that follows a native block.
 """
 
-import sys
-from pathlib import Path
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
 from ivy_lsp.core.structural_lint import check_structural_issues  # noqa: E402
 from ivy_lsp.infra.utils.source_masking import mask_non_code  # noqa: E402
 

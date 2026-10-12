@@ -1,12 +1,5 @@
 """Tests for LSP navigation fixes (C6, C7, H4, H5, H6)."""
 
-import sys
-from pathlib import Path
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
 
 class TestDefinitionInclude:
     """H5: Include lines should be detected."""

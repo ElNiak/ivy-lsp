@@ -5,14 +5,7 @@ Serena's expectations for get_symbols_overview, find_symbol,
 find_referencing_symbols, and symbol editing.
 """
 
-import sys
-from pathlib import Path
-
 from lsprotocol import types as lsp
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 
 def _build_indexer(tmp_path, files: dict):

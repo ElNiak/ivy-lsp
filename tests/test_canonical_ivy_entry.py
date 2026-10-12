@@ -22,8 +22,6 @@ from pathlib import Path
 import pytest
 
 IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from _silent_handlers import find_silent_broad_handlers  # noqa: E402
 

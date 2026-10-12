@@ -11,13 +11,6 @@ directly, so a check added to one surface and not the other fails here rather
 than surfacing as a discrepancy someone notices months later.
 """
 
-import sys
-from pathlib import Path
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
 from ivy_lsp.lsp.diagnostics.compute import (  # noqa: E402
     check_structural_issues as lsp_check,
 )

@@ -1,7 +1,5 @@
 """Tests for textDocument/codeAction feature."""
 
-import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
 from lsprotocol.types import (
@@ -11,10 +9,6 @@ from lsprotocol.types import (
     Position,
     Range,
 )
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 
 class TestCodeActionImport:

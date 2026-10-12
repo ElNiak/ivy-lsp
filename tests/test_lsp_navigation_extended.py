@@ -4,15 +4,9 @@ Tests the core LSP feature functions directly (not through the server),
 covering scenarios from the testing plan Parts 1A-1E.
 """
 
-import sys
-from pathlib import Path
 from unittest.mock import MagicMock
 
 from lsprotocol import types as lsp
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.parsing.symbols import IvySymbol  # noqa: E402
 from ivy_lsp.lsp.document_symbols import (  # noqa: E402

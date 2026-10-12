@@ -23,15 +23,9 @@ something "nobody uses".
 """
 
 import asyncio
-import sys
 import time
-from pathlib import Path
 
 import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 import ivy_lsp.mcp.tools as tools_mod  # noqa: E402
 from ivy_lsp.mcp.tools import (  # noqa: E402

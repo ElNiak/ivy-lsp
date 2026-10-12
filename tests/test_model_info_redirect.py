@@ -12,17 +12,9 @@ ruled shape (engine-landing ticket 45): a failed lookup logs a WARNING and adds
 
 import logging
 import os
-import sys
-from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
-
-
 from _silent_handlers import find_silent_broad_handlers  # noqa: E402
 
 from ivy_lsp.mcp.context import ToolContext  # noqa: E402

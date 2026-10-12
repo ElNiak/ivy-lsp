@@ -1,13 +1,8 @@
 """Tests for Task 2.5: Find References."""
 
-import sys
 from pathlib import Path
 
 from lsprotocol.types import Position
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 
 class TestReferencesImport:

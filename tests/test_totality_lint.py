@@ -8,14 +8,7 @@ cases below pin both directions: it catches the shape that cost BGP four
 months, and stays silent on the three near-misses that surround it.
 """
 
-import sys
-from pathlib import Path
-
 from lsprotocol import types as lsp
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.structural_lint import (  # noqa: E402
     check_totality_over_uninterpreted_sort,

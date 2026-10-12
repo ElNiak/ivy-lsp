@@ -23,15 +23,10 @@ file) is a section header and credits nothing (ticket 24).
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import pytest
 from _silent_handlers import find_silent_broad_handlers
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.semantic import rfc_annotations  # noqa: E402
 from ivy_lsp.core.semantic.rfc_annotations import (  # noqa: E402

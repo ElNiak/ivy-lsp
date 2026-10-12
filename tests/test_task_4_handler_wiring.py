@@ -1,13 +1,6 @@
 """Tests for Phase 4: Handler wiring for document_symbols and workspace_symbols."""
 
-import sys
-from pathlib import Path
-
 from lsprotocol import types as lsp
-
-IVY_ROOT = Path(__file__).resolve().parent.parent
-if str(IVY_ROOT) not in sys.path:
-    sys.path.insert(0, str(IVY_ROOT))
 
 
 class TestDocumentSymbolsWiring:
