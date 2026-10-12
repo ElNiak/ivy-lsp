@@ -10,6 +10,7 @@ identity: every session field is written null for the stamping hook to fill.
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -17,6 +18,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from ivy_lsp.mcp.context import ToolContext
+from ivy_lsp.mcp.server import create_mcp_app
 from tests.test_tool_workflow_state import (  # noqa: E402
     MockToolContext,
     _register_and_capture,
@@ -169,6 +172,177 @@ async def test_only_the_user_opens_a_ticket_already_deferred(tool):
     deferral = _record(tmp, "tickets", tid)["deferral"]
     assert deferral["on"]
     assert deferral["citations"][0]["pointer"] == {"row_id": QREC}
+
+
+# ---------------------------------------------------------------------------
+# open_ticket: the subject and the source citations
+# ---------------------------------------------------------------------------
+
+SOURCE = "protocol-testing/bgp/build-state.yaml"
+SUBJECT = {
+    "kind": "file_symbol",
+    "value": "bgp_fsm",
+    "file": "protocol-testing/bgp/bgp_stack/bgp_fsm.ivy",
+}
+
+
+def _committed(root: Path, rel: str, text: str) -> str:
+    """Commit one file at ``rel`` in a git repository at ``root``; return the commit."""
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c"]
+    git += ["commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+    for args in (["init", "-q"], ["add", rel], ["commit", "-q", "-m", "sources"]):
+        subprocess.run([*git, *args], cwd=root, check=True, capture_output=True)
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _source(commit: str, **extra) -> dict:
+    return {"kind": "file", "pointer": {"path": SOURCE, "commit": commit, **extra}}
+
+
+async def test_open_ticket_writes_its_subject(tool):
+    fn, tmp = tool
+    tid = await _open(fn, subject=SUBJECT)
+
+    assert _record(tmp, "tickets", tid)["subject"] == SUBJECT
+
+
+async def test_a_ticket_opened_without_subject_or_sources_has_neither(tool):
+    fn, tmp = tool
+    ticket = _record(tmp, "tickets", await _open(fn))
+
+    assert "subject" not in ticket and "opened_citations" not in ticket
+
+
+@pytest.mark.parametrize(
+    "subject, phrase",
+    [
+        ({"kind": "file_symbol"}, "{kind, value[, file]}"),
+        ({"kind": "layer", "value": "bgp_fsm"}, "'subject' kind must be one of"),
+    ],
+    ids=["no value", "unknown kind"],
+)
+async def test_a_malformed_subject_is_refused(tool, subject, phrase):
+    fn, tmp = tool
+    result = await _act(fn, "open_ticket", kind="work", text="x", subject=subject)
+
+    assert result["success"] is False
+    assert phrase in result["message"]
+    assert not (_state(tmp) / "tickets").exists()
+
+
+async def test_a_session_open_cites_its_source_files_at_their_commit(tool):
+    fn, tmp = tool
+    commit = _committed(tmp, SOURCE, "tracks:\n  - one\n  - two\n")
+    result = await _act(
+        fn,
+        "open_ticket",
+        kind="work",
+        text="Migrate the tracks",
+        citations=[
+            _source(commit),
+            {**_source(commit, lines="2-3"), "note": "the tracks block"},
+        ],
+    )
+
+    assert result["success"] is True, result
+    assert "warnings" not in result
+    whole, lines = _record(tmp, "tickets", result["ticket_id"])["opened_citations"]
+    assert whole["kind"] == "file"
+    assert whole["pointer"] == {"path": SOURCE, "commit": commit}
+    assert lines["pointer"] == {"path": SOURCE, "commit": commit, "lines": "2-3"}
+    assert lines["note"] == "the tracks block"
+    for cite in (whole, lines):
+        assert cite["at_settling"] is True and cite["attached_by"] is None
+        assert "unresolved" not in cite
+
+
+async def test_a_user_open_cites_its_sources_beside_its_question_record(tool):
+    fn, tmp = tool
+    commit = _committed(tmp, SOURCE, "tracks: []\n")
+    tid = await _open(fn, by="user", record_id=QREC, citations=[_source(commit)])
+
+    sources, answer = _record(tmp, "tickets", tid)["opened_citations"]
+    assert sources["kind"] == "file" and sources["attached_by"] == "user"
+    assert sources["pointer"] == {"path": SOURCE, "commit": commit}
+    assert answer["kind"] == "question_record"
+    assert answer["pointer"] == {"row_id": QREC}
+
+
+async def test_a_source_that_does_not_resolve_is_kept_unresolved(tool):
+    fn, tmp = tool
+    commit = _committed(tmp, SOURCE, "tracks: []\n")
+    missing = {
+        "kind": "file",
+        "pointer": {"path": "protocol-testing/bgp/gone.yaml", "commit": commit},
+    }
+    result = await _act(fn, "open_ticket", kind="work", text="x", citations=[missing])
+
+    assert result["success"] is True, result
+    [cite] = _record(tmp, "tickets", result["ticket_id"])["opened_citations"]
+    assert "gone.yaml" in cite["unresolved"]
+    assert any(w.startswith("citation 1 (file)") for w in result["warnings"])
+
+
+@pytest.mark.parametrize(
+    "citations, phrase",
+    [
+        ([{"kind": "file", "pointer": {"path": SOURCE}}], "names its commit"),
+        ([_source("0" * 40, dirty=True)], "'dirty'"),
+        ([_source("0" * 40, digest="0" * 64)], "'digest'"),
+        (
+            [
+                {
+                    "kind": "determination",
+                    "pointer": {"home": "bgp", "id": "d-0123456789ab"},
+                }
+            ],
+            "cites only file citations",
+        ),
+        (
+            [{"kind": "certification_check", "pointer": {"check": "b1"}}],
+            "cites only file citations",
+        ),
+        ("protocol-testing/bgp/build-state.yaml", "'citations' must be a list"),
+        ([{"kind": "file"}], "{kind, pointer[, note]}"),
+    ],
+    ids=[
+        "no commit",
+        "dirty",
+        "digest",
+        "a determination",
+        "a certification check",
+        "not a list",
+        "no pointer",
+    ],
+)
+async def test_a_source_citation_open_ticket_does_not_take_is_refused(
+    tool, citations, phrase
+):
+    fn, tmp = tool
+    result = await _act(fn, "open_ticket", kind="work", text="x", citations=citations)
+
+    assert result["success"] is False
+    assert phrase in result["message"]
+    assert not (_state(tmp) / "tickets").exists()
+
+
+async def test_the_record_act_description_names_open_tickets_new_fields(tmp_path):
+    app = create_mcp_app(ToolContext(root=str(tmp_path)))
+    [tool] = [t for t in await app.list_tools() if t.name == "ivy_workflow_state"]
+    text = tool.inputSchema["properties"]["act"]["description"]
+    clause = text[text.index("open_ticket takes") : text.index("claim takes")]
+
+    assert "`subject`" in clause and "{kind, value[, file]}" in clause
+    assert "`citations`" in clause and "{path, commit[, lines]}" in clause
 
 
 async def test_a_ticket_file_is_written_through_a_tmp_temporary(tool, monkeypatch):

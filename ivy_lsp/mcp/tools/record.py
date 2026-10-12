@@ -21,6 +21,10 @@ user's answer, and must cite that answer's question record (``record_id``);
 the engine refuses one that cites none. Opening, closing or re-aiming an
 effort and deferring a work ticket are the user's acts only.
 
+A ticket opened here may name its subject and cite the sources it came from,
+each a file at the commit that held it; those citations stand beside the
+user's question record in the ticket's opened citations.
+
 A determination written here is the model's own choice, or a question a tool
 result settled (``decider``: ``model`` or ``tool``). A user's determination is
 the question recorder's, from the question's framing, and a gate's is the gate
@@ -371,6 +375,41 @@ def _cites(a: _Act, value: Any) -> tuple[list[dict], list[str]]:
     ], list(value)
 
 
+def _sources(a: _Act, value: Any) -> list[dict]:
+    """A ticket's source citations, each a file at the commit that held it.
+
+    Only a ``file`` citation is taken, and its pointer names the commit; a dirty
+    mark and a digest describe a file in the working tree, which a source read
+    at its commit is not. What passes is parsed and resolved as a
+    determination's citations are.
+    """
+    if value is None:
+        return []
+    for item in value if isinstance(value, list) else []:
+        if not (isinstance(item, dict) and "kind" in item):
+            continue
+        if item["kind"] != "file":
+            raise _Refused(
+                "a ticket cites only file citations, each at its commit; got a "
+                f"{item['kind']!r} citation"
+            )
+        pointer = item.get("pointer")
+        if not isinstance(pointer, dict):
+            continue
+        if "commit" not in pointer:
+            raise _Refused(
+                "a ticket's source file citation names its commit: "
+                f"{{path, commit[, lines]}}; got {pointer!r}"
+            )
+        for key in ("dirty", "digest"):
+            if key in pointer:
+                raise _Refused(
+                    f"a ticket's source file citation takes no '{key}': a file at "
+                    "a commit is read as that commit holds it"
+                )
+    return _citations(a, value)
+
+
 def _history(a: _Act, kind: str, displaced: Any, reason: str) -> dict:
     entry = {
         "kind": kind,
@@ -408,6 +447,8 @@ def _open_ticket(a: _Act) -> tuple[str, str]:
     deferred = a.fields.get("deferred", False)
     if deferred:
         a.user_only("opening a ticket already deferred")
+    subject = _subject(a.fields.get("subject"))
+    sources = _sources(a, a.fields.get("citations"))
 
     tid = new_record_id("ticket")
     ticket: dict[str, Any] = {
@@ -422,8 +463,11 @@ def _open_ticket(a: _Act) -> tuple[str, str]:
     }
     if effort is not None:
         ticket["effort"] = effort
-    if a.by == "user":
-        ticket["opened_citations"] = a.user_citations()
+    if subject is not None:
+        ticket["subject"] = subject
+    opened = sources + a.user_citations()
+    if opened:
+        ticket["opened_citations"] = opened
     if deferred:
         ticket["deferral"] = {"on": a.now[:10], "citations": a.user_citations()}
     _write(a.state_dir, "ticket", ticket)

@@ -780,7 +780,10 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
                 "id of the question record holding the user's answer, without "
                 "which the act is refused. open_ticket takes `kind` (question, "
                 "research, work), `text`, optional `effort`, `blockers` "
-                "([{home, id}]) and, for the user only, `deferred`. claim "
+                "([{home, id}]), `subject` ({kind, value[, file]}), "
+                "`citations` (the files it came from, each at a commit: "
+                '[{kind: "file", pointer: {path, commit[, lines]}[, note]}]) '
+                "and, for the user only, `deferred`. claim "
                 "takes nothing more and is refused on a claimed, closed or "
                 "blocked ticket. release takes a `note`. close takes `word` "
                 '("done", "out of scope", "abandoned"), optional `detail` and '
