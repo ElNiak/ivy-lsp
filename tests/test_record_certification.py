@@ -170,9 +170,14 @@ async def test_a_missing_prompt_is_cited_as_not_preserved(tool):
 
 async def test_a_passed_prompt_citation_stands_instead(tool):
     fn, tmp = tool
+    text = b"verify the marker"
+    digest = hashlib.sha256(text).hexdigest()
+    stored = _state(tmp) / "preserved" / "prompt" / digest
+    stored.parent.mkdir(parents=True)
+    stored.write_bytes(text)
     prompt = {
         "kind": "preserved_output",
-        "pointer": {"digest": "cd" * 32, "size": 7, "sub_kind": "prompt"},
+        "pointer": {"digest": digest, "size": len(text), "sub_kind": "prompt"},
     }
     result = await _determine(fn, ai_output=OUTPUT, citations=[prompt])
     det = _record(tmp, "determinations", result["determination_id"])

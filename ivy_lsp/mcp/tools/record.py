@@ -40,6 +40,16 @@ settling`` for the rest; beside the AI output, a prompt citation, which this
 action cannot hold, so it is cited as not preserved unless the caller cites one.
 ``attach`` appends late evidence to a determination already written: no
 amendment, no history entry and no journal row.
+
+Every pointer an act cites is resolved when the act writes it, through
+:mod:`ivy_lsp.mcp.tools.pointer_resolver`: a journal row in the named home's
+live journal or its archive, a preserved output in this home's store, a
+determination, a file as given, a question row. One that does not resolve is
+kept, marked ``unresolved`` with the reason, and warned about; the act is still
+written. A journal-row citation keeps a copy of the row's payload as it was when
+cited. A user's question-record citation names no session, which the engine
+cannot know, so it is left to the stamping hook to complete and resolve. A file
+pointer at a commit costs a ``git`` call, inside the record lock.
 """
 
 from __future__ import annotations
@@ -53,7 +63,7 @@ from typing import Any
 
 import yaml
 
-from ivy_lsp.mcp.tools import error_response
+from ivy_lsp.mcp.tools import error_response, pointer_resolver
 from ivy_lsp.mcp.tools._helpers import identifier_problem
 from ivy_lsp.mcp.tools.journal_locking import record_lock
 from ivy_lsp.mcp.tools.preserved import preserve
@@ -355,7 +365,10 @@ def _cites(a: _Act, value: Any) -> tuple[list[dict], list[str]]:
                 )
         elif cite.strip():
             objects.append(a.citation("file", {"path": cite}))
-    return objects, list(value)
+    return [
+        _resolved(a, citation, position)
+        for position, citation in enumerate(objects, start=1)
+    ], list(value)
 
 
 def _history(a: _Act, kind: str, displaced: Any, reason: str) -> dict:
@@ -648,7 +661,8 @@ _OTHER_WRITERS = {
 #: cites one of them as the result that settled its question.
 _SETTLING_KINDS = ("journal_row", "preserved_output")
 #: Each citation kind this action takes: its pointer's required and optional
-#: keys. Whether a pointer resolves is checked later, by the readers.
+#: keys. Whether a pointer resolves is checked when the act writes it
+#: (:func:`_resolved`).
 _POINTER_KEYS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "journal_row": (frozenset({"home", "event_id"}), frozenset()),
     "question_record": (frozenset({"row_id"}), frozenset({"log", "home"})),
@@ -957,7 +971,46 @@ def _citations(a: _Act, value: Any) -> list[dict]:
                 raise _Refused(f"a citation's note is a string; got {item['note']!r}")
             citation["note"] = item["note"]
         citations.append(citation)
-    return citations
+    return [
+        _resolved(a, citation, position)
+        for position, citation in enumerate(citations, start=1)
+    ]
+
+
+def _resolved(a: _Act, citation: dict, position: int) -> dict:
+    """Resolve one citation's pointer now, marking it unresolved or copying its row.
+
+    A check that rests on no pointer, and a question-record pointer naming
+    neither a session nor a home, are left as they are; the stamping hook
+    completes the second. A certification check is resolved through the one
+    citation it rests on, and marked on its own citation. A journal row that
+    resolves gains a copy of its payload. The citations this action marks
+    unresolved itself (an AI output the store could not keep, the prompt it
+    never holds) and the user's own are added after this, never through it.
+    """
+    kind, pointer, prefix = citation["kind"], citation["pointer"], ""
+    if kind == "certification_check":
+        rests_on = pointer.get("pointer")
+        if rests_on is None:
+            return citation
+        kind, pointer, prefix = rests_on["kind"], rests_on["pointer"], "its pointer: "
+    if kind == "question_record" and not {"log", "home"} & set(pointer):
+        return citation
+    if kind == "journal_row" and not prefix:
+        got = pointer_resolver.journal_payload(a.ctx, pointer)
+        if not isinstance(got, pointer_resolver.Unresolvable):
+            citation["payload_copy"] = got
+            return citation
+    else:
+        got = pointer_resolver.resolve(a.ctx, kind, pointer, home=a.home)
+        if not isinstance(got, pointer_resolver.Unresolvable):
+            return citation
+    citation["unresolved"] = prefix + got.reason
+    a.warnings.append(
+        f"citation {position} ({citation['kind']}) is cited unresolved: "
+        f"{citation['unresolved']}"
+    )
+    return citation
 
 
 def _gaps(value: Any) -> list[str]:

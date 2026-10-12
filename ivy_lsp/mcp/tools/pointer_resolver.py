@@ -143,7 +143,35 @@ def _home_state(ctx: Any, home: Any) -> str | Unresolvable:
     return _state_dir(protocol_dir)
 
 
+def journal_payload(ctx: Any, pointer: Any) -> Any:
+    """The payload of the journal row ``pointer`` names, as the mapping it was written.
+
+    This is the copy a writer keeps beside a journal-row citation; :func:`resolve`
+    serializes the same payload for a comparison.
+
+    Args:
+        ctx: The tool context; its workspace root locates the home.
+        pointer: A ``journal_row`` pointer, ``{home, event_id}``.
+
+    Returns:
+        The row's payload, or an :class:`Unresolvable` saying why it was not read.
+    """
+    if not isinstance(pointer, dict):
+        return Unresolvable(f"a journal_row pointer must be a mapping; got {pointer!r}")
+    try:
+        return _journal_payload(ctx, pointer)
+    except (OSError, ValueError) as exc:
+        return Unresolvable(f"journal_row unreadable: {str(exc).splitlines()[0]}")
+
+
 def _journal_row(ctx: Any, pointer: dict) -> bytes | Unresolvable:
+    payload = _journal_payload(ctx, pointer)
+    if isinstance(payload, Unresolvable):
+        return payload
+    return payload_bytes(payload)
+
+
+def _journal_payload(ctx: Any, pointer: dict) -> Any:
     state = _home_state(ctx, pointer.get("home"))
     if isinstance(state, Unresolvable):
         return state
@@ -161,7 +189,7 @@ def _journal_row(ctx: Any, pointer: dict) -> bytes | Unresolvable:
             continue
         for entry in entries:
             if isinstance(entry, dict) and entry.get("event_id") == event_id:
-                return payload_bytes(entry.get("payload"))
+                return entry.get("payload")
     reason = f"no event {event_id} in the {pointer['home']} journal or its archive"
     if problems:
         reason += f" ({'; '.join(problems)})"
