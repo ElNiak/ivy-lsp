@@ -253,7 +253,9 @@ class TestIvyParserWrapperResolveCallback:
     def test_callback_is_stored(self):
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 
-        cb = lambda name, from_file: None
+        def cb(name, from_file):
+            return None
+
         wrapper = IvyParserWrapper(resolve_callback=cb)
         assert wrapper._resolve_callback is cb
 
