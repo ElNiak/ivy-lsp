@@ -160,6 +160,7 @@ _STRIPPED_SCHEMAS = {
                             "determine",
                             "withdraw",
                             "correct",
+                            "attach",
                             "open_ticket",
                             "claim",
                             "release",

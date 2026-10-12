@@ -759,6 +759,7 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
                 "determine",
                 "withdraw",
                 "correct",
+                "attach",
                 "open_ticket",
                 "claim",
                 "release",
@@ -797,11 +798,21 @@ def register_workflow_state_tools(mcp: Any, ctx: Any) -> None:
                 "gist), optional `subject` ({kind, value[, file]}), "
                 "`alternatives`, `rationale`, `open_discrepancy`, `citations` "
                 "([{kind, pointer[, note]}]; a tool determination cites a "
-                "journal_row or preserved_output), `gaps` (one question ticket "
-                "each) and `supersedes` (heads of this home it supersedes). "
-                "withdraw takes `determination_id` and optional `reason`, and "
-                "reopens or opens its question ticket; correct takes "
-                "`determination_id` and the new `subject`."
+                "journal_row or preserved_output), `ai_output` (the text the "
+                "model produced, kept in the home's store and cited), `gaps` "
+                "(one question ticket each) and `supersedes` (heads of this "
+                "home it supersedes). A determination citing an AI output "
+                "carries the five certification checks b1-b5: each a "
+                "certification_check citation whose pointer is {check, result, "
+                "runner, access, method, pointer[, missing, anomaly, diagnosis, "
+                "names]}, `pointer` one {kind, pointer} citation it rests on; "
+                "b1 and b5 are run by a tool only, b4 by the user only, and a "
+                "check given no outcome reads `not verified: not run at "
+                "settling`. withdraw takes `determination_id` and optional "
+                "`reason`, and reopens or opens its question ticket; correct "
+                "takes `determination_id` and the new `subject`; attach takes "
+                "`determination_id` and `citations`, appended as late evidence "
+                "such as a check's later outcome."
             ),
         ] = None,
         event_type: Annotated[

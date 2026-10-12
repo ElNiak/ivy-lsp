@@ -31,6 +31,15 @@ a later ``determine`` naming ``supersedes`` supersedes heads of the same home,
 ``withdraw`` takes the model's answer back and opens its question again, and
 ``correct`` replaces the subject. Each writes everything inside one hold of the
 record lock, the determination's pointer row (``decision``) last.
+
+The text the model produced, passed as ``ai_output``, is kept in the home's
+preserved-output store and cited by digest. A determination that cites a
+preserved AI output carries all five certification checks: each check a caller
+cites, under each check's fixed runners, and ``not verified: not run at
+settling`` for the rest; beside the AI output, a prompt citation, which this
+action cannot hold, so it is cited as not preserved unless the caller cites one.
+``attach`` appends late evidence to a determination already written: no
+amendment, no history entry and no journal row.
 """
 
 from __future__ import annotations
@@ -47,7 +56,12 @@ import yaml
 from ivy_lsp.mcp.tools import error_response
 from ivy_lsp.mcp.tools._helpers import identifier_problem
 from ivy_lsp.mcp.tools.journal_locking import record_lock
+from ivy_lsp.mcp.tools.preserved import preserve
 from ivy_lsp.mcp.tools.record_schema import (
+    CERTIFICATION_RUNNERS,
+    FORBIDDEN_RUNNER,
+    NOT_RUN_AT_SETTLING,
+    NOT_VERIFIED,
     PRESERVED_SUB_KINDS,
     RECORD_ID_RE,
     RECORD_KINDS,
@@ -148,8 +162,9 @@ def handle_record(
         ``warnings``. A determination act adds ``determination_id`` and, when
         it wrote them, ``superseded_ids`` (the heads a supersession marked),
         ``gap_ticket_ids`` (one question ticket per gap) and
-        ``question_ticket_id`` (the ticket a withdrawal reopened or opened). A
-        refusal is an ``error_response`` naming the reason; it writes nothing.
+        ``question_ticket_id`` (the ticket a withdrawal reopened or opened);
+        ``attach`` adds ``determination_id``. A refusal is an
+        ``error_response`` naming the reason; it writes nothing.
     """
     if act not in _ACTS:
         return error_response(f"Unknown act {act!r}. Valid: {', '.join(_ACTS)}.")
@@ -641,6 +656,20 @@ _POINTER_KEYS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "file": (frozenset({"path"}), frozenset({"commit", "lines", "dirty", "digest"})),
     "preserved_output": (frozenset({"digest", "size", "sub_kind"}), frozenset()),
 }
+#: What an outcome names beside its check and result; a ``not verified``
+#: reading needs none of them.
+_OUTCOME_KEYS = ("runner", "access", "method", "pointer")
+#: A check's free-text fields.
+_CHECK_TEXT_KEYS = ("method", "missing", "anomaly", "diagnosis")
+#: What each naming check names beside its pointer.
+_NAMED_BY_CHECK = {
+    "b1": "the file it compiled",
+    "b2": "every predicate site carrying the subject's tag",
+    "b5": "the test entry point",
+}
+#: The prompt citation beside an AI output this action cites: the engine never
+#: sees the prompt that produced the output.
+_NO_PROMPT = "not preserved: the record action holds no prompt"
 _GIT_TIMEOUT_S = 2.0
 
 
@@ -738,6 +767,167 @@ def _pointer_problem(kind: str, pointer: dict) -> str | None:
     return None
 
 
+def _check_pointer(kind: str, pointer: Any) -> None:
+    """Refuse a pointer whose keys or values do not fit its citation kind."""
+    required, optional = _POINTER_KEYS[kind]
+    if not (
+        isinstance(pointer, dict) and required <= set(pointer) <= required | optional
+    ):
+        raise _Refused(
+            f"a {kind} citation's pointer takes {', '.join(sorted(required))}"
+            + (f" and optionally {', '.join(sorted(optional))}" if optional else "")
+            + f"; got {pointer!r}"
+        )
+    problem = _pointer_problem(kind, pointer)
+    if problem is not None:
+        raise _Refused(problem)
+
+
+def _check(a: _Act, check: Any) -> dict:
+    """A certification check as the determination stores it.
+
+    An outcome names its runner, access, method and the one citation it rests
+    on; a ``not verified`` reading needs only its reason. A check claimed by a
+    runner its check does not allow is written as that runner's ``not verified``
+    reading, the claimed result dropped, and warned about; the determination is
+    still written. Any other malformed check refuses the act.
+    """
+    shape = RECORD_SCHEMA["certification_check"]
+    if not (isinstance(check, dict) and set(shape["required"]) <= set(check)):
+        raise _Refused(
+            "a certification_check citation's pointer is the check: "
+            f"{', '.join(shape['required'])}, and on an outcome "
+            f"{', '.join(_OUTCOME_KEYS)}; got {check!r}"
+        )
+    surplus = set(check) - set(shape["required"] + shape["optional"])
+    if surplus:
+        raise _Refused(f"a certification check takes no {', '.join(sorted(surplus))}")
+    for key in ("check", "runner", "access"):
+        values = RECORD_VALUE_ENUMS[f"certification_check.{key}"]
+        if key in check and check[key] not in values:
+            raise _Refused(
+                f"a certification check's {key} must be one of {', '.join(values)}; "
+                f"got {check[key]!r}"
+            )
+    for key in ("result", *_CHECK_TEXT_KEYS):
+        if key in check and not (isinstance(check[key], str) and check[key].strip()):
+            raise _Refused(
+                f"a certification check's {key} is a non-empty string; got {check[key]!r}"
+            )
+    names = check.get("names")
+    if "names" in check and not (
+        isinstance(names, list)
+        and names
+        and all(isinstance(n, str) and n.strip() for n in names)
+    ):
+        raise _Refused(
+            f"a certification check's names is a non-empty list of strings; got {names!r}"
+        )
+    rests_on = check.get("pointer")
+    if "pointer" in check:
+        if not (
+            isinstance(rests_on, dict)
+            and set(rests_on) == {"kind", "pointer"}
+            and rests_on["kind"] in _POINTER_KEYS
+        ):
+            raise _Refused(
+                "a certification check's pointer is one citation {kind, pointer} of "
+                f"kind {', '.join(_POINTER_KEYS)}; got {rests_on!r}"
+            )
+        _check_pointer(rests_on["kind"], rests_on["pointer"])
+
+    name, runner = check["check"], check.get("runner")
+    if runner is not None and runner not in CERTIFICATION_RUNNERS[name]:
+        refused = FORBIDDEN_RUNNER.format(runner=runner, check=name)
+        a.warnings.append(
+            f"{refused}: {name} is run by {' or '.join(CERTIFICATION_RUNNERS[name])} "
+            "only, so the claimed result is not kept"
+        )
+        return {"check": name, "result": refused, "runner": runner}
+    if not check["result"].startswith(NOT_VERIFIED):
+        missing = [key for key in _OUTCOME_KEYS if key not in check]
+        if missing:
+            raise _Refused(
+                f"the {name} outcome {check['result']!r} names no {', '.join(missing)}: "
+                "an outcome names its runner, access, method and the citation it "
+                f"rests on, or its result starts {NOT_VERIFIED.strip()!r}"
+            )
+        if name in _NAMED_BY_CHECK and "names" not in check:
+            a.warnings.append(
+                f"the {name} outcome has no 'names': it names {_NAMED_BY_CHECK[name]}"
+            )
+    return dict(check)
+
+
+def _is_preserved(citation: dict, sub_kind: str) -> bool:
+    pointer = citation.get("pointer")
+    return (
+        citation.get("kind") == "preserved_output"
+        and isinstance(pointer, dict)
+        and pointer.get("sub_kind") == sub_kind
+    )
+
+
+def _ai_output(a: _Act, text: str) -> dict:
+    """Keep the model's text in the home's store and cite it.
+
+    A text the store could not keep is cited unresolved, with the reason, and
+    warned about: the claim that the output entered the determination is kept.
+    """
+    kept = preserve(a.ctx, a.home, "ai_output", text.encode("utf-8"))
+    if isinstance(kept, str):
+        a.warnings.append(f"the AI output is cited unresolved: {kept}")
+        return {
+            **a.citation("preserved_output", {"sub_kind": "ai_output"}),
+            "unresolved": kept,
+        }
+    return a.citation(
+        "preserved_output", {key: kept[key] for key in ("digest", "size", "sub_kind")}
+    )
+
+
+def _certify(a: _Act, held: list[dict], new: list[dict]) -> list[dict]:
+    """The act's citations, plus what a cited AI output owes beside it.
+
+    ``held`` are the citations the determination already has, ``new`` the
+    act's. Where an AI output is cited, unresolved or not, a prompt citation
+    is added when none stands (cited as not preserved), and a ``not run at
+    settling`` check for each of b1 to b5 that has none. A check where no AI
+    output is cited is refused: it would certify nothing.
+    """
+    every = [*held, *new]
+    if not any(_is_preserved(c, "ai_output") for c in every):
+        if any(c["kind"] == "certification_check" for c in new):
+            raise _Refused(
+                "a certification check is carried only by a determination that "
+                "cites a preserved AI output: pass 'ai_output', or cite the output "
+                "as a preserved_output of sub_kind ai_output"
+            )
+        return new
+    owed = list(new)
+    if not any(_is_preserved(c, "prompt") for c in every):
+        owed.append(
+            {
+                **a.citation("preserved_output", {"sub_kind": "prompt"}),
+                "unresolved": _NO_PROMPT,
+            }
+        )
+    stored = {
+        c["pointer"].get("check")
+        for c in every
+        if c.get("kind") == "certification_check" and isinstance(c.get("pointer"), dict)
+    }
+    for check in RECORD_VALUE_ENUMS["certification_check.check"]:
+        if check not in stored:
+            owed.append(
+                a.citation(
+                    "certification_check",
+                    {"check": check, "result": NOT_RUN_AT_SETTLING},
+                )
+            )
+    return owed
+
+
 def _citations(a: _Act, value: Any) -> list[dict]:
     """Citation objects for a determination, each attached at the act's time."""
     if value is None:
@@ -753,29 +943,15 @@ def _citations(a: _Act, value: Any) -> list[dict]:
             raise _Refused(f"a citation is {{kind, pointer[, note]}}; got {item!r}")
         kind, pointer = item["kind"], item["pointer"]
         if kind == "certification_check":
+            citation = a.citation(kind, _check(a, pointer))
+        elif kind in _POINTER_KEYS:
+            _check_pointer(kind, pointer)
+            citation = a.citation(kind, dict(pointer))
+        else:
             raise _Refused(
-                "a certification_check citation is not taken yet; cite what the "
-                "check rests on by its own kind"
+                "a citation's kind must be one of "
+                f"{', '.join([*_POINTER_KEYS, 'certification_check'])}; got {kind!r}"
             )
-        if kind not in _POINTER_KEYS:
-            raise _Refused(
-                f"a citation's kind must be one of {', '.join(_POINTER_KEYS)}; "
-                f"got {kind!r}"
-            )
-        required, optional = _POINTER_KEYS[kind]
-        if not (
-            isinstance(pointer, dict)
-            and required <= set(pointer) <= required | optional
-        ):
-            raise _Refused(
-                f"a {kind} citation's pointer takes {', '.join(sorted(required))}"
-                + (f" and optionally {', '.join(sorted(optional))}" if optional else "")
-                + f"; got {pointer!r}"
-            )
-        problem = _pointer_problem(kind, pointer)
-        if problem is not None:
-            raise _Refused(problem)
-        citation = a.citation(kind, dict(pointer))
         if "note" in item:
             if not isinstance(item["note"], str):
                 raise _Refused(f"a citation's note is a string; got {item['note']!r}")
@@ -952,6 +1128,7 @@ def _determine(a: _Act) -> tuple[str, str]:
     alternatives = _alternatives(a.fields.get("alternatives"))
     rationale = _optional_text(a, "rationale") or "not given"
     discrepancy = _optional_text(a, "open_discrepancy")
+    output = _optional_text(a, "ai_output")
     citations = _citations(a, a.fields.get("citations"))
     if decider == "tool" and not any(c["kind"] in _SETTLING_KINDS for c in citations):
         raise _Refused(
@@ -960,6 +1137,9 @@ def _determine(a: _Act) -> tuple[str, str]:
         )
     gaps = _gaps(a.fields.get("gaps"))
     heads = _heads(a, decider)
+    if output is not None:
+        citations.append(_ai_output(a, output))
+    citations = _certify(a, [], citations)
 
     did = new_record_id("determination")
     active = _read_active_state(a.state_dir) or {}
@@ -1115,10 +1295,35 @@ def _correct(a: _Act) -> tuple[str, str]:
     return "determination", did
 
 
+def _attach(a: _Act) -> tuple[str, str]:
+    """Append late evidence to a determination already written.
+
+    Any decider's determination of this home takes it, standing or not. Each
+    citation is stamped as attached after the settling moment; appending is not
+    an amendment, so no history entry and no journal row is written. A user's
+    act also cites the user's question record.
+    """
+    target = _determination_of(a)
+    value = a.fields.get("citations")
+    if not isinstance(value, list) or not value:
+        raise _Refused(
+            "'citations' must be a non-empty list of {kind, pointer[, note]}"
+        )
+    held = list(target.get("citations") or [])
+    added = _certify(a, held, a.user_citations() + _citations(a, value))
+    for citation in added:
+        citation["at_settling"] = False
+    target["citations"] = held + added
+    _write(a.state_dir, "determination", target)
+    a.extra["determination_id"] = target["id"]
+    return "determination", target["id"]
+
+
 _ACTS = {
     "determine": _determine,
     "withdraw": _withdraw,
     "correct": _correct,
+    "attach": _attach,
     "open_ticket": _open_ticket,
     "claim": _claim,
     "release": _release,

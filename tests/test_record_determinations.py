@@ -313,20 +313,6 @@ async def test_a_tool_determination_citing_its_result_is_written(tool, settling)
     assert det["decider"] == "tool"
 
 
-async def test_a_certification_check_citation_is_refused(tool):
-    fn, tmp = tool
-    result = await _act(
-        fn,
-        "determine",
-        **_fields(
-            citations=[{"kind": "certification_check", "pointer": {"check": "b1"}}]
-        ),
-    )
-    assert result["success"] is False
-    assert "certification_check citation is not taken yet" in result["message"]
-    assert _determinations(tmp) == []
-
-
 @pytest.mark.parametrize(
     "citation",
     [

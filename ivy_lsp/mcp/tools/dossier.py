@@ -723,8 +723,10 @@ def _certification(run: _Run, d: dict) -> list[str]:
         result = str(found.get("result"))
         if result.startswith("not verified"):
             run.gaps["not verified"] += 1
-        line = f"  - {check}: {result} (runner {found.get('runner')}, access {found.get('access')})"
-        if check in ("b2", "b3"):
+        # A check nobody ran names no runner; a forbidden runner's names no access.
+        ran = [f"{key} {found[key]}" for key in ("runner", "access") if key in found]
+        line = f"  - {check}: {result}" + (f" ({', '.join(ran)})" if ran else "")
+        if check in ("b2", "b3") and "runner" in found:
             line += f"; {_independence(found)}"
         lines.append(line)
     return lines

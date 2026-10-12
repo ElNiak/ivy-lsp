@@ -104,8 +104,17 @@ RECORD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
         "optional": ("note", "payload_copy", "unresolved"),
     },
     "certification_check": {
-        "required": ("check", "result", "runner", "access", "method", "pointer"),
-        "optional": ("missing", "anomaly", "diagnosis", "names"),
+        "required": ("check", "result"),
+        "optional": (
+            "runner",
+            "access",
+            "method",
+            "pointer",
+            "missing",
+            "anomaly",
+            "diagnosis",
+            "names",
+        ),
     },
     "history_entry": {
         "required": ("kind", "at", "by", "reason"),
@@ -196,6 +205,27 @@ RECORD_VALUE_ENUMS: dict[str, tuple[str, ...]] = {
     "ticket.kind": ("question", "research", "work"),
     "close.word": ("done", "out of scope", "abandoned"),
 }
+
+
+#: Who may run each certification check. A check claimed by any other runner is
+#: written as :data:`FORBIDDEN_RUNNER`, its claimed result dropped.
+CERTIFICATION_RUNNERS: dict[str, tuple[str, ...]] = {
+    "b1": ("tool",),
+    "b2": ("user", "gate", "model", "tool"),
+    "b3": ("user", "gate", "model", "tool"),
+    "b4": ("user",),
+    "b5": ("tool",),
+}
+
+#: The reading of a check that carries no outcome: the start of every
+#: "not verified" result, its reason after the colon.
+NOT_VERIFIED = "not verified: "
+
+#: The reading of a check with no outcome at the settling moment.
+NOT_RUN_AT_SETTLING = NOT_VERIFIED + "not run at settling"
+
+#: The reading of a check claimed by a runner its check does not allow.
+FORBIDDEN_RUNNER = NOT_VERIFIED + "{runner} may not run {check}"
 
 
 def new_record_id(kind: str) -> str:
