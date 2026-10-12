@@ -130,12 +130,13 @@ _EVENT_PAYLOAD_SCHEMA: dict[str, dict[str, tuple[str, ...]]] = {
         "required": ("from", "to"),
         "optional": (),
     },
-    # The pointer row of a determination: its one-line gist and its id. Rows
-    # written before the pointer existed carry `context` and no id, and read
-    # back as free notes.
+    # The pointer row of a determination: its one-line gist and its id. Only a
+    # determination's writer appends it, and always with the id. Rows written
+    # before the pointer existed carry `context` and no id, and read back as
+    # free notes.
     "decision": {
-        "required": ("summary",),
-        "optional": ("determination_id", "context"),
+        "required": ("summary", "determination_id"),
+        "optional": ("context",),
     },
     "progress": {
         "required": (),

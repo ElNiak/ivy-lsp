@@ -447,7 +447,7 @@ async def test_closed_type_extra_key_warns_and_still_writes(
 _OPEN_TYPE_PAYLOADS = [
     ("progress", {"detail": "did a thing"}, "kind_specific_evidence"),
     ("gate_verdict", {"gate": "g2", "verdict": "sound", "vote": "2-of-3"}, "tally"),
-    ("decision", {"summary": "s", "context": "c"}, "rationale"),
+    ("decision", {"summary": "s", "determination_id": "d-0123456789ab"}, "rationale"),
     ("error", {"pattern": "p"}, "tools_denied"),
 ]
 
@@ -870,15 +870,16 @@ async def test_a_close_citing_nothing_writes_an_empty_list_with_no_warning(
     "payload",
     [
         {"summary": "s", "determination_id": "d-0123456789ab"},
-        {"summary": "s"},
-        {"summary": "s", "context": "written before the pointer existed"},
+        {"summary": "s", "determination_id": "d-0123456789ab", "context": "c"},
     ],
 )
-async def test_a_decision_row_needs_only_its_summary(workflow_tool, payload):
-    """A `decision` row carrying only its summary draws no warning.
+async def test_a_decision_row_is_a_summary_and_a_determination_id(
+    workflow_tool, payload
+):
+    """A `decision` row is the pointer to a determination: its gist and its id.
 
-    The pointer row is a one-line gist and the determination's id, with
-    `context` optional.
+    `context` stays optional; with both required keys present the row draws
+    no warning.
     """
     tool_fn, ctx, tmp_path = workflow_tool
 
@@ -891,3 +892,35 @@ async def test_a_decision_row_needs_only_its_summary(workflow_tool, payload):
 
     assert result["success"] is True
     assert "warnings" not in result, result.get("warnings")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"summary": "s"},
+        {"summary": "s", "context": "a free note, not a pointer"},
+    ],
+)
+async def test_a_decision_row_without_a_determination_id_is_warned_about(
+    workflow_tool, payload
+):
+    """Only a determination's writer writes `decision`, and it always names the id.
+
+    A row without one is still written (a dropped row costs more than a
+    flagged one) and the warning names the missing key.
+    """
+    tool_fn, ctx, tmp_path = workflow_tool
+
+    result = await tool_fn(
+        action="append_journal",
+        event_type="decision",
+        state=json.dumps(payload),
+        protocol="bgp",
+    )
+
+    assert result["success"] is True
+    assert any(
+        "missing required determination_id" in w for w in result.get("warnings", [])
+    ), result.get("warnings")
+    assert _journal_payloads(tmp_path)[-1]["summary"] == "s"
