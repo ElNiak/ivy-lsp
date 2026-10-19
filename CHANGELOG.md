@@ -312,6 +312,15 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A syntax error is published at its own line. Ivy's parser raises
+  `ParseError(lineno, token, message)` with `.lineno` a plain int and the text in
+  `.message`, which `_convert_error_to_diagnostic` read as neither form it knew, so
+  the diagnostic sat at line 1 with `(169, ';', 'syntax error')` as its message. It
+  now sits at line 169 with `syntax error (unexpected token ';')`. An error raised
+  in an included file stays at line 1 and its message names that file;
+  `unexpected end of input` sits at the document's last line. `compute_diagnostics`
+  passes the document's path to tell the two apart, and `format_ivy_error` takes
+  `with_location` and gives a lineless `ParseError`'s message instead of its args.
 - A Language Server's MCP sidecar no longer writes a port slot for a port it
   does not serve. It chose its port with a probe that bound and closed it, and
   uvicorn bound it later, so a peer could take the port in between; uvicorn's

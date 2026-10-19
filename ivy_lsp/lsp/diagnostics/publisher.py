@@ -171,14 +171,31 @@ class DiagnosticCache:
             return list(self._entries.keys())
 
 
-def _convert_error_to_diagnostic(error: Any, source: str) -> lsp.Diagnostic:
+def _convert_error_to_diagnostic(
+    error: Any, source: str, filepath: Optional[str] = None
+) -> lsp.Diagnostic:
     """Convert a single Ivy parse error to an LSP Diagnostic.
 
-    Handles three error representations:
+    Handles four error representations:
     - Error objects with ``.msg`` and ``.lineno`` attributes (IvyError)
-    - Raw parser tuples ``(symbol_name, loc1, loc2, ...)``, formatted
-      via ``format_ivy_error()`` with line extracted from first location
+    - Ivy's ``ParseError`` (or a bare tuple) with ``.args`` shaped
+      ``(line, token, message)``, where *line* is a plain int. It is
+      placed at that line when it was raised in *filepath* (or names no
+      file); an error raised in an included file stays at line 0 and its
+      message names that file. ``(None, None, message)`` (end of input)
+      is placed at the last line of *source*.
+    - Raw parser tuples ``(symbol_name, loc1, loc2, ...)``, with the line
+      taken from the first location
     - Generic fallback: ``str(error)``
+
+    Args:
+        error: One entry of the parse result's ``errors``.
+        source: The document's text.
+        filepath: The document's path, to tell its own errors from an
+            included file's.
+
+    Returns:
+        The diagnostic, with source ``ivy`` and severity Error.
     """
     from ivy_lsp.infra.utils.ivy_output import format_ivy_error
 
@@ -190,8 +207,30 @@ def _convert_error_to_diagnostic(error: Any, source: str) -> lsp.Diagnostic:
         if hasattr(lineno, "line") and isinstance(lineno.line, int) and lineno.line > 0:
             line = lineno.line - 1
 
+    # Ivy's ParseError(lineno, token, message): .lineno is a plain int (or
+    # None at end of input) and str() prints the args tuple.
+    args = error if isinstance(error, tuple) else getattr(error, "args", None)
+    is_parse_error = (
+        not hasattr(error, "msg")
+        and isinstance(args, tuple)
+        and len(args) == 3
+        and (args[0] is None or isinstance(args[0], int))
+        and isinstance(args[2], str)
+    )
+
     if hasattr(error, "msg"):
         message = error.msg
+    elif is_parse_error:
+        err_file = getattr(error, "filename", None)
+        in_document = not err_file or (
+            filepath is not None
+            and os.path.realpath(str(err_file)) == os.path.realpath(filepath)
+        )
+        message = format_ivy_error(error, with_location=not in_document)
+        if in_document and isinstance(args[0], int) and args[0] > 0:
+            line = args[0] - 1
+        elif in_document and args[0] is None and source:
+            line = max(0, len(source.splitlines()) - 1)
     elif isinstance(error, tuple) and len(error) >= 1 and isinstance(error[0], str):
         # Raw parser tuples: (symbol_name, loc1, loc2, ...)
         message = format_ivy_error(error)

@@ -934,3 +934,91 @@ def test_format_ivy_error_syntax_error_without_filename_is_unchanged():
     """Errors carrying no location keep the original wording."""
     result = format_ivy_error(_ParseErrorStub((124, "}", "syntax error")))
     assert result == "line 124: syntax error (unexpected token '}')"
+
+
+def test_format_ivy_error_without_location():
+    err = _ParseErrorStub((124, "}", "syntax error"), filename="/ws/x.ivy")
+    assert (
+        format_ivy_error(err, with_location=False)
+        == "syntax error (unexpected token '}')"
+    )
+
+
+# --- a parser error is placed at its own line (TACAS artifact ticket 18) ---
+#
+# Ivy's parser raises ParseError(lineno, token, message): .lineno is a plain
+# int, the text is in .message (not .msg), and str() prints the args tuple.
+# The diagnostic used to sit at line 1 with "(169, ';', 'syntax error')" as
+# its message.
+
+from types import SimpleNamespace  # noqa: E402
+
+from ivy_lsp.lsp.diagnostics.compute import compute_diagnostics  # noqa: E402
+
+_DOC = "/ws/bgp/bgp_speaker_test_update_malformed.ivy"
+
+
+def _published(error, source="", filepath=_DOC):
+    """The parser diagnostic published for a failed parse holding *error*."""
+    result = SimpleNamespace(success=False, errors=[error], lexer_errors=None)
+    diags = compute_diagnostics(None, source, filepath, parse_result=result)
+    (diag,) = [d for d in diags if d.source == "ivy"]
+    return diag
+
+
+class _IvyParseError(Exception):
+    """Mimics Ivy's ParseError, including its str() of the three args."""
+
+    def __init__(self, lineno, token, message, filename=None):
+        super().__init__(lineno, token, message)
+        self.lineno, self.token, self.message = lineno, token, message
+        if filename is not None:
+            self.filename = filename
+
+
+def test_parse_error_in_the_document_sits_at_its_line():
+    err = _IvyParseError(169, ";", "syntax error", filename=_DOC)
+    diag = _published(err)
+    assert diag.range.start.line == 168
+    assert diag.message == "syntax error (unexpected token ';')"
+
+
+def test_parse_error_without_a_filename_sits_at_its_line():
+    diag = _published(_IvyParseError(169, ";", "syntax error"))
+    assert diag.range.start.line == 168
+    assert diag.message == "syntax error (unexpected token ';')"
+
+
+def test_parse_error_in_an_included_file_names_that_file():
+    """Its line belongs to the included file, not to the open document."""
+    err = _IvyParseError(169, ";", "syntax error", filename="/ws/bgp/other.ivy")
+    diag = _published(err)
+    assert diag.range.start.line == 0
+    assert diag.message == "other.ivy:169: syntax error (unexpected token ';')"
+
+
+def test_unexpected_end_of_input_sits_at_the_last_line():
+    err = _IvyParseError(None, None, "unexpected end of input", filename=_DOC)
+    diag = _published(err, "a\nb\nc\n")
+    assert diag.range.start.line == 2
+    assert diag.message == "unexpected end of input"
+
+
+def test_ivy_error_with_a_location_keeps_its_line_and_message():
+    class _Loc(tuple):
+        line = 7
+
+    class _IvyError(Exception):
+        lineno = _Loc(("/ws/bgp/x.ivy", 7))
+        msg = "undefined: foo"
+
+    diag = _published(_IvyError())
+    assert diag.range.start.line == 6
+    assert diag.message == "undefined: foo"
+
+
+def test_symbol_tuple_keeps_its_first_location_and_message():
+    err = ("foo", ("/ws/a.ivy", 12), ("/ws/b.ivy", 30))
+    diag = _published(err)
+    assert diag.range.start.line == 11
+    assert diag.message == format_ivy_error(err)

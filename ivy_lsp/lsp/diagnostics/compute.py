@@ -554,7 +554,7 @@ def compute_diagnostics(
         return diags
     if not result.success:
         for error in result.errors:
-            diags.append(_convert_error_to_diagnostic(error, source))
+            diags.append(_convert_error_to_diagnostic(error, source, filepath))
 
         # Surface fallback scanner lexer errors as diagnostics.
         # Skip if the parse result already carries lexer diagnostics

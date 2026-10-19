@@ -439,7 +439,7 @@ def _format_location_chain(loc: Any) -> str:
     return " -> ".join(parts) if parts else str(loc)
 
 
-def format_ivy_error(error: Any) -> str:
+def format_ivy_error(error: Any, with_location: bool = True) -> str:
     """Format a single Ivy parse error for human consumption.
 
     Handles four cases:
@@ -447,12 +447,24 @@ def format_ivy_error(error: Any) -> str:
     1. **Error objects** with ``.msg`` attribute (IvyError instances):
        returns the message directly.
     2. **PLY parser tuples** shaped as ``(line, token, message)`` where
-       line is an int — typically LALR syntax errors.
+       line is an int — typically LALR syntax errors — or Ivy's
+       ``ParseError`` carrying those as its ``.args``. A ``ParseError``
+       with no line (``(None, None, 'unexpected end of input')``) gives
+       its message.
     3. **Raw tuples** from Ivy's parser error_list, shaped as
        ``(symbol_name, location1, location2, ...)``, where each
        location is either ``None`` or a nested ``(file, line, ...)``
        tuple representing an include chain.
     4. **Anything else** (strings, generic exceptions): ``str(error)``.
+
+    Args:
+        error: The parse error, in any of the shapes above.
+        with_location: For case 2, prefix the file (or ``line N``) and
+            line. A caller that already places the message at that line,
+            such as an LSP diagnostic, passes ``False``.
+
+    Returns:
+        The formatted message.
     """
     # Case 1: Ivy error objects with structured attributes
     if hasattr(error, "msg"):
@@ -460,10 +472,20 @@ def format_ivy_error(error: Any) -> str:
 
     # Case 2: PLY parser error tuples or ParseError objects with .args
     args = error if isinstance(error, tuple) else getattr(error, "args", None)
+    if (
+        not isinstance(error, tuple)
+        and isinstance(args, tuple)
+        and len(args) == 3
+        and args[0] is None
+        and isinstance(args[2], str)
+    ):
+        return args[2]
     if isinstance(args, tuple) and len(args) >= 2 and isinstance(args[0], int):
         line = args[0]
         token = args[1] if len(args) > 1 else "?"
         msg = args[2] if len(args) > 2 else "parse error"
+        if not with_location:
+            return f"{msg} (unexpected token '{token}')"
         # A syntax error inside an `include` is reported against every file
         # that includes it, so the line number alone is ambiguous -- name the
         # file the error actually came from when the object carries it.
