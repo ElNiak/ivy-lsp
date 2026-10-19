@@ -25,6 +25,7 @@ import glob
 import hashlib
 import json
 import logging
+import multiprocessing
 import os
 import sys
 import time
@@ -1057,8 +1058,12 @@ class IndexBuilder:
         canonical_root = canonical_root_for_workers(self.workspace_root)
 
         try:
+            # Spawn, never fork: a worker forked from the threaded language
+            # server can inherit a held lock and hang, and the server then
+            # never exits.
             executor = concurrent.futures.ProcessPoolExecutor(
                 max_workers=self.workers,
+                mp_context=multiprocessing.get_context("spawn"),
                 initializer=_worker_init,
                 initargs=(parent_path, canonical_root),
             )

@@ -24,6 +24,13 @@ from ivy_lsp.lsp.index_builder import (
 )
 
 
+class _PoolCaptured(Exception):
+    """Raised by the fake pool once it has recorded its arguments.
+
+    Deliberately not an OSError: the builder falls back to sequential on OSError.
+    """
+
+
 def _make_workspace_config(ws_root: str) -> WorkspaceConfig:
     return WorkspaceConfig(workspace_root=ws_root, detected_by="test")
 
@@ -684,6 +691,30 @@ class TestParallelExtraction:
             assert seq_sha == par_sha, (
                 f"SHA-256 mismatch for {rel_path}: " f"seq={seq_sha}, par={par_sha}"
             )
+
+    def test_pool_starts_workers_by_spawn(self, multi_file_workspace, monkeypatch):
+        """The index pool asks for spawn, whatever the platform default.
+
+        Fork copies a threaded server, so a worker can inherit a held lock and
+        hang; on Linux the server then never exited (tacas-artifact 21).
+        """
+        import concurrent.futures
+
+        ws_root, proto_dir, config = multi_file_workspace
+        captured = {}
+
+        def fake_pool(*args, **kwargs):
+            captured.update(kwargs)
+            raise _PoolCaptured
+
+        monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", fake_pool)
+
+        builder = IndexBuilder(ws_root, config, fast=True, workers=2)
+        with pytest.raises(_PoolCaptured):
+            builder.build_protocol(proto_dir)
+
+        assert "mp_context" in captured, "the pool takes the platform default"
+        assert captured["mp_context"].get_start_method() == "spawn"
 
     def test_workers_clamped_to_minimum_1(self):
         """Workers < 1 are clamped to 1."""

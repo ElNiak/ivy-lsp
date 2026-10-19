@@ -321,6 +321,13 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   `unexpected end of input` sits at the document's last line. `compute_diagnostics`
   passes the document's path to tell the two apart, and `format_ivy_error` takes
   `with_location` and gives a lineless `ParseError`'s message instead of its args.
+- The language server exits after `shutdown` and `exit` on Linux. Its two index
+  pools, the deep indexer's (`ParallelDeepIndexer`) and the `ivy index` builder's,
+  took the platform's start method, which on Linux is fork. A worker forked from
+  the threaded server could inherit a held lock and hang, and the pool's `with`
+  block then waited on it, so the server was killed after 60 s. Both pools now
+  start workers by spawn, as macOS does by default and as the compiler worker
+  already did.
 - A Language Server's MCP sidecar no longer writes a port slot for a port it
   does not serve. It chose its port with a probe that bound and closed it, and
   uvicorn bound it later, so a peer could take the port in between; uvicorn's

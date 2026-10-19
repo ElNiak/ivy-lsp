@@ -151,3 +151,41 @@ class TestWorkerInit:
         original_len = len(sys.path)
         _worker_init([existing])
         assert len(sys.path) == original_len
+
+
+class _PoolCaptured(Exception):
+    """Raised by the fake pool once it has recorded its arguments.
+
+    Deliberately not an OSError: parse_files swallows OSError around the pool.
+    """
+
+
+class TestPoolStartMethod:
+    def test_pool_starts_workers_by_spawn(self, tmp_path, monkeypatch):
+        """The deep-index pool asks for spawn, whatever the platform default.
+
+        Fork copies a threaded server, so a worker can inherit a held lock and
+        hang; on Linux the server then never exited (tacas-artifact 21).
+        """
+        from ivy_lsp.core.indexer import parallel_indexer
+        from ivy_lsp.core.indexer.parallel_indexer import ParallelDeepIndexer
+
+        captured = {}
+
+        def fake_pool(*args, **kwargs):
+            captured.update(kwargs)
+            raise _PoolCaptured
+
+        monkeypatch.setattr(parallel_indexer, "ProcessPoolExecutor", fake_pool)
+
+        files = []
+        for i in range(ParallelDeepIndexer.SERIAL_THRESHOLD + 1):
+            f = tmp_path / f"test{i}.ivy"
+            f.write_text(f"#lang ivy1.7\ntype t{i}\n")
+            files.append(str(f))
+
+        with pytest.raises(_PoolCaptured):
+            ParallelDeepIndexer(num_workers=2).parse_files(files)
+
+        assert "mp_context" in captured, "the pool takes the platform default"
+        assert captured["mp_context"].get_start_method() == "spawn"

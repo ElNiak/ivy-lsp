@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import os
 import sys
 import threading
@@ -179,7 +180,7 @@ def worker_parse_file(
 class ParallelDeepIndexer:
     """Multi-process deep indexer using ProcessPoolExecutor."""
 
-    # Below this count, serial is faster than fork overhead
+    # Below this count, serial is faster than spawn overhead
     SERIAL_THRESHOLD = 3
 
     def __init__(
@@ -213,8 +214,11 @@ class ParallelDeepIndexer:
         # canonical root, so a child importing another copy is reported.
         canonical_root = canonical_root_for_workers((cfg or {}).get("workspace_root"))
         try:
+            # Spawn, never fork: a worker forked from this threaded server can
+            # inherit a held lock and hang, and the server then never exits.
             with ProcessPoolExecutor(
                 max_workers=self._num_workers,
+                mp_context=multiprocessing.get_context("spawn"),
                 initializer=_worker_init,
                 initargs=(parent_path, canonical_root),
             ) as pool:
