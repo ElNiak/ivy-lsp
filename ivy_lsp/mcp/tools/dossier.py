@@ -38,6 +38,7 @@ import yaml
 from ivy_lsp.mcp.tools import error_response
 from ivy_lsp.mcp.tools import pointer_resolver as pr
 from ivy_lsp.mcp.tools import record_reader as rr
+from ivy_lsp.mcp.tools.plugin_snapshot import snapshot_identity
 from ivy_lsp.mcp.tools.preserved import preserve, write_once
 
 #: The largest preserved output inlined in the dossier; a larger one is
@@ -910,6 +911,12 @@ def _plugin_commit() -> str:
     root = os.environ.get("CLAUDE_PLUGIN_ROOT", "").strip()
     if not root:
         return "not visible to the engine (CLAUDE_PLUGIN_ROOT is unset)"
+    # A session snapshot is no checkout: git there would name the repository around it.
+    snapshot = snapshot_identity(root)
+    if snapshot.is_snapshot:
+        if snapshot.sha is None:
+            return f"snapshot identity not read: {snapshot.problem}"
+        return f"{snapshot.sha} (snapshot, clean)"
     return _commit_line(root)
 
 

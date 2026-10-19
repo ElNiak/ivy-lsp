@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -143,6 +144,41 @@ async def test_the_header_stamps_time_commits_digest_and_the_byte_exact_check(to
         r"^Byte-exact check: (\d+) blocks?, (\d+) byte-exact", header, re.M
     )
     assert check and check.group(1) == check.group(2) and int(check.group(1)) > 0
+
+
+SNAP_SHA = "dd29f8029f3058e83b1d94ac6b701e7cc936ab27"
+
+
+@pytest.mark.parametrize(
+    ("manifest", "plugin_line"),
+    [
+        ('{"sha": "%s"}' % SNAP_SHA, f"Plugin: {SNAP_SHA} (snapshot, clean)"),
+        ("{not json", "Plugin: snapshot identity not read: "),
+    ],
+)
+async def test_the_header_names_a_snapshots_own_commit(
+    tool, tmp_path, monkeypatch, manifest, plugin_line
+):
+    # The snapshot sits inside a repository; git run in it would name that repository.
+    fn, root = tool
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "outer"]):
+        subprocess.run(
+            ["git", "-c", "user.email=t@t", "-c", "user.name=t", *args],
+            cwd=outer,
+            check=True,
+            capture_output=True,
+        )
+    snapshot = outer / ".plugin-snapshots" / SNAP_SHA
+    snapshot.mkdir(parents=True)
+    (snapshot / ".session-snapshot.json").write_text(manifest)
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(snapshot))
+    fx.determination(root, "d-000000000001", question="Which topology?")
+    _, text = await _dossier(fn)
+    header = text.split("\n\n", 1)[0]
+    line = next(x for x in header.splitlines() if x.startswith("Plugin: "))
+    assert line.startswith(plugin_line), line
 
 
 # ---------------------------------------------------------------------------

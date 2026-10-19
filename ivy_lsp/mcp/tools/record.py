@@ -70,6 +70,7 @@ import yaml
 from ivy_lsp.mcp.tools import error_response, pointer_resolver
 from ivy_lsp.mcp.tools._helpers import identifier_problem
 from ivy_lsp.mcp.tools.journal_locking import record_lock
+from ivy_lsp.mcp.tools.plugin_snapshot import BUNDLE, snapshot_identity
 from ivy_lsp.mcp.tools.preserved import preserve
 from ivy_lsp.mcp.tools.record_schema import (
     CERTIFICATION_RUNNERS,
@@ -1083,8 +1084,11 @@ def _source_stamp(a: _Act, subject: dict | None) -> dict:
     """The commit and path of the subject's file, and whether it is dirty.
 
     A requirement tag or a file and symbol uses the file the subject names,
-    relative to the workspace root; a plugin topic uses the plugin root. A
-    stamp the engine cannot compute is written null, with a warning.
+    relative to the workspace root; a plugin topic uses the plugin root. Under
+    a session snapshot the plugin topic is the snapshot's commit, at the
+    bundle's path in the plugin repository, and clean: ``git`` there would name
+    the repository around the snapshot (``plugin_snapshot``). A stamp the
+    engine cannot compute is written null, with a warning.
     """
     stamp: dict[str, Any] = {"commit": None, "path": None, "dirty": None}
     if subject is None:
@@ -1098,6 +1102,12 @@ def _source_stamp(a: _Act, subject: dict | None) -> dict:
                 "engine (CLAUDE_PLUGIN_ROOT is unset)"
             )
             return stamp
+        snapshot = snapshot_identity(target)
+        if snapshot.is_snapshot:
+            if snapshot.sha is None:
+                a.warnings.append(f"source stamp not computed: {snapshot.problem}")
+                return stamp
+            return {"commit": snapshot.sha, "path": BUNDLE, "dirty": False}
         cwd = target
     else:
         name = subject.get("file")

@@ -328,6 +328,17 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   block then waited on it, so the server was killed after 60 s. Both pools now
   start workers by spawn, as macOS does by default and as the compiler worker
   already did.
+- A plugin-topic source stamp and the dossier's `Plugin:` line name the plugin
+  snapshot the server was started from. A session launched through the plugin's
+  `ivy-claude` runs an export of one plugin commit under
+  `<PANTHER root>/.plugin-snapshots/<sha>/`, which is no checkout, so `git` run on
+  `CLAUDE_PLUGIN_ROOT` named the repository around it. The new
+  `mcp/tools/plugin_snapshot.py` recognises a snapshot by its path and reads its
+  commit from the export's `.session-snapshot.json` without `git`: the stamp is
+  that commit at `plugins/panther-ivy-plugin`, clean, and the dossier line reads
+  `<sha> (snapshot, clean)`; a snapshot whose commit cannot be read is stamped
+  null with a warning, and the line says why. It is the engine's copy of the
+  plugin's reader of the same name.
 - A Language Server's MCP sidecar no longer writes a port slot for a port it
   does not serve. It chose its port with a probe that bound and closed it, and
   uvicorn bound it later, so a peer could take the port in between; uvicorn's

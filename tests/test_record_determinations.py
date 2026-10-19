@@ -457,6 +457,53 @@ async def test_a_plugin_topic_is_stamped_with_the_plugins_commit(
     assert stamp == {"commit": head, "path": "plugins/p", "dirty": False}
 
 
+SNAP_SHA = "dd29f8029f3058e83b1d94ac6b701e7cc936ab27"
+
+
+def _snapshot_in_a_repository(tmp_path: Path, manifest: str) -> Path:
+    """A session snapshot under an enclosing repository, as the launcher lays it out.
+
+    The snapshot is an export, not a checkout: ``git`` run in it answers for the repository
+    around it.
+    """
+    outer = tmp_path / "panther"
+    outer.mkdir()
+    _repo_with(outer, "README")
+    root = outer / ".plugin-snapshots" / SNAP_SHA
+    root.mkdir(parents=True)
+    (root / ".session-snapshot.json").write_text(manifest)
+    return root
+
+
+async def test_a_plugin_topic_under_a_snapshot_names_the_snapshots_commit(
+    tool, tmp_path, monkeypatch
+):
+    fn, tmp = tool
+    root = _snapshot_in_a_repository(tmp_path, '{"sha": "%s"}' % SNAP_SHA)
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(root))
+    result = await _determine(
+        fn, subject={"kind": "plugin_topic", "value": "the record action"}
+    )
+    stamp = _record(tmp, "determinations", result["determination_id"])["source_stamp"]
+    assert stamp == {
+        "commit": SNAP_SHA,
+        "path": "plugins/panther-ivy-plugin",
+        "dirty": False,
+    }
+
+
+async def test_a_plugin_topic_under_an_unreadable_snapshot_is_null_with_a_warning(
+    tool, tmp_path, monkeypatch
+):
+    fn, tmp = tool
+    root = _snapshot_in_a_repository(tmp_path, "{not json")
+    monkeypatch.setenv("CLAUDE_PLUGIN_ROOT", str(root))
+    result = await _determine(fn, subject={"kind": "plugin_topic", "value": "x"})
+    stamp = _record(tmp, "determinations", result["determination_id"])["source_stamp"]
+    assert stamp == {"commit": None, "path": None, "dirty": None}
+    assert any(".session-snapshot.json" in w for w in result["warnings"])
+
+
 async def test_an_absent_file_in_a_repository_is_not_stamped(tool):
     fn, tmp = tool
     _repo_with(tmp, "protocol-testing/bgp/hdr.ivy")
