@@ -440,6 +440,11 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- The read alias that reported an old `session_end` journal row as `turn_end`.
+  `ivy_workflow_state(action="get_journal")` returns every row exactly as
+  written: a row written under the turn-end row's old name, before 2026-09-21,
+  keeps that name, as a row of a retired type always has. `_alias_legacy_entry`
+  is gone; the old name stays refused on write. Mirrors the plugin's read doors.
 - `ivy_compile`'s Docker route. A standalone MCP server started with
   `IVY_DOCKER_IMAGE` and `IVY_BASE_PATH`, or with `--docker-image` and
   `--base-path`, built an executor from `panther_ivy.api` and compiled inside
