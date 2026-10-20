@@ -90,10 +90,8 @@ _VALID_EVENT_TYPES = frozenset(
 # `session_end` became `turn_end` on 2026-09-21 (journal map ticket 13): the
 # plugin's writer is a Stop hook, so the row lands on every turn end while a
 # workflow is active and never meant "the session ended". Old rows are not
-# rewritten; `_alias_legacy_entry` reads them back as `turn_end` in
-# `_handle_get_journal` -- at the read door, never in `_load_entries`, so a
-# rotation re-dumps them as written. Same ticket: `session_start.stale_cleared`
-# was retired.
+# rewritten and are read back exactly as written. Same ticket:
+# `session_start.stale_cleared` was retired.
 
 # Event types whose payload keys are open-ended evidence rather than a
 # closed field list: `progress` was already exempt (contract §3 declares
@@ -1459,29 +1457,6 @@ def _rotate_journal(state_path: str, entries: list[dict], warnings: list[str]) -
     return True
 
 
-def _alias_legacy_entry(entry: dict) -> dict:
-    """Read a pre-2026-09-21 journal row under its current type name.
-
-    Journal map ticket 13 renamed the turn-end row (``session_end`` ->
-    ``turn_end``). The existing rows are a record and are not rewritten;
-    this maps them at the read door instead. A row of a retired type
-    (``pending_dispatch``, ``workflow_resumed``, ``context_switch``) is read
-    back exactly as written. Deliberately NOT applied in
-    ``_load_entries``: ``rotate_journal`` reads through that and dumps the
-    kept half back, so an alias there would rewrite history on rotation.
-    Mirrors the plugin's ``schema.py::alias_legacy_entry``.
-
-    Returns:
-        The entry unchanged when nothing applies; otherwise a shallow copy
-        with the current names, so the caller's list is never mutated.
-    """
-    if not isinstance(entry, dict) or entry.get("type") != "session_end":
-        return entry
-    changed = dict(entry)
-    changed["type"] = "turn_end"
-    return changed
-
-
 def _handle_get_journal(
     ctx: Any,
     protocol: str | None,
@@ -1501,7 +1476,6 @@ def _handle_get_journal(
         # A read must not quarantine: leave the bytes for the next write to
         # preserve, and say so instead of reporting an empty history.
         return error_response(str(exc))
-    entries = [_alias_legacy_entry(e) for e in entries]
     result_entries = entries[-last_n:] if last_n < len(entries) else entries
     return {
         "success": True,

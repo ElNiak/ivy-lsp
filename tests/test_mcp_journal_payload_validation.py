@@ -318,10 +318,9 @@ _CLOSED_TYPE_PAYLOADS = [
 
 
 # Journal map ticket 13 (2026-09-21): `session_end` -> `turn_end`. Rows already
-# on disk are a record and are read back under the current names at the read
-# door (`get_journal`), never rewritten. A row of a retired type, here a
-# `pending_dispatch` written under its old `reason` field, is read back exactly
-# as written.
+# on disk are a record: `get_journal` reads them back exactly as written, the old
+# `session_end` name and a retired type's old `reason` field included, and never
+# rewrites them.
 _LEGACY_ROWS = """\
 - ts: '2026-09-03T00:00:00+00:00'
   type: session_end
@@ -397,8 +396,8 @@ async def test_the_retired_hand_off_pair_is_refused(workflow_tool, event_type, p
 
 
 @pytest.mark.asyncio
-async def test_get_journal_reads_legacy_rows_under_their_current_names(workflow_tool):
-    """Old rows: `session_end` reads as `turn_end`, a retired type as written."""
+async def test_get_journal_reads_legacy_rows_as_written(workflow_tool):
+    """Old rows come back as written: `session_end` is not read as `turn_end`."""
     tool_fn, ctx, tmp_path = workflow_tool
     journal_file = (
         tmp_path / "protocol-testing" / "bgp" / ".panther-ivy" / "workflow-journal.yaml"
@@ -409,7 +408,7 @@ async def test_get_journal_reads_legacy_rows_under_their_current_names(workflow_
     result = await tool_fn(action="get_journal", protocol="bgp")
 
     assert result["success"] is True
-    assert [e["type"] for e in result["entries"]] == ["turn_end", "pending_dispatch"]
+    assert [e["type"] for e in result["entries"]] == ["session_end", "pending_dispatch"]
     assert result["entries"][1]["payload"] == {
         "target_workflow": "review",
         "reason": "post-G0-SOUND",
