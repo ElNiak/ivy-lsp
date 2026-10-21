@@ -17,7 +17,6 @@ import json as _json
 import logging
 import os
 import socket
-import sys
 import threading
 import time as _time
 from typing import Any, Iterator
@@ -38,11 +37,6 @@ from ivy_lsp.infra.observability.session import (
 )
 from ivy_lsp.mcp.client import list_session_slots, port_file_path, session_slot_path
 from ivy_lsp.mcp.sdk_requirement import require_mcp_sdk
-
-if sys.version_info >= (3, 11):
-    from builtins import BaseExceptionGroup
-else:
-    from exceptiongroup import BaseExceptionGroup
 
 logger = logging.getLogger(__name__)
 
