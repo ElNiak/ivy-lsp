@@ -125,10 +125,10 @@ async def test_set_persists_full_data_to_file(workflow_tool):
     # Regression guard for the journaling-contract.md §4 invariant: the YAML
     # carries the 4-field current-state schema only; what ran before lives in
     # the workflow journal.
-    # last_activity mirrors the plugin-side hooks/scripts/lib/workflow_state/
-    # active.py schema (panther-ivy-plugin) so is_workflow_stale's SessionStart
-    # cleanup reads a genuine activity signal regardless of which surface
-    # (this MCP tool or the plugin's hook scripts) wrote the file.
+    # last_activity is the field the plugin's is_workflow_stale reads first
+    # (hooks/scripts/lib/workflow_state/active.py in panther-ivy-plugin), so its
+    # SessionStart cleanup reads a genuine activity signal from the file this
+    # tool writes.
     assert set(data.keys()) == {"workflow", "phase", "started", "last_activity"}
     # _handle_set already re-stamps `started` on every set call, not just
     # on a phase change (the previous_phase != phase check gates only the
@@ -138,10 +138,9 @@ async def test_set_persists_full_data_to_file(workflow_tool):
     # datetime.now() call -- the two must always agree for a single set().
     # This equality is an artifact of that re-stamping, not a property of
     # the schema: if `started` is later fixed to mean "true workflow
-    # start" (preserved across phase transitions, as it already does on
-    # the plugin side in hooks/scripts/lib/workflow_state/active.py),
-    # this assertion goes false on any phase transition and must be
-    # DELETED, not preserved or loosened.
+    # start" (preserved across phase transitions), this assertion goes
+    # false on any phase transition and must be DELETED, not preserved or
+    # loosened.
     assert data["last_activity"] == data["started"]
 
 
@@ -151,10 +150,9 @@ async def test_set_warns_on_a_workflow_name_outside_the_canonical_seven(
 ):
     """An unrecognised workflow name is written, and warned about.
 
-    This tool is the *production* writer of `.panther-ivy/active-workflow`: the
-    plugin's own `set_active_workflow` has no caller outside its test suite
-    (grepped 2026-09-10), so the identical check added there runs nowhere. The
-    consequence of an unrecognised name is quiet rather than loud --
+    This tool is the only writer of `.panther-ivy/active-workflow`, so this is
+    the one check a name meets when it is written. The consequence of an
+    unrecognised name is quiet rather than loud --
     `render-project-md.py` measures it against `VALID_MODES` and rolls
     PROJECT.md to `mode: idle`, so warm-resume silently stops offering to
     resume a workflow that is genuinely outstanding.

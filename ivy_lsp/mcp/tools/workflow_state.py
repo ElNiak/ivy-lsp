@@ -35,13 +35,12 @@ _JOURNAL_ARCHIVE_DIR = "journal-archive"
 # `hooks/scripts/lib/workflow_state/context.py`; parity is enforced by the
 # plugin's `tests/test_event_types_parity.py`.
 #
-# This tool is the *production* writer of the active-workflow file -- the
-# plugin's own `set_active_workflow` has no caller outside its test suite -- so
-# a validation that lives only on the plugin side never runs. That is why the
-# check is here as well as there, and why the two must move together: a workflow
-# name outside this set renders PROJECT.md as `mode: idle` (the render script
-# rejects it against `VALID_MODES`), so warm-resume silently stops offering to
-# resume a workflow that is genuinely outstanding.
+# This tool is the only writer of the active-workflow file, so its warning is
+# the one check a name meets when it is written; the plugin's copy of the set is
+# what the plugin's readers judge the flag by. That is why the two must move
+# together: a workflow name outside this set renders PROJECT.md as `mode: idle`
+# (the render script rejects it against `VALID_MODES`), so warm-resume silently
+# stops offering to resume a workflow that is genuinely outstanding.
 #
 # Warn, never reject: the name may belong to a workflow being added, and
 # refusing the write would strand the caller with no active workflow at all --
