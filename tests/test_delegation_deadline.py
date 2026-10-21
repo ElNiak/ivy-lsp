@@ -17,7 +17,6 @@ import dataclasses
 import logging
 import os
 import re
-import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
@@ -29,11 +28,6 @@ from ivy_lsp.infra.config import get_config, reset_config
 from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp.client import LostInFlight, call_sidecar_once
 from ivy_lsp.mcp.tools import _runner_deadline, _try_sidecar_delegation, safe_tool
-
-if sys.version_info >= (3, 11):
-    from builtins import BaseExceptionGroup, ExceptionGroup
-else:
-    from exceptiongroup import BaseExceptionGroup, ExceptionGroup
 
 pytestmark = pytest.mark.unit
 

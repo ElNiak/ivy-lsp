@@ -41,11 +41,6 @@ import ivy_lsp.mcp.tools as tools_mod
 from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp.tools import safe_tool
 
-if sys.version_info >= (3, 11):
-    from builtins import BaseExceptionGroup
-else:
-    from exceptiongroup import BaseExceptionGroup
-
 pytestmark = pytest.mark.unit
 
 _MANAGER = "mcp.server.streamable_http_manager"

@@ -4,17 +4,12 @@ mcp 2 removed ``mcp.server.fastmcp``, which the engine imports its server class 
 resolve of the extra must stay on the 1.x line.
 """
 
-import sys
+import tomllib
 from pathlib import Path
 
 from packaging.requirements import Requirement
 
 from ivy_lsp.mcp.sdk_requirement import MCP_REQUIREMENT
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # Python 3.10
-    import tomli as tomllib
 
 PYPROJECT = Path(__file__).resolve().parent.parent / "pyproject.toml"
 
