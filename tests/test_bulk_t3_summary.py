@@ -346,20 +346,47 @@ class _SyncManager:
 
 
 class _DeferredManager:
-    """Holds each callback until the test delivers it (the threaded shape)."""
+    """Holds each callback until the test delivers it (the threaded shape).
 
-    def __init__(self, on_submit=None):
+    A file named in *cached* is served at once instead, inside
+    ``compile_async``, as a compile-cache hit is.
+    """
+
+    def __init__(self, on_submit=None, cached=()):
         self.on_submit = on_submit
+        self.cached = set(cached)
         self.pending = []
 
     def compile_async(self, source, filepath, callback):
+        if os.path.basename(filepath) in self.cached:
+            callback(_ok(filepath))
+            return
         self.pending.append((filepath, callback))
         if self.on_submit is not None:
             self.on_submit(filepath)
 
     def deliver(self, make=_ok):
+        """Deliver the oldest held result on a thread of its own, and wait.
+
+        A real result arrives on a waiter thread, never on the thread that
+        submitted it: a callback on the submitting thread is a cache hit.
+        """
         filepath, callback = self.pending.pop(0)
-        callback(make(filepath))
+        ir = make(filepath)
+        raised = []
+
+        def _waiter():
+            try:
+                callback(ir)
+            except BaseException as exc:  # re-raised below, on the test's thread
+                raised.append(exc)
+
+        waiter = threading.Thread(target=_waiter)
+        waiter.start()
+        waiter.join(10)
+        assert not waiter.is_alive(), f"the callback for {filepath} never returned"
+        if raised:
+            raise raised[0]
 
     def get_cached(self, filepath):
         return None
@@ -385,6 +412,7 @@ class _Notifications:
         failed,
         final_counts,
         estimate=None,
+        cache_hits=None,
     ):
         self.calls.append(
             SimpleNamespace(
@@ -396,6 +424,7 @@ class _Notifications:
                 failed=failed,
                 final_counts=final_counts,
                 estimate=estimate,
+                cache_hits=cache_hits,
             )
         )
 
@@ -438,7 +467,14 @@ def _assert_rendered(rec):
     assert rec["message"] == ap.render_bulk_t3_summary(data)
     assert rec["category"] == LogCategory.MILESTONE
     assert rec["level"] == (logging.INFO if data["failed"] == 0 else logging.WARNING)
-    for key in ("attempted", "succeeded", "failed", "by_cause", "duration_s"):
+    for key in (
+        "attempted",
+        "succeeded",
+        "failed",
+        "cache_hits",
+        "by_cause",
+        "duration_s",
+    ):
         assert key in data
     assert "cancelled" in data and "total" in data
     assert data["failed"] == sum(data["by_cause"].values())
@@ -447,11 +483,12 @@ def _assert_rendered(rec):
 
 def test_queue_timeout_ir_is_counted_failed_under_queue_timeout(tmp_path):
     a, b = _write(tmp_path, "a.ivy"), _write(tmp_path, "b.ivy")
-    manager = _SyncManager(
-        {"b.ivy": _fail("queue_timeout", "Compilation queue timeout after 60s")}
-    )
+    # a comes from the cache; b's stall arrives on a waiter thread, as every
+    # queue_timeout does.
+    manager = _DeferredManager(cached={"a.ivy"})
     with _t3_records() as records:
         _pipeline(manager).run_bulk_tier3([a, b])
+        manager.deliver(_fail("queue_timeout", "Compilation queue timeout after 60s"))
 
     (rec,) = records
     data = rec["data"]
@@ -465,7 +502,7 @@ def test_queue_timeout_ir_is_counted_failed_under_queue_timeout(tmp_path):
     assert data["cancelled"] is False
     assert rec["message"] == (
         "Bulk T3 compilation finished: 1 ok, 1 failed (queue_timeout 1) "
-        f"of 2 attempted in {data['duration_s']} s"
+        f"of 2 attempted (cache_hits 1) in {data['duration_s']} s"
     )
     _assert_rendered(rec)
 
@@ -511,7 +548,8 @@ def test_warm_cache_run_logs_exactly_one_final(tmp_path):
 
     assert len(records) == 1
     assert records[0]["message"].startswith(
-        "Bulk T3 compilation finished: 3 ok, 0 failed of 3 attempted in "
+        "Bulk T3 compilation finished: 3 ok, 0 failed of 3 attempted "
+        "(cache_hits 3) in "
     )
     _assert_rendered(records[0])
     assert [c.final_counts for c in notes.finals] == [
@@ -535,7 +573,7 @@ def test_all_unreadable_run_finishes_once_with_nothing_attempted(tmp_path, caplo
     assert (rec["data"]["attempted"], rec["data"]["total"]) == (0, 2)
     assert rec["message"] == (
         "Bulk T3 compilation finished: 0 ok, 0 failed of 0 of 2 attempted "
-        f"in {rec['data']['duration_s']} s"
+        f"(cache_hits 0) in {rec['data']['duration_s']} s"
     )
     _assert_rendered(rec)
     assert manager.calls == []
@@ -559,9 +597,10 @@ def test_skipped_unreadable_file_still_fires_the_final(tmp_path):
         manager.deliver()
 
     (rec,) = records
-    assert "Bulk T3 compilation finished: 1 ok, 0 failed of 1 of 2 attempted in " in (
-        rec["message"]
-    )
+    assert (
+        "Bulk T3 compilation finished: 1 ok, 0 failed of 1 of 2 attempted "
+        "(cache_hits 0) in "
+    ) in rec["message"]
     _assert_rendered(rec)
     (final,) = notes.finals
     assert (final.filepath, final.success) == (good, True)
@@ -586,7 +625,7 @@ def test_cancelled_run_with_a_compile_in_flight_finishes_once(tmp_path):
     (rec,) = records
     assert rec["data"]["cancelled"] is True
     assert rec["data"]["attempted"] == 1
-    assert "1 ok, 0 failed of 1 of 3 attempted in " in rec["message"]
+    assert "1 ok, 0 failed of 1 of 3 attempted (cache_hits 0) in " in rec["message"]
     _assert_rendered(rec)
     assert len(notes.finals) == 1
     assert pipeline.get_pipeline_state()["bulkCompileRunning"] is False
@@ -602,7 +641,7 @@ def test_cancelled_run_with_nothing_in_flight_finishes_after_the_loop(tmp_path):
 
     (rec,) = records
     assert rec["data"]["cancelled"] is True
-    assert "1 ok, 0 failed of 1 of 3 attempted in " in rec["message"]
+    assert "1 ok, 0 failed of 1 of 3 attempted (cache_hits 1) in " in rec["message"]
     assert len(notes.finals) == 1
 
 
@@ -626,7 +665,10 @@ def test_an_undecodable_file_is_not_attempted_and_the_run_finishes_once(
             manager.deliver()
 
     (rec,) = records
-    assert "1 ok, 0 failed of 1 of 2 attempted in " in rec["message"]
+    hits = 0 if deferred else 1
+    assert f"1 ok, 0 failed of 1 of 2 attempted (cache_hits {hits}) in " in (
+        rec["message"]
+    )
     assert len(notes.finals) == 1
     assert any(
         "Cannot read" in r.getMessage() and "bad.ivy" in r.getMessage()
@@ -674,7 +716,10 @@ def test_an_error_mid_loop_finishes_once_and_propagates(tmp_path, caplog, deferr
 
     (rec,) = records
     assert (rec["data"]["attempted"], rec["data"]["cancelled"]) == (1, False)
-    assert "1 ok, 0 failed of 1 of 3 attempted in " in rec["message"]
+    hits = 0 if deferred else 1
+    assert f"1 ok, 0 failed of 1 of 3 attempted (cache_hits {hits}) in " in (
+        rec["message"]
+    )
     assert len(notes.finals) == 1
     assert pipeline.get_pipeline_state()["bulkCompileRunning"] is False
     assert any(
@@ -700,7 +745,7 @@ def test_stale_final_keeps_its_marker_and_gains_the_counts(tmp_path):
     assert rec["data"]["stale_final"] is True
     assert rec["message"] == (
         "Bulk T3 compilation finished (stale final): 0 ok, 1 failed (stale 1) "
-        f"of 1 attempted in {rec['data']['duration_s']} s"
+        f"of 1 attempted (cache_hits 0) in {rec['data']['duration_s']} s"
     )
     _assert_rendered(rec)
     (final,) = notes.finals
@@ -721,7 +766,8 @@ def test_a_stale_result_before_the_last_is_counted_without_the_marker(tmp_path):
     (rec,) = records
     assert rec["data"]["stale_final"] is False
     assert rec["message"].startswith(
-        "Bulk T3 compilation finished: 1 ok, 1 failed (stale 1) of 2 attempted in "
+        "Bulk T3 compilation finished: 1 ok, 1 failed (stale 1) of 2 attempted "
+        "(cache_hits 0) in "
     )
 
 
@@ -745,6 +791,7 @@ def _data(**overrides):
         "attempted": 238,
         "succeeded": 38,
         "failed": 200,
+        "cache_hits": 0,
         "by_cause": {"queue_timeout": 200},
         "duration_s": 63.4,
         "cancelled": False,
@@ -761,24 +808,43 @@ def _data(**overrides):
         (
             _data(),
             "Bulk T3 compilation finished: 38 ok, 200 failed (queue_timeout 200) "
-            "of 238 attempted in 63.4 s",
+            "of 238 attempted (cache_hits 0) in 63.4 s",
         ),
         (
-            _data(succeeded=238, failed=0, by_cause={}, duration_s=4.1),
-            "Bulk T3 compilation finished: 238 ok, 0 failed of 238 attempted in 4.1 s",
+            _data(succeeded=238, failed=0, cache_hits=238, by_cause={}, duration_s=4.1),
+            "Bulk T3 compilation finished: 238 ok, 0 failed of 238 attempted "
+            "(cache_hits 238) in 4.1 s",
         ),
         (
             _data(attempted=237, succeeded=37),
             "Bulk T3 compilation finished: 37 ok, 200 failed (queue_timeout 200) "
-            "of 237 of 238 attempted in 63.4 s",
+            "of 237 of 238 attempted (cache_hits 0) in 63.4 s",
         ),
         (
             _data(stale_final=True),
             "Bulk T3 compilation finished (stale final): 38 ok, 200 failed "
-            "(queue_timeout 200) of 238 attempted in 63.4 s",
+            "(queue_timeout 200) of 238 attempted (cache_hits 0) in 63.4 s",
+        ),
+        (
+            _data(
+                attempted=239,
+                total=239,
+                succeeded=110,
+                failed=129,
+                by_cause={"compile_error": 129},
+                duration_s=379.7,
+            ),
+            "Bulk T3 compilation finished: 110 ok, 129 failed (compile_error 129) "
+            "of 239 attempted (cache_hits 0) in 379.7 s",
         ),
     ],
-    ids=["ruling-1-example", "nothing-failed", "attempted-below-total", "stale-final"],
+    ids=[
+        "queue-timeouts",
+        "nothing-failed",
+        "attempted-below-total",
+        "stale-final",
+        "compile-errors",
+    ],
 )
 def test_render_bulk_t3_summary(data, line):
     assert ap.render_bulk_t3_summary(data) == line
@@ -839,7 +905,14 @@ def _sent(server, method):
 def test_compilation_progress_carries_succeeded_and_failed():
     server = _server()
     server._send_compilation_progress(
-        2, 5, "/w/t.ivy", False, succeeded=1, failed=1, final_counts=None
+        2,
+        5,
+        "/w/t.ivy",
+        False,
+        succeeded=1,
+        failed=1,
+        cache_hits=1,
+        final_counts=None,
     )
     assert _sent(server, "ivy/compilationProgress") == [
         {
@@ -849,6 +922,7 @@ def test_compilation_progress_carries_succeeded_and_failed():
             "success": False,
             "succeeded": 1,
             "failed": 1,
+            "cacheHits": 1,
         }
     ]
     assert _sent(server, "ivy/modelReady") == []
@@ -974,6 +1048,7 @@ def test_t3_final_sends_one_model_ready_with_both_stages(tmp_path, caplog):
         "success": True,
         "succeeded": 1,
         "failed": 0,
+        "cacheHits": 1,
         "estimate": estimate,
     }
     assert progress[-1] == {
@@ -983,6 +1058,7 @@ def test_t3_final_sends_one_model_ready_with_both_stages(tmp_path, caplog):
         "success": None,
         "succeeded": 2,
         "failed": 1,
+        "cacheHits": 3,
         "estimate": estimate,
     }
     assert any("enriched=2 of 3" in r.getMessage() for r in caplog.records)

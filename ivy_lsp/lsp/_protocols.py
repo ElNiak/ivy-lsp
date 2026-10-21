@@ -55,6 +55,7 @@ class IvyServerHost(Protocol):
         *,
         succeeded: int,
         failed: int,
+        cache_hits: int,
         final_counts: Optional[Dict[str, int]],
         estimate: Optional[Dict[str, Any]] = None,
     ) -> None: ...

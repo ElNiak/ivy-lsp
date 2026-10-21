@@ -253,9 +253,12 @@ class TestBulkAnalysisEnvVars:
         )()
         server._bulk_analysis_cancel = threading.Event()
 
-        with patch.dict(os.environ, {"IVY_LSP_BULK_ANALYSIS": "0"}):
+        with (
+            patch.dict(os.environ, {"IVY_LSP_BULK_ANALYSIS": "0"}),
+            patch.object(server, "_start_bulk_compilation_via_pipeline"),
+        ):
             reset_config()
-            # Should return early without spawning a thread
+            # Should return early without spawning the bulk analysis worker
             server._start_bulk_analysis()
 
         # Pipeline should not have been touched

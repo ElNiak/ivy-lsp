@@ -480,8 +480,8 @@ class TestInlineT1T2DuringDeepIndex:
         indexer.set_analysis_pipeline(mock_pipeline)
         assert indexer._analysis_pipeline is mock_pipeline
 
-    def test_inline_t1_t2_t3_called_on_successful_parse(self, tmp_path):
-        """When pipeline is set and parse succeeds, T1+T2+T3 are called inline."""
+    def test_inline_t1_t2_called_and_no_compile_on_successful_parse(self, tmp_path):
+        """When pipeline is set and parse succeeds, T1+T2 run inline; none compiles."""
         source = "type cid\nexport quic_send_event\n"
         f = tmp_path / "test.ivy"
         f.write_text(source)
@@ -504,9 +504,7 @@ class TestInlineT1T2DuringDeepIndex:
             parse_result=result,
             rfc_annotations=mock_pipeline.run_tier1.return_value,
         )
-        mock_pipeline.run_tier3_background.assert_called_once_with(
-            source, str(f), track_state=False
-        )
+        mock_pipeline.run_tier3_background.assert_not_called()
 
     def test_inline_t1_only_on_failed_parse(self, tmp_path):
         """When parse fails but pipeline is set, only T1 (regex) is called."""

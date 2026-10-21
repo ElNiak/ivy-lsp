@@ -153,14 +153,18 @@ def render_bulk_t3_summary(data: Dict[str, Any]) -> str:
 
     Args:
         data: The record's data: ``total``, ``attempted``, ``succeeded``,
-            ``failed``, ``by_cause`` (keys from :data:`COMPILE_CAUSES`),
-            ``duration_s``, ``stale_final`` and, optionally, ``aborted`` (the
-            reason submission stopped, or None).
+            ``failed``, ``cache_hits`` (the completions the compile cache
+            served, a count beside the others and never a cause),
+            ``by_cause`` (keys from :data:`COMPILE_CAUSES`), ``duration_s``,
+            ``stale_final`` and, optionally, ``aborted`` (the reason
+            submission stopped, or None).
 
     Returns:
-        The ``Bulk T3 compilation finished: ...`` line; ``attempted`` reads
-        ``N of M`` only when fewer than ``total`` files were attempted, and
-        ``, aborted: <reason>`` ends it when the run was aborted.
+        The ``Bulk T3 compilation finished: ...`` line, e.g. ``238 ok, 0
+        failed of 238 attempted (cache_hits 238) in 4.1 s``.  ``attempted``
+        reads ``N of M`` only when fewer than ``total`` files were attempted,
+        ``(cache_hits N)`` follows it on every line, and ``, aborted:
+        <reason>`` ends it when the run was aborted.
     """
     marker = " (stale final)" if data["stale_final"] else ""
     digest = format_by_cause(data["by_cause"], COMPILE_CAUSES)
@@ -172,7 +176,8 @@ def render_bulk_t3_summary(data: Dict[str, Any]) -> str:
     )
     line = (
         f"Bulk T3 compilation finished{marker}: {data['succeeded']} ok, {failed} "
-        f"of {attempted} attempted in {data['duration_s']} s"
+        f"of {attempted} attempted (cache_hits {data['cache_hits']}) "
+        f"in {data['duration_s']} s"
     )
     aborted = data.get("aborted")
     if aborted:
@@ -240,6 +245,8 @@ class _BulkCompileRun:
     ``submitted`` is the run's *attempted*: files handed to the compiler.
     Each completion is a success or exactly one cause from
     :data:`COMPILE_CAUSES`, so ``failed == sum(by_cause.values())``.
+    ``cache_hits`` counts the completions the compile cache served; each of
+    them is also counted as a success or under its cause.
     """
 
     total: int
@@ -247,6 +254,7 @@ class _BulkCompileRun:
     submitted: int = 0
     completed: int = 0
     succeeded: int = 0
+    cache_hits: int = 0
     by_cause: Counter[str] = field(default_factory=Counter)
     cancelled: bool = False
     # A queue_timeout result arrived; submission stops at the next file.
@@ -293,6 +301,7 @@ class _BulkCompileRun:
             "attempted": self.submitted,
             "succeeded": self.succeeded,
             "failed": self.failed,
+            "cache_hits": self.cache_hits,
             "by_cause": {
                 c: self.by_cause[c] for c in COMPILE_CAUSES if self.by_cause[c]
             },
@@ -543,18 +552,16 @@ class AnalysisPipeline:
 
     # -- Tier 3 ----------------------------------------------------------------
 
-    def run_tier3_background(
-        self, source: str, filepath: str, *, track_state: bool = True
-    ) -> None:
+    def run_tier3_background(self, source: str, filepath: str) -> None:
         """Schedule Tier 3 compiler analysis in background thread.
+
+        The on-save compile of one file: ``_tier3.running`` and
+        ``_tier3.current_file`` name it while it runs.  It is a single
+        submission outside the bulk run's window.
 
         Args:
             source: The Ivy source text to analyze.
             filepath: Absolute path to the source file.
-            track_state: When *False*, skip ``_tier3.running`` /
-                ``_tier3.current_file`` flag updates.  Used by the deep
-                indexer to submit many files without corrupting the
-                monitoring display.
         """
         from ivy_lsp.core.adapters.protocols import CompileResult
 
@@ -631,42 +638,26 @@ class AnalysisPipeline:
                 )
                 logger.debug("Tier 3 complete for %s (%.2fs)", filepath, duration)
             finally:
-                if not track_state:
-                    with self._state_lock:
-                        self._tier3.pending = max(0, self._tier3.pending - 1)
-                if track_state:
-                    with self._state_lock:
-                        self._tier3.running = False
-                        self._tier3.current_file = None
+                with self._state_lock:
+                    self._tier3.running = False
+                    self._tier3.current_file = None
 
-        if not track_state:
-            with self._state_lock:
-                self._tier3.pending += 1
-        if track_state:
-            with self._state_lock:
-                self._tier3.running = True
-                self._tier3.current_file = filepath
-
-        _on_result_called = False  # Guard against double-decrement in sync path
+        with self._state_lock:
+            self._tier3.running = True
+            self._tier3.current_file = filepath
 
         try:
             if hasattr(self._compiler, "compile_background"):
                 self._compiler.compile_background(source, filepath, _on_result)
             else:
                 # Synchronous fallback
-                result = self._compiler.compile(source, filepath)
-                _on_result_called = True
-                _on_result(result)
+                _on_result(self._compiler.compile(source, filepath))
         except Exception:
-            if not _on_result_called:
-                # Only decrement if _on_result's finally hasn't already done it
-                if not track_state:
-                    with self._state_lock:
-                        self._tier3.pending = max(0, self._tier3.pending - 1)
-                if track_state:
-                    with self._state_lock:
-                        self._tier3.running = False
-                        self._tier3.current_file = None
+            # Clearing the flags is idempotent, so it is harmless when
+            # _on_result's finally already cleared them.
+            with self._state_lock:
+                self._tier3.running = False
+                self._tier3.current_file = None
             raise
 
     # -- Bulk T1+T2 analysis ---------------------------------------------------
@@ -997,6 +988,11 @@ class AnalysisPipeline:
         inside ``compile_async``.  The finish logs the one summary record,
         sends the final notification, then clears ``running``.
 
+        A callback on the submitting thread is a compile-cache hit, a failed
+        result the cache kept included: the run counts it in ``cache_hits``,
+        which the summary line and every notification carry.  While the run
+        is in progress, ``tier3Pending`` reads its outstanding submissions.
+
         Args:
             test_files: Absolute paths to test ``.ivy`` files.
             progress_callback: Called with ``(completed, total, filepath)`` on
@@ -1017,6 +1013,7 @@ class AnalysisPipeline:
             self._bulk_compile.running = True
             self._bulk_compile.total = len(test_files)
             self._bulk_compile.completed = 0
+            self._bulk_compile.pending = 0
             self._bulk_compile.cancelled = False
 
         if not test_files:
@@ -1039,10 +1036,10 @@ class AnalysisPipeline:
         def _notify(
             filepath: Optional[str],
             success: Optional[bool],
-            counts: Tuple[int, int, int],
+            counts: Tuple[int, int, int, int],
             final_counts: Optional[Dict[str, int]],
         ) -> None:
-            completed, succeeded, failed = counts
+            completed, succeeded, failed, cache_hits = counts
             if progress_callback is not None:
                 try:
                     progress_callback(completed, run.total, filepath)
@@ -1058,6 +1055,7 @@ class AnalysisPipeline:
                         success,
                         succeeded=succeeded,
                         failed=failed,
+                        cache_hits=cache_hits,
                         final_counts=final_counts,
                         estimate=run.estimate,
                     )
@@ -1072,7 +1070,12 @@ class AnalysisPipeline:
         ) -> None:
             try:
                 with self._state_lock:
-                    counts = (run.completed, run.succeeded, run.failed)
+                    counts = (
+                        run.completed,
+                        run.succeeded,
+                        run.failed,
+                        run.cache_hits,
+                    )
                     data = run.summary(stale_final)
                     # The next run's per-file cost; a run without a real
                     # compile leaves the last mean in place (69 Q1).
@@ -1126,16 +1129,19 @@ class AnalysisPipeline:
                 else:
                     cause = _compile_failure_cause(filepath, ir)
                 stale = cause == "stale"
+                cache_hit = threading.current_thread() is submitter
                 # A real compile: the child ran to a result, the manager did
                 # not withdraw it, and the cache did not serve it (69 Q1).
                 real = (
                     marker is None
-                    and threading.current_thread() is not submitter
+                    and not cache_hit
                     and (ir.success or getattr(ir, "cause", None) == "compile_error")
                 )
 
                 with self._state_lock:
                     run.count(cause)
+                    if cache_hit:
+                        run.cache_hits += 1
                     if real:
                         run.durations.append(ir.compile_duration)
                     # The result's own cause, even when counted stale: a
@@ -1143,6 +1149,9 @@ class AnalysisPipeline:
                     if getattr(ir, "cause", None) == "queue_timeout":
                         run.stalled = True
                     self._bulk_compile.completed = run.completed
+                    # A cache hit completes before its submission is counted,
+                    # so the difference can dip below zero for that moment.
+                    self._bulk_compile.pending = max(0, run.submitted - run.completed)
                     is_final = run.claim_final()
                     # Throttle check under lock to prevent bursts; a stale
                     # result notifies only when it is the final.
@@ -1150,7 +1159,12 @@ class AnalysisPipeline:
                     should_notify = not stale and (now - run.last_notify) >= 1.0
                     if should_notify:
                         run.last_notify = now
-                    counts = (run.completed, run.succeeded, run.failed)
+                    counts = (
+                        run.completed,
+                        run.succeeded,
+                        run.failed,
+                        run.cache_hits,
+                    )
                     room.notify_all()
 
                 if cause is None and self._requirement_graph is not None:
@@ -1227,6 +1241,7 @@ class AnalysisPipeline:
                 # finish the run early, since submission is not done.
                 with self._state_lock:
                     run.submitted += 1
+                    self._bulk_compile.pending = max(0, run.submitted - run.completed)
         except Exception:
             logger.warning(
                 "Bulk T3 submission stopped by an error after %d of %d files; "
@@ -1355,7 +1370,9 @@ class AnalysisPipeline:
         """Return current pipeline state for monitoring.
 
         Acquires ``_state_lock`` to get a consistent snapshot of T3,
-        bulk analysis, and bulk compilation state.
+        bulk analysis, and bulk compilation state.  ``tier3Pending`` is the
+        bulk compile's outstanding submissions: submitted and not yet
+        completed, and 0 when no bulk run is in progress.
         """
         with self._state_lock:
             succeeded = sum(1 for r in self._tier3_results.values() if r.success)
@@ -1365,7 +1382,7 @@ class AnalysisPipeline:
             t3_current = self._tier3.current_file
             t3_last = self._tier3.last_file
             t3_last_at = self._tier3.last_completed_at
-            t3_pending = self._tier3.pending
+            t3_pending = self._bulk_compile.pending
             bulk_running = self._bulk.running
             bulk_total = self._bulk.total
             bulk_completed = self._bulk.completed

@@ -9,7 +9,7 @@ import os
 import threading
 import time
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Set
 
 from lsprotocol import types as lsp
 
@@ -104,7 +104,7 @@ class BulkOrchestrationMixin(_BulkBase):
 
         Every send carries one stage-aware payload: the graph's action and
         requirement counts plus the latest ``t1t2`` and ``t3`` stage counts,
-        each ``None`` while that stage has not run in this process start.
+        each ``None`` while that stage has not finished in this process start.
         """
         if self._shutdown_event.is_set():
             return
@@ -280,18 +280,28 @@ class BulkOrchestrationMixin(_BulkBase):
         return _callback
 
     def _start_bulk_analysis(self) -> None:
-        """Kick off background T1+T2 analysis of the covered files.
+        """Start the bulk compile, then the background T1+T2 analysis.
 
-        Those are the indexer's ``covered_files()``: every workspace file when
-        no workspace is active, otherwise the active workspace's own files and
-        what its entry points include.
+        Called as the ``done_callback`` from :class:`WorkspaceIndexer` after
+        Phase 2 (deep indexing) completes, on the deep index's own thread.
+        Each pass runs on a worker of its own: the event loop's executor when
+        the loop is running, else a daemon thread.
 
-        Called as the ``done_callback`` from :class:`WorkspaceIndexer`
-        after Phase 2 (deep indexing) completes.  This runs on a pygls
-        thread-pool thread, so we schedule on the event loop via
-        ``run_coroutine_threadsafe`` when possible, falling back to a
-        plain daemon thread if no loop is available.
+        The bulk compile starts first, on every path through here, and runs
+        beside the analysis: it reads only the test scopes the deep index
+        left, and its compiles never take the parser lock.  Only
+        ``bulk_compile`` and a shutdown stop it.
+
+        The analysis covers the indexer's ``covered_files()``: every
+        workspace file when no workspace is active, otherwise the active
+        workspace's own files and what its entry points include.
+        ``bulk_analysis`` turns it off, and a cached semantic model whose
+        protocol indexes are fresh, or whose changed files are all
+        hash-clean, lets it skip.
         """
+        self._start_worker(
+            self._start_bulk_compilation_via_pipeline, "ivy-bulk-compile"
+        )
         if not get_config().bulk_analysis:
             slog.info(
                 "Bulk analysis disabled via IVY_LSP_BULK_ANALYSIS=0",
@@ -486,7 +496,6 @@ class BulkOrchestrationMixin(_BulkBase):
                 # The live model is not written to .ivy-index/: it is one
                 # workspace-wide, layer-filtered model, and each protocol's
                 # index holds only the model its own build produced.
-                self._start_bulk_compilation_via_pipeline()
             except RuntimeError as exc:
                 msg = str(exc).lower()
                 if "shutdown" in msg or "interpreter" in msg:
@@ -498,20 +507,28 @@ class BulkOrchestrationMixin(_BulkBase):
                     return
                 logger.exception("Bulk analysis failed")
 
+        self._start_worker(_run, "ivy-bulk-analysis")
+
+    def _start_worker(self, target: Callable[[], None], thread_name: str) -> None:
+        """Run *target* off the calling thread.
+
+        It runs on the event loop's default executor when the loop is
+        running, else on a daemon thread named *thread_name*.
+
+        Args:
+            target: The work, called with no arguments.
+            thread_name: The daemon thread's name when no event loop runs.
+        """
         # Schedule on event loop if available; fall back to daemon thread
         try:
             loop = self.loop  # type: ignore[attr-defined]  # pygls LanguageServer exposes the event loop
             if loop is not None and loop.is_running():
-                loop.run_in_executor(None, _run)
+                loop.run_in_executor(None, target)
                 return
         except AttributeError:
             pass
 
-        thread = threading.Thread(
-            target=_run,
-            daemon=True,
-            name="ivy-bulk-analysis",
-        )
+        thread = threading.Thread(target=target, daemon=True, name=thread_name)
         thread.start()
 
     def _send_compilation_progress(
@@ -523,6 +540,7 @@ class BulkOrchestrationMixin(_BulkBase):
         *,
         succeeded: int,
         failed: int,
+        cache_hits: int,
         final_counts: Optional[Dict[str, int]],
         estimate: Optional[Dict[str, Any]] = None,
     ) -> None:
@@ -536,6 +554,8 @@ class BulkOrchestrationMixin(_BulkBase):
             success: That file's outcome, or None when there is no file.
             succeeded: Cumulative successful compiles in this run.
             failed: Cumulative failed compiles in this run.
+            cache_hits: Cumulative completions in this run that the compile
+                cache served; every payload carries it as ``cacheHits``.
             final_counts: The T3 stage counts ``{attempted, succeeded,
                 failed}`` when this call is the run's final, else None.
             estimate: The run's start-line estimate ``{files, seconds,
@@ -551,6 +571,7 @@ class BulkOrchestrationMixin(_BulkBase):
             "success": success,
             "succeeded": succeeded,
             "failed": failed,
+            "cacheHits": cache_hits,
         }
         if estimate is not None:
             payload["estimate"] = estimate
@@ -568,8 +589,15 @@ class BulkOrchestrationMixin(_BulkBase):
     def _start_bulk_compilation_via_pipeline(self) -> None:
         """Delegate bulk T3 compilation to the analysis pipeline.
 
-        Called after bulk T1+T2 analysis completes.
+        Started on a worker of its own by :meth:`_start_bulk_analysis`, the
+        deep index's done-callback, beside the bulk T1+T2 analysis.  It reads
+        only the requirement graph's test scopes, which exist once the deep
+        index has ended, and blocks until submission ends.  Nothing starts
+        once shutdown is set: the done-callback also fires after a deep index
+        that a shutdown stopped.
         """
+        if self._shutdown_event.is_set():
+            return
         if self._analysis_pipeline is None or self._indexer is None:
             return
         if self._compiler_manager is None:
@@ -582,33 +610,42 @@ class BulkOrchestrationMixin(_BulkBase):
             return
 
         try:
-            graph = self._indexer.requirement_graph
-        except AttributeError:
-            return
+            try:
+                graph = self._indexer.requirement_graph
+            except AttributeError:
+                return
 
-        from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+            from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 
-        if not isinstance(graph, ScopedRequirementModel):
-            return
+            if not isinstance(graph, ScopedRequirementModel):
+                return
 
-        # A test scope exists for every file with exports the index holds,
-        # including one a test merely includes; only an active entry point is
-        # compiled as a test.
-        entry_points = set(self._indexer.active_entry_points())
-        test_files = [f for f in graph.list_test_files() if f in entry_points]
-        if not test_files:
-            logger.info("No test files found for bulk compilation")
-            return
+            # A test scope exists for every file with exports the index holds,
+            # including one a test merely includes; only an active entry point
+            # is compiled as a test.
+            entry_points = set(self._indexer.active_entry_points())
+            test_files = [f for f in graph.list_test_files() if f in entry_points]
+            if not test_files:
+                logger.info("No test files found for bulk compilation")
+                return
 
-        progress_cb = self._make_progress_callback(
-            "Ivy Compilation",
-            "Compiling {total} test files...",
-            "Compiled {total} test files",
-            throttle_seconds=1.0,
-        )
+            progress_cb = self._make_progress_callback(
+                "Ivy Compilation",
+                "Compiling {total} test files...",
+                "Compiled {total} test files",
+                throttle_seconds=1.0,
+            )
 
-        self._analysis_pipeline.run_bulk_tier3(
-            test_files,
-            progress_callback=progress_cb,
-            cancel_event=self._bulk_analysis_cancel,
-        )
+            self._analysis_pipeline.run_bulk_tier3(
+                test_files,
+                progress_callback=progress_cb,
+                cancel_event=self._bulk_analysis_cancel,
+            )
+        except Exception:
+            # The worker this runs on has no caller to report to, so an error
+            # here reaches the log only through this handler.
+            # run_bulk_tier3 has already logged a submission error at WARNING
+            # before re-raising it.
+            if self._shutdown_event.is_set():
+                return
+            logger.exception("Bulk compilation failed")

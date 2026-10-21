@@ -395,70 +395,6 @@ class TestTier3:
         pipeline.run_tier3_background("type cid\n", "test.ivy")
         assert compiler._callback_called
 
-    def test_tier3_track_state_false_does_not_set_running_flag(self):
-        """When track_state=False, _tier3_running should NOT be set."""
-        model = SemanticModel()
-        compiler = StubCompilerAdapter(success=True)
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=compiler,
-        )
-
-        pipeline.run_tier3_background("type cid\n", "test.ivy", track_state=False)
-        assert pipeline._tier3.running is False
-        assert pipeline._tier3.current_file is None
-
-    def test_tier3_track_state_false_still_records_result(self):
-        """When track_state=False, _record_tier3_result() should still be called."""
-        model = SemanticModel()
-        compiler = StubCompilerAdapter(success=True)
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=compiler,
-        )
-
-        pipeline.run_tier3_background("type cid\n", "test.ivy", track_state=False)
-        state = pipeline.get_pipeline_state()
-        assert state["tier3FileCount"] == 1
-        assert state["tier3Succeeded"] == 1
-
-    def test_tier3_track_state_true_sets_running_flag(self):
-        """When track_state=True (default), _tier3_running is managed normally."""
-        model = SemanticModel()
-        compiler = StubCompilerAdapter(success=True)
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=compiler,
-        )
-
-        # After synchronous completion, running should be False again
-        pipeline.run_tier3_background("type cid\n", "test.ivy", track_state=True)
-        assert pipeline._tier3.running is False
-
-    def test_tier3_track_state_false_failure_does_not_touch_flags(self):
-        """When track_state=False and compilation fails, flags stay untouched."""
-        model = SemanticModel()
-        compiler = StubCompilerAdapter(success=False)
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=compiler,
-        )
-
-        pipeline.run_tier3_background("bad\n", "test.ivy", track_state=False)
-        assert pipeline._tier3.running is False
-        assert pipeline._tier3.current_file is None
-        # But failure is still recorded
-        state = pipeline.get_pipeline_state()
-        assert state["tier3Failed"] == 1
-
     def test_tier3_callback_on_failure_does_not_update_model(self):
         model = SemanticModel()
         # Pre-populate with tier1 data
@@ -677,43 +613,18 @@ class TestPipelineState:
         state = pipeline.get_pipeline_state()
         assert state["tier3Pending"] == 0
 
-    def test_tier3_pending_zero_after_track_state_true(self):
-        """track_state=True (default) should not touch _tier3_pending."""
-        pipeline, _ = self._make_pipeline(compiler=StubCompilerAdapter(success=True))
-        pipeline.run_tier3_background("ok\n", "a.ivy", track_state=True)
-        state = pipeline.get_pipeline_state()
-        assert state["tier3Pending"] == 0
+    def test_an_on_save_compile_leaves_tier3_pending_at_zero(self):
+        """tier3Pending counts bulk submissions only: an on-save compile is none."""
+        from ivy_lsp.core.adapters.protocols import CompileResult
 
-    def test_tier3_pending_zero_after_track_state_false_completes(self):
-        """track_state=False increments then decrements on synchronous completion."""
-        pipeline, _ = self._make_pipeline(compiler=StubCompilerAdapter(success=True))
-        pipeline.run_tier3_background("ok\n", "a.ivy", track_state=False)
-        state = pipeline.get_pipeline_state()
-        assert state["tier3Pending"] == 0
-
-    def test_tier3_pending_zero_after_track_state_false_failure(self):
-        """track_state=False decrements even on failure."""
-        pipeline, _ = self._make_pipeline(compiler=StubCompilerAdapter(success=False))
-        pipeline.run_tier3_background("bad\n", "a.ivy", track_state=False)
-        state = pipeline.get_pipeline_state()
-        assert state["tier3Pending"] == 0
-
-    def test_tier3_pending_increments_before_callback(self):
-        """Pending should be 1 while callback has not yet fired."""
         model = SemanticModel()
-        captured_pending = []
+        in_flight = []
+        outcomes = [True, False]
 
         class DelayedCompiler:
             def compile_background(self, source, filename, callback):
-                # Before calling back, check the pending count
-                captured_pending.append(model)
-                state = pipeline.get_pipeline_state()
-                captured_pending.clear()
-                captured_pending.append(state["tier3Pending"])
-                # Now call back
-                from ivy_lsp.core.adapters.protocols import CompileResult
-
-                callback(CompileResult(success=True))
+                in_flight.append(pipeline.get_pipeline_state()["tier3Pending"])
+                callback(CompileResult(success=outcomes.pop(0)))
 
         pipeline = AnalysisPipeline(
             model=model,
@@ -722,10 +633,9 @@ class TestPipelineState:
             compiler_adapter=DelayedCompiler(),
         )
 
-        pipeline.run_tier3_background("ok\n", "a.ivy", track_state=False)
-        # During compile_background, before callback, pending was 1
-        assert captured_pending[0] == 1
-        # After completion, pending is back to 0
+        pipeline.run_tier3_background("ok\n", "a.ivy")
+        pipeline.run_tier3_background("bad\n", "b.ivy")
+        assert in_flight == [0, 0]
         assert pipeline.get_pipeline_state()["tier3Pending"] == 0
 
 
@@ -1164,18 +1074,15 @@ class TestBulkCompilationThreadSafety:
 
 
 # ---------------------------------------------------------------------------
-# C1: Tier 3 double-decrement regression test
+# Tier 3: a sync-fallback result that raises still clears the running flag
 # ---------------------------------------------------------------------------
 
 
-class TestTier3DoubleDecrement:
-    """C1: Verify _tier3_pending is decremented exactly once on sync error."""
+class TestTier3SyncFallbackError:
+    """A result handler that raises on the sync fallback leaves no flag set."""
 
-    def test_sync_fallback_no_double_decrement(self):
-        """When _on_result raises internally, pending counter should not double-decrement.
-
-        The pending counter must decrement exactly once, not twice.
-        """
+    def test_sync_fallback_error_clears_the_running_flag(self):
+        """When _on_result raises on the sync fallback, the running flag is cleared."""
         model = SemanticModel()
 
         class SyncOnlyCompiler:
@@ -1193,63 +1100,19 @@ class TestTier3DoubleDecrement:
             compiler_adapter=SyncOnlyCompiler(),
         )
 
-        # Patch _record_tier3_result to raise inside _on_result's try block.
-        # This call is unconditional on the success path (runs regardless of
-        # compiler_manager/enrichment state), so it's a stable fault-injection
-        # point for exercising the double-decrement guard -- unlike
-        # model.update_file(), which a compile's callback never calls: a
-        # compile writes nothing into the semantic model (see
-        # run_tier3_background's "Do NOT call model.update_file" comment).
-        def raising_record(*args, **kwargs):
-            raise RuntimeError("Simulated record_tier3_result failure")
-
-        pipeline._record_tier3_result = raising_record
-
-        # Pre-set pending to 1 to detect double-decrement
-        # (if double-decrement happens, it goes from 2 -> 0 instead of 2 -> 1)
-        with pipeline._state_lock:
-            pipeline._tier3.pending = 1
-
-        with pytest.raises(RuntimeError, match="Simulated"):
-            pipeline.run_tier3_background("source", "/test.ivy", track_state=False)
-
-        with pipeline._state_lock:
-            assert pipeline._tier3.pending == 1, (
-                f"Expected 1 pending (pre-set=1 + increment=2 - single decrement=1), "
-                f"got {pipeline._tier3.pending} (double-decrement bug)"
-            )
-
-    def test_sync_fallback_track_state_true_no_double_cleanup(self):
-        """When track_state=True and _on_result raises, running flag is cleaned up once.
-
-        The running flag should be cleaned up exactly once.
-        """
-        model = SemanticModel()
-
-        class SyncOnlyCompiler:
-            def compile(self, source, filepath):
-                from ivy_lsp.core.adapters.protocols import CompileResult
-
-                return CompileResult(success=True, errors=[])
-
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=SyncOnlyCompiler(),
-        )
-
-        # See test_sync_fallback_no_double_decrement for why
-        # _record_tier3_result (not model.update_file) is the injection
-        # point: it's the one call in _on_result's try block that always
-        # runs on the success path, independent of compiler_manager state.
+        # _record_tier3_result is the injection point: it is the one call in
+        # _on_result's try block that always runs on the success path,
+        # independent of compiler_manager state -- unlike model.update_file(),
+        # which a compile's callback never calls: a compile writes nothing into
+        # the semantic model (see run_tier3_background's "Do NOT call
+        # model.update_file" comment).
         def raising_record(*args, **kwargs):
             raise RuntimeError("Simulated record_tier3_result failure")
 
         pipeline._record_tier3_result = raising_record
 
         with pytest.raises(RuntimeError, match="Simulated"):
-            pipeline.run_tier3_background("source", "/test.ivy", track_state=True)
+            pipeline.run_tier3_background("source", "/test.ivy")
 
         # After _on_result's finally, running should be False
         with pipeline._state_lock:
@@ -1697,6 +1560,7 @@ class TestBulkTier3:
             failed,
             final_counts,
             estimate=None,
+            cache_hits=None,
         ):
             notifications.append((completed, total, filepath, success, final_counts))
 

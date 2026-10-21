@@ -17,6 +17,23 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- A Language Server start compiles each active test once, in the bulk compile.
+  The bulk compile starts when the deep index ends, beside the bulk analysis,
+  and starts as well when the bulk analysis is disabled or a cached semantic
+  model lets it skip; `IVY_LSP_BULK_COMPILE=0` still turns it off. The deep
+  index no longer compiles the entry points it parses: until now it compiled
+  each one inline, and the bulk compile then compiled it again, mostly from the
+  compile cache. The bulk compile's finished line now counts the results the
+  compile cache served, after the attempted count (`110 ok, 129 failed
+  (compile_error 129) of 239 attempted (cache_hits 0) in 379.7 s`), a cached
+  compile error included, and every `ivy/compilationProgress` notification
+  carries the running count as `cacheHits`. `tier3Pending` in the pipeline
+  state, and so the monitoring view's `tier3.pending`, counts the bulk
+  compile's outstanding submissions. `AnalysisPipeline.run_tier3_background`
+  no longer takes `track_state`. Five deep-index failures logged at DEBUG or
+  INFO (a deep parse that raises, a Tier 1 run after a failed parse on either
+  path, indexing a parallel worker's result, the progress callback) now log
+  a WARNING with the file and the traceback.
 - `gate_dispatched` takes an optional `preserved_output`: a verification or
   trace-analysis gate's dispatch row carries the judged run's preserved output, the
   pointer or the reason nothing was kept, which the plugin's gate tally writer cites

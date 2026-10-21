@@ -264,6 +264,7 @@ class _Notifications:
         failed,
         final_counts,
         estimate,
+        cache_hits=None,
     ):
         with self._cond:
             self.calls.append(
@@ -276,6 +277,7 @@ class _Notifications:
                     failed=failed,
                     final_counts=final_counts,
                     estimate=estimate,
+                    cache_hits=cache_hits,
                 )
             )
             self._cond.notify_all()
@@ -509,7 +511,7 @@ def test_a_stall_aborts_the_run_and_the_window_drains(tmp_path, monkeypatch):
     assert (data["succeeded"], data["by_cause"]) == (2, {"queue_timeout": 2})
     assert rec["message"] == (
         "Bulk T3 compilation finished: 2 ok, 2 failed (queue_timeout 2) of 4 of 10 "
-        f"attempted in {data['duration_s']} s, aborted: queue stalled"
+        f"attempted (cache_hits 0) in {data['duration_s']} s, aborted: queue stalled"
     )
     assert len(notes.finals) == 1
     state = pipeline.get_pipeline_state()
@@ -547,7 +549,7 @@ def test_a_stall_seen_only_in_the_final_drain_aborts_nothing(tmp_path, monkeypat
     assert data["aborted"] is None
     assert rec["message"] == (
         "Bulk T3 compilation finished: 2 ok, 2 failed (queue_timeout 2) of 4 "
-        f"attempted in {data['duration_s']} s"
+        f"attempted (cache_hits 0) in {data['duration_s']} s"
     )
 
 
@@ -808,11 +810,19 @@ def test_the_estimate_rides_the_compilation_progress_payload():
         True,
         succeeded=2,
         failed=0,
+        cache_hits=0,
         final_counts=None,
         estimate=estimate,
     )
     server._send_compilation_progress(
-        3, 238, "/w/u.ivy", True, succeeded=3, failed=0, final_counts=None
+        3,
+        238,
+        "/w/u.ivy",
+        True,
+        succeeded=3,
+        failed=0,
+        cache_hits=0,
+        final_counts=None,
     )
 
     with_estimate, without = _sent(server, "ivy/compilationProgress")
@@ -862,6 +872,7 @@ def _summary(**overrides) -> Dict[str, Any]:
         "attempted": 42,
         "succeeded": 38,
         "failed": 4,
+        "cache_hits": 0,
         "by_cause": {"queue_timeout": 4},
         "duration_s": 71.2,
         "cancelled": False,
@@ -876,14 +887,14 @@ def _summary(**overrides) -> Dict[str, Any]:
 def test_render_appends_the_abort_reason():
     assert ap.render_bulk_t3_summary(_summary()) == (
         "Bulk T3 compilation finished: 38 ok, 4 failed (queue_timeout 4) of 42 of "
-        "238 attempted in 71.2 s, aborted: queue stalled"
+        "238 attempted (cache_hits 0) in 71.2 s, aborted: queue stalled"
     )
 
 
 def test_render_without_an_abort_has_no_clause():
     assert ap.render_bulk_t3_summary(_summary(aborted=None)) == (
         "Bulk T3 compilation finished: 38 ok, 4 failed (queue_timeout 4) of 42 of "
-        "238 attempted in 71.2 s"
+        "238 attempted (cache_hits 0) in 71.2 s"
     )
 
 
@@ -980,3 +991,139 @@ def test_the_lsp_builds_its_manager_with_the_configured_queue_timeout(monkeypatc
 
     made.assert_called_once()
     assert made.call_args.kwargs["queue_timeout"] == 7.5
+
+
+# -- 10. cache hits and the outstanding submissions --------------------------
+
+
+def _completions(harness: _Harness) -> List[str]:
+    """The files of every ``Compilation completed`` record the manager logged."""
+    return [
+        r["data"]["filepath"]
+        for r in harness.records
+        if r["message"].startswith("Compilation completed")
+    ]
+
+
+def test_a_fresh_manager_compiles_every_file_once_and_hits_no_cache(tmp_path):
+    files = [_write(tmp_path, f"f{i}.ivy", f"type t{i}\n") for i in range(5)]
+    notes = _Notifications()
+    with _queue(max_concurrent=2) as (mgr, h):
+        h.default = {"finish_after": 0.0}
+        with _bulk_records() as records:
+            _run_bulk(_pipeline(mgr, notes), files)
+            notes.wait_finals()
+        compiled = _completions(h)
+
+    assert sorted(compiled) == sorted(files)
+    (rec,) = _finished(records)
+    n = len(files)
+    assert rec["data"]["cache_hits"] == 0
+    assert rec["message"] == (
+        f"Bulk T3 compilation finished: {n} ok, 0 failed of {n} attempted "
+        f"(cache_hits 0) in {rec['data']['duration_s']} s"
+    )
+
+
+def test_a_run_inside_the_cache_ttl_is_served_from_the_cache(tmp_path):
+    files = [_write(tmp_path, f"r{i}.ivy", f"type t{i}\n") for i in range(5)]
+    notes = _Notifications()
+    with _queue(max_concurrent=2) as (mgr, h):
+        h.default = {"finish_after": 0.0}
+        pipeline = _pipeline(mgr, notes)
+        _run_bulk(pipeline, files)
+        notes.wait_finals(1)
+        compiled_by_the_first_run = len(_completions(h))
+        with _bulk_records() as records:
+            _run_bulk(pipeline, files)
+            notes.wait_finals(2)
+        compiled = len(_completions(h))
+
+    n = len(files)
+    # The second run starts no compile: every result is the cache's.
+    assert compiled == compiled_by_the_first_run == n
+    (rec,) = _finished(records)
+    assert rec["data"]["cache_hits"] == n
+    assert rec["message"] == (
+        f"Bulk T3 compilation finished: {n} ok, 0 failed of {n} attempted "
+        f"(cache_hits {n}) in {rec['data']['duration_s']} s"
+    )
+
+
+def test_a_cached_compile_error_is_a_cache_hit_and_a_failure(tmp_path):
+    ok, err = _write(tmp_path, "ok.ivy"), _write(tmp_path, "err.ivy", "type e\n")
+    notes = _Notifications()
+    with _queue(max_concurrent=2) as (mgr, h):
+        h.default = {"finish_after": 0.0}
+        # The child's failed result; the manager caches it as a compile_error.
+        h.plan(err, result=CompiledModuleIR.empty(err, errors=["boom"]))
+        pipeline = _pipeline(mgr, notes)
+        with _bulk_records() as records:
+            _run_bulk(pipeline, [ok, err])
+            notes.wait_finals(1)
+            _run_bulk(pipeline, [ok, err])
+            notes.wait_finals(2)
+        compiled = _completions(h)
+
+    assert sorted(compiled) == sorted([ok, err])
+    first, second = _finished(records)
+    assert (first["data"]["cache_hits"], first["data"]["by_cause"]) == (
+        0,
+        {"compile_error": 1},
+    )
+    assert second["data"]["cache_hits"] == 2
+    assert (second["data"]["succeeded"], second["data"]["failed"]) == (1, 1)
+    assert second["data"]["by_cause"] == {"compile_error": 1}
+    assert second["message"] == (
+        "Bulk T3 compilation finished: 1 ok, 1 failed (compile_error 1) of 2 "
+        f"attempted (cache_hits 2) in {second['data']['duration_s']} s"
+    )
+
+
+def test_cache_hits_ride_every_compilation_progress_payload(tmp_path):
+    files = [_write(tmp_path, f"h{i}.ivy", f"type t{i}\n") for i in range(3)]
+    server = _server()
+    notes = _Notifications()
+
+    def both(*args, **kwargs):
+        server._send_compilation_progress(*args, **kwargs)
+        notes(*args, **kwargs)
+
+    with _queue(max_concurrent=2) as (mgr, h):
+        h.default = {"finish_after": 0.0}
+        pipeline = _pipeline(mgr, both)
+        _run_bulk(pipeline, files)
+        notes.wait_finals(1)
+        _run_bulk(pipeline, files)
+        notes.wait_finals(2)
+
+    payloads = _sent(server, "ivy/compilationProgress")
+    assert payloads
+    assert all("cacheHits" in payload for payload in payloads)
+    # Each run's final carries its count: none for the first, all for the second.
+    assert [c.cache_hits for c in notes.finals] == [0, len(files)]
+
+
+def test_tier3_pending_counts_the_outstanding_bulk_submissions(tmp_path):
+    files = [_write(tmp_path, f"q{i}.ivy") for i in range(6)]
+    manager = _HeldManager()
+    notes = _Notifications()
+    pipeline = _pipeline(manager, notes)
+
+    def pending() -> int:
+        return pipeline.get_pipeline_state()["tier3Pending"]
+
+    assert pending() == 0
+    submitter = _Submitter(pipeline, files)
+    _until(lambda: pending() == 4, "tier3Pending never reached the window")
+    # The window is full: nothing more is submitted until a result arrives.
+    assert len(manager.held) == 4
+    for index, test_file in enumerate(files):
+        _until(
+            lambda i=index: len(manager.held) > i, f"{test_file} was never submitted"
+        )
+        manager.deliver(index, CompiledModuleIR(success=True, source_file=test_file))
+    submitter.join()
+    notes.wait_finals()
+
+    assert pending() == 0

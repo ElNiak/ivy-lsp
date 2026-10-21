@@ -359,10 +359,13 @@ def test_orchestrator_still_emits_disabled_diagnostic():
     from ivy_lsp.lsp.server import IvyLanguageServer
 
     server = IvyLanguageServer.__new__(IvyLanguageServer)
-    with patch.dict(os.environ, {"IVY_LSP_BULK_ANALYSIS": "0"}):
-        with patch.object(bo, "slog") as slog:
-            reset_config()
-            server._start_bulk_analysis()
+    with (
+        patch.dict(os.environ, {"IVY_LSP_BULK_ANALYSIS": "0"}),
+        patch.object(bo, "slog") as slog,
+        patch.object(server, "_start_bulk_compilation_via_pipeline"),
+    ):
+        reset_config()
+        server._start_bulk_analysis()
     reset_config()
 
     (call,) = slog.info.call_args_list

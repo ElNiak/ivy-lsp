@@ -48,7 +48,13 @@ class DeepIndexMixin(_DeepIndexBase):
         try:
             self._progress_callback(completed, total, current)
         except Exception:
-            logger.debug("Progress callback failed", exc_info=True)
+            logger.warning(
+                "Deep index progress callback failed at %d/%d (%s)",
+                completed,
+                total,
+                current,
+                exc_info=True,
+            )
 
     def _deep_index_from_tests(self) -> None:
         """Full-parse from test entry points in a background thread.
@@ -189,7 +195,7 @@ class DeepIndexMixin(_DeepIndexBase):
             try:
                 result = self._parser.parse(source, test_file)
             except Exception:
-                logger.info(
+                logger.warning(
                     "Deep index parse failed for %s",
                     test_file,
                     exc_info=True,
@@ -202,9 +208,11 @@ class DeepIndexMixin(_DeepIndexBase):
                 self._requirement_graph.remove_file(test_file)
                 self._extract_file_requirements(test_file, result, source)
                 self._extract_file_exports_imports(test_file, result, source)
-                # Inline T1+T2+T3 if pipeline is available.
-                # Each tier is wrapped individually so a failure in one
-                # does not prevent the others from running.
+                # Inline T1+T2 if pipeline is available.  Each tier is wrapped
+                # individually so a failure in one does not prevent the other
+                # from running.  The deep index compiles nothing: the bulk
+                # compile, started when the deep index ends, compiles each
+                # entry point once.
                 if self._analysis_pipeline is not None:
                     t1_annotations = None
                     try:
@@ -226,21 +234,13 @@ class DeepIndexMixin(_DeepIndexBase):
                         logger.warning(
                             "Inline T2 failed for %s", test_file, exc_info=True
                         )
-                    try:
-                        self._analysis_pipeline.run_tier3_background(
-                            source, test_file, track_state=False
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Inline T3 failed for %s", test_file, exc_info=True
-                        )
             elif self._analysis_pipeline is not None:
                 # For failed parse, still run T1 (regex-only, no AST needed)
                 try:
                     self._analysis_pipeline.run_tier1(source, test_file)
                 except Exception:
-                    logger.debug(
-                        "Inline T1 failed for %s",
+                    logger.warning(
+                        "Inline T1 failed for %s after a failed deep parse",
                         test_file,
                         exc_info=True,
                     )
@@ -331,8 +331,8 @@ class DeepIndexMixin(_DeepIndexBase):
                     source = self._read_source(filepath)
                     if source is None:
                         raise OSError(f"Cannot read {filepath}")
-                    # Inline T1+T2+T3 (same pattern as serial path) so
-                    # the subsequent bulk T1+T2 run can skip these files.
+                    # Inline T1+T2 (same pattern as serial path) so the
+                    # subsequent bulk T1+T2 run can skip these files.
                     if self._analysis_pipeline is not None:
                         t1_annotations = None
                         try:
@@ -357,19 +357,9 @@ class DeepIndexMixin(_DeepIndexBase):
                                 filepath,
                                 exc_info=True,
                             )
-                        try:
-                            self._analysis_pipeline.run_tier3_background(
-                                source, filepath, track_state=False
-                            )
-                        except Exception:
-                            logger.warning(
-                                "Parallel inline T3 failed for %s",
-                                filepath,
-                                exc_info=True,
-                            )
                 except Exception:
-                    logger.debug(
-                        "Parallel: requirement graph update failed for %s",
+                    logger.warning(
+                        "Parallel: indexing the worker's result failed for %s",
                         filepath,
                         exc_info=True,
                     )
@@ -380,8 +370,8 @@ class DeepIndexMixin(_DeepIndexBase):
                     if source is not None:
                         self._analysis_pipeline.run_tier1(source, filepath)
                 except Exception:
-                    logger.debug(
-                        "Parallel inline T1 failed for %s",
+                    logger.warning(
+                        "Parallel inline T1 failed for %s after a failed worker parse",
                         filepath,
                         exc_info=True,
                     )
