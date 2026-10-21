@@ -5,8 +5,9 @@ when a term here conflicts with wording in a docstring, a comment, the README or
 wins and the other should be corrected. The plugin that drives the engine keeps its own glossary,
 and a term defined there keeps its meaning there.
 
-It currently covers how the engine runs Ivy, under "Running Ivy". Add other areas here as they are
-settled, never in a docstring.
+It currently covers how the engine runs Ivy, under "Running Ivy", and what it answers about a document the
+client has not saved, under "Unsaved documents". Add other areas here as they are settled, never in a
+docstring.
 
 ## Language
 
@@ -25,3 +26,19 @@ save-time check, the MCP tools and the server's status all read this one answer.
 ready starts nothing and says why.
 _Avoid_: availability on PATH (a console script never runs), install mismatch (a separate gate on
 the tools: the Ivy a process imports differs from the canonical one).
+
+### Unsaved documents
+
+**Unsaved text**:
+The text of an open document that differs from what the index last read from the file on disk. It exists
+from the client's change until the document is saved or closed. An editor can hold it for long; Claude
+Code's client saves each edit at once, so its documents hold none between edits.
+_Avoid_: dirty (it once meant "touched this session"), in-flight edit, buffer (the client's copy, saved or
+not).
+
+**Unsaved overlay**:
+The engine's record of the documents that hold unsaved text. What the engine answers about such a
+document (its symbols, its includes, its requirements, the references and edits in it) comes from that
+text, not from the file on disk, and an MCP result that used any names those documents.
+_Avoid_: session overlay (a session is a Claude Code session in the plugin's glossary), overlay alone
+(the plugin's workflow overlay), dirty layer, view.
