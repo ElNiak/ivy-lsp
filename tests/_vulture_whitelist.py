@@ -22,6 +22,8 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("ivy_lsp/mcp/client.py", "function", "connect_to_sidecar"),
     ),
     "A parameter a Python protocol requires": (
+        ("ivy_lsp/core/parsing/parser_session.py", "variable", "exc_tb"),
+        ("ivy_lsp/core/parsing/parser_session.py", "variable", "exc_val"),
         ("ivy_lsp/mcp/context.py", "variable", "objtype"),
         ("ivy_lsp/mcp/context.py", "variable", "objtype"),
     ),
@@ -52,8 +54,6 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("ivy_lsp/core/semantic/nodes.py", "variable", "is_draft"),
         ("ivy_lsp/core/semantic/nodes.py", "variable", "last_checked"),
         ("ivy_lsp/core/semantic/readback.py", "variable", "created_at"),
-        ("ivy_lsp/core/semantic/snapshots.py", "variable", "conjectures"),
-        ("ivy_lsp/core/semantic/snapshots.py", "variable", "raw_module"),
         ("ivy_lsp/core/workspace/active_workspace.py", "variable", "scope_views"),
         ("ivy_lsp/core/workspace/detection.py", "variable", "scope_detection"),
         ("ivy_lsp/infra/observability/session.py", "attribute", "_drop_count"),

@@ -56,6 +56,20 @@ _TOOL_TIMEOUT_ENV_PREFIX = "IVY_LSP_TOOL_TIMEOUT_"
 _TOOL_TIMEOUT_SCALE_ENV = "IVY_LSP_TOOL_TIMEOUT_SCALE"
 _DEFAULT_ROW = "default"
 
+# The one built-in row whose default is derived, in ServerConfig.__post_init__,
+# when no file row sets it: ivy_assumptions waits for one compile, which runs
+# up to compile_timeout, so its budget is that plus this headroom.
+_ASSUMPTIONS_ROW = "ivy_assumptions"
+_ASSUMPTIONS_HEADROOM_S = 60.0
+
+
+def _builtin_tool_rows() -> dict[str, float]:
+    """Return the built-in rows and the ``default`` row, the derived row left out."""
+    rows = {**TOOL_TIMEOUTS, _DEFAULT_ROW: DEFAULT_TIMEOUT}
+    del rows[_ASSUMPTIONS_ROW]
+    return rows
+
+
 # Env-only keys, refused in the file. The last three have no ServerConfig field:
 # the log bootstrap reads them straight from the environment.
 _BOOTSTRAP_ENV = {
@@ -392,10 +406,10 @@ class ServerConfig:
     # file's ``tool_timeouts`` map, plus a ``default`` row), and the explicit
     # ``IVY_LSP_TOOL_TIMEOUT_<TOOL>`` overrides (lower-cased tool name, or
     # ``default``). Use :meth:`effective_tool_timeout`, not these, to read a budget.
+    # A map without an ``ivy_assumptions`` row derives it as compile_timeout + 60
+    # (resolved in __post_init__).
     tool_timeout_scale: float = 1.0
-    tool_timeouts: dict[str, float] = field(
-        default_factory=lambda: {**TOOL_TIMEOUTS, _DEFAULT_ROW: DEFAULT_TIMEOUT}
-    )
+    tool_timeouts: dict[str, float] = field(default_factory=_builtin_tool_rows)
     tool_timeout_overrides: dict[str, float] = field(default_factory=dict)
     max_raw_output_length: int = 2000
     # A verify result that leaves the checker's output out or cuts it keeps
@@ -463,11 +477,16 @@ class ServerConfig:
     mcp_disable_upgrade: bool = False
 
     def __post_init__(self) -> None:
-        """Resolve the derived defaults from the effective worker counts."""
+        """Resolve the derived defaults from the effective worker counts and timeout."""
         if self.compile_bulk_window is None:
             object.__setattr__(self, "compile_bulk_window", 2 * self.compile_workers)
         if self.tool_pool_size is None:
             object.__setattr__(self, "tool_pool_size", self.max_concurrent_tools)
+        if _ASSUMPTIONS_ROW not in self.tool_timeouts:
+            derived = self.compile_timeout + _ASSUMPTIONS_HEADROOM_S
+            object.__setattr__(
+                self, "tool_timeouts", {**self.tool_timeouts, _ASSUMPTIONS_ROW: derived}
+            )
 
     def effective_tool_timeout(self, tool_name: str) -> float:
         """Return the effective timeout for *tool_name*, in seconds.
@@ -585,7 +604,9 @@ class ServerConfig:
         overrides = _tool_timeout_overrides()
         env_sourced += [f"tool_timeouts.{tool}" for tool in overrides]
 
-        tool_timeouts = {**TOOL_TIMEOUTS, _DEFAULT_ROW: DEFAULT_TIMEOUT, **tool_rows}
+        # The derived row stays out unless the file sets it, so __post_init__
+        # derives it from the effective compile_timeout.
+        tool_timeouts = {**_builtin_tool_rows(), **tool_rows}
         install = IvyInstallConfig(
             refuse_on_mismatch=values.pop("ivy_install.refuse_on_mismatch"),
             canonical_root=values.pop("ivy_install.canonical_root", None),

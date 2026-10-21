@@ -11,7 +11,10 @@ from __future__ import annotations
 
 TOOL_TIMEOUTS: dict[str, float] = {
     "ivy_verify": 900.0,
-    "ivy_assumptions": 120.0,
+    # Derived: the effective default is compile_timeout + 60, computed in
+    # ivy_lsp.infra.config unless a file row sets it. 360 is that value at the
+    # default compile_timeout (300 s).
+    "ivy_assumptions": 360.0,
     "ivy_compile": 360.0,
     "ivy_model_info": 60.0,
     "ivy_diagnostics": 120.0,

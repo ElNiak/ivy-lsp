@@ -280,11 +280,14 @@ class McpServerState:
         resolver: Any = None,
         include_paths: list[str] | None = None,
         exclude_dirs: frozenset[str] = frozenset(),
+        compiler_manager: Any = None,
     ):
         """Initialise server state from the same arguments ``start_mcp()`` receives."""
         # Workspace root
         self.root = root
         self.staging_dir = staging_dir
+        # This process's subprocess compiler manager, or None.
+        self.compiler_manager = compiler_manager
 
         # Config-driven timeouts/cooldowns
         _cfg = get_config()
@@ -796,6 +799,7 @@ class McpServerState:
         ctx.make_resolve_callback = self.make_resolve_callback
         ctx.include_resolver = self._resolver
         ctx.tool_executor = self._tool_executor
+        ctx.compiler_manager = self.compiler_manager
         ctx.invalidate_caches = self.invalidate_caches
 
         # Wire up RFC service

@@ -674,19 +674,18 @@ class ServerSetupMixin(_SetupBase):
                         compiler = CompilerAdapter(self._compiler_manager)
                     except Exception:
                         logger.warning(
-                            "CompilerManager unavailable, using legacy adapter",
+                            "CompilerManager unavailable; Tier 3 compilation is off "
+                            "(Tiers 1 and 2 keep working)",
                             exc_info=True,
                         )
-                        compiler = CompilerAdapter(
-                            staging_dir=compiler_staging_dir,
-                        )
+                        compiler = NullCompilerAdapter()
                         self.window_show_message(
                             lsp.ShowMessageParams(
                                 type=lsp.MessageType.Warning,
                                 message=(
-                                    "Ivy CompilerManager unavailable; "
-                                    "using legacy compilation adapter. "
-                                    "Compilation features may be degraded."
+                                    "Ivy CompilerManager unavailable; Tier 3 "
+                                    "compilation is off. Parsing and type "
+                                    "enrichment keep working."
                                 ),
                             )
                         )

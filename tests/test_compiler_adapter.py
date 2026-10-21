@@ -1,7 +1,16 @@
-"""Tests for the compiler adapter and snapshots."""
+"""Tests for the compiler adapter and snapshots.
 
-from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter, CompilerSession
+The adapter compiles through a real ``CompilerManager``; only the spawned child
+is faked, with the compile-queue tests' harness.
+"""
+
+import threading
+
+from test_compile_queue_manager import WAIT, _queue
+
+from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
 from ivy_lsp.core.adapters.protocols import CompileResult
+from ivy_lsp.core.compilation.ir import CompiledModuleIR
 from ivy_lsp.core.semantic.snapshots import (
     ModuleSnapshot,
     SignatureSnapshot,
@@ -34,74 +43,62 @@ class TestSnapshots:
 
 
 class TestCompilerAdapter:
-    """Tests that don't require ivy/z3 to be installed."""
+    """The adapter over a real manager, its child faked."""
 
-    def test_compile_without_ivy_returns_failure(self):
-        """When ivy not installed, compile returns graceful failure."""
-        adapter = CompilerAdapter()
-        # This will fail with ImportError for ivy.ivy_compiler
-        # which is expected - we verify it doesn't crash
-        result = adapter.compile("#lang ivy1.7\ntype t", "test.ivy")
+    def test_a_successful_compile_returns_both_snapshots(self):
+        with _queue(timeout=5.0) as (mgr, h):
+            h.plan("/w/t.ivy", finish_after=0.0)
+            result = CompilerAdapter(mgr).compile("#lang ivy1.7\ntype t\n", "/w/t.ivy")
+
         assert isinstance(result, CompileResult)
-        # Either succeeds (ivy available) or fails gracefully
-        if not result.success:
-            assert len(result.errors) > 0
+        assert result.success is True
+        assert result.module_snapshot is not None
+        assert result.signature_snapshot is result.module_snapshot.signature
+
+    def test_a_compile_error_returns_the_childs_errors(self):
+        failed = CompiledModuleIR.empty("/w/t.ivy", errors=["t.ivy(2): error: boom"])
+        with _queue(timeout=5.0) as (mgr, h):
+            h.plan("/w/t.ivy", finish_after=0.0, payload=failed)
+            result = CompilerAdapter(mgr).compile("#lang ivy1.7\ntype t\n", "/w/t.ivy")
+
+        assert result.success is False
+        assert result.module_snapshot is None
+        assert [(e.message, e.file) for e in result.errors] == [
+            ("t.ivy(2): error: boom", "/w/t.ivy")
+        ]
+
+
+def _background(payload=None):
+    """Run one ``compile_background``; return every result its callback got."""
+    results = []
+    called = threading.Event()
+
+    def capture(result):
+        results.append(result)
+        called.set()
+
+    with _queue(timeout=5.0) as (mgr, h):
+        h.plan("/w/t.ivy", finish_after=0.0, payload=payload)
+        CompilerAdapter(mgr).compile_background(
+            "#lang ivy1.7\n", "/w/t.ivy", callback=capture
+        )
+        assert called.wait(WAIT), "the callback never fired"
+    return results
 
 
 class TestBackgroundCallbackGuarantee:
-    """C7+H7: callback must fire even when compile() raises."""
+    """The callback fires exactly once, whatever the compile's end."""
 
-    def test_callback_fires_on_compile_exception(self):
-        import threading
+    def test_callback_fires_once_on_a_crashed_compile(self):
+        (result,) = _background(payload=EOFError())
 
-        adapter = CompilerAdapter()
-        results = []
-        event = threading.Event()
-
-        def capture(r):
-            results.append(r)
-            event.set()
-
-        # Monkey-patch compile to raise
-        def exploding_compile(source, filename):
-            raise RuntimeError("compile crash")
-
-        adapter.compile = exploding_compile
-
-        adapter.compile_background("#lang ivy1.7", "test.ivy", callback=capture)
-        event.wait(timeout=5)
-
-        assert len(results) == 1, "callback must be invoked exactly once"
-        assert not results[0].success
-        assert any("compile crash" in e.message for e in results[0].errors)
+        assert result.success is False
+        assert [e.message for e in result.errors] == [
+            "Compilation subprocess crashed without producing output"
+        ]
 
     def test_callback_fires_once_on_success(self):
-        import threading
+        (result,) = _background()
 
-        adapter = CompilerAdapter()
-        results = []
-        event = threading.Event()
-
-        def capture(r):
-            results.append(r)
-            event.set()
-
-        # Monkey-patch compile to succeed
-        adapter.compile = lambda src, fn: CompileResult(success=True)
-
-        adapter.compile_background("#lang ivy1.7", "test.ivy", callback=capture)
-        event.wait(timeout=5)
-
-        assert len(results) == 1, "callback must be invoked exactly once"
-        assert results[0].success
-
-
-class TestCompilerSession:
-    def test_session_context_manager(self):
-        """CompilerSession enters and exits without crashing, with or without ivy."""
-        try:
-            with CompilerSession():
-                pass
-        except ImportError:
-            # ivy not available - that's fine, session should still work
-            pass
+        assert result.success is True
+        assert result.module_snapshot is not None

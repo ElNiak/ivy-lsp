@@ -29,10 +29,14 @@ logger = logging.getLogger(__name__)
 # Cap on the ``reason=`` a failed ``Compilation completed`` record carries.
 _REASON_MAX_CHARS = 300
 
-# Seconds past compile_timeout an occupant still counts as in budget: spawn's
-# start() runs before poll()'s budget clock, and _kill_timed_out's join waits
-# up to 5 s before the slot is released.
+# Seconds past compile_timeout an occupant still counts as in budget, and
+# compile_sync still waits for a started compile's result: spawn's start()
+# runs before poll()'s budget clock, and _kill_timed_out's join waits up to
+# 5 s before the slot is released.
 _OCCUPANT_GRACE_S = 10.0
+
+# How often compile_sync looks whether its queued submission has started.
+_START_POLL_S = 0.1
 
 
 def _failure_reason(ir: CompiledModuleIR) -> str:
@@ -195,6 +199,25 @@ class CompilerManager:
                 cache hit it runs on the calling thread and its exception
                 propagates to the caller.
         """
+        self._submit(source, filepath, callback)
+
+    def _submit(
+        self,
+        source: str,
+        filepath: str,
+        callback: Callable[[CompiledModuleIR], None],
+    ) -> Optional[_Submission]:
+        """Submit one compile, as ``compile_async`` describes.
+
+        Args:
+            source: The file's text.
+            filepath: The file the compile is for.
+            callback: Receives the one result.
+
+        Returns:
+            The submission's record, or None on a cache hit (*callback* has
+            already run, on the calling thread).
+        """
         content_hash = hashlib.sha256(source.encode()).hexdigest()
 
         cached = self._get_cached_by_hash(filepath, content_hash)
@@ -208,7 +231,7 @@ class CompilerManager:
                 level=logging.DEBUG,
             )
             callback(cached)
-            return
+            return None
 
         self._cancel_if_running(filepath)
 
@@ -266,11 +289,37 @@ class CompilerManager:
                 self._active[filepath] = sub
 
             def _wait() -> None:
-                # A stall never won a slot, so it never reaches _dispatch
-                # and its release.
-                ir = self._await_slot(sub)
-                if ir is None:
-                    ir = self._dispatch(sub, parent_conn, child_conn, content_hash)
+                dispatched = False
+                try:
+                    # A stall never won a slot, so it never reaches _dispatch
+                    # and its release.
+                    ir = self._await_slot(sub)
+                    if ir is None:
+                        dispatched = True
+                        ir = self._dispatch(sub, parent_conn, child_conn, content_hash)
+                except Exception as exc:
+                    # Delivered all the same, so no waiter (compile_sync's
+                    # included) waits for a result that never comes.
+                    logger.warning(
+                        "Compile waiter for %s failed: %s", filepath, exc, exc_info=True
+                    )
+                    with self._lock:
+                        if self._active.get(filepath) is sub:
+                            self._active.pop(filepath, None)
+                    if not dispatched:
+                        # _dispatch's finally closes the pipe once reached.
+                        for conn in (parent_conn, child_conn):
+                            try:
+                                conn.close()
+                            except OSError as close_exc:
+                                logger.warning(
+                                    "Could not close the compile pipe for %s: %s",
+                                    filepath,
+                                    close_exc,
+                                )
+                    ir = CompiledModuleIR.empty(
+                        filepath, errors=[str(exc)], duration=0.0, cause="crashed"
+                    )
                 _deliver_once(callback, ir, filepath)
 
             t = threading.Thread(
@@ -283,6 +332,7 @@ class CompilerManager:
             parent_conn.close()
             child_conn.close()
             raise
+        return sub
 
     def _await_slot(self, sub: _Submission) -> Optional[CompiledModuleIR]:
         """Wait for a compile slot under the stall clock.
@@ -586,7 +636,25 @@ class CompilerManager:
         return ir
 
     def compile_sync(self, source: str, filepath: str) -> CompiledModuleIR:
-        """Blocking compilation. For use in custom commands."""
+        """Compile *source* and wait for its one result.
+
+        The wait ends on the submission's delivery. While the submission is
+        queued, the queue's stall clock bounds it, so no clock of this
+        method's own runs. Three deliveries never start a compile: a cache
+        hit (delivered before this method waits), a stall (``queue_timeout``)
+        and a supersession while queued (the ``superseded`` marker). Once the
+        compile starts, the compile budget bounds it; as a safety net, a
+        started compile not delivered ``timeout`` plus ``_OCCUPANT_GRACE_S``
+        seconds after its start returns "Compilation did not complete".
+
+        Args:
+            source: The file's text.
+            filepath: The file the compile is for; a newer submission of the
+                same path supersedes this one.
+
+        Returns:
+            The submission's result.
+        """
         event = threading.Event()
         result_holder: list = [None]
 
@@ -594,8 +662,17 @@ class CompilerManager:
             result_holder[0] = ir
             event.set()
 
-        self.compile_async(source, filepath, _cb)
-        event.wait(timeout=self._timeout + 10)
+        # Our own record: a newer submission of the path pops it from _active.
+        sub = self._submit(source, filepath, _cb)
+        if sub is not None:
+            started: Optional[float] = None
+            # Delivery first: a wait on a set event returns at once.
+            while started is None and not event.wait(_START_POLL_S):
+                with self._lock:
+                    started = sub.started_mono
+            if started is not None:
+                deadline = started + self._timeout + _OCCUPANT_GRACE_S
+                event.wait(max(0.0, deadline - time.monotonic()))
         return result_holder[0] or CompiledModuleIR.empty(
             filepath, errors=["Compilation did not complete"], duration=0.0
         )
@@ -719,6 +796,10 @@ class CompilerManager:
     def _put_cache(
         self, filepath: str, content_hash: str, ir: CompiledModuleIR
     ) -> None:
+        if self._cache_ttl <= 0:
+            # No cache: an entry would never be read, and a backward clock
+            # step could still serve it.
+            return
         with self._lock:
             self._cache[filepath] = _CacheEntry(
                 ir=ir, content_hash=content_hash, timestamp=time.time()

@@ -10,6 +10,11 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 
+def _labelled(lf: Any) -> str:
+    """Render a labelled formula's IR as Ivy's ``LabeledFormula`` prints it."""
+    return f"[{lf.label}] {lf.formula_str}" if lf.label else lf.formula_str
+
+
 @dataclass(frozen=True)
 class SortInfo:
     """Information about an Ivy sort (type)."""
@@ -50,11 +55,20 @@ class ModuleSnapshot:
     axioms: List[str] = field(default_factory=list)
     conjectures: List[str] = field(default_factory=list)
     isolates: List[str] = field(default_factory=list)
-    raw_module: Optional[Any] = None
 
     @classmethod
     def from_ir(cls, ir: Any) -> ModuleSnapshot:
-        """Create a ModuleSnapshot from a CompiledModuleIR."""
+        """Create a ModuleSnapshot from a CompiledModuleIR.
+
+        Each axiom and conjecture reads as Ivy prints a labelled formula:
+        ``[label] formula``, or the bare formula when it has no label.
+
+        Args:
+            ir: The compiled module's IR.
+
+        Returns:
+            The snapshot.
+        """
         sig_sorts = {
             name: SortInfo(
                 name=name,
@@ -80,7 +94,7 @@ class ModuleSnapshot:
         )
         return cls(
             signature=sig,
-            axioms=[lf.formula_str for lf in ir.labeled_axioms],
-            conjectures=[lf.formula_str for lf in ir.labeled_conjectures],
+            axioms=[_labelled(lf) for lf in ir.labeled_axioms],
+            conjectures=[_labelled(lf) for lf in ir.labeled_conjectures],
             isolates=list(ir.isolates.keys()),
         )

@@ -17,6 +17,33 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- `ivy_assumptions` compiles through the MCP server's own subprocess compiler,
+  in the file's own layer directory. A test whose include shares a basename
+  with another layer's now compiles against its own copy: minip's
+  `ping_server_test.ivy`, which failed with `redefining byte` against apt's
+  `byte_stream.ivy`, compiles. The tool always runs in the MCP server, never the
+  Language Server's sidecar, and on the tool thread pool rather than the event
+  loop. Every call compiles afresh, so an edit to an included file is seen at
+  once, and two calls on one file take turns instead of cancelling each other.
+  A failure that is not a compile error (a stalled queue, a crash, a timeout, a
+  compile that never reported) now says what happened instead of asking for
+  the file to compile.
+- `ivy_assumptions`' default budget is `compile_timeout + 60` s (360 s at the
+  default `compile_timeout`), scaled by `tool_timeout_scale`; a
+  `tool_timeouts.ivy_assumptions` row or `IVY_LSP_TOOL_TIMEOUT_IVY_ASSUMPTIONS`
+  still sets it. A call whose budget runs out while it waits for its turn on a
+  file now leaves without compiling.
+- Each axiom and conjecture a compile reports reads `[label] formula`, as Ivy
+  prints it.
+- The in-process compile path is gone (`CompilerSession`, and `CompilerAdapter`
+  without a manager, which now raises `TypeError`), so no compile holds the
+  parser lock. `CompilerManager.compile_sync` waits for its submission's result
+  however long it is queued, the queue's stall clock bounding the wait, and
+  reports "Compilation did not complete" only for a started compile with no
+  result `compile_timeout + 10` s after its start. A compile whose waiter fails
+  unexpectedly is delivered as `crashed` rather than never. When the Language
+  Server cannot build its compiler manager, it runs with Tier 3 compilation off
+  and says so, instead of compiling in its own process.
 - A Language Server start compiles each active test once, in the bulk compile.
   The bulk compile starts when the deep index ends, beside the bulk analysis,
   and starts as well when the bulk analysis is disabled or a cached semantic

@@ -13,7 +13,7 @@ from ivy_lsp.infra.config import get_config
 logger = logging.getLogger(__name__)
 
 # Serializes access to Ivy's module-level globals across threads.
-# Without this, a background CompilerSession can clobber state mid-parse.
+# Without this, two parses on different threads clobber each other's state.
 _ivy_state_lock = threading.Lock()
 
 # Lets one build run at a time in this process: the semantic-model build, the

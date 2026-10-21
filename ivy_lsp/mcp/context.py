@@ -210,6 +210,10 @@ class ToolContext:
     # preventing thread pool starvation during heavy background compilation.
     tool_executor: concurrent.futures.ThreadPoolExecutor | None = None
 
+    # The MCP process's own subprocess compiler manager (start_mcp builds it);
+    # None in a sidecar context, and when it could not be built.
+    compiler_manager: Any = None
+
     # RFC service (set by McpServerState.build_tool_context)
     rfc_service: Any = None
 

@@ -632,6 +632,7 @@ def test_effective_tool_timeouts_maps_every_row_and_env_budget(monkeypatch):
 
     expected = {tool: seconds * 2 for tool, seconds in TOOL_TIMEOUTS.items()}
     expected["ivy_verify"] = 1000.0  # an env budget is not scaled
+    expected["ivy_assumptions"] = (cfg.compile_timeout + 60) * 2  # derived, scaled
     expected["default"] = DEFAULT_TIMEOUT * 2
     expected["ivy_future_tool"] = 5000.0  # an env budget with no table row
     assert cfg.effective_tool_timeouts() == expected

@@ -259,7 +259,11 @@ class TestBadFile:
         caplog.set_level(logging.INFO, logger=_CFG_LOGGER)
         _write(cfg_root, f"{key}: 5\nmax_result_chars: 555\n")
         cfg = _fresh()
-        assert cfg.tool_timeouts == {**TOOL_TIMEOUTS, "default": DEFAULT_TIMEOUT}
+        assert cfg.tool_timeouts == {
+            **TOOL_TIMEOUTS,
+            "default": DEFAULT_TIMEOUT,
+            "ivy_assumptions": cfg.compile_timeout + 60,  # derived
+        }
         assert cfg.ivy_install.refuse_on_mismatch is False
         assert cfg.ivy_install.canonical_root is None
         assert cfg.max_result_chars == 555
@@ -353,8 +357,12 @@ class TestPerToolScaling:
     def test_tool_timeouts_is_the_code_table_plus_a_default_row(self, cfg_root):
         from ivy_lsp.mcp.tool_budgets import DEFAULT_TIMEOUT, TOOL_TIMEOUTS
 
-        table = _fresh().tool_timeouts
-        assert table == {**TOOL_TIMEOUTS, "default": DEFAULT_TIMEOUT}
+        cfg = _fresh()
+        assert cfg.tool_timeouts == {
+            **TOOL_TIMEOUTS,
+            "default": DEFAULT_TIMEOUT,
+            "ivy_assumptions": cfg.compile_timeout + 60,  # derived
+        }
 
     def test_unknown_tool_uses_the_code_default_row_scaled(self, cfg_root, monkeypatch):
         monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_SCALE", "2")
@@ -378,6 +386,52 @@ class TestPerToolScaling:
     def test_known_tool_ignores_the_default_row(self, cfg_root):
         _write(cfg_root, "tool_timeouts:\n  default: 40\n")
         assert _fresh().effective_tool_timeout("ivy_verify") == 900.0
+
+
+class TestAssumptionsBudgetIsDerived:
+    """``ivy_assumptions`` defaults to ``compile_timeout + 60``, scaled."""
+
+    def test_the_default_is_compile_timeout_plus_60(self, cfg_root):
+        cfg = _fresh()
+        assert cfg.compile_timeout == 300.0
+        assert cfg.effective_tool_timeout("ivy_assumptions") == 360.0
+
+    def test_the_derived_default_is_scaled(self, cfg_root, monkeypatch):
+        monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_SCALE", "2")
+        assert _fresh().effective_tool_timeout("ivy_assumptions") == 720.0
+
+    @pytest.mark.parametrize("source", ["env", "file"])
+    def test_a_changed_compile_timeout_moves_it(self, cfg_root, monkeypatch, source):
+        if source == "env":
+            monkeypatch.setenv("IVY_LSP_COMPILE_TIMEOUT", "100")
+        else:
+            _write(cfg_root, "compile_timeout: 100\n")
+        cfg = _fresh()
+        assert cfg.tool_timeouts["ivy_assumptions"] == 160.0
+        assert cfg.effective_tool_timeout("ivy_assumptions") == 160.0
+
+    def test_direct_construction_derives_it_too(self):
+        from ivy_lsp.infra.config import ServerConfig
+
+        assert ServerConfig().effective_tool_timeout("ivy_assumptions") == 360.0
+        cfg = ServerConfig(compile_timeout=100.0)
+        assert cfg.effective_tool_timeout("ivy_assumptions") == 160.0
+
+    def test_a_file_row_wins_and_is_scaled(self, cfg_root, monkeypatch):
+        # 360 is also the derived value at the default compile_timeout: the
+        # file row must still win once compile_timeout moves.
+        monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_SCALE", "2")
+        _write(
+            cfg_root, "compile_timeout: 100\ntool_timeouts:\n  ivy_assumptions: 360\n"
+        )
+        cfg = _fresh()
+        assert cfg.tool_timeouts["ivy_assumptions"] == 360.0
+        assert cfg.effective_tool_timeout("ivy_assumptions") == 720.0
+
+    def test_the_env_override_is_unscaled(self, cfg_root, monkeypatch):
+        monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_SCALE", "2")
+        monkeypatch.setenv("IVY_LSP_TOOL_TIMEOUT_IVY_ASSUMPTIONS", "50")
+        assert _fresh().effective_tool_timeout("ivy_assumptions") == 50.0
 
 
 # ---------------------------------------------------------------------------

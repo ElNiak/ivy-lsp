@@ -343,41 +343,38 @@ def test_requirement_graph_build_parses_as_requirement_graph(tmp_path, monkeypat
     assert calls == [{"timeout": None, "holder": "requirement_graph"}]
 
 
-def test_assumptions_tool_adapter_carries_its_holder(tmp_path, monkeypatch):
-    from ivy_lsp.core.adapters import compiler_adapter
-    from ivy_lsp.mcp.tools import assumptions
+def test_a_compile_never_takes_the_parser_lock(monkeypatch):
+    """A compile runs in a child process, so it never waits on this lock.
 
-    made = []
+    Another thread holds the parser lock throughout; the compile through a
+    real ``CompilerManager`` (its child faked) still completes, and no
+    ``ParserSession`` is opened for it.
+    """
+    from test_compile_queue_manager import _queue
 
-    class _Spy:
-        def __init__(self, *args, **kwargs):
-            made.append(kwargs)
+    from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
 
-        def compile(self, source, filename):
-            return compiler_adapter.CompileResult(success=False, errors=[])
-
-    monkeypatch.setattr(compiler_adapter, "CompilerAdapter", _Spy)
-    path = tmp_path / "a.ivy"
-    path.write_text(SAMPLE_IVY_TYPES)
-    assumptions._compile_snapshot(str(path), object())
-    assert made and made[0]["holder"] == "ivy_assumptions"
-
-
-def test_compiler_adapter_hands_its_holder_to_the_parser_session(monkeypatch):
-    from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter, CompilerSession
-
-    seen = []
+    entered, release = threading.Event(), threading.Event()
+    thread = _hold_parser_lock("requirement_graph", entered, release)
+    opened = []
     real_init = ParserSession.__init__
 
     def spy_init(self, timeout=None, holder=None):
-        seen.append(holder)
+        opened.append(holder)
         real_init(self, timeout=timeout, holder=holder)
 
     monkeypatch.setattr(ParserSession, "__init__", spy_init)
-    with CompilerSession(holder="ivy_assumptions"):
-        pass
-    assert seen == ["ivy_assumptions"]
-    assert CompilerAdapter(holder="h")._holder == "h"
+    try:
+        with _queue(timeout=5.0) as (mgr, h):
+            h.plan("/w/t.ivy", finish_after=0.0)
+            result = CompilerAdapter(mgr).compile("#lang ivy1.7\ntype t\n", "/w/t.ivy")
+        assert parser_lock_holder()[0] == "requirement_graph"
+    finally:
+        release.set()
+        thread.join(timeout=5)
+
+    assert result.success is True
+    assert opened == []
 
 
 def test_semantic_build_lock_timeout_record_names_the_holder(tmp_path, monkeypatch):

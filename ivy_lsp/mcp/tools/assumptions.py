@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
-from typing import Any, Literal
+import threading
+from typing import Any, Literal, Optional
 
+from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
+from ivy_lsp.core.adapters.protocols import CompileResult
 from ivy_lsp.core.analysis.assumptions import audit_assumptions, collect_assumptions
 from ivy_lsp.infra.observability import trace_tool
 from ivy_lsp.mcp.tools import error_response, safe_tool
@@ -13,35 +17,125 @@ from ivy_lsp.mcp.tools._helpers import validated_path_or_error
 
 logger = logging.getLogger(__name__)
 
+# One lock per file, so two calls on one file take turns: a second compile of
+# a path supersedes the first in the compiler manager.
+_file_locks: dict[str, threading.Lock] = {}
+_file_locks_guard = threading.Lock()
 
-def _compile_snapshot(abs_path: str, ctx: Any):
-    """Compile one file and return its ModuleSnapshot, or an error dict."""
+# How often a call waiting its turn looks whether it was cancelled.
+_TURN_POLL_S = 0.1
+
+# What a failed compile that never reported compile errors went through.
+_NOT_COMPILED = {
+    "queue_timeout": "the compile queue stalled before this compile could start",
+    "crashed": "the compile subprocess crashed",
+    "timed_out": "the compile ran past its time budget and was stopped",
+}
+
+
+class _UnreadableSource(Exception):
+    """The file to compile could not be read (its ``OSError`` is the cause)."""
+
+
+def _compile_alone(
+    manager: Any, abs_path: str, cancelled: threading.Event
+) -> Optional[CompileResult]:
+    """Read and compile *abs_path* while no other call compiles the same file.
+
+    The file is read once this call has its turn, so a call that waited
+    compiles the text as it is then.
+
+    Args:
+        manager: The compiler manager.
+        abs_path: The file's absolute path.
+        cancelled: Set when the call's await was cancelled (its budget ran
+            out); a call still waiting its turn then leaves without compiling.
+
+    Returns:
+        The compile's result, or None when the call was cancelled first (no
+        caller reads it: the cancelled await has already raised).
+
+    Raises:
+        _UnreadableSource: If the file cannot be read. An ``OSError`` from the
+            compile itself propagates unchanged.
+    """
+    with _file_locks_guard:
+        lock = _file_locks.setdefault(abs_path, threading.Lock())
+    while not lock.acquire(timeout=_TURN_POLL_S):
+        if cancelled.is_set():
+            return None
     try:
-        from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
-    except ImportError as exc:
-        return None, error_response(f"Compiler adapter unavailable: {exc}")
+        if cancelled.is_set():
+            return None
+        try:
+            with open(abs_path, encoding="utf-8", errors="replace") as f:
+                source = f.read()
+        except OSError as exc:
+            raise _UnreadableSource(str(exc)) from exc
+        return CompilerAdapter(manager).compile(source, abs_path)
+    finally:
+        lock.release()
 
-    try:
-        with open(abs_path, encoding="utf-8", errors="replace") as f:
-            source = f.read()
-    except OSError as exc:
-        return None, error_response(f"Could not read {abs_path}: {exc}")
 
-    adapter = CompilerAdapter(
-        staging_dir=getattr(ctx, "staging_dir", None), holder="ivy_assumptions"
-    )
-    result = adapter.compile(source, os.path.basename(abs_path))
-    snapshot = getattr(result, "module_snapshot", None)
-    if snapshot is None:
-        errors = [
-            getattr(e, "message", str(e)) for e in (getattr(result, "errors", []) or [])
-        ]
-        return None, error_response(
+def _no_snapshot_message(result: CompileResult) -> str:
+    """Say why *result* holds no snapshot: a compile error, or what happened."""
+    errors = [e.message for e in result.errors]
+    if result.cause == "compile_error":
+        return (
             "Could not build a module snapshot; the file must compile before its "
             "assumptions can be audited. "
             + ("First error: " + errors[0] if errors else "No compiler error reported.")
         )
-    return snapshot, None
+    if result.marker == "superseded":
+        what = "a newer compile of the same file superseded this one"
+    elif result.marker is not None:
+        what = f"the compile was withdrawn ({result.marker})"
+    else:
+        what = _NOT_COMPILED.get(
+            result.cause or "", "the compile did not produce a usable result"
+        )
+    detail = f" Detail: {errors[0]}" if errors else ""
+    return f"Could not build a module snapshot: {what}; nothing was audited.{detail}"
+
+
+async def _compile_snapshot(abs_path: str, ctx: Any):
+    """Compile one file through the compiler manager; return its ModuleSnapshot.
+
+    The compile runs in a subprocess, on the tool executor, keyed by the
+    file's full path, so it compiles in the file's own layer directory. Calls
+    on one file take turns; calls on different files run at once.
+
+    Args:
+        abs_path: The file's absolute path.
+        ctx: The tool context; its ``compiler_manager`` runs the compile.
+
+    Returns:
+        ``(snapshot, None)``, or ``(None, error dict)``.
+    """
+    manager = ctx.compiler_manager
+    if manager is None:
+        return None, error_response(
+            "This server has no compiler manager, so ivy_assumptions cannot "
+            "compile; the MCP server log says why it did not start."
+        )
+
+    loop = asyncio.get_running_loop()
+    cancelled = threading.Event()
+    try:
+        result = await loop.run_in_executor(
+            ctx.tool_executor, _compile_alone, manager, abs_path, cancelled
+        )
+    except asyncio.CancelledError:
+        # Tell a call still waiting its turn on the executor thread to leave.
+        cancelled.set()
+        raise
+    except _UnreadableSource as exc:
+        return None, error_response(f"Could not read {abs_path}: {exc}")
+    # None comes back only to a cancelled call, whose await raised above.
+    assert result is not None
+    if result.module_snapshot is None:
+        return None, error_response(_no_snapshot_message(result))
+    return result.module_snapshot, None
 
 
 def register_assumption_tools(mcp: Any, ctx: Any) -> None:
@@ -95,7 +189,7 @@ def register_assumption_tools(mcp: Any, ctx: Any) -> None:
                 _tt[0] = err
                 return err
 
-            snapshot, snap_err = _compile_snapshot(abs_path, ctx)
+            snapshot, snap_err = await _compile_snapshot(abs_path, ctx)
             if snap_err:
                 _tt[0] = snap_err
                 return snap_err

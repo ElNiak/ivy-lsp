@@ -67,6 +67,9 @@ class CompileResult:
     # Record-only: a value from ``ir.COMPILE_MARKERS`` when the compile manager
     # withdrew the result itself (``superseded``, ``cancelled``), else None.
     marker: Optional[str] = None
+    # A failed compile's cause, from ``ir.COMPILE_CAUSES`` (``compile_error``
+    # only when the compile ran and reported errors), else None.
+    cause: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------

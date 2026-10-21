@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import threading
+import weakref
 from typing import Any
 
 if sys.version_info >= (3, 11):
@@ -196,6 +197,31 @@ def start_mcp(
             exc_info=True,
         )
 
+    # --- This process's compiler manager (ivy_assumptions compiles through it) ---
+    # The Language Server's keys; each compile runs in a subprocess, in the
+    # file's own layer directory from the resolver's staging lookup.
+    _compiler_manager = None
+    try:
+        from ivy_lsp.core.compilation.compiler_manager import CompilerManager
+
+        _compile_cfg = get_config()
+        _compiler_manager = CompilerManager(
+            staging_dir,
+            timeout=_compile_cfg.compile_timeout,
+            # No cache: its key is the top file's text, so an edit to an
+            # included file would not change it and a call would read a stale
+            # compile. Every call compiles afresh.
+            cache_ttl=0.0,
+            max_concurrent=_compile_cfg.compile_workers,
+            resolver=_resolver,
+            queue_timeout=_compile_cfg.compile_queue_timeout,
+        )
+    except Exception:
+        logger.warning(
+            "CompilerManager init failed; ivy_assumptions cannot compile",
+            exc_info=True,
+        )
+
     # --- Which Ivy this process imported (never raises; warns on mismatch) ---
     # The detected root when there is one; ws_config is still None here when
     # detection itself raised above. That root may be the panther_ivy
@@ -215,6 +241,7 @@ def start_mcp(
         resolver=_resolver,
         include_paths=_include_paths,
         exclude_dirs=_extra_exclude_dirs,
+        compiler_manager=_compiler_manager,
     )
 
     ctx = state.build_tool_context()
@@ -272,6 +299,11 @@ def start_mcp(
             logger.warning("WorkspaceContext loading failed in MCP", exc_info=True)
             ctx.workspace_context_error = f"{type(exc).__name__}: {exc}"
         _restore_workspace_at_boot(ctx, root)
+        if state.compiler_manager is not None:
+            # Nothing serves the returned app, so no finally shuts its manager
+            # down: the app's collection (or the interpreter's exit) does, and
+            # removes the manager's scratch directory.
+            weakref.finalize(mcp, state.compiler_manager.shutdown)
         return mcp
 
     # --- Background workspace load + pre-warming (non-blocking) ---
@@ -330,3 +362,6 @@ def start_mcp(
     finally:
         state._tool_executor.shutdown(wait=False, cancel_futures=True)
         logger.debug("[MCP] Tool executor shut down")
+        if state.compiler_manager is not None:
+            state.compiler_manager.shutdown()
+            logger.debug("[MCP] Compiler manager shut down")

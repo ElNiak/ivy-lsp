@@ -70,6 +70,9 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
         "cost": "medium",
         "category": "verification",
         "needs_model": False,
+        # It compiles through this process's own compiler manager, never the
+        # Language Server's.
+        "local_only": True,
         "rendering": "raw",
         "tier": "slow",
         "install_gate": "refuse",

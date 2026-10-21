@@ -154,44 +154,59 @@ axiom forall X, Y, Z. bgp_id_lt(X,Y) & bgp_id_lt(Y,Z) -> bgp_id_lt(X,Z)
 """
 
 
+@pytest.fixture(scope="class")
+def real_snapshot(tmp_path_factory):
+    """The BGP fixture's snapshot from one real compile in a spawned child."""
+    pytest.importorskip("ivy.ivy_compiler")
+    from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
+    from ivy_lsp.core.compilation.compiler_manager import CompilerManager
+
+    path = tmp_path_factory.mktemp("bgp") / "bgp_min.ivy"
+    path.write_text(BGP_SOURCE)
+    manager = CompilerManager(staging_dir=None, timeout=60.0)
+    try:
+        result = CompilerAdapter(manager).compile(BGP_SOURCE, str(path))
+    finally:
+        manager.shutdown()
+    assert result.success, f"fixture must compile: {result.errors}"
+    assert result.module_snapshot is not None
+    return result.module_snapshot
+
+
 class TestAgainstTheRealCompiler:
-    """End-to-end over CompilerAdapter, not a hand-built snapshot.
+    """End-to-end over CompilerAdapter and a real CompilerManager.
 
     The unit tests above construct SymbolInfo/SortInfo directly, so they cannot
     see whether the compiler actually populates the two fields the audit depends
-    on. It did not: `_extract_signature_snapshot` is a second snapshot
-    constructor beside `ModuleSnapshot.from_ir`, and it left `is_uninterpreted`
-    and `domain_sorts` at their defaults. Every sort read as interpreted, so the
-    BGP axiom set audited as trusted while the compile reported success. These
-    tests pin the real path so that cannot regress silently.
+    on. A snapshot constructor once left `is_uninterpreted` and `domain_sorts`
+    at their defaults: every sort read as interpreted, so the BGP axiom set
+    audited as trusted while the compile reported success. These tests pin the
+    real path -- the compile child's IR through `ModuleSnapshot.from_ir` -- so
+    that cannot regress silently.
     """
 
-    def _snapshot(self):
-        pytest.importorskip("ivy.ivy_compiler")
-        from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
-
-        result = CompilerAdapter().compile(BGP_SOURCE, "bgp_min.ivy")
-        assert result.success, f"fixture must compile: {result.errors}"
-        assert result.module_snapshot is not None
-        return result.module_snapshot
-
-    def test_compiler_marks_the_sort_uninterpreted(self):
-        sig = self._snapshot().signature
+    def test_compiler_marks_the_sort_uninterpreted(self, real_snapshot):
+        sig = real_snapshot.signature
         assert sig.sorts["bgp_id"].is_uninterpreted is True
 
-    def test_compiler_populates_relation_domain_sorts(self):
-        sig = self._snapshot().signature
+    def test_compiler_populates_relation_domain_sorts(self, real_snapshot):
+        sig = real_snapshot.signature
         assert sig.symbols["bgp_id_lt"].domain_sorts == ["bgp_id", "bgp_id"]
 
-    def test_compiler_marks_the_relation(self):
-        sig = self._snapshot().signature
+    def test_compiler_marks_the_relation(self, real_snapshot):
+        sig = real_snapshot.signature
         assert sig.symbols["bgp_id_lt"].is_relation is True
         assert sig.relations == ["bgp_id_lt"]
 
-    def test_real_bgp_axioms_audit_as_untrusted(self):
-        report = audit_assumptions(self._snapshot())
+    def test_real_bgp_axioms_audit_as_untrusted(self, real_snapshot):
+        report = audit_assumptions(real_snapshot)
         assert report["trusted"] is False
         errors = report["errors"]
         assert len(errors) == 1
         assert errors[0]["shape"] == SHAPE_TOTALITY
         assert "bgp_id" in errors[0]["uninterpreted_sorts"]
+
+    def test_each_real_axiom_keeps_its_label(self, real_snapshot):
+        axioms = real_snapshot.axioms
+        assert len(axioms) == 3
+        assert all(a.startswith("[") and "] " in a for a in axioms), axioms
