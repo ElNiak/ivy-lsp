@@ -6,6 +6,9 @@ Supports three modes:
   - --lsp-only:  LSP over stdio without MCP sidecar
 """
 
+# First: an interpreter older than the engine's floor exits here, with one line
+# that says why, before any other import of this module runs.
+import ivy_lsp.python_floor  # noqa: F401  isort:skip
 import atexit
 import functools
 import logging
