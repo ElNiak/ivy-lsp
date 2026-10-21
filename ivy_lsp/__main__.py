@@ -20,11 +20,6 @@ import threading
 import time
 from typing import Any, Callable
 
-if sys.version_info >= (3, 11):
-    _BaseExceptionGroup = BaseExceptionGroup
-else:
-    from exceptiongroup import BaseExceptionGroup as _BaseExceptionGroup
-
 from ivy_lsp.infra.engine_code import LIVE_FALLBACK, running_engine
 from ivy_lsp.infra.observability import (
     LogCategory,
@@ -555,11 +550,11 @@ def _main_impl(startup_t0: float) -> None:
                         staging_dir=staging_dir,
                     )
                     break  # Clean exit
-                except _BaseExceptionGroup as eg:
+                except BaseExceptionGroup as eg:
                     cancel_scope_errors = [
                         e
                         for e in eg.exceptions
-                        if isinstance(e, (RuntimeError, _BaseExceptionGroup))
+                        if isinstance(e, (RuntimeError, BaseExceptionGroup))
                         and "cancel scope" in str(e).lower()
                     ]
                     if cancel_scope_errors and _attempt < _MAX_MCP_RESTARTS:
