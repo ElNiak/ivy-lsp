@@ -81,7 +81,7 @@ IVY_LSP_EXCLUDE_PATHS=submodules,test python -m ivy_lsp
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.11+ (the engine exits at start on an older Python, naming the floor and the interpreter it found)
 - `panther_ms_ivy` (Ivy parser and compiler)
 - `pygls` (Python LSP framework)
 
