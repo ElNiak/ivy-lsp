@@ -69,11 +69,15 @@ class _ServerProxy:
 def _keep_host_answer(port: int, health: dict) -> None:
     """Keep what a qualifying host's ``/health`` says about it with its port.
 
-    The session id it logs under, for a delegated call's rows, and the
-    selection it holds, which a call is compared against before it is sent.
+    The session id it logs under, for a delegated call's rows; the
+    selection it holds, which a call is compared against before it is sent;
+    and the engine code it runs
+    (:func:`~ivy_lsp.mcp.client.set_sidecar_host_engine`), which ``ivy_status``
+    compares with this server's own.
     """
     sidecar_client.set_sidecar_host_session(port, health.get("session_id"))
     sidecar_client.set_sidecar_host_selection(port, health.get("selection"))
+    sidecar_client.set_sidecar_host_engine(port, health)
 
 
 async def _qualifying_route(

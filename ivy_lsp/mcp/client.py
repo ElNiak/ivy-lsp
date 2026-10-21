@@ -20,8 +20,9 @@ import os
 import re
 import time
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,20 @@ class LostInFlight:
     cause: str
 
 
+class HostEngine(NamedTuple):
+    """What a host's ``/health`` answer said about the engine code it runs.
+
+    Attributes:
+        reported: Whether the answer carried an ``engine`` key; False for a
+            host whose ``/health`` predates the field.
+        engine: The report when it is a dict whose ``told`` is a bool, else
+            ``None`` (not reported, or reported but unreadable).
+    """
+
+    reported: bool
+    engine: dict | None
+
+
 #: The rules a delegator holds a sidecar port by. Own: the port its session
 #: slot names, a Language Server with the same Claude Code parent. Slot: the
 #: port the workspace slot names, whichever host started last.
@@ -65,6 +80,9 @@ _sidecar_host_session: tuple[int, str | None] | None = None
 # The selection a host's /health answer stated, kept with that host's port the
 # same way; None inside the pair when it stated none that can be read.
 _sidecar_host_selection: tuple[int, dict | None] | None = None
+# The engine code a host's /health answer reported, kept with that host's port
+# the same way.
+_sidecar_host_engine: tuple[int, HostEngine] | None = None
 
 
 def get_sidecar_client() -> Any | None:
@@ -173,6 +191,47 @@ def sidecar_host_selection(port: int) -> dict | None:
     not yet restored its selection, or when the record is of another port.
     """
     record = _sidecar_host_selection
+    return record[1] if record is not None and record[0] == port else None
+
+
+def _readable_engine(engine: Any) -> dict | None:
+    """*engine* when it is a dict whose ``told`` is a bool, else ``None``."""
+    if isinstance(engine, dict) and isinstance(engine.get("told"), bool):
+        return dict(engine)
+    return None
+
+
+def set_sidecar_host_engine(port: int | None, health: Mapping) -> None:
+    """Record the engine code the host on *port* reported in its ``/health``.
+
+    ``ivy_status`` compares it with this server's own; it never chooses a
+    route. ``port=None`` forgets the record.
+
+    Args:
+        port: The host's port; ``None`` forgets the record.
+        health: The host's decoded ``/health`` answer.
+    """
+    global _sidecar_host_engine
+    _sidecar_host_engine = (
+        None
+        if port is None
+        else (
+            port,
+            HostEngine("engine" in health, _readable_engine(health.get("engine"))),
+        )
+    )
+
+
+def sidecar_host_engine(port: int) -> HostEngine | None:
+    """What the host on *port* reported about its engine code, or ``None``.
+
+    Args:
+        port: The port asked about.
+
+    Returns:
+        The record; ``None`` when there is none or it is of another port.
+    """
+    record = _sidecar_host_engine
     return record[1] if record is not None and record[0] == port else None
 
 

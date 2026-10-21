@@ -22,6 +22,7 @@ if sys.version_info >= (3, 11):
 else:
     from exceptiongroup import BaseExceptionGroup as _BaseExceptionGroup
 
+from ivy_lsp.infra.engine_code import LIVE_FALLBACK, running_engine
 from ivy_lsp.infra.observability import (
     LogCategory,
     call_context,
@@ -375,6 +376,17 @@ def _main_impl(startup_t0: float) -> None:
         ),
         data={"session_id": session_id, "source": session_source},
         level=logging.INFO if session_id is not None else logging.WARNING,
+    )
+    # Which engine code this server runs, as the launcher handed it; a failed
+    # snapshot export is said loudly.
+    engine = running_engine()
+    log_phase(
+        log,
+        category=LogCategory.MILESTONE,
+        phase="startup",
+        message=engine.startup_message(),
+        data=engine.as_dict(),
+        level=logging.WARNING if engine.mode == LIVE_FALLBACK else logging.INFO,
     )
 
     # Add dedup filter to suppress cascading duplicate messages

@@ -22,6 +22,7 @@ import threading
 import time as _time
 from typing import Any, Iterator
 
+from ivy_lsp.infra.engine_code import running_engine
 from ivy_lsp.infra.observability import (
     LogCategory,
     log_phase,
@@ -467,7 +468,10 @@ def _health_middleware_factory(
     a route. ``selection`` is the workspace selection this host holds,
     ``{"group", "layers"}`` with the layers empty for no workspace, absent
     until the host has restored its session's selection: a delegator sends a
-    call only to a host whose layers in scope equal its own.
+    call only to a host whose layers in scope equal its own. ``engine``, the
+    last key, is the engine code this host runs, as the launcher handed it
+    (:meth:`~ivy_lsp.infra.engine_code.EngineCode.as_dict`); ``{"told":
+    false}`` when it was handed none.
 
     A failing model-status read logs on change only (engine-landing 61 R4):
     the first failure, and any failure that differs in type or message, logs
@@ -532,6 +536,7 @@ def _health_middleware_factory(
             "delegation_margin": cfg.delegation_margin,
             "effective_tool_timeouts": cfg.effective_tool_timeouts(),
         }
+        health["engine"] = running_engine().as_dict()
         body = _json.dumps(health).encode()
         await send(
             {

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from ivy_lsp.mcp.tools.formatters import (
     _format_generic,
     format_error,
@@ -571,6 +573,173 @@ class TestCapabilitiesFormatter:
         assert "[+] `ivy_check`" in md
         assert "[-] `ivy_show`" in md
 
+    def test_engine_section(self):
+        md = format_tool_result(
+            "ivy_status",
+            {"mode": "capabilities", "success": True, "engine": _ENGINE_COMPARED},
+        )
+        assert "### Engine" in md
+        for line in _ENGINE_COMPARED_LINES:
+            assert f"- {line}" in md
+
+    def test_no_engine_section_without_the_field(self):
+        md = format_tool_result(
+            "ivy_status", {"mode": "capabilities", "success": True, "cli_tools": {}}
+        )
+        assert "### Engine" not in md
+
+
+# An ivy_status engine section: this server live, the Language Server pinned.
+_ENGINE_COMPARED = {
+    "told": True,
+    "mode": "live-optin",
+    "commit": "a" * 40,
+    "uncommitted": 3,
+    "language_server": {
+        "route": "own",
+        "port": 19850,
+        "reported": True,
+        "engine": {
+            "told": True,
+            "mode": "pinned",
+            "commit": "b" * 40,
+            "uncommitted": 0,
+        },
+    },
+    "comparison": "different commits",
+    "note": "the commit comparison does not cover uncommitted engine files "
+    "running live on this server",
+}
+_ENGINE_COMPARED_LINES = (
+    "**This server**: live-optin, commit " + "a" * 40 + ", uncommitted 3",
+    "**Language Server**: own route, port 19850: pinned, commit " + "b" * 40,
+    "**Comparison**: different commits",
+    "**Note**: the commit comparison does not cover uncommitted engine files "
+    "running live on this server",
+)
+
+
+class TestEngineSection:
+    """Each state of the engine section renders in words, in both modes."""
+
+    @staticmethod
+    def _render(mode: str, engine: dict) -> str:
+        return format_tool_result(
+            "ivy_status", {"mode": mode, "success": True, "engine": engine}
+        )
+
+    @pytest.mark.parametrize("mode", ["capabilities", "health"])
+    def test_not_told_and_no_route(self, mode):
+        md = self._render(
+            mode,
+            {
+                "told": False,
+                "language_server": None,
+                "comparison": "cannot compare: no Language Server holds this "
+                "session's route",
+            },
+        )
+        assert "**This server**: not told" in md
+        assert "**Language Server**: none" in md
+        assert (
+            "**Comparison**: cannot compare: no Language Server holds this "
+            "session's route"
+        ) in md
+        assert "Note" not in md
+
+    @pytest.mark.parametrize("mode", ["capabilities", "health"])
+    def test_unknown_commit_and_count_not_reported(self, mode):
+        md = self._render(
+            mode,
+            {
+                "told": True,
+                "mode": "live-fallback",
+                "commit": None,
+                "uncommitted": None,
+                "snapshot_error": "git archive failed",
+                "language_server": {
+                    "route": "slot",
+                    "port": 19851,
+                    "reported": False,
+                    "engine": None,
+                },
+                "comparison": "cannot compare: the Language Server's /health does "
+                "not report its engine",
+            },
+        )
+        assert (
+            "**This server**: live-fallback, commit unknown, uncommitted not reported"
+        ) in md
+        assert "**Language Server**: slot route, port 19851: not reported" in md
+
+    @pytest.mark.parametrize("mode", ["capabilities", "health"])
+    def test_a_report_that_cannot_be_read(self, mode):
+        md = self._render(
+            mode,
+            {
+                "told": True,
+                "mode": "pinned",
+                "commit": "a" * 40,
+                "uncommitted": 0,
+                "language_server": {
+                    "route": "own",
+                    "port": 19850,
+                    "reported": True,
+                    "engine": None,
+                },
+                "comparison": "cannot compare: the Language Server's engine report "
+                "cannot be read",
+            },
+        )
+        assert "**Language Server**: own route, port 19850: cannot be read" in md
+
+    @pytest.mark.parametrize("mode", ["capabilities", "health"])
+    def test_a_language_server_not_told(self, mode):
+        md = self._render(
+            mode,
+            {
+                "told": True,
+                "mode": "pinned",
+                "commit": "a" * 40,
+                "uncommitted": 0,
+                "language_server": {
+                    "route": "own",
+                    "port": 19850,
+                    "reported": True,
+                    "engine": {"told": False},
+                },
+                "comparison": "cannot compare: the Language Server was not told its "
+                "engine",
+            },
+        )
+        assert "**Language Server**: own route, port 19850: not told" in md
+
+    def test_a_language_server_whose_commit_is_unknown(self):
+        engine = dict(_ENGINE_COMPARED)
+        engine["language_server"] = {
+            "route": "own",
+            "port": 19850,
+            "reported": True,
+            "engine": {"told": True, "mode": "live-optin", "commit": None},
+        }
+        md = self._render("health", engine)
+        assert (
+            "**Language Server**: own route, port 19850: live-optin, commit unknown"
+        ) in md
+
+    @pytest.mark.parametrize("mode", ["capabilities", "health"])
+    def test_a_language_server_told_without_a_mode(self, mode):
+        engine = dict(_ENGINE_COMPARED)
+        engine["language_server"] = {
+            "route": "own",
+            "port": 19850,
+            "reported": True,
+            "engine": {"told": True, "commit": "b" * 40},
+        }
+        md = self._render(mode, engine)
+        assert "**Language Server**: own route, port 19850: told without a mode" in md
+        assert "None" not in md
+
 
 # ---------------------------------------------------------------------------
 # ivy_coverage
@@ -856,6 +1025,31 @@ class TestHealthCheckFormatter:
         assert "[+] `ivy_check`" in md
         assert "[-] `ivyc`" in md
         assert "ivy_verify" in md
+
+    def test_engine_section(self):
+        md = format_tool_result(
+            "ivy_status",
+            {
+                "mode": "health",
+                "success": True,
+                "server": {"workspace": "/tmp/test", "staging_dir": None},
+                "engine": _ENGINE_COMPARED,
+            },
+        )
+        assert "### Engine" in md
+        for line in _ENGINE_COMPARED_LINES:
+            assert f"\n{line}" in md
+
+    def test_no_engine_section_without_the_field(self):
+        md = format_tool_result(
+            "ivy_status",
+            {
+                "mode": "health",
+                "success": True,
+                "server": {"workspace": "/tmp/test", "staging_dir": None},
+            },
+        )
+        assert "### Engine" not in md
 
 
 # ---------------------------------------------------------------------------

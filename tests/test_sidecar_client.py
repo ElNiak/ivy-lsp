@@ -217,3 +217,76 @@ def test_a_port_set_without_a_rule_is_held_as_the_workspace_slots(clean_route):
 
     client.set_sidecar_port(None)
     assert client.get_sidecar_route() is None
+
+
+# ---------------------------------------------------------------------------
+# The engine code a host's /health reports, kept with its port
+# ---------------------------------------------------------------------------
+
+_ENGINE = {"told": True, "mode": "pinned", "commit": "0" * 40, "uncommitted": 0}
+
+
+@pytest.fixture
+def clean_host_engine():
+    from ivy_lsp.mcp import client
+
+    client.set_sidecar_host_engine(None, {})
+    yield client
+    client.set_sidecar_host_engine(None, {})
+
+
+def test_a_hosts_engine_report_is_kept_with_its_port(clean_host_engine):
+    client = clean_host_engine
+
+    client.set_sidecar_host_engine(19847, {"status": "ok", "engine": _ENGINE})
+
+    assert client.sidecar_host_engine(19847) == client.HostEngine(True, _ENGINE)
+
+
+def test_a_host_not_told_its_engine_is_a_readable_report(clean_host_engine):
+    client = clean_host_engine
+
+    client.set_sidecar_host_engine(19847, {"engine": {"told": False}})
+
+    assert client.sidecar_host_engine(19847) == client.HostEngine(True, {"told": False})
+
+
+def test_a_health_without_the_field_is_not_reported(clean_host_engine):
+    client = clean_host_engine
+
+    client.set_sidecar_host_engine(19847, {"status": "ok", "session_id": "s"})
+
+    assert client.sidecar_host_engine(19847) == client.HostEngine(False, None)
+
+
+@pytest.mark.parametrize(
+    "engine",
+    [None, "pinned", ["told"], {}, {"told": "yes"}, {"told": 1}, {"mode": "pinned"}],
+)
+def test_an_unreadable_report_is_reported_with_no_engine(clean_host_engine, engine):
+    client = clean_host_engine
+
+    client.set_sidecar_host_engine(19847, {"engine": engine})
+
+    assert client.sidecar_host_engine(19847) == client.HostEngine(True, None)
+
+
+def test_a_hosts_engine_is_answered_only_for_its_port(clean_host_engine):
+    client = clean_host_engine
+
+    client.set_sidecar_host_engine(19847, {"engine": _ENGINE})
+
+    assert client.sidecar_host_engine(19848) is None
+
+
+def test_no_record_is_no_engine(clean_host_engine):
+    assert clean_host_engine.sidecar_host_engine(19847) is None
+
+
+def test_a_none_port_forgets_the_record(clean_host_engine):
+    client = clean_host_engine
+    client.set_sidecar_host_engine(19847, {"engine": _ENGINE})
+
+    client.set_sidecar_host_engine(None, {"engine": _ENGINE})
+
+    assert client.sidecar_host_engine(19847) is None

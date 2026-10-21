@@ -12,7 +12,9 @@ from typing import Any, Literal
 from ivy_lsp.core.environment import ivy_entry_importable, recorded_ivy_install
 from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
 from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.engine_code import ivy_status_engine, running_engine
 from ivy_lsp.infra.observability import ToolTraceContext
+from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import (
     error_response,
@@ -52,6 +54,21 @@ def _ivy_entry_capabilities() -> dict[str, bool]:
         "ivyc": ivy_entry_importable("ivy_to_cpp"),
         "ivy_show": ivy_entry_importable("ivy_show"),
     }
+
+
+def _engine_section() -> dict:
+    """The ``ivy_status`` engine section, from records this process holds.
+
+    No network call: the Language Server's engine is the one its last
+    qualifying ``/health`` reported to the sidecar monitor.
+
+    Returns:
+        :func:`~ivy_lsp.infra.engine_code.ivy_status_engine` of this server's
+        engine code, the held route and that route's host record.
+    """
+    route = sidecar_client.get_sidecar_route()
+    host = sidecar_client.sidecar_host_engine(route[0]) if route else None
+    return ivy_status_engine(running_engine(), route, host)
 
 
 def register_analysis_tools(mcp: Any, ctx: Any) -> None:
@@ -387,6 +404,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                 "files_mapped_to_layers": 0,
                 "source": "workspace_config_fallback",
             }
+        result["engine"] = _engine_section()
         return _tc.finish(result)
 
     async def _health_check_impl(ctx: Any) -> dict:
@@ -481,6 +499,8 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         if protocols is not None:
             health["protocols"] = protocols
 
+        health["engine"] = _engine_section()
+
         return _tc.finish(health)
 
     @mcp.tool()
@@ -491,8 +511,10 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         """Reports server state: whether Ivy is importable, MCP tool metadata, and runtime health.
 
         Modes:
-        - capabilities: Ivy entry-module importability (cli_tools: ivy_check, ivyc, ivy_show booleans — importable by this server's interpreter, not on PATH), parsing tier, staging health → {cli_tools, mcp_tools, mcp_tool_count, workspace_index_loaded, parsing_tiers, staging_health}
-        - health: uptime, memory, cache status, tool call metrics → {server, model_status, verification_cache, tool_metrics, capabilities, workspace_files, workspace_files_basis, workspace_context, ivy_install, protocols}
+        - capabilities: Ivy entry-module importability (cli_tools: ivy_check, ivyc, ivy_show booleans — importable by this server's interpreter, not on PATH), parsing tier, staging health → {cli_tools, mcp_tools, mcp_tool_count, workspace_index_loaded, parsing_tiers, staging_health, engine}
+        - health: uptime, memory, cache status, tool call metrics → {server, model_status, verification_cache, tool_metrics, capabilities, workspace_files, workspace_files_basis, workspace_context, ivy_install, protocols, engine}
+
+        engine: this server's engine commit and mode, the delegated Language Server's, and whether they differ.
 
         Use capabilities to check prerequisites before ivy_verify or ivy_compile.
         """

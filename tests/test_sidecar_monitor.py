@@ -200,6 +200,50 @@ class TestOwnFirst:
         assert sidecar_client.get_sidecar_route() == (_OWN_PORT, ROUTE_OWN)
 
 
+class TestTheHostsEngine:
+    """The engine code a qualifying host reports is kept with its port."""
+
+    _ENGINE = {"told": True, "mode": "pinned", "commit": "a" * 40, "uncommitted": 0}
+
+    @pytest.fixture(autouse=True)
+    def _no_record(self):
+        sidecar_client.set_sidecar_host_engine(None, {})
+        yield
+        sidecar_client.set_sidecar_host_engine(None, {})
+
+    async def test_an_own_hosts_engine_is_kept(self, world):
+        world.own_slot(_OWN_PORT)
+        world.serve(_OWN_PORT, owner=_PARENT, engine=self._ENGINE)
+
+        await _poll()
+
+        assert sidecar_client.sidecar_host_engine(_OWN_PORT) == (
+            sidecar_client.HostEngine(True, self._ENGINE)
+        )
+
+    async def test_a_workspace_slot_hosts_engine_is_kept(self, world):
+        world.workspace_slot(_PEER_PORT)
+        world.serve(_PEER_PORT, owner=_PEER, engine={"told": False})
+
+        await _poll()
+
+        assert sidecar_client.sidecar_host_engine(_PEER_PORT) == (
+            sidecar_client.HostEngine(True, {"told": False})
+        )
+
+    async def test_a_host_whose_health_predates_the_field_is_kept_as_not_reported(
+        self, world
+    ):
+        world.own_slot(_OWN_PORT)
+        world.serve(_OWN_PORT, owner=_PARENT)
+
+        await _poll()
+
+        assert sidecar_client.sidecar_host_engine(_OWN_PORT) == (
+            sidecar_client.HostEngine(False, None)
+        )
+
+
 class TestFallback:
     async def test_a_killed_own_server_is_dropped_at_the_next_poll(self, world):
         """Killed outright: its session slot stays and its port refuses."""

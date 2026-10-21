@@ -88,6 +88,62 @@ def _format_ivy_include_graph(data: dict) -> str:
     return "\n".join(parts)
 
 
+def _engine_side(engine: dict) -> str:
+    """One side's engine code in words: its mode and commit, or ``not told``.
+
+    A told report with no mode reads ``told without a mode``, the plugin's
+    words for it.
+    """
+    if not engine.get("told"):
+        return "not told"
+    if engine.get("mode") is None:
+        return "told without a mode"
+    commit = engine.get("commit")
+    return f"{engine.get('mode')}, commit {commit if commit is not None else 'unknown'}"
+
+
+def _engine_lines(engine: dict) -> list[str]:
+    """The ``ivy_status`` engine section as ``_kv`` lines.
+
+    Args:
+        engine: The section :func:`~ivy_lsp.infra.engine_code.ivy_status_engine`
+            returns.
+
+    Returns:
+        This server's engine code, the Language Server's, the comparison, and
+        the note when there is one.
+    """
+    uncommitted = engine.get("uncommitted")
+    own = _engine_side(engine)
+    if engine.get("told"):
+        count = "not reported" if uncommitted is None else uncommitted
+        own += f", uncommitted {count}"
+
+    language_server = engine.get("language_server")
+    if not isinstance(language_server, dict):
+        host = "none"
+    else:
+        where = (
+            f"{language_server.get('route')} route, "
+            f"port {language_server.get('port')}"
+        )
+        if not language_server.get("reported"):
+            host = f"{where}: not reported"
+        elif not isinstance(language_server.get("engine"), dict):
+            host = f"{where}: cannot be read"
+        else:
+            host = f"{where}: {_engine_side(language_server['engine'])}"
+
+    lines = [
+        _kv("This server", own),
+        _kv("Language Server", host),
+        _kv("Comparison", engine.get("comparison")),
+    ]
+    if engine.get("note"):
+        lines.append(_kv("Note", engine["note"]))
+    return lines
+
+
 def _format_ivy_capabilities(data: dict) -> str:
     parts = ["## Ivy Capabilities"]
 
@@ -122,6 +178,12 @@ def _format_ivy_capabilities(data: dict) -> str:
                 parts.append(f"- {_kv(k, v)}")
         else:
             parts.append(str(staging))
+
+    engine = data.get("engine")
+    if isinstance(engine, dict):
+        parts.append("")
+        parts.append(_section("Engine"))
+        parts.extend(f"- {line}" for line in _engine_lines(engine))
 
     return "\n".join(parts)
 
@@ -240,6 +302,12 @@ def _format_ivy_health_check(data: dict) -> str:
                 ),
             )
         )
+
+    engine = data.get("engine")
+    if isinstance(engine, dict):
+        parts.append("")
+        parts.append(_section("Engine"))
+        parts.extend(_engine_lines(engine))
 
     # Capabilities
     caps = data.get("capabilities", {})

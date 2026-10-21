@@ -92,3 +92,59 @@ async def test_health_keeps_every_field_a_reader_already_parses():
         "budgets",
     } <= set(body)
     assert body["workspace_root"] == "/tmp/test-workspace"
+
+
+_ENGINE_VARS = (
+    "IVY_ENGINE_MODE",
+    "IVY_ENGINE_COMMIT",
+    "IVY_ENGINE_UNCOMMITTED",
+    "IVY_ENGINE_SNAPSHOT_ERROR",
+)
+
+
+@pytest.fixture
+def host_engine(monkeypatch):
+    """Set the engine variables this host was handed; re-read at each set."""
+    from ivy_lsp.infra.engine_code import running_engine
+
+    def _set(**values) -> None:
+        for name in _ENGINE_VARS:
+            monkeypatch.delenv(name, raising=False)
+        for name, value in values.items():
+            monkeypatch.setenv(name, value)
+        running_engine.cache_clear()
+
+    _set()
+    yield _set
+    running_engine.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_health_reports_the_engine_code_the_host_runs_last(host_engine):
+    host_engine(
+        IVY_ENGINE_MODE="live-fallback",
+        IVY_ENGINE_COMMIT="c" * 40,
+        IVY_ENGINE_UNCOMMITTED="5",
+        IVY_ENGINE_SNAPSHOT_ERROR="git archive failed",
+    )
+
+    body = await _health_body(owner_pid=4242)
+
+    assert list(body)[-1] == "engine"
+    assert list(body).index("budgets") == len(body) - 2
+    assert body["engine"] == {
+        "told": True,
+        "mode": "live-fallback",
+        "commit": "c" * 40,
+        "uncommitted": 5,
+        "snapshot_error": "git archive failed",
+    }
+
+
+@pytest.mark.asyncio
+async def test_health_says_a_host_handed_no_engine_variables_was_not_told(
+    host_engine,
+):
+    body = await _health_body()
+
+    assert body["engine"] == {"told": False}
