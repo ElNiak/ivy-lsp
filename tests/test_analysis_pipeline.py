@@ -1049,8 +1049,6 @@ class TestBulkCompilationThreadSafety:
         def add_nodes(prefix, count):
             try:
                 for i in range(count):
-                    from ivy_lsp.core.semantic.nodes import RfcAnnotation
-
                     node = RfcAnnotation(
                         id=f"{prefix}:{i}",
                         file=f"/test/{prefix}.ivy",
