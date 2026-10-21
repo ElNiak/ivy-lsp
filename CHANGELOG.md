@@ -17,6 +17,15 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- The engine runs on Python 3.11 and later only. `requires-python` is `>=3.11`,
+  with one version classifier, a CI matrix of 3.11, and 3.11 for black, mypy and
+  pyright. Every engine start checks the interpreter first
+  (`ivy_lsp/python_floor.py`, imported before anything else by
+  `ivy_lsp/__main__.py`) and, below 3.11, exits with one line:
+  `ivy-lsp needs Python 3.11 or newer; this is Python <version> at <path>`.
+  Importing the package alone does not check. The `dev` extra now declares
+  `pytest-xdist` and `pytest-timeout`, which the suite command uses. See
+  `docs/adr/0004-the-engines-floor-is-python-3-11.md`.
 - `ivy_assumptions` compiles through the MCP server's own subprocess compiler,
   in the file's own layer directory. A test whose include shares a basename
   with another layer's now compiles against its own copy: minip's
@@ -484,6 +493,11 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- The Python 3.10 support code: the three `sys.version_info` branches that chose
+  between the builtin `BaseExceptionGroup` and the `exceptiongroup` backport
+  (`__main__.py`, `mcp/startup.py`, `mcp/sidecar.py`), the backport dependency,
+  and the tests' own version branches (`exceptiongroup`, and `tomli` for
+  `tomllib`).
 - The read alias that reported an old `session_end` journal row as `turn_end`.
   `ivy_workflow_state(action="get_journal")` returns every row exactly as
   written: a row written under the turn-end row's old name, before 2026-09-21,
