@@ -10,11 +10,6 @@ import threading
 import weakref
 from typing import Any
 
-if sys.version_info >= (3, 11):
-    _BaseExceptionGroup = BaseExceptionGroup
-else:
-    from exceptiongroup import BaseExceptionGroup as _BaseExceptionGroup
-
 from ivy_lsp.core.environment import record_ivy_install
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
@@ -337,13 +332,13 @@ def start_mcp(
 
     try:
         anyio.run(_serve_stdio, mcp)
-    except _BaseExceptionGroup as eg:
+    except BaseExceptionGroup as eg:
         # Filter: only exit cleanly if ALL sub-exceptions are cancel-scope related.
         # Mixed groups (cancel-scope + real error) must re-raise to avoid masking.
         cancel_scope_errors = [
             e
             for e in eg.exceptions
-            if isinstance(e, (RuntimeError, _BaseExceptionGroup))
+            if isinstance(e, (RuntimeError, BaseExceptionGroup))
             and "cancel scope" in str(e).lower()
         ]
         non_cancel_errors = [e for e in eg.exceptions if e not in cancel_scope_errors]
