@@ -288,9 +288,10 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
     _set_up_loop: Optional[asyncio.AbstractEventLoop] = None
     # Each closed document's re-read of its disk text.
     _disk_rereads: Dict[str, asyncio.Task] = {}
-    # Each document's change analysis while it runs in a worker. Cancelling the
-    # change job cannot stop the worker, so a close waits for the analysis.
-    _change_analyses: Dict[str, asyncio.Future[Any]] = {}
+    # Each document's change analyses while they run in workers. Cancelling a
+    # change job cannot stop its worker, and a newer change's analysis can start
+    # before an older one ends, so a close waits for every one of them.
+    _change_analyses: Dict[str, Set[asyncio.Future[Any]]] = {}
 
     def _run_in_worker(
         loop: asyncio.AbstractEventLoop, fn: Callable[..., Any], *args: Any
@@ -882,8 +883,17 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         future.add_done_callback(_log_replay_failure)
         return future
 
+    def _forget_change_analysis(uri: str, analysis: asyncio.Future[Any]) -> None:
+        """Drop *analysis* from *uri*'s running change analyses: it has ended."""
+        running = _change_analyses.get(uri)
+        if running is None:
+            return
+        running.discard(analysis)
+        if not running:
+            del _change_analyses[uri]
+
     async def _reread_disk(
-        filepath: str, change_analysis: Optional[asyncio.Future[Any]]
+        filepath: str, change_analyses: Set[asyncio.Future[Any]]
     ) -> None:
         """Give the semantic model the disk text of a document closed unsaved.
 
@@ -891,17 +901,17 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         discarded. The disk text is analysed as an open analyses it, from the
         parse the index holds when that is the disk text, and the analysis is
         put on record for the next open. A file gone from disk loses its rows
-        instead, and the pipeline no longer counts it as analysed. A change
-        analysis still running is waited for first, so the discarded text
-        never lands last.
+        instead, and the pipeline no longer counts it as analysed. The
+        document's change analyses still running are waited for first, so no
+        discarded text lands last.
 
         Args:
             filepath: The closed document's path on disk.
-            change_analysis: The analysis of the document's last change, if it
-                was running in a worker when the document closed.
+            change_analyses: The analyses of the document's changes that were
+                running in workers when the document closed.
         """
-        if change_analysis is not None:
-            await asyncio.wait({change_analysis})
+        if change_analyses:
+            await asyncio.wait(change_analyses)
         loop = asyncio.get_running_loop()
         indexer = server.indexer if filepath.endswith(".ivy") else None
         reading = indexer.reindex_clock() if indexer is not None else None
@@ -987,13 +997,9 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                 analysis = loop.run_in_executor(
                     None, _run_pipeline, source, filepath, "change"
                 )
-                _change_analyses[uri] = analysis
+                _change_analyses.setdefault(uri, set()).add(analysis)
                 analysis.add_done_callback(
-                    lambda f, k=uri: (
-                        _change_analyses.pop(k, None)
-                        if _change_analyses.get(k) is f
-                        else None
-                    )
+                    functools.partial(_forget_change_analysis, uri)
                 )
                 # Shielded: a cancel of this job leaves the analysis running
                 # to its end, which is what a close of the document waits for.
@@ -1104,7 +1110,7 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         if ws_ctx is not None and hasattr(ws_ctx, "unsaved_overlay"):
             held_unsaved_text = filepath in ws_ctx.unsaved_overlay.unsaved_paths()
             ws_ctx.unsaved_overlay.drop(filepath)
-        change_analysis = _change_analyses.get(uri)
+        change_analyses = set(_change_analyses.get(uri, ()))
         _cancel_task(_debounce_tasks, uri)
         _cancel_task(_deep_tasks, uri)
         # Clear diagnostics for the closed document
@@ -1113,7 +1119,7 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
             lsp.PublishDiagnosticsParams(uri=uri, diagnostics=[])
         )
         if held_unsaved_text and getattr(server, "analysis_pipeline", None):
-            _register_task(_disk_rereads, uri, _reread_disk(filepath, change_analysis))
+            _register_task(_disk_rereads, uri, _reread_disk(filepath, change_analyses))
 
     # -- LSP 3.17 Pull Diagnostics -----------------------------------------
 

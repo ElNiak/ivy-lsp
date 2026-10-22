@@ -1719,10 +1719,12 @@ class TestOpensFromSetUpArePublishedAgain:
 # 11. A close of a document that held unsaved text re-reads the disk
 # ===========================================================================
 
-#: A file's text on disk, and the unsaved text typed over it. Each tags its
-#: one line, so the semantic model's rows show which text they were made from.
+#: A file's text on disk, the unsaved text typed over it, and the text typed
+#: over that. Each tags its one line, so the semantic model's rows show which
+#: text they were made from.
 ON_DISK = "#lang ivy1.7\n\ntype pkt # [rfc9000:17.2]\n"
 TYPED = "#lang ivy1.7\n\ntype pkt # [rfc9000:12.4]\n"
+RETYPED = "#lang ivy1.7\n\ntype pkt # [rfc9000:19.1]\n"
 
 
 class TestACloseOfUnsavedTextReReadsTheDisk:
@@ -1811,35 +1813,69 @@ class TestACloseOfUnsavedTextReReadsTheDisk:
 
         assert analyze.call_count == 1
 
+    @staticmethod
+    def _hold(closing, monkeypatch, text: str) -> SimpleNamespace:
+        """Hold the analysis of *text* in its worker until it is released.
+
+        Returns:
+            The hold's events: ``entered`` once the analysis waits, ``release``
+            to let it go on, and ``done`` once it has written its rows.
+        """
+        pipeline = closing.server.analysis_pipeline
+        real_analyze = pipeline.analyze
+        held = SimpleNamespace(
+            entered=threading.Event(), release=threading.Event(), done=threading.Event()
+        )
+
+        def held_analyze(source, filepath, trigger="change", **kwargs):
+            if source != text:
+                return real_analyze(source, filepath, trigger, **kwargs)
+            held.entered.set()
+            assert held.release.wait(5), "the held analysis was never released"
+            try:
+                return real_analyze(source, filepath, trigger, **kwargs)
+            finally:
+                held.done.set()
+
+        monkeypatch.setattr(pipeline, "analyze", held_analyze)
+        return held
+
+    @staticmethod
+    async def _close_while_held(closing, held: SimpleNamespace) -> None:
+        """Close while *held* waits, release it, and wait for all that follows."""
+        _event(closing.handlers, lsp.TEXT_DOCUMENT_DID_CLOSE, closing.uri)
+        # A re-read that did not wait for the held analysis lands in here.
+        await asyncio.sleep(0.2)
+        held.release.set()
+        await _until(held.done.is_set)
+        await _background_work()
+
     @pytest.mark.asyncio
     async def test_a_change_analysis_still_running_cannot_land_last(
         self, closing, monkeypatch
     ):
-        pipeline = closing.server.analysis_pipeline
-        real_analyze = pipeline.analyze
-        analysing, may_finish, analysed = (threading.Event() for _ in range(3))
-
-        def held_analyze(source, filepath, trigger="change", **kwargs):
-            if source != TYPED:
-                return real_analyze(source, filepath, trigger, **kwargs)
-            analysing.set()
-            assert may_finish.wait(5), "the change analysis was never released"
-            try:
-                return real_analyze(source, filepath, trigger, **kwargs)
-            finally:
-                analysed.set()
-
-        monkeypatch.setattr(pipeline, "analyze", held_analyze)
+        held = self._hold(closing, monkeypatch, TYPED)
         self._buffer(closing, TYPED)
         await _event(closing.handlers, lsp.TEXT_DOCUMENT_DID_CHANGE, closing.uri)
-        await _until(analysing.is_set)
+        await _until(held.entered.is_set)
 
-        _event(closing.handlers, lsp.TEXT_DOCUMENT_DID_CLOSE, closing.uri)
-        # A re-read that did not wait for the change analysis lands in here.
-        await asyncio.sleep(0.2)
-        may_finish.set()
-        await _until(analysed.is_set)
-        await _background_work()
+        await self._close_while_held(closing, held)
+
+        assert _tags(closing.model, closing.path) == ["rfc9000:17.2"]
+
+    @pytest.mark.asyncio
+    async def test_an_older_change_analysis_still_running_cannot_land_last(
+        self, closing, monkeypatch
+    ):
+        held = self._hold(closing, monkeypatch, TYPED)
+        self._buffer(closing, TYPED)
+        await _event(closing.handlers, lsp.TEXT_DOCUMENT_DID_CHANGE, closing.uri)
+        await _until(held.entered.is_set)
+        self._buffer(closing, RETYPED)
+        await _event(closing.handlers, lsp.TEXT_DOCUMENT_DID_CHANGE, closing.uri)
+        await _until(lambda: _tags(closing.model, closing.path) == ["rfc9000:19.1"])
+
+        await self._close_while_held(closing, held)
 
         assert _tags(closing.model, closing.path) == ["rfc9000:17.2"]
 
