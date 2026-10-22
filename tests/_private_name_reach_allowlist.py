@@ -227,7 +227,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
     ),
     "the rewrite of the tests of `ivy_lsp/core/parsing/`": frozenset(
         {
-            ("ivy_lsp.core.parsing.parser_session", "_DEFAULT_LOCK_TIMEOUT"),
             ("ivy_lsp.core.parsing.parser_session", "_build_lock_holder"),
             ("ivy_lsp.core.parsing.parser_session", "_ivy_build_lock"),
             ("ivy_lsp.core.parsing.parser_session", "_ivy_state_lock"),

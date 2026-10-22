@@ -6,6 +6,7 @@ removal of the three 5 s parser-wait literals, the holder label each caller
 passes, and ticket 16 r1's per-file silent-handler assertion.
 """
 
+import dataclasses
 import os
 import re
 import sys
@@ -68,6 +69,15 @@ def _hold_parser_lock(holder, entered, release):
     thread.start()
     assert entered.wait(timeout=5)
     return thread
+
+
+def _configure_lock_timeout(monkeypatch, seconds):
+    """Make the parser session's ``get_config`` answer ``lock_timeout=seconds``.
+
+    A copy of the configuration, because the loader floors the setting at 5 s.
+    """
+    config = dataclasses.replace(parser_session.get_config(), lock_timeout=seconds)
+    monkeypatch.setattr(parser_session, "get_config", lambda: config)
 
 
 # -- lock miss -----------------------------------------------------------------
@@ -381,7 +391,7 @@ def test_semantic_build_lock_timeout_record_names_the_holder(tmp_path, monkeypat
     """The real build path keeps ``holder``/``held_s`` down to the file record."""
     from ivy_lsp.core.semantic.model_builder import build_semantic_model
 
-    monkeypatch.setattr(parser_session, "_DEFAULT_LOCK_TIMEOUT", 0.05)
+    _configure_lock_timeout(monkeypatch, 0.05)
     (tmp_path / "a.ivy").write_text(SAMPLE_IVY_TYPES)
     entered, release = threading.Event(), threading.Event()
     thread = _hold_parser_lock("requirement_graph", entered, release)
@@ -400,6 +410,43 @@ def test_semantic_build_lock_timeout_record_names_the_holder(tmp_path, monkeypat
     (rec,) = recs
     assert rec.cause == "lock_timeout"
     assert re.match(r"^holder=requirement_graph held=\d+\.\ds$", rec.detail), rec.detail
+
+
+def test_a_session_waits_the_lock_timeout_configured_when_it_is_built(monkeypatch):
+    """Each session reads ``lock_timeout`` when it is built; a passed timeout wins.
+
+    Each entry runs in a worker joined within 5 s: a value read once, at import or
+    by an earlier session, waits the 30 s default or a stale value instead.
+    """
+
+    def entry_error(session):
+        errors = []
+
+        def enter():
+            try:
+                with session:
+                    pass
+            except TimeoutError as exc:
+                errors.append(str(exc))
+
+        worker = threading.Thread(target=enter, name="lock-timeout-probe")
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive(), "the session waited past 5 s"
+        (message,) = errors
+        return message
+
+    entered, release = threading.Event(), threading.Event()
+    thread = _hold_parser_lock("requirement_graph", entered, release)
+    try:
+        _configure_lock_timeout(monkeypatch, 0.05)
+        assert "within 0.05s;" in entry_error(ParserSession())
+        _configure_lock_timeout(monkeypatch, 0.1)
+        assert "within 0.1s;" in entry_error(ParserSession())
+        assert "within 0.07s;" in entry_error(ParserSession(timeout=0.07))
+    finally:
+        release.set()
+        thread.join(timeout=5)
 
 
 # -- interactive parse (32 r5) -------------------------------------------------

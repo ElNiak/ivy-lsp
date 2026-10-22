@@ -30,8 +30,6 @@ _ivy_build_lock = threading.Lock()
 _parser_lock_holder: Optional[Tuple[str, float]] = None
 _build_lock_holder: Optional[Tuple[str, float]] = None
 
-_DEFAULT_LOCK_TIMEOUT = get_config().lock_timeout
-
 
 def _held_for(record: Optional[Tuple[str, float]]) -> Optional[Tuple[str, float]]:
     """Turn a ``(name, since)`` record into ``(name, held_seconds)``."""
@@ -126,8 +124,9 @@ class ParserSession:
     touch the shared Ivy globals at a time.
 
     Args:
-        timeout: Seconds to wait for the lock.  ``None`` uses the default
-            from ``IVY_LSP_LOCK_TIMEOUT`` (30 s).
+        timeout: Seconds to wait for the lock.  ``None`` waits the configured
+            ``lock_timeout`` (``IVY_LSP_LOCK_TIMEOUT`` or the ``.ivy-lsp.yaml``
+            key; 30 s by default, at least 5 s), read when the session is built.
         holder: Label stamped on the lock while this session holds it.
             ``None`` uses the current thread's name.
 
@@ -142,7 +141,7 @@ class ParserSession:
         self, timeout: Optional[float] = None, holder: Optional[str] = None
     ) -> None:
         """Store the lock acquisition timeout and the holder label."""
-        self._timeout = timeout if timeout is not None else _DEFAULT_LOCK_TIMEOUT
+        self._timeout = timeout if timeout is not None else get_config().lock_timeout
         self._holder = holder or threading.current_thread().name
 
     def __enter__(self):
