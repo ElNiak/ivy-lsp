@@ -870,11 +870,11 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         filepath = uri_to_path(uri)
         source = doc.source or ""
 
-        # Notify session overlay of file open (fast Tier 2/3 indexing)
+        # Record the document as holding unsaved text if it differs from disk
         ws_ctx = getattr(server, "_workspace_context", None)
-        if ws_ctx is not None and hasattr(ws_ctx, "unsaved_overlay") and source:
+        if ws_ctx is not None and hasattr(ws_ctx, "unsaved_overlay"):
             try:
-                ws_ctx.unsaved_overlay.notify_file_change(filepath, source)
+                ws_ctx.unsaved_overlay.note_open(filepath, doc)
             except Exception:
                 logger.debug("Overlay notification failed on open", exc_info=True)
         if (
@@ -900,11 +900,11 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
             filepath = uri_to_path(uri)
             source = doc.source or ""
 
-            # Notify session overlay of file change (fast Tier 2/3 indexing)
+            # Record that the document holds unsaved text; it is read on demand
             ws_ctx = getattr(server, "_workspace_context", None)
             if ws_ctx is not None and hasattr(ws_ctx, "unsaved_overlay"):
                 try:
-                    ws_ctx.unsaved_overlay.notify_file_change(filepath, source)
+                    ws_ctx.unsaved_overlay.note_change(filepath, doc)
                 except Exception:
                     logger.debug("Overlay notification failed", exc_info=True)
             fast_diags = check_structural_issues(source, filepath, server.indexer)
@@ -957,6 +957,10 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         uri = params.text_document.uri
         _note_set_up(uri)
         filepath = uri_to_path(uri)
+        # The saved text is the file's again: the document holds no unsaved text
+        ws_ctx = getattr(server, "_workspace_context", None)
+        if ws_ctx is not None and hasattr(ws_ctx, "unsaved_overlay"):
+            ws_ctx.unsaved_overlay.drop(filepath)
         doc = server.workspace.get_text_document(uri)
         source = doc.source or ""
         # The save analyses the same text, so the edit's pending change job
@@ -1021,6 +1025,10 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
     def did_close(params: lsp.DidCloseTextDocumentParams) -> None:
         uri = params.text_document.uri
         _set_up_marks.pop(uri, None)
+        # A closed document holds no unsaved text
+        ws_ctx = getattr(server, "_workspace_context", None)
+        if ws_ctx is not None and hasattr(ws_ctx, "unsaved_overlay"):
+            ws_ctx.unsaved_overlay.drop(uri_to_path(uri))
         _cancel_task(_debounce_tasks, uri)
         _cancel_task(_deep_tasks, uri)
         # Clear diagnostics for the closed document

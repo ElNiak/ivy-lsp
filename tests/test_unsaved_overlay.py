@@ -1,11 +1,19 @@
-"""Tests for ivy_lsp.core.workspace.unsaved_overlay."""
+"""Tests for the unsaved overlay: the open documents that hold unsaved text."""
 
 from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
-from ivy_lsp.core.workspace.unsaved_overlay import UnsavedDocument, UnsavedOverlay
+import pytest
+from lsprotocol import types as lsp
+
+from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
+from ivy_lsp.core.workspace.unsaved_overlay import UnsavedOverlay
+from ivy_lsp.lsp.diagnostics.publisher import DiagnosticCache, register
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -33,20 +41,36 @@ action foo = {
 }
 """
 
+#: The file on disk in the document-event tests, and an edit of it.
+ON_DISK = "#lang ivy1.7\ntype cid\n"
+EDITED = "#lang ivy1.7\ntype cid\ntype pkt\n"
 
-# ---------------------------------------------------------------------------
-# UnsavedDocument defaults
-# ---------------------------------------------------------------------------
+
+class _Document:
+    """A stand-in for the server's open document, which changes in place."""
+
+    def __init__(self, source: str, version: int = 1) -> None:
+        self.source = source
+        self.version = version
+
+    def edit(self, source: str) -> None:
+        """Take *source* as the client's next version."""
+        self.source = source
+        self.version += 1
 
 
-class TestUnsavedDocument:
-    def test_defaults(self):
-        entry = UnsavedDocument()
-        assert entry.symbols == []
-        assert entry.includes == []
-        assert entry.exports is None
-        assert entry.completeness == "partial"
-        assert entry.dirty_since == 0.0
+@pytest.fixture
+def extractions(monkeypatch):
+    """Record the path of every no-parser extraction run during the test."""
+    seen: list = []
+    real_extract = TieredExtractor.extract
+
+    def counting_extract(self, *args, **kwargs):
+        seen.append(kwargs.get("filepath"))
+        return real_extract(self, *args, **kwargs)
+
+    monkeypatch.setattr(TieredExtractor, "extract", counting_extract)
+    return seen
 
 
 # ---------------------------------------------------------------------------
@@ -56,31 +80,28 @@ class TestUnsavedDocument:
 
 class TestUnsavedOverlayBasic:
     def test_modify_file_with_content_returns_parsed_symbols(self):
-        """Modify file with content, get_effective_symbols returns parsed symbols."""
+        """A changed document reads the symbols of its unsaved text."""
         overlay = UnsavedOverlay()
-        overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_SYMBOLS)
+        overlay.note_change("/tmp/test.ivy", _Document(IVY_CONTENT_WITH_SYMBOLS))
 
-        symbols = overlay.get_effective_symbols("/tmp/test.ivy")
-        assert symbols is not None
-        assert len(symbols) > 0
-
-        # Check that we got the expected symbol names.
-        names = {s.name for s in symbols}
+        read = overlay.read("/tmp/test.ivy")
+        assert read is not None
+        names = {s.name for s in read.symbols}
         assert "packet_type" in names
         assert "send_packet" in names
         assert "connected" in names
 
     def test_modify_file_with_content_returns_parsed_includes(self):
-        """Modify file with include, get_effective_includes returns include names."""
+        """A changed document reads the includes of its unsaved text."""
         overlay = UnsavedOverlay()
-        overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_INCLUDE)
+        overlay.note_change("/tmp/test.ivy", _Document(IVY_CONTENT_WITH_INCLUDE))
 
-        includes = overlay.get_effective_includes("/tmp/test.ivy")
-        assert includes is not None
-        assert "quic_connection" in includes
+        read = overlay.read("/tmp/test.ivy")
+        assert read is not None
+        assert "quic_connection" in read.includes
 
     def test_modify_file_populates_exports(self):
-        """Modify file with content, get_effective_exports returns info."""
+        """A changed document reads the exports and imports of its unsaved text."""
         content = """\
 #lang ivy1.7
 
@@ -88,12 +109,12 @@ export quic.send
 import tls.handshake
 """
         overlay = UnsavedOverlay()
-        overlay.notify_file_change("/tmp/test.ivy", content)
+        overlay.note_change("/tmp/test.ivy", _Document(content))
 
-        exports = overlay.get_effective_exports("/tmp/test.ivy")
-        assert exports is not None
-        assert "quic.send" in exports.exports
-        assert "tls.handshake" in exports.imports
+        read = overlay.read("/tmp/test.ivy")
+        assert read is not None
+        assert "quic.send" in read.exports.exports
+        assert "tls.handshake" in read.exports.imports
 
 
 # ---------------------------------------------------------------------------
@@ -105,13 +126,10 @@ class TestUnsavedPaths:
     def test_unsaved_paths_returns_every_changed_file(self):
         """unsaved_paths returns every changed file."""
         overlay = UnsavedOverlay()
-        overlay.notify_file_change("/tmp/new.ivy", IVY_CONTENT_WITH_INCLUDE)
-        overlay.notify_file_change("/tmp/existing.ivy", IVY_CONTENT_WITH_SYMBOLS)
+        overlay.note_change("/tmp/new.ivy", _Document(IVY_CONTENT_WITH_INCLUDE))
+        overlay.note_change("/tmp/existing.ivy", _Document(IVY_CONTENT_WITH_SYMBOLS))
 
-        dirty = overlay.unsaved_paths()
-        assert "/tmp/new.ivy" in dirty
-        assert "/tmp/existing.ivy" in dirty
-        assert len(dirty) == 2
+        assert overlay.unsaved_paths() == {"/tmp/new.ivy", "/tmp/existing.ivy"}
 
     def test_unsaved_paths_empty_initially(self):
         overlay = UnsavedOverlay()
@@ -125,16 +143,16 @@ class TestUnsavedPaths:
 
 class TestClear:
     def test_clear_resets_all_state(self):
-        """Clear resets all state."""
+        """Clear forgets every recorded document."""
         overlay = UnsavedOverlay()
-        overlay.notify_file_change("/tmp/new.ivy", IVY_CONTENT_WITH_INCLUDE)
-        overlay.notify_file_change("/tmp/mod.ivy", IVY_CONTENT_WITH_SYMBOLS)
+        overlay.note_change("/tmp/new.ivy", _Document(IVY_CONTENT_WITH_INCLUDE))
+        overlay.note_change("/tmp/mod.ivy", _Document(IVY_CONTENT_WITH_SYMBOLS))
 
         overlay.clear()
 
         assert overlay.unsaved_paths() == set()
-        assert overlay.get_effective_symbols("/tmp/new.ivy") is None
-        assert overlay.get_effective_symbols("/tmp/mod.ivy") is None
+        assert overlay.read("/tmp/new.ivy") is None
+        assert overlay.read("/tmp/mod.ivy") is None
 
 
 # ---------------------------------------------------------------------------
@@ -144,40 +162,127 @@ class TestClear:
 
 class TestEdgeCases:
     def test_unknown_file_returns_none(self):
-        """Query for unknown file returns None (fall through to index)."""
+        """A path that holds no unsaved text reads None (fall through to the index)."""
         overlay = UnsavedOverlay()
-        assert overlay.get_effective_symbols("/tmp/unknown.ivy") is None
-        assert overlay.get_effective_includes("/tmp/unknown.ivy") is None
-        assert overlay.get_effective_exports("/tmp/unknown.ivy") is None
+        assert overlay.read("/tmp/unknown.ivy") is None
 
-    def test_modify_nonexistent_file_creates_entry(self):
-        """Modify non-existent file creates an entry (implicit create)."""
+    def test_modify_nonexistent_file_creates_entry(self, tmp_path):
+        """A changed document whose file is not on disk is recorded and read."""
+        path = str(tmp_path / "brand_new.ivy")
         overlay = UnsavedOverlay()
-        overlay.notify_file_change("/tmp/brand_new.ivy", IVY_CONTENT_WITH_SYMBOLS)
+        overlay.note_change(path, _Document(IVY_CONTENT_WITH_SYMBOLS))
 
-        symbols = overlay.get_effective_symbols("/tmp/brand_new.ivy")
-        assert symbols is not None
-        assert len(symbols) > 0
-        assert "/tmp/brand_new.ivy" in overlay.unsaved_paths()
+        read = overlay.read(path)
+        assert read is not None
+        assert len(read.symbols) > 0
+        assert path in overlay.unsaved_paths()
 
     def test_empty_content_returns_empty_symbols(self):
-        """Empty content produces an entry with no symbols."""
+        """Empty unsaved text reads no symbols."""
         overlay = UnsavedOverlay()
-        overlay.notify_file_change("/tmp/empty.ivy", "")
+        overlay.note_change("/tmp/empty.ivy", _Document(""))
 
-        symbols = overlay.get_effective_symbols("/tmp/empty.ivy")
-        assert symbols is not None
-        assert symbols == []
+        read = overlay.read("/tmp/empty.ivy")
+        assert read is not None
+        assert read.symbols == ()
 
-    def test_dirty_since_is_set(self):
-        """UnsavedDocument.dirty_since is set to approximately now."""
+
+# ---------------------------------------------------------------------------
+# Reading on demand
+# ---------------------------------------------------------------------------
+
+
+class TestReadOnDemand:
+    def test_a_change_holds_the_document_and_extracts_nothing(self, extractions):
+        """A change records the document; its text is read when a query asks."""
         overlay = UnsavedOverlay()
-        before = time.time()
-        overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_SYMBOLS)
-        after = time.time()
+        document = _Document(IVY_CONTENT_WITH_SYMBOLS, version=3)
 
-        entry = overlay._modified_files["/tmp/test.ivy"]
-        assert before <= entry.dirty_since <= after
+        overlay.note_change("/tmp/test.ivy", document)
+        assert extractions == []
+
+        read = overlay.read("/tmp/test.ivy")
+        assert read is not None
+        assert read.version == 3
+        assert read.text == IVY_CONTENT_WITH_SYMBOLS
+        assert extractions == ["/tmp/test.ivy"]
+
+    def test_a_read_extracts_once_per_version(self, extractions):
+        overlay = UnsavedOverlay()
+        overlay.note_change("/tmp/test.ivy", _Document(IVY_CONTENT_WITH_SYMBOLS))
+
+        first = overlay.read("/tmp/test.ivy")
+        second = overlay.read("/tmp/test.ivy")
+
+        assert second is first
+        assert len(extractions) == 1
+
+    def test_a_newer_version_is_read_again(self, extractions):
+        """The client's latest text wins: a newer version is read and extracted."""
+        overlay = UnsavedOverlay()
+        document = _Document(IVY_CONTENT_WITH_SYMBOLS)
+        overlay.note_change("/tmp/test.ivy", document)
+        overlay.read("/tmp/test.ivy")
+
+        document.edit(IVY_CONTENT_WITH_INCLUDE)
+        read = overlay.read("/tmp/test.ivy")
+
+        assert read is not None
+        assert read.version == 2
+        assert "quic_connection" in read.includes
+        assert len(extractions) == 2
+
+    def test_a_new_document_object_replaces_the_old(self):
+        """A document opened again is read from its new object."""
+        overlay = UnsavedOverlay()
+        overlay.note_change("/tmp/test.ivy", _Document(IVY_CONTENT_WITH_SYMBOLS))
+        overlay.note_change("/tmp/test.ivy", _Document(IVY_CONTENT_WITH_INCLUDE))
+
+        read = overlay.read("/tmp/test.ivy")
+        assert read is not None
+        assert read.text == IVY_CONTENT_WITH_INCLUDE
+
+    def test_a_dropped_document_reads_none(self):
+        overlay = UnsavedOverlay()
+        overlay.note_change("/tmp/test.ivy", _Document(IVY_CONTENT_WITH_SYMBOLS))
+
+        overlay.drop("/tmp/test.ivy")
+
+        assert overlay.read("/tmp/test.ivy") is None
+        assert overlay.unsaved_paths() == set()
+
+
+# ---------------------------------------------------------------------------
+# Opening a document
+# ---------------------------------------------------------------------------
+
+
+class TestOpeningADocument:
+    def test_an_open_equal_to_the_file_on_disk_records_nothing(self, tmp_path):
+        path = tmp_path / "doc.ivy"
+        path.write_text(ON_DISK)
+        overlay = UnsavedOverlay()
+
+        overlay.note_open(str(path), _Document(ON_DISK))
+
+        assert overlay.unsaved_paths() == set()
+
+    def test_an_open_that_differs_from_disk_is_recorded(self, tmp_path):
+        path = tmp_path / "doc.ivy"
+        path.write_text(ON_DISK)
+        overlay = UnsavedOverlay()
+
+        overlay.note_open(str(path), _Document(EDITED))
+
+        assert overlay.unsaved_paths() == {str(path)}
+
+    def test_an_open_of_a_file_not_on_disk_is_recorded(self, tmp_path):
+        path = str(tmp_path / "absent.ivy")
+        overlay = UnsavedOverlay()
+
+        overlay.note_open(path, _Document(ON_DISK))
+
+        assert overlay.unsaved_paths() == {path}
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +292,7 @@ class TestEdgeCases:
 
 class TestThreadSafety:
     def test_concurrent_modifications_dont_crash(self):
-        """Concurrent modifications from multiple threads don't crash."""
+        """Concurrent changes and reads from several threads don't crash."""
         overlay = UnsavedOverlay()
         errors: list = []
         barrier = threading.Barrier(4)
@@ -197,7 +302,11 @@ class TestThreadSafety:
                 barrier.wait(timeout=5)
                 for i in range(50):
                     path = f"/tmp/file_{idx}_{i}.ivy"
-                    overlay.notify_file_change(path, f"type t{idx}_{i} = {{a, b}}\n")
+                    document = _Document(f"type t{idx}_{i} = {{a, b}}\n")
+                    overlay.note_change(path, document)
+                    document.edit(f"type u{idx}_{i} = {{a, b}}\n")
+                    if i % 3 == 0:
+                        overlay.drop(path)
             except Exception as exc:
                 errors.append(exc)
 
@@ -205,10 +314,8 @@ class TestThreadSafety:
             try:
                 barrier.wait(timeout=5)
                 for _ in range(100):
-                    dirty = overlay.unsaved_paths()
-                    for path in list(dirty)[:5]:
-                        overlay.get_effective_symbols(path)
-                        overlay.get_effective_includes(path)
+                    for path in list(overlay.unsaved_paths())[:5]:
+                        overlay.read(path)
             except Exception as exc:
                 errors.append(exc)
 
@@ -226,7 +333,7 @@ class TestThreadSafety:
         assert errors == [], f"Thread errors: {errors}"
 
     def test_clear_during_writes(self):
-        """Clear during concurrent writes doesn't crash."""
+        """Clear during concurrent changes doesn't crash."""
         overlay = UnsavedOverlay()
         errors: list = []
         stop = threading.Event()
@@ -235,8 +342,8 @@ class TestThreadSafety:
             try:
                 i = 0
                 while not stop.is_set():
-                    overlay.notify_file_change(
-                        f"/tmp/file_{i}.ivy", f"type t{i} = {{a}}\n"
+                    overlay.note_change(
+                        f"/tmp/file_{i}.ivy", _Document(f"type t{i} = {{a}}\n")
                     )
                     i += 1
             except Exception as exc:
@@ -259,3 +366,103 @@ class TestThreadSafety:
         t1.join(timeout=10)
 
         assert errors == [], f"Thread errors: {errors}"
+
+
+# ---------------------------------------------------------------------------
+# The document events that write the overlay
+# ---------------------------------------------------------------------------
+
+
+def _document_events(document: _Document):
+    """Register the publisher's handlers on a server holding a real overlay.
+
+    Returns:
+        The handlers by LSP method, and the server's unsaved overlay.
+    """
+    server = MagicMock()
+    server.parser = None
+    server.indexer = None
+    server.semantic_model = None
+    server.analysis_pipeline = None
+    server.initializing = False
+    server.diagnostic_cache = DiagnosticCache()
+    server.workspace.get_text_document.return_value = document
+    server.workspace.text_documents = {}
+    overlay = UnsavedOverlay()
+    server._workspace_context = SimpleNamespace(unsaved_overlay=overlay)
+    handlers: dict = {}
+
+    def feature(*registration):
+        def decorator(fn):
+            handlers[registration[0]] = fn
+            return fn
+
+        return decorator
+
+    server.feature = feature
+    register(server)
+    return handlers, overlay
+
+
+def _on_disk(tmp_path: Path) -> tuple[str, str]:
+    """Write ``ON_DISK`` to a file and return its path and URI."""
+    path = tmp_path / "doc.ivy"
+    path.write_text(ON_DISK)
+    return str(path), path.as_uri()
+
+
+def _params(uri: str) -> MagicMock:
+    params = MagicMock()
+    params.text_document.uri = uri
+    return params
+
+
+class TestTheDocumentEvents:
+    async def test_a_save_drops_the_document(self, tmp_path):
+        path, uri = _on_disk(tmp_path)
+        handlers, overlay = _document_events(_Document(EDITED, version=2))
+        await handlers[lsp.TEXT_DOCUMENT_DID_CHANGE](_params(uri))
+        assert overlay.unsaved_paths() == {path}
+
+        await handlers[lsp.TEXT_DOCUMENT_DID_SAVE](_params(uri))
+
+        assert overlay.unsaved_paths() == set()
+        handlers[lsp.TEXT_DOCUMENT_DID_CLOSE](_params(uri))
+
+    async def test_a_close_drops_the_document(self, tmp_path):
+        path, uri = _on_disk(tmp_path)
+        handlers, overlay = _document_events(_Document(EDITED, version=2))
+        await handlers[lsp.TEXT_DOCUMENT_DID_CHANGE](_params(uri))
+        assert overlay.unsaved_paths() == {path}
+
+        handlers[lsp.TEXT_DOCUMENT_DID_CLOSE](_params(uri))
+
+        assert overlay.unsaved_paths() == set()
+
+    async def test_a_change_runs_no_extraction(self, tmp_path, extractions):
+        path, uri = _on_disk(tmp_path)
+        handlers, overlay = _document_events(_Document(EDITED, version=2))
+
+        await handlers[lsp.TEXT_DOCUMENT_DID_CHANGE](_params(uri))
+
+        assert overlay.unsaved_paths() == {path}
+        assert extractions == []
+        handlers[lsp.TEXT_DOCUMENT_DID_CLOSE](_params(uri))
+
+    async def test_an_open_equal_to_the_file_on_disk_records_nothing(self, tmp_path):
+        _, uri = _on_disk(tmp_path)
+        handlers, overlay = _document_events(_Document(ON_DISK))
+
+        await handlers[lsp.TEXT_DOCUMENT_DID_OPEN](_params(uri))
+
+        assert overlay.unsaved_paths() == set()
+        handlers[lsp.TEXT_DOCUMENT_DID_CLOSE](_params(uri))
+
+    async def test_an_open_that_differs_from_disk_is_recorded(self, tmp_path):
+        path, uri = _on_disk(tmp_path)
+        handlers, overlay = _document_events(_Document(EDITED))
+
+        await handlers[lsp.TEXT_DOCUMENT_DID_OPEN](_params(uri))
+
+        assert overlay.unsaved_paths() == {path}
+        handlers[lsp.TEXT_DOCUMENT_DID_CLOSE](_params(uri))
