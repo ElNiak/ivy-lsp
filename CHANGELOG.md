@@ -17,6 +17,14 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- A save's deep check runs through the server's Ivy runner, on the document or the
+  test that includes it, and the document shows only the diagnostics whose file is its
+  own (by basename) and those that name no file. It showed every diagnostic of the
+  test's run on the document, at its own line number, whatever file Ivy named. A check
+  that cannot run or times out leaves the document no deep diagnostics, as before.
+  `run_deep_diagnostics` and `parse_ivy_check_output` are removed from
+  `ivy_lsp.lsp.diagnostics.compute`; `diagnostics_from_run` converts a run's
+  diagnostics.
 - The editor's `ivy/verify`, `ivy/compile` and `ivy/showModel` start Ivy through one
   runner, `IvyRunner` in `ivy_lsp/core/ivy_run.py`, and the server's status reads its
   readiness. `ivy/verify` publishes only the diagnostics whose file is the document (by
