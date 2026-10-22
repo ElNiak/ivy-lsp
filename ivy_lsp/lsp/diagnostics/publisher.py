@@ -72,6 +72,22 @@ def _register_task(tasks: dict[str, asyncio.Task], key: str, coro) -> asyncio.Ta
     return task
 
 
+def _disk_text(filepath: str) -> Optional[str]:
+    """Return *filepath*'s text as the index reads it from disk.
+
+    Args:
+        filepath: The file to read.
+
+    Returns:
+        The text, or None when the file cannot be read.
+    """
+    try:
+        with open(filepath) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
 @dataclass
 class _CachedDiagnosticEntry:
     """Per-URI cached diagnostic result for pull diagnostics."""
@@ -270,6 +286,11 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
     # order they were marked, and the event loop those events came in on.
     _set_up_marks: Dict[str, None] = {}
     _set_up_loop: Optional[asyncio.AbstractEventLoop] = None
+    # Each closed document's re-read of its disk text.
+    _disk_rereads: Dict[str, asyncio.Task] = {}
+    # Each document's change analysis while it runs in a worker. Cancelling the
+    # change job cannot stop the worker, so a close waits for the analysis.
+    _change_analyses: Dict[str, asyncio.Future[Any]] = {}
 
     def _run_in_worker(
         loop: asyncio.AbstractEventLoop, fn: Callable[..., Any], *args: Any
@@ -861,6 +882,45 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         future.add_done_callback(_log_replay_failure)
         return future
 
+    async def _reread_disk(
+        filepath: str, change_analysis: Optional[asyncio.Future[Any]]
+    ) -> None:
+        """Give the semantic model the disk text of a document closed unsaved.
+
+        The document's changes wrote rows made from text the client has now
+        discarded. The disk text is analysed as an open analyses it, from the
+        parse the index holds when that is the disk text, and the analysis is
+        put on record for the next open. A file gone from disk loses its rows
+        instead, and the pipeline no longer counts it as analysed. A change
+        analysis still running is waited for first, so the discarded text
+        never lands last.
+
+        Args:
+            filepath: The closed document's path on disk.
+            change_analysis: The analysis of the document's last change, if it
+                was running in a worker when the document closed.
+        """
+        if change_analysis is not None:
+            await asyncio.wait({change_analysis})
+        loop = asyncio.get_running_loop()
+        indexer = server.indexer if filepath.endswith(".ivy") else None
+        reading = indexer.reindex_clock() if indexer is not None else None
+        disk = await _run_in_worker(loop, _disk_text, filepath)
+        if disk is None:
+            model = _get_semantic_model()
+            if model is not None:
+                model.remove_file(filepath)
+            server.analysis_pipeline.invalidate_files({filepath})
+            logger.debug("Closed %s is gone from disk: its rows are removed", filepath)
+            return
+        handed = indexer.indexed_parse(filepath, disk) if indexer is not None else None
+        pipeline_result = await _run_in_worker(
+            loop, _run_pipeline, disk, filepath, "change", handed
+        )
+        if indexer is not None and reading is not None:
+            _note_analysis(filepath, disk, reading, pipeline_result)
+        logger.debug("Closed %s: the semantic model holds its disk text", filepath)
+
     @server.feature(lsp.TEXT_DOCUMENT_DID_OPEN)
     async def did_open(params: lsp.DidOpenTextDocumentParams) -> None:
         uri = params.text_document.uri
@@ -924,9 +984,20 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                 filepath = uri_to_path(uri)
                 source = doc.source or ""
                 loop = asyncio.get_running_loop()
-                pipeline_result = await loop.run_in_executor(
+                analysis = loop.run_in_executor(
                     None, _run_pipeline, source, filepath, "change"
                 )
+                _change_analyses[uri] = analysis
+                analysis.add_done_callback(
+                    lambda f, k=uri: (
+                        _change_analyses.pop(k, None)
+                        if _change_analyses.get(k) is f
+                        else None
+                    )
+                )
+                # Shielded: a cancel of this job leaves the analysis running
+                # to its end, which is what a close of the document waits for.
+                pipeline_result = await asyncio.shield(analysis)
                 diags = await loop.run_in_executor(
                     None,
                     compute_diagnostics,
@@ -1023,12 +1094,17 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
 
     @server.feature(lsp.TEXT_DOCUMENT_DID_CLOSE)
     def did_close(params: lsp.DidCloseTextDocumentParams) -> None:
+        """Forget a closed document, and re-read its disk if it held unsaved text."""
         uri = params.text_document.uri
+        filepath = uri_to_path(uri)
         _set_up_marks.pop(uri, None)
         # A closed document holds no unsaved text
         ws_ctx = getattr(server, "_workspace_context", None)
+        held_unsaved_text = False
         if ws_ctx is not None and hasattr(ws_ctx, "unsaved_overlay"):
-            ws_ctx.unsaved_overlay.drop(uri_to_path(uri))
+            held_unsaved_text = filepath in ws_ctx.unsaved_overlay.unsaved_paths()
+            ws_ctx.unsaved_overlay.drop(filepath)
+        change_analysis = _change_analyses.get(uri)
         _cancel_task(_debounce_tasks, uri)
         _cancel_task(_deep_tasks, uri)
         # Clear diagnostics for the closed document
@@ -1036,6 +1112,8 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         server.text_document_publish_diagnostics(
             lsp.PublishDiagnosticsParams(uri=uri, diagnostics=[])
         )
+        if held_unsaved_text and getattr(server, "analysis_pipeline", None):
+            _register_task(_disk_rereads, uri, _reread_disk(filepath, change_analysis))
 
     # -- LSP 3.17 Pull Diagnostics -----------------------------------------
 

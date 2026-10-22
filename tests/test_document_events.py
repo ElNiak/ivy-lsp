@@ -9,6 +9,7 @@ step. A re-index that loses the parser lock is retried, not dropped.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -31,6 +32,7 @@ from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 from ivy_lsp.core.parsing.tiered_extractor import tier1_available
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
+from ivy_lsp.core.workspace.unsaved_overlay import UnsavedOverlay
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability.core import call_context, get_call_id
 from ivy_lsp.lsp.diagnostics import publisher as pub_module
@@ -188,6 +190,21 @@ def _records(caplog, phase: str) -> list[tuple[str, dict]]:
             message, _, data = text[len(prefix) :].partition(" | ")
             found.append((message, json.loads(data) if data else {}))
     return found
+
+
+async def _background_work() -> None:
+    """Wait for every task the events started, whatever became of it."""
+    background = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    await asyncio.gather(*background, return_exceptions=True)
+
+
+def _tags(model: SemanticModel, path: str) -> list[str]:
+    """Return the RFC tags of every row *model* holds for *path*, sorted."""
+    return sorted(
+        tag
+        for node in model.get_nodes_in_file(path)
+        for tag in getattr(node, "tags", ())
+    )
 
 
 # ===========================================================================
@@ -1108,8 +1125,10 @@ class TestAnEventParsesItsOwnTextOnce:
         server = _make_server_mock()
         server.parser = parser
         server.indexer = indexer
+        server._workspace_context = SimpleNamespace(unsaved_overlay=UnsavedOverlay())
+        model = SemanticModel()
         server.analysis_pipeline = AnalysisPipeline(
-            model=SemanticModel(),
+            model=model,
             parser_adapter=parser,
             enrichment_adapter=NullAstEnrichmentAdapter(),
             compiler_adapter=NullCompilerAdapter(),
@@ -1125,7 +1144,7 @@ class TestAnEventParsesItsOwnTextOnce:
 
         monkeypatch.setattr(parser, "parse", counting_parse)
         return SimpleNamespace(
-            server=server, handlers=handlers, path=path, parses=parses
+            server=server, handlers=handlers, path=path, parses=parses, model=model
         )
 
     @staticmethod
@@ -1181,6 +1200,25 @@ class TestAnEventParsesItsOwnTextOnce:
             if d.source == "ivy" and d.severity == lsp.DiagnosticSeverity.Error
         ]
         assert errors, "the save published no syntax error"
+
+    @pytest.mark.asyncio
+    async def test_a_reopen_after_a_discarded_edit_keeps_the_disk_texts_rows(
+        self, opened
+    ):
+        typed = self.TEXT + "type frame # [rfc9000:12.4]\n"
+        uri = "file://" + opened.path
+        await self._fire(opened, _open, self.TEXT)
+        opened.server.workspace.get_text_document.return_value.source = typed
+        await _event(opened.handlers, lsp.TEXT_DOCUMENT_DID_CHANGE, uri)
+        await _until(lambda: _tags(opened.model, opened.path) == ["rfc9000:12.4"])
+
+        _event(opened.handlers, lsp.TEXT_DOCUMENT_DID_CLOSE, uri)
+        await _background_work()
+        await self._fire(opened, _open, self.TEXT)
+
+        assert _tags(opened.model, opened.path) == []
+        # The close analysed the disk text from the parse the index holds.
+        assert opened.parses == [self.TEXT, typed]
 
 
 # ===========================================================================
@@ -1675,3 +1713,178 @@ class TestOpensFromSetUpArePublishedAgain:
             r.getMessage() == "The replay of the documents opened during set-up failed"
             for r in caplog.records
         )
+
+
+# ===========================================================================
+# 11. A close of a document that held unsaved text re-reads the disk
+# ===========================================================================
+
+#: A file's text on disk, and the unsaved text typed over it. Each tags its
+#: one line, so the semantic model's rows show which text they were made from.
+ON_DISK = "#lang ivy1.7\n\ntype pkt # [rfc9000:17.2]\n"
+TYPED = "#lang ivy1.7\n\ntype pkt # [rfc9000:12.4]\n"
+
+
+class TestACloseOfUnsavedTextReReadsTheDisk:
+    """A document closed with unsaved text gives the semantic model its disk text back.
+
+    A change's analysis writes the unsaved text's rows into the model. The
+    close analyses the file's disk text again, after any change analysis still
+    running, and puts that analysis on record for the next open.
+    """
+
+    @pytest.fixture
+    def closing(self, tmp_path):
+        """A server over one file on disk, with a real overlay, pipeline and model."""
+        path = os.path.join(os.path.realpath(tmp_path), "doc.ivy")
+        with open(path, "w") as f:
+            f.write(ON_DISK)
+        indexer, _script = _make_indexer()
+        server, handlers = _server_with(indexer)
+        server._workspace_context = SimpleNamespace(unsaved_overlay=UnsavedOverlay())
+        model = SemanticModel()
+        parser = MagicMock()
+        parser.parse.return_value = parser_session.ParseResult()
+        server.semantic_model = model
+        server.analysis_pipeline = AnalysisPipeline(
+            model=model,
+            parser_adapter=parser,
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+        document = server.workspace.get_text_document.return_value
+        document.source = ON_DISK
+        return SimpleNamespace(
+            server=server,
+            handlers=handlers,
+            indexer=indexer,
+            model=model,
+            document=document,
+            path=path,
+            uri="file://" + path,
+        )
+
+    @staticmethod
+    def _buffer(closing, text: str) -> None:
+        """Make *text* the client's buffer, at a newer version."""
+        closing.document.source = text
+        closing.document.version += 1
+
+    @classmethod
+    async def _type(cls, closing) -> None:
+        """Type over the buffer and wait until its analysis is in the model."""
+        cls._buffer(closing, TYPED)
+        await _event(closing.handlers, lsp.TEXT_DOCUMENT_DID_CHANGE, closing.uri)
+        await _until(lambda: _tags(closing.model, closing.path) == ["rfc9000:12.4"])
+
+    @staticmethod
+    async def _close(closing) -> None:
+        """Close the document and wait for the work the close started."""
+        _event(closing.handlers, lsp.TEXT_DOCUMENT_DID_CLOSE, closing.uri)
+        await _background_work()
+
+    @classmethod
+    async def _reopen(cls, closing) -> None:
+        """Open the document again with the disk text as its buffer."""
+        cls._buffer(closing, ON_DISK)
+        await _open(closing.handlers, closing.uri)
+
+    @pytest.mark.asyncio
+    async def test_the_models_rows_are_the_disk_texts_again(self, closing):
+        await self._type(closing)
+
+        await self._close(closing)
+
+        assert _tags(closing.model, closing.path) == ["rfc9000:17.2"]
+
+    @pytest.mark.asyncio
+    async def test_a_close_with_no_unsaved_text_analyses_nothing(
+        self, closing, monkeypatch
+    ):
+        pipeline = closing.server.analysis_pipeline
+        analyze = MagicMock(wraps=pipeline.analyze)
+        monkeypatch.setattr(pipeline, "analyze", analyze)
+        await _open(closing.handlers, closing.uri)
+        assert analyze.call_count == 1
+
+        await self._close(closing)
+
+        assert analyze.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_change_analysis_still_running_cannot_land_last(
+        self, closing, monkeypatch
+    ):
+        pipeline = closing.server.analysis_pipeline
+        real_analyze = pipeline.analyze
+        analysing, may_finish, analysed = (threading.Event() for _ in range(3))
+
+        def held_analyze(source, filepath, trigger="change", **kwargs):
+            if source != TYPED:
+                return real_analyze(source, filepath, trigger, **kwargs)
+            analysing.set()
+            assert may_finish.wait(5), "the change analysis was never released"
+            try:
+                return real_analyze(source, filepath, trigger, **kwargs)
+            finally:
+                analysed.set()
+
+        monkeypatch.setattr(pipeline, "analyze", held_analyze)
+        self._buffer(closing, TYPED)
+        await _event(closing.handlers, lsp.TEXT_DOCUMENT_DID_CHANGE, closing.uri)
+        await _until(analysing.is_set)
+
+        _event(closing.handlers, lsp.TEXT_DOCUMENT_DID_CLOSE, closing.uri)
+        # A re-read that did not wait for the change analysis lands in here.
+        await asyncio.sleep(0.2)
+        may_finish.set()
+        await _until(analysed.is_set)
+        await _background_work()
+
+        assert _tags(closing.model, closing.path) == ["rfc9000:17.2"]
+
+    @pytest.mark.asyncio
+    async def test_a_file_gone_from_disk_leaves_no_rows(self, closing):
+        await self._type(closing)
+        os.remove(closing.path)
+
+        await self._close(closing)
+
+        assert closing.model.get_nodes_in_file(closing.path) == []
+        assert not closing.server.analysis_pipeline.is_file_analyzed(closing.path)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_re_read_leaves_the_next_open_to_analyse(
+        self, closing, monkeypatch
+    ):
+        closing.indexer.matches_indexed_content.return_value = True
+        closing.indexer.reindex_clock.return_value = 7
+        await _open(closing.handlers, closing.uri)
+        pipeline = closing.server.analysis_pipeline
+        real_analyze = pipeline.analyze
+
+        def disk_analysis_fails(source, filepath, trigger="change", **kwargs):
+            if source == ON_DISK:
+                raise RuntimeError("the analysis of the disk text failed")
+            return real_analyze(source, filepath, trigger, **kwargs)
+
+        monkeypatch.setattr(pipeline, "analyze", disk_analysis_fails)
+        await self._type(closing)
+        await self._close(closing)
+
+        await self._reopen(closing)
+
+        assert closing.indexer.check_unchanged_open.call_args.args[2] is None
+
+    @pytest.mark.asyncio
+    async def test_the_re_read_is_on_record_from_its_own_reading(self, closing):
+        closing.indexer.matches_indexed_content.return_value = True
+        closing.indexer.reindex_clock.side_effect = itertools.count(1).__next__
+        await _open(closing.handlers, closing.uri)
+        await self._type(closing)
+        await self._close(closing)
+
+        await self._reopen(closing)
+
+        # The open read the clock at 1, the close's analysis at 2.
+        assert closing.indexer.check_unchanged_open.call_args.args[2] == 2
