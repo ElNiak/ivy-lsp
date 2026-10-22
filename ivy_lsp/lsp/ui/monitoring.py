@@ -11,33 +11,31 @@ from datetime import datetime, timezone
 from typing import Any, Dict
 
 from ivy_lsp import __version__
+from ivy_lsp.core.ivy_run import readiness
 from ivy_lsp.core.protocols import IvyServerProtocol
 
 logger = logging.getLogger(__name__)
 
-# Cache tool availability at import time to avoid repeated PATH scans.
-_tool_cache: Dict[str, bool] | None = None
-
-
-def _get_tool_cache() -> Dict[str, bool]:
-    global _tool_cache
-    if _tool_cache is None:
-        _tool_cache = {
-            "ivyCheck": shutil.which("ivy_check") is not None,
-            "ivyc": shutil.which("ivyc") is not None,
-            "ivyShow": shutil.which("ivy_show") is not None,
-        }
-    return _tool_cache
+# The status's name for each Ivy run, as the VS Code extension reads it.
+_STATUS_TOOLS = {"check": "ivyCheck", "compile": "ivyc", "show": "ivyShow"}
 
 
 # --- Pure handler functions (testable without LSP wiring) ---
 
 
 def handle_server_status(server: IvyServerProtocol) -> Dict[str, Any]:
-    """Return server status including mode, uptime, and tool availability."""
+    """Return server status including mode, uptime, and tool availability.
+
+    A tool is available when its Ivy run is ready: this server's interpreter
+    can import the Ivy module the run would start. It is read at each request,
+    so an Ivy installed or removed while the server runs shows at once.
+    """
     mode = "full" if server.full_mode else "light"
+    ready = readiness()["ready"]
     result = server.state_tracker.to_status_dict(
-        mode=mode, version=__version__, tools=_get_tool_cache()
+        mode=mode,
+        version=__version__,
+        tools={name: ready[run] for run, name in _STATUS_TOOLS.items()},
     )
     result["initializing"] = getattr(server, "initializing", False)
     return result

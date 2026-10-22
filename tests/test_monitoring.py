@@ -54,6 +54,23 @@ class TestServerStatus:
         assert len(result["activeOperations"]) == 1
         assert result["activeOperations"][0]["type"] == "verify"
 
+    def test_tools_follow_readiness_read_at_each_request(
+        self, mock_server, monkeypatch
+    ):
+        from ivy_lsp.core import ivy_run
+
+        missing = {"ivy_to_cpp"}
+        monkeypatch.setattr(
+            ivy_run, "ivy_entry_importable", lambda module: module not in missing
+        )
+
+        first = handle_server_status(mock_server)["toolAvailability"]
+        missing.clear()
+        second = handle_server_status(mock_server)["toolAvailability"]
+
+        assert first == {"ivyCheck": True, "ivyc": False, "ivyShow": True}
+        assert second == {"ivyCheck": True, "ivyc": True, "ivyShow": True}
+
     def test_initializing_true_when_server_is_initializing(self, mock_server):
         mock_server.initializing = True
         result = handle_server_status(mock_server)
