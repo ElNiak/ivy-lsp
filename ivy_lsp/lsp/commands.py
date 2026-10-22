@@ -26,7 +26,6 @@ from ivy_lsp.lsp.commands_helpers import (
     _redirect_to_enclosing_test,
     _refresh_open_diagnostics_async,
     _refusal_unless_ready,
-    _runner_staging,
     _track_end,
     _track_error,
     _track_start,
@@ -46,11 +45,11 @@ def register(server: Any) -> None:
     """
 
     def _run_workspace() -> RunWorkspace:
-        staging = _runner_staging(server)
         indexer = getattr(server, "indexer", None)
+        resolver = getattr(indexer, "resolver", None)
         return RunWorkspace(
-            resolver=staging["resolver"],
-            staging_dir=staging["staging_dir"],
+            resolver=resolver,
+            staging_dir=getattr(resolver, "_staging_dir", None),
             workspace_root=getattr(indexer, "_workspace_root", ""),
         )
 

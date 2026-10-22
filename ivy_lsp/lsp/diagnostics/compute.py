@@ -10,7 +10,6 @@ from __future__ import annotations
 import logging
 import os
 import re
-import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 from lsprotocol import types as lsp
@@ -25,11 +24,9 @@ from ivy_lsp.core.patterns import EXPORT_RE
 from ivy_lsp.core.patterns import INCLUDE_RE as _INCLUDE_RE
 from ivy_lsp.core.patterns import MONITOR_RE
 from ivy_lsp.core.patterns import STATE_VAR_RE as _STATE_VAR_RE
-from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
 from ivy_lsp.infra.utils.position_utils import offset_to_position
 
 logger = logging.getLogger(__name__)
-slog = StructuredLogAdapter(logger, {})
 
 # Declaration patterns come from `core/patterns.py` (imported above). They used
 # to be compiled here, which is how this module and the MCP diagnostics tool came
@@ -768,18 +765,6 @@ def compute_diagnostics(
     return diags
 
 
-def parse_ivy_check_output(output: str) -> List[IvyDiagnostic]:
-    """Parse ivy_check stderr/stdout into IvyDiagnostic IR.
-
-    The output is parsed by ``parse_ivy_output`` and converted by
-    :func:`diagnostics_from_run`. Callers at LSP boundaries must call
-    ``.to_lsp()`` on each result.
-    """
-    from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
-
-    return diagnostics_from_run(parse_ivy_output(output))
-
-
 def diagnostics_from_run(entries: List[Dict[str, Any]]) -> List[IvyDiagnostic]:
     """Convert an Ivy run's diagnostics into IvyDiagnostic IR.
 
@@ -833,67 +818,3 @@ def diagnostics_from_run(entries: List[Dict[str, Any]]) -> List[IvyDiagnostic]:
             )
         )
     return diags
-
-
-async def run_deep_diagnostics(
-    filepath: str,
-    staging_dir: Optional[str] = None,
-    resolver: Any = None,
-    timeout: float = 30.0,
-) -> List[lsp.Diagnostic]:
-    """Run ivy_check on *filepath* and convert its output to diagnostics.
-
-    Runs through :func:`ivy_lsp.core.verification.run_ivy_check`, so Ivy is
-    staged and started as the MCP tools start it: in the file's own layer
-    staging directory, under this server's interpreter.
-
-    Args:
-        filepath: The ``.ivy`` file to check.
-        staging_dir: The flat staging root, or None.
-        resolver: The workspace's ``IncludeResolver``, or None.
-        timeout: Wall-clock seconds before the check is killed.
-
-    Returns:
-        The check's diagnostics; empty when Ivy is not importable by this
-        interpreter, when the check timed out, or when it could not run.
-    """
-    from ivy_lsp.core.environment import ivy_entry_importable
-    from ivy_lsp.core.verification import run_ivy_check
-
-    if not ivy_entry_importable("ivy_check"):
-        slog.info(
-            "ivy.ivy_check is not importable by %s",
-            sys.executable,
-            extra={
-                "event": LogEvent(
-                    LogCategory.DIAGNOSTIC,
-                    "diagnostics",
-                    {"tool": "ivy_check", "interpreter": sys.executable},
-                )
-            },
-        )
-        return []
-
-    try:
-        result = await run_ivy_check(
-            filepath, staging_dir=staging_dir, timeout=timeout, resolver=resolver
-        )
-    except Exception:
-        logger.warning("Deep diagnostics failed for %s", filepath, exc_info=True)
-        return []
-
-    if result.get("timed_out"):
-        slog.warning(
-            "Deep diagnostics timed out for %s",
-            filepath,
-            extra={
-                "event": LogEvent(
-                    LogCategory.DIAGNOSTIC,
-                    "diagnostics",
-                    {"filepath": filepath},
-                )
-            },
-        )
-        return []
-
-    return [d.to_lsp() for d in parse_ivy_check_output(result["raw_output"])]

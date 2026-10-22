@@ -117,7 +117,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.core.verification", "_find_staging_root"),
             ("ivy_lsp.core.verification", "_ivy_entry_command"),
             ("ivy_lsp.core.verification", "_stage_workspace_files"),
-            ("ivy_lsp.lsp.commands_helpers", "_runner_staging"),
         }
     ),
     "the deepening of one verification run": frozenset(

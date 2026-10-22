@@ -13,13 +13,13 @@ if str(IVY_ROOT) not in sys.path:
     sys.path.insert(0, str(IVY_ROOT))
 
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
+from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
 from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_param
 from ivy_lsp.lsp.commands_helpers import (
     _detect_isolate_at_position,
     _find_enclosing_test,
-    _runner_staging,
 )
-from ivy_lsp.lsp.diagnostics.compute import parse_ivy_check_output
+from ivy_lsp.lsp.diagnostics.compute import diagnostics_from_run
 from tests.helpers.scripted_interpreter import ScriptedInterpreter
 
 
@@ -38,14 +38,14 @@ def _plain_resolver(staging_dir=None, file_to_layer=None, partition_staging=None
 
 
 # ---------------------------------------------------------------------------
-# parse_ivy_check_output
+# diagnostics_from_run, over the parsed output of a check
 # ---------------------------------------------------------------------------
 
 
-class TestParseIvyCheckOutput:
+class TestDiagnosticsFromRun:
     def test_errors(self):
         output = "file.ivy:10: error: type mismatch"
-        diags = [d.to_lsp() for d in parse_ivy_check_output(output)]
+        diags = [d.to_lsp() for d in diagnostics_from_run(parse_ivy_output(output))]
         assert len(diags) == 1
         assert diags[0].severity == lsp.DiagnosticSeverity.Error
         assert diags[0].range.start.line == 9  # 0-indexed
@@ -53,13 +53,13 @@ class TestParseIvyCheckOutput:
 
     def test_warnings(self):
         output = "file.ivy:5: warning: unused variable"
-        diags = [d.to_lsp() for d in parse_ivy_check_output(output)]
+        diags = [d.to_lsp() for d in diagnostics_from_run(parse_ivy_output(output))]
         assert len(diags) == 1
         assert diags[0].severity == lsp.DiagnosticSeverity.Warning
         assert diags[0].range.start.line == 4
 
     def test_empty(self):
-        assert parse_ivy_check_output("") == []
+        assert diagnostics_from_run(parse_ivy_output("")) == []
 
     def test_mixed_output(self):
         output = (
@@ -68,14 +68,14 @@ class TestParseIvyCheckOutput:
             "file.ivy:2: warning: second\n"
             "another info line\n"
         )
-        diags = [d.to_lsp() for d in parse_ivy_check_output(output)]
+        diags = [d.to_lsp() for d in diagnostics_from_run(parse_ivy_output(output))]
         assert len(diags) == 2
         assert diags[0].severity == lsp.DiagnosticSeverity.Error
         assert diags[1].severity == lsp.DiagnosticSeverity.Warning
 
     def test_line_zero_clamped(self):
         output = "file.ivy:0: error: at line zero"
-        diags = [d.to_lsp() for d in parse_ivy_check_output(output)]
+        diags = [d.to_lsp() for d in diagnostics_from_run(parse_ivy_output(output))]
         assert len(diags) == 1
         assert diags[0].range.start.line == 0  # max(0, 0-1) = 0
 
@@ -378,31 +378,6 @@ class TestVerifyHandlerParams:
         assert "diagnosticCount" in result
 
 
-# ---------------------------------------------------------------------------
-# _runner_staging
-# ---------------------------------------------------------------------------
-
-
-class TestRunnerStaging:
-    def test_reads_the_resolvers_staging_dir(self):
-        resolver = _plain_resolver(staging_dir="/tmp/staging")
-        server = MagicMock()
-        server.indexer.resolver = resolver
-        assert _runner_staging(server) == {
-            "staging_dir": "/tmp/staging",
-            "resolver": resolver,
-        }
-
-    def test_no_indexer(self):
-        server = MagicMock(spec=[])
-        assert _runner_staging(server) == {"staging_dir": None, "resolver": None}
-
-    def test_indexer_is_none(self):
-        server = MagicMock()
-        server.indexer = None
-        assert _runner_staging(server) == {"staging_dir": None, "resolver": None}
-
-
 def _layered(tmp_path, name="test.ivy"):
     """A source file in layer ``bgp`` whose staged copy is in the layer's dir.
 
@@ -529,6 +504,23 @@ class TestHandlersStageInTheFilesLayer:
         await registered["ivy/showModel"](params)
 
         assert interpreter.calls[0].cwd == str(flat)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("indexer", ["absent", "none"])
+    async def test_a_server_without_an_indexer_runs_in_the_files_directory(
+        self, tmp_path, indexer
+    ):
+        source = tmp_path / "test.ivy"
+        source.write_text("#lang ivy1.7\n")
+        server, _registered, interpreter = _make_registered_handlers()
+        if indexer == "absent":
+            del server.indexer
+        else:
+            server.indexer = None
+
+        await server.ivy.check(str(source))
+
+        assert interpreter.calls[0].cwd == str(tmp_path)
 
     @pytest.mark.asyncio
     async def test_a_compile_checks_its_staging_root_against_the_indexers_root(

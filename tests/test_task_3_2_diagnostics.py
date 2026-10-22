@@ -519,23 +519,25 @@ class TestDiagnosticEndPosition:
             ), f"Expected start.character=7 (start_col), got {d.range.start.character}"
 
     def test_ivy_check_output_end_character_not_999(self):
-        """parse_ivy_check_output should not use magic 999."""
-        from ivy_lsp.lsp.diagnostics.compute import parse_ivy_check_output
+        """A converted check diagnostic does not use magic 999."""
+        from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
+        from ivy_lsp.lsp.diagnostics.compute import diagnostics_from_run
 
         # Format matches regex: "file:linenum: severity: message"
         output = "test.ivy:5: error: something went wrong"
-        diags = [d.to_lsp() for d in parse_ivy_check_output(output)]
+        diags = [d.to_lsp() for d in diagnostics_from_run(parse_ivy_output(output))]
         assert len(diags) == 1, "Expected one diagnostic from ivy_check output"
         for d in diags:
             assert d.range.end.character != 999, "ivy_check diagnostic uses magic 999"
 
     def test_ivy_check_output_uses_next_line_convention(self):
-        """parse_ivy_check_output should use lineno+1, char=0 for full-line span."""
-        from ivy_lsp.lsp.diagnostics.compute import parse_ivy_check_output
+        """A converted check diagnostic uses lineno+1, char=0 for full-line span."""
+        from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
+        from ivy_lsp.lsp.diagnostics.compute import diagnostics_from_run
 
         # Format: "file:line: severity: message"
         output = "test.ivy:5: error: something went wrong"
-        diags = [d.to_lsp() for d in parse_ivy_check_output(output)]
+        diags = [d.to_lsp() for d in diagnostics_from_run(parse_ivy_output(output))]
         assert len(diags) == 1
         d = diags[0]
         # lineno = max(0, 5 - 1) = 4, so end should be line 5, char 0
@@ -543,69 +545,6 @@ class TestDiagnosticEndPosition:
         assert d.range.start.character == 0
         assert d.range.end.line == 5
         assert d.range.end.character == 0
-
-
-class TestDeepDiagnostics:
-    @pytest.mark.asyncio
-    async def test_ivy_not_importable_yields_no_diagnostics(self):
-        from unittest.mock import AsyncMock, patch
-
-        from ivy_lsp.lsp.diagnostics.compute import run_deep_diagnostics
-
-        with (
-            patch("ivy_lsp.core.environment.ivy_entry_importable", return_value=False),
-            patch("ivy_lsp.core.verification.run_ivy_check", new=AsyncMock()) as run,
-        ):
-            result = await run_deep_diagnostics("nonexistent.ivy")
-
-        assert result == []
-        run.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_runs_the_check_runner_with_the_staging_pair(self, tmp_path):
-        """A save's check runs in the file's layer directory.
-
-        It runs under this interpreter, and its output becomes diagnostics.
-        """
-        import os
-        import sys
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, patch
-
-        from ivy_lsp.infra.utils.async_subprocess import SubprocessResult
-        from ivy_lsp.lsp.diagnostics.compute import run_deep_diagnostics
-
-        source = tmp_path / "src" / "test.ivy"
-        layer_dir = tmp_path / "layer-bgp"
-        source.parent.mkdir()
-        layer_dir.mkdir()
-        source.write_text("#lang ivy1.7\n")
-        (layer_dir / "test.ivy").write_text("#lang ivy1.7\n")
-        resolver = SimpleNamespace(
-            _staging_dir=None,
-            _file_to_layer={os.path.realpath(source): "bgp"},
-            _partition_staging={"bgp": str(layer_dir)},
-            _staging_lock=None,
-        )
-        ran = SubprocessResult(
-            success=False,
-            message="Exit code 1",
-            output_lines=["test.ivy:3: error: bad"],
-            duration=0.5,
-        )
-
-        with (
-            patch("ivy_lsp.core.environment.ivy_entry_importable", return_value=True),
-            patch(
-                "ivy_lsp.core.verification.run_ivy_subprocess",
-                new=AsyncMock(return_value=ran),
-            ) as run,
-        ):
-            result = await run_deep_diagnostics(str(source), resolver=resolver)
-
-        assert run.call_args[0][0][0] == sys.executable
-        assert run.call_args.kwargs["cwd"] == str(layer_dir)
-        assert [d.range.start.line for d in result] == [2]
 
 
 class TestDiagnosticVersion:

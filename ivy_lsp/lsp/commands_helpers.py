@@ -20,29 +20,6 @@ logger = logging.getLogger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 
-def _runner_staging(server: Any) -> Dict[str, Any]:
-    """Return the ``staging_dir`` and ``resolver`` a run stages a file with.
-
-    An Ivy run picks the directory Ivy runs in from these two: the file's own
-    layer staging directory in a layered workspace, the flat root only in an
-    unlayered one. The MCP tools pass the same pair, read from the same
-    include resolver.
-
-    Args:
-        server: The language server.
-
-    Returns:
-        ``{"staging_dir": ..., "resolver": ...}``, each None when the server
-        has no indexer or no resolver yet.
-    """
-    indexer = getattr(server, "indexer", None)
-    resolver = getattr(indexer, "resolver", None)
-    return {
-        "staging_dir": getattr(resolver, "_staging_dir", None),
-        "resolver": resolver,
-    }
-
-
 def _refusal_unless_ready(server: Any, run: str) -> Optional[Dict[str, Any]]:
     """Return the editor's refusal when *run* cannot start Ivy here.
 
