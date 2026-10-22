@@ -203,10 +203,10 @@ def start_mcp(
         _compiler_manager = CompilerManager(
             staging_dir,
             timeout=_compile_cfg.compile_timeout,
-            # No cache: its key is the top file's text, so an edit to an
-            # included file would not change it and a call would read a stale
-            # compile. Every call compiles afresh.
-            cache_ttl=0.0,
+            # The cache key covers the file's include closure, so a call is
+            # served from cache only while every file the compile read is
+            # unchanged.
+            cache_ttl=_compile_cfg.compile_cache_ttl,
             max_concurrent=_compile_cfg.compile_workers,
             resolver=_resolver,
             queue_timeout=_compile_cfg.compile_queue_timeout,

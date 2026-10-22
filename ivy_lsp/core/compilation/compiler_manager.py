@@ -1,14 +1,23 @@
 """Orchestrates subprocess-based Ivy compilations with caching.
 
+A cached compile is keyed on its include closure: the submitted text and every
+file its includes reach, resolved as the compiler resolves them, each by its
+real path and the hash of its bytes. The closure is walked at submission and
+again before delivery, and a result is stored only when the two walks agree;
+every reader walks the closure again before an entry is served. The TTL only
+bounds an entry's age.
+
 Thread-safe for concurrent ``compile_async`` calls (semaphore-guarded).
-Cache reads (``get_cached``) are protected by an internal lock.
-Used by AnalysisPipeline for Tier 3 analysis and by bulk compilation
-for background model enrichment.
+Cache reads and writes are protected by an internal lock; the closure walks
+run outside it. Used by AnalysisPipeline for Tier 3 analysis and by bulk
+compilation for background model enrichment.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
+import json
 import logging
 import multiprocessing
 import multiprocessing.connection
@@ -18,7 +27,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
 from ivy_lsp.core.compilation.worker import scratch_path_for
@@ -31,8 +40,9 @@ _REASON_MAX_CHARS = 300
 
 # Seconds past compile_timeout an occupant still counts as in budget, and
 # compile_sync still waits for a started compile's result: spawn's start()
-# runs before poll()'s budget clock, and _kill_timed_out's join waits up to
-# 5 s before the slot is released.
+# runs before poll()'s budget clock, _kill_timed_out's join waits up to 5 s
+# before the slot is released, and the waiter walks the include closure a
+# second time after the release, before it delivers.
 _OCCUPANT_GRACE_S = 10.0
 
 # How often compile_sync looks whether its queued submission has started.
@@ -98,10 +108,179 @@ def _deliver_once(
         )
 
 
+# What a walk learns from one closure file: the sha256 of its bytes and the
+# include names its text holds; None when it cannot be read, decoded or lexed.
+_FileFacts = Optional[Tuple[str, Tuple[str, ...]]]
+
+
+def stdlib_dir_for_version(version: str) -> Optional[str]:
+    """Return Ivy's standard library directory for one language version.
+
+    This is the choice ``ivy_utils.get_std_include_dir`` makes, the smallest
+    ``include/<N.M>`` directory at or above *version*, made for the version
+    given. Ivy reads its version from a module global that each parse sets
+    from the file's ``#lang`` line, so in a long-lived process that global
+    names whichever file was parsed last; this function never reads it.
+
+    Args:
+        version: A language version as a ``#lang ivyN.M`` header writes it.
+
+    Returns:
+        The directory's path, or None when no directory serves *version*.
+
+    Raises:
+        ValueError: *version* or a directory name is not dotted integers.
+        OSError: Ivy's ``include`` directory cannot be listed.
+        ImportError: Ivy cannot be imported.
+    """
+    import ivy.ivy_utils as iu
+
+    base = os.path.join(os.path.dirname(os.path.abspath(iu.__file__)), "include")
+    chosen: Optional[str] = None
+    for name in os.listdir(base):
+        match = iu.inc_dir_pat.match(name)
+        if (
+            match
+            and match.end() == len(name)
+            and iu.version_le(version, name)
+            and (chosen is None or iu.version_le(name, chosen))
+        ):
+            chosen = name
+    return os.path.join(base, chosen) if chosen is not None else None
+
+
+def _language_version(top_text: str) -> str:
+    """Return the language version a compile of *top_text* runs under.
+
+    Read as Ivy's ``read_module`` reads it: the first line, stripped, names
+    the version after ``#lang ivy`` when anything follows; otherwise Ivy's
+    latest version applies.
+    """
+    import ivy.ivy_utils as iu
+
+    # Universal newlines, as the worker's text-mode read of its scratch file.
+    header = io.StringIO(top_text, newline=None).readline().strip()
+    if header.startswith("#lang ivy"):
+        version = header[len("#lang ivy") :]
+        if version.strip() != "":
+            return version
+    return iu.ivy_latest_language_version
+
+
+def _include_names(text: str, filename: str) -> Optional[Tuple[str, ...]]:
+    """Return the include names in *text* as Ivy lexes them; None on a lex error."""
+    # Looked up at each call: the spawned child imports this module.
+    from ivy_lsp.core.parsing.token_stream import tokenize_ivy
+
+    stream = tokenize_ivy(text, filename)
+    if stream.error_info is not None:
+        return None
+    tokens = stream.tokens
+    # The token after ``include`` is the name whatever its type: a name can
+    # lex as a reserved word.
+    return tuple(
+        str(tokens[index + 1].value)
+        for index in range(len(tokens) - 1)
+        if tokens[index].type == "INCLUDE"
+    )
+
+
+def _file_facts(path: str) -> _FileFacts:
+    """Read *path* once; return its bytes' sha256 and its include names."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        text = data.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.debug("Include closure file %s cannot be read: %s", path, exc)
+        return None
+    names = _include_names(text, path)
+    if names is None:
+        return None
+    return hashlib.sha256(data).hexdigest(), names
+
+
+def include_closure_digest(
+    top_text: str,
+    compile_dir: str,
+    *,
+    filename: str = "<string>",
+    memo: Optional[Dict[str, _FileFacts]] = None,
+) -> Optional[str]:
+    """Return the digest of the include closure a compile of *top_text* reads.
+
+    Resolution is the compiler's own: every ``include X``, at any depth,
+    reads ``X.ivy`` in the compile's directory if it is there, else in Ivy's
+    standard library for the language version *top_text*'s ``#lang`` line
+    names, else nothing. Each name is resolved once. The digest covers the
+    compile's directory, *top_text*, and, for each include name in sorted
+    order, the real path and byte hash of the file it reads, or that it
+    resolved nowhere. Ivy's own code is not part of it.
+
+    Args:
+        top_text: The text the compile is given.
+        compile_dir: The directory the compile runs in; empty means the
+            process's working directory, as for the compile itself.
+        filename: The file *top_text* came from, for log lines only.
+        memo: Facts read about closure files, by real path, shared by the
+            walks of one many-file check; None reads every file afresh.
+
+    Returns:
+        The hex digest, or None when a closure file, *top_text* included,
+        cannot be read, decoded or lexed, or when a name is not in the
+        compile's directory and the ``#lang`` line's version, read only
+        then, is not a version: such a compile is never cached.
+    """
+    directory = os.path.abspath(compile_dir or os.curdir)
+    # Chosen at the first name not in the compile's directory.
+    stdlib_dir: Optional[str] = None
+    stdlib_chosen = False
+    resolved: Dict[str, Optional[Tuple[str, str]]] = {}
+    try:
+        top_names = _include_names(top_text, filename)
+        if top_names is None:
+            return None
+        pending = list(top_names)
+        while pending:
+            name = pending.pop()
+            if name in resolved:
+                continue
+            path: Optional[str] = os.path.join(directory, name + ".ivy")
+            if not os.path.isfile(path):
+                if not stdlib_chosen:
+                    stdlib_dir = stdlib_dir_for_version(_language_version(top_text))
+                    stdlib_chosen = True
+                path = os.path.join(stdlib_dir, name + ".ivy") if stdlib_dir else None
+                if path is None or not os.path.isfile(path):
+                    resolved[name] = None
+                    continue
+            real = os.path.realpath(path)
+            if memo is not None and real in memo:
+                facts = memo[real]
+            else:
+                facts = _file_facts(real)
+                if memo is not None:
+                    memo[real] = facts
+            if facts is None:
+                return None
+            sha, names = facts
+            resolved[name] = (real, sha)
+            pending.extend(names)
+    except (OSError, ValueError, ImportError) as exc:
+        logger.debug("Include closure of %s cannot be walked: %s", filename, exc)
+        return None
+    closure: List[List[Optional[str]]] = []
+    for name in sorted(resolved):
+        found = resolved[name]
+        closure.append([name, *found] if found is not None else [name, None])
+    payload = json.dumps([directory, top_text, closure])
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 @dataclass
 class _CacheEntry:
     ir: CompiledModuleIR
-    content_hash: str
+    closure_digest: str  # include_closure_digest at submission and delivery
     timestamp: float
 
 
@@ -141,7 +320,8 @@ class CompilerManager:
         Args:
             staging_dir: The flat staging root, or None.
             timeout: Seconds one compile may run before it is killed.
-            cache_ttl: Seconds a cached result stays valid.
+            cache_ttl: Seconds a cached result may be served at most, while
+                its include closure is unchanged; 0 or less stores nothing.
             max_concurrent: How many compile subprocesses may run at once.
             resolver: The workspace's ``IncludeResolver``. It is read here in
                 the parent, at each submission, to choose the compile's
@@ -185,10 +365,13 @@ class CompilerManager:
     ) -> None:
         """Start compilation in a subprocess, call back with result.
 
-        A cache hit calls *callback* on the calling thread. Every other
-        result -- success, compile error, crash, compile timeout, queue
-        stall, superseded -- is delivered once, on the submission's waiter
-        thread, after its slot (if it won one) is released.
+        The call first walks *source*'s include closure, on the calling
+        thread, and looks the file up in the cache. A cache hit -- an entry
+        stored under the same closure -- calls *callback* on the calling
+        thread. Every other result -- success, compile error, crash, compile
+        timeout, queue stall, superseded -- is delivered once, on the
+        submission's waiter thread, after its slot (if it won one) is
+        released.
 
         Args:
             source: The file's text, compiled from the scratch dir.
@@ -218,22 +401,8 @@ class CompilerManager:
             The submission's record, or None on a cache hit (*callback* has
             already run, on the calling thread).
         """
+        # Names the scratch file; the worker computes the same name.
         content_hash = hashlib.sha256(source.encode()).hexdigest()
-
-        cached = self._get_cached_by_hash(filepath, content_hash)
-        if cached is not None:
-            log_phase(
-                logger,
-                category=LogCategory.PERFORMANCE,
-                phase="compile",
-                message="Compiler cache hit",
-                data={"filepath": filepath},
-                level=logging.DEBUG,
-            )
-            callback(cached)
-            return None
-
-        self._cancel_if_running(filepath)
 
         # Parent side only: the spawned child imports this module from the
         # working tree to find _worker_entry, and must not import the
@@ -248,6 +417,35 @@ class CompilerManager:
             filepath, self._staging_dir, self._resolver
         )
         cwd = os.path.dirname(target)
+
+        # On the caller's thread, outside the lock: the entry is served only
+        # while every file the compile read is unchanged. A walk that fails
+        # leaves this compile uncached, never the caller without a compile.
+        digest_at_submit: Optional[str]
+        try:
+            digest_at_submit = include_closure_digest(source, cwd, filename=filepath)
+        except Exception as exc:
+            logger.warning(
+                "Could not walk the include closure of %s; it compiles uncached: %s",
+                filepath,
+                exc,
+                exc_info=True,
+            )
+            digest_at_submit = None
+        cached = self._cached_entry(filepath, digest_at_submit)
+        if cached is not None:
+            log_phase(
+                logger,
+                category=LogCategory.PERFORMANCE,
+                phase="compile",
+                message="Compiler cache hit",
+                data={"filepath": filepath},
+                level=logging.DEBUG,
+            )
+            callback(cached)
+            return None
+
+        self._cancel_if_running(filepath)
 
         ctx = multiprocessing.get_context("spawn")
         parent_conn, child_conn = ctx.Pipe(duplex=False)
@@ -290,13 +488,16 @@ class CompilerManager:
 
             def _wait() -> None:
                 dispatched = False
+                storable = False
                 try:
                     # A stall never won a slot, so it never reaches _dispatch
                     # and its release.
                     ir = self._await_slot(sub)
                     if ir is None:
                         dispatched = True
-                        ir = self._dispatch(sub, parent_conn, child_conn, content_hash)
+                        ir, storable = self._dispatch(
+                            sub, parent_conn, child_conn, content_hash
+                        )
                 except Exception as exc:
                     # Delivered all the same, so no waiter (compile_sync's
                     # included) waits for a result that never comes.
@@ -320,6 +521,30 @@ class CompilerManager:
                     ir = CompiledModuleIR.empty(
                         filepath, errors=[str(exc)], duration=0.0, cause="crashed"
                     )
+                    storable = False
+                # Walked again once the slot is released, before delivery: a
+                # closure file that changed after the first walk may have
+                # been read by the child in either state, so the result is
+                # kept only when both walks agree. It is delivered either way.
+                try:
+                    digest_at_delivery = include_closure_digest(
+                        source, cwd, filename=filepath
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Could not walk the include closure of %s again; "
+                        "its result is not cached: %s",
+                        filepath,
+                        exc,
+                        exc_info=True,
+                    )
+                    digest_at_delivery = None
+                closure_unchanged = (
+                    digest_at_submit is not None
+                    and digest_at_submit == digest_at_delivery
+                )
+                if closure_unchanged and storable:
+                    self._put_cache(sub, digest_at_submit, ir)
                 _deliver_once(callback, ir, filepath)
 
             t = threading.Thread(
@@ -421,21 +646,23 @@ class CompilerManager:
         parent_conn: Any,
         child_conn: Any,
         content_hash: str,
-    ) -> CompiledModuleIR:
+    ) -> Tuple[CompiledModuleIR, bool]:
         """Run *sub* on the slot it won; free the slot on every exit.
 
         Args:
             sub: The submission, holding a slot.
             parent_conn: The parent's end of the result pipe.
             child_conn: The child's end, closed here once the child owns it.
-            content_hash: The source's hash, keying the cache entry.
+            content_hash: The source's hash, naming the scratch file.
 
         Returns:
-            The submission's one result.
+            The submission's one result, and whether it may be cached: a real
+            result of the child, received while no newer submission had
+            marked this one.
         """
         filepath = sub.filepath
         try:
-            return self._run(sub, parent_conn, child_conn, content_hash)
+            return self._run(sub, parent_conn, child_conn)
         except Exception as exc:
             logger.warning(
                 "Compilation dispatch failed for %s: %s",
@@ -450,9 +677,10 @@ class CompilerManager:
                     "Could not close child_conn for %s: %s", filepath, close_exc
                 )
             # Dispatch failed (e.g. the process never started).
-            return CompiledModuleIR.empty(
+            crashed = CompiledModuleIR.empty(
                 filepath, errors=[str(exc)], duration=0.0, cause="crashed"
             )
+            return crashed, False
         finally:
             # One scratch file per compile (worker.scratch_path_for
             # computes the same path the worker wrote to); this
@@ -487,9 +715,12 @@ class CompilerManager:
         sub: _Submission,
         parent_conn: Any,
         child_conn: Any,
-        content_hash: str,
-    ) -> CompiledModuleIR:
-        """Start *sub*'s process unless it was superseded, and read its result."""
+    ) -> Tuple[CompiledModuleIR, bool]:
+        """Start *sub*'s process unless it was superseded, and read its result.
+
+        Returns:
+            The result, and whether it may be cached (as ``_dispatch`` says).
+        """
         filepath, proc = sub.filepath, sub.proc
         started_mono = time.monotonic()
         with self._lock:
@@ -501,12 +732,13 @@ class CompilerManager:
         if marker is not None:
             # Superseded while still queued: the compile is skipped.
             _log_marked(filepath, marker, sub.staging)
-            return CompiledModuleIR.empty(
+            skipped = CompiledModuleIR.empty(
                 filepath,
                 errors=[f"Compilation {marker} before it started"],
                 duration=0.0,
                 marker=marker,
             )
+            return skipped, False
         try:
             proc.start()
         except Exception as exc:
@@ -525,20 +757,25 @@ class CompilerManager:
             proc.kill()
         child_conn.close()
         if parent_conn.poll(self._timeout):
-            return self._receive(sub, parent_conn, content_hash, started_mono)
-        return self._kill_timed_out(sub, parent_conn)
+            return self._receive(sub, parent_conn, started_mono)
+        return self._kill_timed_out(sub, parent_conn), False
 
     def _receive(
         self,
         sub: _Submission,
         parent_conn: Any,
-        content_hash: str,
         started_mono: float,
-    ) -> CompiledModuleIR:
-        """Read the child's result; cache only a real IR of an unmarked submission."""
+    ) -> Tuple[CompiledModuleIR, bool]:
+        """Read the child's result.
+
+        Returns:
+            The result, and whether it may be cached: only a real IR (a
+            success or a compile error) of a submission no newer one marked.
+            The waiter stores it, after the slot is released.
+        """
         filepath, staging = sub.filepath, sub.staging
         # The cause is set here, by the path taken, before the result is
-        # cached -- never read from error text.
+        # delivered -- never read from error text.
         crash: Optional[str] = None
         end_of_pipe = False
         try:
@@ -567,22 +804,21 @@ class CompilerManager:
             if not ir.success:
                 # The child ran and sent a failed result.
                 ir = replace(ir, cause="compile_error")
-            if marker is None:
-                self._put_cache(filepath, content_hash, ir)
             # A marked submission's real result is still delivered, unmarked,
             # but never cached: a newer source owns the file.
             _log_completed(ir, filepath, staging)
-            return ir
+            return ir, marker is None
         # A crash shape is never cached: it is delivered once and the next
         # request compiles again.
         if marker is not None:
             _log_marked(filepath, marker, staging)
-            return CompiledModuleIR.empty(
+            withdrawn = CompiledModuleIR.empty(
                 filepath,
                 errors=[f"Compilation {marker} by a newer submission"],
                 duration=time.monotonic() - started_mono,
                 marker=marker,
             )
+            return withdrawn, False
         if end_of_pipe:
             logger.warning(
                 "Compilation subprocess crashed for %s (EOFError on pipe)",
@@ -592,7 +828,7 @@ class CompilerManager:
             filepath, errors=[crash], duration=self._timeout, cause="crashed"
         )
         _log_completed(ir, filepath, staging)
-        return ir
+        return ir, False
 
     def _kill_timed_out(self, sub: _Submission, parent_conn: Any) -> CompiledModuleIR:
         """Kill a compile that outran ``timeout``; its result is never cached."""
@@ -719,15 +955,46 @@ class CompilerManager:
             }
 
     def get_cached(self, filepath: str) -> Optional[CompiledModuleIR]:
-        """Return cached IR for *filepath* if present and not stale."""
-        with self._lock:
-            entry = self._cache.get(filepath)
-            if entry is None:
-                return None
-            if time.time() - entry.timestamp > self._cache_ttl:
-                del self._cache[filepath]
-                return None
-            return entry.ir
+        """Return the cached IR for *filepath* while its include closure holds.
+
+        The file is read from disk as the bulk compile reads it, and its
+        include closure is walked from the compile's directory, outside the
+        lock. The entry is served only when that walk matches the one it was
+        stored under, within the TTL; a stale entry reads as absent.
+
+        Args:
+            filepath: The file the compile was for.
+
+        Returns:
+            The cached IR, or None when there is no entry, it is older than
+            the TTL, the file or a closure file cannot be read or lexed, or
+            any file the compile read has changed.
+        """
+        return self._cached_entry(filepath, self._closure_digest_on_disk(filepath))
+
+    def cached_count(self, filepaths: Iterable[str]) -> int:
+        """Count the files ``get_cached`` would serve, reading each file once.
+
+        Within this one call, a file several closures share is read, hashed
+        and lexed once, and each distinct path is looked up once. Nothing
+        learnt here outlives the call: the next one reads every file afresh.
+
+        Args:
+            filepaths: The files to look up; a path given twice counts twice.
+
+        Returns:
+            How many of *filepaths* have an entry whose include closure is
+            unchanged and which is within the TTL.
+        """
+        memo: Dict[str, _FileFacts] = {}
+        served: Dict[str, bool] = {}
+        count = 0
+        for filepath in filepaths:
+            if filepath not in served:
+                digest = self._closure_digest_on_disk(filepath, memo)
+                served[filepath] = self._cached_entry(filepath, digest) is not None
+            count += served[filepath]
+        return count
 
     def invalidate(self, filepath: str) -> None:
         """Remove cached compilation for *filepath*."""
@@ -779,30 +1046,70 @@ class CompilerManager:
                     "Could not remove scratch dir %s: %s", self._scratch_dir, exc
                 )
 
-    def _get_cached_by_hash(
-        self, filepath: str, content_hash: str
+    def _closure_digest_on_disk(
+        self, filepath: str, memo: Optional[Dict[str, _FileFacts]] = None
+    ) -> Optional[str]:
+        """Walk the include closure of *filepath* as it reads on disk now.
+
+        Read in text mode, as the bulk compile reads a file before it
+        submits it, so an unchanged file walks to the digest it was stored
+        under. None when the file cannot be read.
+        """
+        try:
+            with open(filepath) as f:
+                source = f.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.debug("Cannot read %s to check its compile: %s", filepath, exc)
+            return None
+        # Parent side only, as in _submit.
+        from ivy_lsp.core.verification import staging_target_for
+
+        target, _ = staging_target_for(filepath, self._staging_dir, self._resolver)
+        return include_closure_digest(
+            source, os.path.dirname(target), filename=filepath, memo=memo
+        )
+
+    def _cached_entry(
+        self, filepath: str, closure_digest: Optional[str]
     ) -> Optional[CompiledModuleIR]:
+        """Return the entry for *filepath* stored under *closure_digest*.
+
+        The caller walks the closure first, outside the lock. No digest is a
+        miss; an entry older than the TTL is dropped.
+        """
         with self._lock:
             entry = self._cache.get(filepath)
             if entry is None:
                 return None
-            if entry.content_hash != content_hash:
-                return None
             if time.time() - entry.timestamp > self._cache_ttl:
                 del self._cache[filepath]
+                return None
+            if closure_digest is None or entry.closure_digest != closure_digest:
                 return None
             return entry.ir
 
     def _put_cache(
-        self, filepath: str, content_hash: str, ir: CompiledModuleIR
+        self,
+        sub: _Submission,
+        closure_digest: Optional[str],
+        ir: CompiledModuleIR,
     ) -> None:
+        """Store *ir* for *sub*'s file under *closure_digest*.
+
+        Nothing is stored without a digest, by a manager with no cache, or
+        for a submission a newer one has marked: a newer source owns the file.
+        """
         if self._cache_ttl <= 0:
             # No cache: an entry would never be read, and a backward clock
             # step could still serve it.
             return
+        if closure_digest is None:
+            return
         with self._lock:
-            self._cache[filepath] = _CacheEntry(
-                ir=ir, content_hash=content_hash, timestamp=time.time()
+            if sub.marker is not None:
+                return
+            self._cache[sub.filepath] = _CacheEntry(
+                ir=ir, closure_digest=closure_digest, timestamp=time.time()
             )
 
     def _cancel_if_running(self, filepath: str) -> None:

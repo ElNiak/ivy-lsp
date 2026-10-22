@@ -22,6 +22,7 @@ from typing import (
 from ivy_lsp.core.parsing.parser_session import ParseResult
 
 if TYPE_CHECKING:
+    from ivy_lsp.core.compilation.ir import CompiledModuleIR
     from ivy_lsp.core.semantic.snapshots import ModuleSnapshot, SignatureSnapshot
 
 
@@ -70,6 +71,9 @@ class CompileResult:
     # A failed compile's cause, from ``ir.COMPILE_CAUSES`` (``compile_error``
     # only when the compile ran and reported errors), else None.
     cause: Optional[str] = None
+    # The compiled module's record this result was made from, when the
+    # compile manager delivered one; None otherwise.
+    ir: Optional["CompiledModuleIR"] = None
 
 
 # ---------------------------------------------------------------------------

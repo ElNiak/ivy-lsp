@@ -257,10 +257,10 @@ def test_start_mcp_builds_the_manager_with_the_servers_keys(tmp_path, monkeypatc
 
     made.assert_called_once()
     assert made.call_args.args == (ctx.staging_dir,)
-    # No cache: the configured compile_cache_ttl (11) is the Language Server's.
+    # The configured compile_cache_ttl (11), as the Language Server's.
     assert made.call_args.kwargs == {
         "timeout": 77.0,
-        "cache_ttl": 0.0,
+        "cache_ttl": 11.0,
         "max_concurrent": 3,
         "resolver": ctx.include_resolver,
         "queue_timeout": 7.5,
@@ -289,8 +289,11 @@ def _ir_with_axioms(count: int) -> CompiledModuleIR:
     return CompiledModuleIR(success=True, labeled_axioms=_formulas(pairs))
 
 
-async def test_an_include_edit_is_seen_by_the_next_call(tmp_path):
-    """The top file's text keys the cache, so the server's manager caches nothing."""
+async def test_an_unchanged_closure_is_served_and_an_include_edit_compiles_again(
+    tmp_path, monkeypatch
+):
+    """The server's manager caches: a call is served while the closure holds."""
+    monkeypatch.setenv("IVY_LSP_COMPILE_CACHE_TTL", "600")
     (tmp_path / "inc.ivy").write_text("#lang ivy1.7\ntype t\n")
     (tmp_path / "top.ivy").write_text("#lang ivy1.7\ninclude inc\n")
     harness = _Harness()
@@ -302,12 +305,43 @@ async def test_an_include_edit_is_seen_by_the_next_call(tmp_path):
 
         harness.plan(top, finish_after=0.0, payload=_ir_with_axioms(1))
         first = await _assumptions(ctx, relative_path="top.ivy", mode="list")
+        # Planned so that a compile, if one starts, ends at once.
+        harness.plan(top, finish_after=0.0, payload=_ir_with_axioms(1))
+        served = await _assumptions(ctx, relative_path="top.ivy", mode="list")
+        harness.plans.pop(top, None)
+        assert len(harness.procs_for(top)) == 1
+
         (tmp_path / "inc.ivy").write_text("#lang ivy1.7\ntype t\naxiom true\n")
         harness.plan(top, finish_after=0.0, payload=_ir_with_axioms(2))
-        second = await _assumptions(ctx, relative_path="top.ivy", mode="list")
+        third = await _assumptions(ctx, relative_path="top.ivy", mode="list")
 
-    assert (first["axiom_count"], second["axiom_count"]) == (1, 2)
+    counts = (first["axiom_count"], served["axiom_count"], third["axiom_count"])
+    assert counts == (1, 1, 2)
     assert len(harness.procs_for(top)) == 2
+
+
+def test_the_servers_manager_returns_its_cached_compile_without_a_process(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("IVY_LSP_COMPILE_CACHE_TTL", "600")
+    source = "#lang ivy1.7\ninclude inc\n"
+    (tmp_path / "inc.ivy").write_text("#lang ivy1.7\ntype t\n")
+    (tmp_path / "top.ivy").write_text(source)
+    harness = _Harness()
+    with patch.object(cm, "multiprocessing") as mp:
+        mp.get_context.return_value.Pipe = harness.pipe
+        mp.get_context.return_value.Process = harness.process
+        _app, ctx = _start_returning_app(tmp_path)
+        top = ctx.validate_path("top.ivy")
+        manager = ctx.compiler_manager
+
+        harness.plan(top, finish_after=0.0)
+        first = manager.compile_sync(source, top)
+        harness.plan(top, finish_after=0.0)
+        second = manager.compile_sync(source, top)
+
+    assert second is first
+    assert len(harness.procs_for(top)) == 1
 
 
 def test_a_returned_app_does_not_leak_its_compile_scratch_dir(tmp_path):

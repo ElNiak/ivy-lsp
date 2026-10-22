@@ -9,7 +9,6 @@ submission's pipe is a ``_Channel`` the test finishes when it chooses.
 from __future__ import annotations
 
 import dataclasses
-import hashlib
 import logging
 import pickle
 import threading
@@ -292,8 +291,15 @@ def _hold_in_start(
     return channel
 
 
-def _sha(source: str) -> str:
-    return hashlib.sha256(source.encode()).hexdigest()
+def _on_disk(tmp_path, name: str, text: str) -> str:
+    """Write *text* to *name* under *tmp_path*; return its path.
+
+    A cache lookup by path reads the file, so a test that looks one up
+    compiles a file that exists, holding the text the lookup should match.
+    """
+    path = tmp_path / name
+    path.write_text(text)
+    return str(path)
 
 
 # -- 1. the stall ------------------------------------------------------------
@@ -497,21 +503,22 @@ def test_a_moving_queue_is_not_a_stall_even_with_no_occupant_in_budget(monkeypat
 # -- 4. crashes are never cached ---------------------------------------------
 
 
-def test_a_crash_is_delivered_once_and_never_cached():
+def test_a_crash_is_delivered_once_and_never_cached(tmp_path):
+    a = _on_disk(tmp_path, "a.ivy", "type t\n")
     got = _Collector()
     with _queue(timeout=10.0) as (mgr, h):
-        h.plan("/w/a.ivy", finish_after=0.0, payload=EOFError())
-        mgr.compile_async("type t\n", "/w/a.ivy", got.callback("first"))
+        h.plan(a, finish_after=0.0, payload=EOFError())
+        mgr.compile_async("type t\n", a, got.callback("first"))
         first = got.one("first")
         assert first.cause == "crashed"
         assert first.marker is None
-        assert mgr.get_cached("/w/a.ivy") is None
+        assert mgr.get_cached(a) is None
 
-        h.plan("/w/a.ivy", finish_after=0.0)
-        mgr.compile_async("type t\n", "/w/a.ivy", got.callback("second"))
+        h.plan(a, finish_after=0.0)
+        mgr.compile_async("type t\n", a, got.callback("second"))
         second = got.one("second")
         assert second.success is True
-        assert len(h.procs_for("/w/a.ivy")) == 2
+        assert len(h.procs_for(a)) == 2
         _join_waiters()
         assert len(got.of("first")) == 1
 
@@ -521,47 +528,58 @@ def test_a_crash_is_delivered_once_and_never_cached():
     [RuntimeError("unpickling failed"), "not an IR"],
     ids=["receive-exception", "non-ir-object"],
 )
-def test_the_other_crash_shapes_are_not_cached(payload):
+def test_the_other_crash_shapes_are_not_cached(payload, tmp_path):
+    a = _on_disk(tmp_path, "a.ivy", "type t\n")
     got = _Collector()
     with _queue(timeout=10.0) as (mgr, h):
-        h.plan("/w/a.ivy", finish_after=0.0, payload=payload)
-        mgr.compile_async("type t\n", "/w/a.ivy", got.callback("a"))
+        h.plan(a, finish_after=0.0, payload=payload)
+        mgr.compile_async("type t\n", a, got.callback("a"))
         assert got.one("a").cause == "crashed"
-        assert mgr.get_cached("/w/a.ivy") is None
+        assert mgr.get_cached(a) is None
 
 
 # -- 5. superseded while running ---------------------------------------------
 
 
-def test_superseding_a_running_compile_delivers_superseded_not_crashed(caplog):
+def test_superseding_a_running_compile_delivers_superseded_not_crashed(
+    caplog, tmp_path
+):
+    a = _on_disk(tmp_path, "a.ivy", "type new\n")
     got = _Collector()
     caplog.set_level(logging.DEBUG, logger=cm.logger.name)
     with _queue(timeout=10.0) as (mgr, h):
-        mgr.compile_async("type old\n", "/w/a.ivy", got.callback("old"))
-        _wait_started(h, "/w/a.ivy")
-        mgr.compile_async("type new\n", "/w/a.ivy", got.callback("new"))
+        mgr.compile_async("type old\n", a, got.callback("old"))
+        _wait_started(h, a)
+        mgr.compile_async("type new\n", a, got.callback("new"))
 
         old = got.one("old")
-        assert h.procs_for("/w/a.ivy")[0].channel.killed is True
+        assert h.procs_for(a)[0].channel.killed is True
         assert old.success is False
         assert old.marker == "superseded"
         assert old.cause is None
         assert old.errors == ("Compilation superseded by a newer submission",)
         # Nothing cached for it (the new submission is still running).
-        assert mgr.get_cached("/w/a.ivy") is None
+        assert mgr.get_stats()["cachedFiles"] == 0
+        assert mgr.get_cached(a) is None
 
-        h.procs_for("/w/a.ivy")[1].channel.finish()
+        h.procs_for(a)[1].channel.finish()
         assert got.one("new").success is True
         _join_waiters()
         assert len(got.of("old")) == 1
-        assert mgr._get_cached_by_hash("/w/a.ivy", _sha("type old\n")) is None
+        records = list(h.records)
 
-    marked = [r for r in h.records if r["message"].startswith("Compilation superseded")]
+        # The old text is not served: compiling it again starts a process.
+        h.plan(a, finish_after=0.0)
+        mgr.compile_async("type old\n", a, got.callback("old-again"))
+        got.one("old-again")
+        assert len(h.procs_for(a)) == 3
+
+    marked = [r for r in records if r["message"].startswith("Compilation superseded")]
     assert len(marked) == 1
     (rec,) = marked
     assert rec["message"] == "Compilation superseded: staging=source_dir"
     assert rec["data"] == {
-        "filepath": "/w/a.ivy",
+        "filepath": a,
         "marker": "superseded",
         "staging": "source_dir",
     }
@@ -570,9 +588,7 @@ def test_superseding_a_running_compile_delivers_superseded_not_crashed(caplog):
         "compile",
         logging.INFO,
     )
-    completed = [
-        r for r in h.records if r["message"].startswith("Compilation completed")
-    ]
+    completed = [r for r in records if r["message"].startswith("Compilation completed")]
     assert len(completed) == 1  # the new submission's only
     assert completed[0]["data"]["success"] is True
     # A self-inflicted kill is not a crash.
@@ -613,64 +629,79 @@ def test_a_superseded_queued_submission_never_starts_and_frees_its_slot():
         h.plan("/w/r.ivy", finish_after=0.0)
         mgr.compile_async("type r\n", "/w/r.ivy", got.callback("r"))
         assert got.one("r").success is True
-        assert mgr._get_cached_by_hash("/w/q.ivy", _sha("type old\n")) is None
+
+        # The old text is not served: compiling it again starts a process.
+        h.plan("/w/q.ivy", finish_after=0.0)
+        mgr.compile_async("type old\n", "/w/q.ivy", got.callback("old-again"))
+        got.one("old-again")
+        assert len(h.procs_for("/w/q.ivy")) == 3
     assert h.max_running == 1
     assert "Compilation superseded: staging=source_dir" in h.messages()
 
 
-def test_a_resubmission_during_start_kills_the_superseded_compile():
+def test_a_resubmission_during_start_kills_the_superseded_compile(tmp_path):
     # Review I1: the resubmission lands while spawn's start() runs, so
     # _cancel_if_running sees no live process and cannot kill it.
+    a = _on_disk(tmp_path, "a.ivy", "type new\n")
     got = _Collector()
     gate = threading.Event()
     with _queue(timeout=10.0, max_concurrent=1, queue_timeout=QUEUE_BUDGET) as (
         mgr,
         h,
     ):
-        h.plan("/w/a.ivy", start_gate=gate)
-        mgr.compile_async("type old\n", "/w/a.ivy", got.callback("old"))
+        h.plan(a, start_gate=gate)
+        mgr.compile_async("type old\n", a, got.callback("old"))
         deadline = time.monotonic() + WAIT
-        while not h.procs_for("/w/a.ivy") and time.monotonic() < deadline:
+        while not h.procs_for(a) and time.monotonic() < deadline:
             time.sleep(0.01)
-        old_channel = h.procs_for("/w/a.ivy")[0].channel
+        old_channel = h.procs_for(a)[0].channel
         assert old_channel.start_entered.wait(WAIT)
-        mgr.compile_async("type new\n", "/w/a.ivy", got.callback("new"))
+        mgr.compile_async("type new\n", a, got.callback("new"))
         gate.set()
 
         old = got.one("old")
         assert old_channel.killed is True
         assert old.marker == "superseded"
         assert old.cause is None
-        assert mgr.get_cached("/w/a.ivy") is None
+        assert mgr.get_stats()["cachedFiles"] == 0
+        assert mgr.get_cached(a) is None
 
         # The newer submission takes the freed slot instead of stalling
         # behind a live, untracked compile.
-        _wait_started(h, "/w/a.ivy", index=1)
+        _wait_started(h, a, index=1)
         assert got.of("new") == []
-        h.procs_for("/w/a.ivy")[1].channel.finish()
+        h.procs_for(a)[1].channel.finish()
         new = got.one("new")
         assert new.success is True
         assert new.cause is None
-        assert mgr.get_cached("/w/a.ivy") is new
-        assert mgr._get_cached_by_hash("/w/a.ivy", _sha("type old\n")) is None
+        assert mgr.get_cached(a) is new
+
+        # The old text is not served: compiling it again starts a process.
+        h.plan(a, finish_after=0.0)
+        mgr.compile_async("type old\n", a, got.callback("old-again"))
+        got.one("old-again")
+        assert len(h.procs_for(a)) == 3
     assert "Compiler semaphore timeout" not in h.messages()
     assert h.max_running == 1
 
 
-def test_a_superseded_compile_that_survives_its_kill_holds_its_slot_uncached():
+def test_a_superseded_compile_that_survives_its_kill_holds_its_slot_uncached(
+    tmp_path,
+):
     # Review I1(b): the kill fails, so the superseded compile keeps running
     # outside _active. It still holds a slot and counts as an occupant;
     # its real result is delivered unmarked but never cached (R-7 amended).
+    a = _on_disk(tmp_path, "a.ivy", "type new\n")
     got = _Collector()
     with _queue(timeout=10.0, max_concurrent=1, queue_timeout=QUEUE_BUDGET) as (
         mgr,
         h,
     ):
-        h.plan("/w/a.ivy", kill_error=OSError("kill refused"))
-        mgr.compile_async("type old\n", "/w/a.ivy", got.callback("old"))
-        _wait_started(h, "/w/a.ivy")
-        mgr.compile_async("type new\n", "/w/a.ivy", got.callback("new"))
-        old_channel, new_channel = (p.channel for p in h.procs_for("/w/a.ivy"))
+        h.plan(a, kill_error=OSError("kill refused"))
+        mgr.compile_async("type old\n", a, got.callback("old"))
+        _wait_started(h, a)
+        mgr.compile_async("type new\n", a, got.callback("new"))
+        old_channel, new_channel = (p.channel for p in h.procs_for(a))
         assert old_channel.killed is False
 
         time.sleep(2 * QUEUE_BUDGET + 0.05)
@@ -679,13 +710,14 @@ def test_a_superseded_compile_that_survives_its_kill_holds_its_slot_uncached():
         old_channel.finish()
         old = got.one("old")
         assert (old.success, old.cause, old.marker) == (True, None, None)
-        assert mgr.get_cached("/w/a.ivy") is None
+        assert mgr.get_stats()["cachedFiles"] == 0
+        assert mgr.get_cached(a) is None
 
-        _wait_started(h, "/w/a.ivy", index=1)
+        _wait_started(h, a, index=1)
         new_channel.finish()
         new = got.one("new")
         assert new.success is True
-        assert mgr.get_cached("/w/a.ivy") is new
+        assert mgr.get_cached(a) is new
     assert "Compiler semaphore timeout" not in h.messages()
 
 
@@ -723,38 +755,40 @@ def test_a_raising_callback_is_called_once_and_logged(caplog):
     assert warning.exc_info is not None
 
 
-def test_a_compile_timeout_is_delivered_once_on_the_waiter_thread(caplog):
+def test_a_compile_timeout_is_delivered_once_on_the_waiter_thread(caplog, tmp_path):
+    a = _on_disk(tmp_path, "a.ivy", "type t\n")
     caplog.set_level(logging.DEBUG, logger=cm.logger.name)
     got = _Collector()
     with _queue(timeout=0.1) as (mgr, h):
-        mgr.compile_async("type t\n", "/w/a.ivy", got.callback("a"))
+        mgr.compile_async("type t\n", a, got.callback("a"))
         ir = got.one("a")
         _join_waiters()
         assert ir.cause == "timed_out"
-        assert h.procs_for("/w/a.ivy")[0].channel.killed is True
+        assert h.procs_for(a)[0].channel.killed is True
         assert len(got.of("a")) == 1
-        assert mgr.get_cached("/w/a.ivy") is None
+        assert mgr.get_cached(a) is None
     # The end of pipe after the kill is expected: DEBUG, never a warning.
     messages = [(r.levelno, r.getMessage()) for r in caplog.records]
     assert (
         logging.DEBUG,
-        "Compilation pipe for /w/a.ivy ended after the kill",
+        f"Compilation pipe for {a} ended after the kill",
     ) in messages
     assert not [m for lvl, m in messages if m.startswith("Could not drain")]
 
 
-def test_a_start_failure_still_yields_one_crashed_result():
+def test_a_start_failure_still_yields_one_crashed_result(tmp_path):
+    a = _on_disk(tmp_path, "a.ivy", "type t\n")
     got = _Collector()
     with _queue(timeout=10.0) as (mgr, h):
-        h.plan("/w/a.ivy", start_error=OSError("cannot spawn"))
-        mgr.compile_async("type t\n", "/w/a.ivy", got.callback("a"))
+        h.plan(a, start_error=OSError("cannot spawn"))
+        mgr.compile_async("type t\n", a, got.callback("a"))
         ir = got.one("a")
         _join_waiters()
         assert ir.cause == "crashed"
         assert ir.errors == ("cannot spawn",)
         assert ir.compile_duration == 0.0
         assert len(got.of("a")) == 1
-        assert mgr.get_cached("/w/a.ivy") is None
+        assert mgr.get_cached(a) is None
 
 
 # -- 8. the per-submission record --------------------------------------------

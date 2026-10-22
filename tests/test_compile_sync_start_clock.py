@@ -20,6 +20,7 @@ from test_compile_queue_manager import (
     _ChildConn,
     _Collector,
     _hold_in_start,
+    _on_disk,
     _ParentConn,
     _queue,
     _wait_started,
@@ -129,25 +130,27 @@ def test_a_waiter_that_raises_delivers_a_crash(caplog, monkeypatch):
 # -- a manager with no cache stores nothing ----------------------------------
 
 
-def test_a_zero_ttl_manager_stores_no_result():
+def test_a_zero_ttl_manager_stores_no_result(tmp_path):
+    a = _on_disk(tmp_path, "a.ivy", "type t\n")
     with _queue(timeout=5.0, cache_ttl=0.0) as (mgr, h):
-        h.plan("/w/a.ivy", finish_after=0.0)
-        assert _SyncCall(mgr, "type t\n", "/w/a.ivy").join().success is True
+        h.plan(a, finish_after=0.0)
+        assert _SyncCall(mgr, "type t\n", a).join().success is True
 
         assert mgr.get_stats()["cachedFiles"] == 0
-        assert mgr.get_cached("/w/a.ivy") is None
-        h.plan("/w/a.ivy", finish_after=0.0)
-        assert _SyncCall(mgr, "type t\n", "/w/a.ivy").join().success is True
-        assert len(h.procs_for("/w/a.ivy")) == 2  # compiled again
+        assert mgr.get_cached(a) is None
+        h.plan(a, finish_after=0.0)
+        assert _SyncCall(mgr, "type t\n", a).join().success is True
+        assert len(h.procs_for(a)) == 2  # compiled again
 
 
-def test_a_positive_ttl_manager_still_caches():
+def test_a_positive_ttl_manager_still_caches(tmp_path):
+    a = _on_disk(tmp_path, "a.ivy", "type t\n")
     with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
-        h.plan("/w/a.ivy", finish_after=0.0)
-        first = _SyncCall(mgr, "type t\n", "/w/a.ivy").join()
+        h.plan(a, finish_after=0.0)
+        first = _SyncCall(mgr, "type t\n", a).join()
 
         assert mgr.get_stats()["cachedFiles"] == 1
-        assert mgr.get_cached("/w/a.ivy") is first
+        assert mgr.get_cached(a) is first
 
 
 def test_a_long_queue_wait_still_returns_the_real_result(monkeypatch):

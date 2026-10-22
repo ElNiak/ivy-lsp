@@ -604,16 +604,16 @@ class AnalysisPipeline:
                         marker=result.marker,
                     )
                     return
-                # Give the requirement graph the actions only a compile finds
-                if self._compiler_manager is not None:
+                # Give the requirement graph the actions only a compile finds,
+                # from the record this compile delivered: an entry looked up by
+                # path may hold another compile's record.
+                if result.ir is not None and self._requirement_graph is not None:
                     try:
-                        ir = self._compiler_manager.get_cached(filepath)
-                        if ir is not None and self._requirement_graph is not None:
-                            from ivy_lsp.core.compilation.graph_enrichment import (
-                                enrich_requirement_graph,
-                            )
+                        from ivy_lsp.core.compilation.graph_enrichment import (
+                            enrich_requirement_graph,
+                        )
 
-                            enrich_requirement_graph(self._requirement_graph, ir)
+                        enrich_requirement_graph(self._requirement_graph, result.ir)
                     except Exception:
                         logger.warning(
                             "Tier 3 enrichment failed for %s", filepath, exc_info=True
@@ -1278,7 +1278,7 @@ class AnalysisPipeline:
         """
         manager = self._compiler_manager
         files = len(test_files)
-        cached = sum(1 for f in test_files if manager.get_cached(f) is not None)
+        cached = manager.cached_count(test_files)
         to_compile = files - cached
         workers = manager.get_stats()["maxConcurrent"]
         with self._state_lock:

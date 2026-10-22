@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import threading
 
 from ivy_lsp.core.compilation.ir import (
     ActionIR,
@@ -230,3 +231,45 @@ class TestCompiledModelCommand:
         assert len(result["mixins"]) == 3
         mixer_names = {m["mixer"] for m in result["mixins"]}
         assert mixer_names == {"m1", "m2", "m3"}
+
+    def test_the_lookup_runs_off_the_event_loop(self):
+        """The lookup walks the closure, so it never runs on the loop's thread."""
+        server, handler = self._setup_server()
+        lookup_threads = []
+
+        class ThreadRecordingManager:
+            def get_cached(self, filepath):
+                lookup_threads.append(threading.current_thread())
+                return None
+
+        server.compiler_manager = ThreadRecordingManager()
+        # The handler's loop runs on this thread (the server stub's wrapper).
+        result = handler(FakeParams(uri="file:///test.ivy"))
+        assert result["success"] is False
+        assert "No cached compilation" in result["error"]
+        assert len(lookup_threads) == 1
+        assert lookup_threads[0] is not threading.current_thread()
+
+    def test_a_changed_include_reads_as_no_cached_compilation(self, tmp_path):
+        """The command serves a compile only while its include closure holds."""
+        from test_compile_queue_manager import _queue
+
+        lib = tmp_path / "lib.ivy"
+        lib.write_text("#lang ivy1.7\ntype l\n")
+        source = "#lang ivy1.7\ninclude lib\n"
+        top = tmp_path / "top.ivy"
+        top.write_text(source)
+        params = FakeParams(uri=top.as_uri())
+        server, handler = self._setup_server()
+        with _queue(timeout=5.0) as (mgr, h):
+            server.compiler_manager = mgr
+            h.plan(str(top), finish_after=0.0)
+            mgr.compile_sync(source, str(top))
+            assert handler(params)["success"] is True
+            assert mgr.cached_count([str(top)]) == 1
+
+            lib.write_text("#lang ivy1.7\ntype l\ntype m\n")
+            result = handler(params)
+            assert mgr.cached_count([str(top)]) == 0
+        assert result["success"] is False
+        assert "No cached compilation" in result["error"]

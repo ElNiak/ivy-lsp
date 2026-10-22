@@ -350,14 +350,15 @@ class TestTier2:
 class StubCompilerAdapter:
     """Compiler adapter returning configurable CompileResult."""
 
-    def __init__(self, success: bool = True) -> None:
+    def __init__(self, success: bool = True, ir=None) -> None:
         self._success = success
+        self._ir = ir
         self._callback_called = False
 
     def compile(self, source: str, filename: str):
         from ivy_lsp.core.adapters.protocols import CompileResult
 
-        return CompileResult(success=self._success)
+        return CompileResult(success=self._success, ir=self._ir)
 
     def compile_background(self, source, filename, callback=None):
         result = self.compile(source, filename)
@@ -1160,6 +1161,9 @@ class _FakeCompilerManager:
     def get_cached(self, filepath):
         return self._cache.get(filepath)
 
+    def cached_count(self, filepaths):
+        return sum(1 for f in filepaths if self.get_cached(f) is not None)
+
     def get_stats(self):
         return {
             "cachedFiles": len(self._cache),
@@ -1187,26 +1191,11 @@ class _FakeRequirementGraph:
 class TestRequirementGraphEnrichmentInT3:
     """Verify that T3 _on_result enriches RequirementGraph when provided."""
 
-    def test_t3_enriches_requirement_graph_on_success(self):
-        """When requirement_graph is set, T3 should call enrich_requirement_graph."""
-        model = SemanticModel()
-        fake_mgr = _FakeCompilerManager()
-        fake_graph = _FakeRequirementGraph()
-
-        compiler = StubCompilerAdapter(success=True)
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=compiler,
-            compiler_manager=fake_mgr,
-            requirement_graph=fake_graph,
-        )
-
-        # Pre-populate the cache so _on_result finds the IR
+    @staticmethod
+    def _send_ir():
         from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
 
-        ir = CompiledModuleIR(
+        return CompiledModuleIR(
             source_file="test.ivy",
             success=True,
             actions={
@@ -1217,11 +1206,47 @@ class TestRequirementGraphEnrichmentInT3:
                 ),
             },
         )
-        fake_mgr._cache["test.ivy"] = ir
+
+    def test_t3_enriches_requirement_graph_on_success(self):
+        """T3 enriches the requirement graph from the IR its compile delivered."""
+        model = SemanticModel()
+        fake_mgr = _FakeCompilerManager()
+        fake_graph = _FakeRequirementGraph()
+
+        compiler = StubCompilerAdapter(success=True, ir=self._send_ir())
+        pipeline = AnalysisPipeline(
+            model=model,
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=compiler,
+            compiler_manager=fake_mgr,
+            requirement_graph=fake_graph,
+        )
 
         pipeline.run_tier3_background("type cid\n", "test.ivy")
 
         assert "quic.send" in fake_graph.actions
+
+    def test_t3_does_not_enrich_from_a_cache_entry_it_did_not_deliver(self):
+        """A record held for the path is not this compile's: it is not used."""
+        model = SemanticModel()
+        fake_mgr = _FakeCompilerManager()
+        fake_graph = _FakeRequirementGraph()
+        fake_mgr._cache["test.ivy"] = self._send_ir()
+
+        pipeline = AnalysisPipeline(
+            model=model,
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=StubCompilerAdapter(success=True),
+            compiler_manager=fake_mgr,
+            requirement_graph=fake_graph,
+        )
+
+        pipeline.run_tier3_background("type cid\n", "test.ivy")
+
+        assert fake_graph.actions == {}
+        assert pipeline.get_pipeline_state()["tier3FileCount"] == 1
 
     def test_t3_does_not_enrich_graph_when_not_provided(self):
         """When requirement_graph is None, T3 should not attempt graph enrichment."""
@@ -1301,12 +1326,13 @@ def _analysed_pipeline(filepath, requirement_graph=None):
 
     Tier 1 writes the annotation row and Tier 2 an action row with its
     parameter edge, so the file holds rows of both kinds and one edge before
-    any compile runs. The compiler manager already holds a successful record
-    for the file.
+    any compile runs. A compile of the file delivers a successful record: the
+    on-save compile through the adapter, the bulk compile from the manager.
     """
     model = SemanticModel()
     manager = _FakeCompilerManager()
-    manager._cache[filepath] = _compiled_record(filepath)
+    record = _compiled_record(filepath)
+    manager._cache[filepath] = record
     send = TypeAnnotation(
         name="send",
         qualified_name="send",
@@ -1321,7 +1347,7 @@ def _analysed_pipeline(filepath, requirement_graph=None):
         model=model,
         parser_adapter=StubParserAdapter(success=True),
         enrichment_adapter=StubEnrichmentAdapter([send]),
-        compiler_adapter=StubCompilerAdapter(success=True),
+        compiler_adapter=StubCompilerAdapter(success=True, ir=record),
         compiler_manager=manager,
         requirement_graph=requirement_graph,
     )
@@ -1691,6 +1717,7 @@ class TestBulkTier3SubmittedCount:
         """When a file is unreadable, bulk compile must still finish remaining files."""
         model = SemanticModel()
         mock_compiler = mock.MagicMock()
+        mock_compiler.cached_count.return_value = 0
 
         pipeline = AnalysisPipeline(
             model=model,
@@ -1732,6 +1759,7 @@ class TestBulkTier3SubmittedCount:
         """submitted_count must be >= completed_count when callback fires synchronously."""
         model = SemanticModel()
         mock_compiler = mock.MagicMock()
+        mock_compiler.cached_count.return_value = 0
 
         pipeline = AnalysisPipeline(
             model=model,
@@ -1822,6 +1850,7 @@ class TestStaleGenerationDiscard:
         """Bulk T3 also respects generation counter."""
         model = SemanticModel()
         mock_compiler = mock.MagicMock()
+        mock_compiler.cached_count.return_value = 0
 
         pipeline = AnalysisPipeline(
             model=model,

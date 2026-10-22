@@ -51,6 +51,7 @@ class CompilerAdapter:
                 errors=[CompileError(message=e, file=filename) for e in ir.errors],
                 marker=ir.marker,
                 cause=ir.cause,
+                ir=ir,
             )
         try:
             module_snap = ModuleSnapshot.from_ir(ir)
@@ -65,12 +66,14 @@ class CompilerAdapter:
                         file=filename,
                     )
                 ],
+                ir=ir,
             )
 
         return CompileResult(
             success=True,
             module_snapshot=module_snap,
             signature_snapshot=sig_snap,
+            ir=ir,
         )
 
     def compile_background(
@@ -91,6 +94,7 @@ class CompilerAdapter:
                     errors=[CompileError(message=e, file=filename) for e in ir.errors],
                     marker=ir.marker,
                     cause=ir.cause,
+                    ir=ir,
                 )
             else:
                 try:
@@ -110,12 +114,14 @@ class CompilerAdapter:
                                 file=filename,
                             )
                         ],
+                        ir=ir,
                     )
                 else:
                     result = CompileResult(
                         success=True,
                         module_snapshot=module_snap,
                         signature_snapshot=sig_snap,
+                        ir=ir,
                     )
             if callback:
                 callback(result)

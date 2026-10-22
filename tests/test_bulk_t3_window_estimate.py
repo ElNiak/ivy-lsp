@@ -410,6 +410,9 @@ class _HeldManager:
     def get_cached(self, filepath):
         return None
 
+    def cached_count(self, filepaths):
+        return sum(1 for f in filepaths if self.get_cached(f) is not None)
+
     def get_stats(self):
         return {"maxConcurrent": self.workers}
 
@@ -912,6 +915,9 @@ class _OneResult:
 
     def get_cached(self, filepath):
         return None
+
+    def cached_count(self, filepaths):
+        return sum(1 for f in filepaths if self.get_cached(f) is not None)
 
 
 def _superseded(filepath: str) -> CompiledModuleIR:

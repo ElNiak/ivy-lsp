@@ -38,6 +38,9 @@ class FakeCompilerManager:
     def get_cached(self, filepath):
         return self._results.get(filepath)
 
+    def cached_count(self, filepaths):
+        return sum(1 for f in filepaths if self.get_cached(f) is not None)
+
     def get_stats(self):
         return {
             "cachedFiles": len(self._results),

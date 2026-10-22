@@ -341,6 +341,9 @@ class _SyncManager:
     def get_cached(self, filepath):
         return None
 
+    def cached_count(self, filepaths):
+        return sum(1 for f in filepaths if self.get_cached(f) is not None)
+
     def get_stats(self):
         return {"cachedFiles": 0, "activeProcesses": 0, "maxConcurrent": 1}
 
@@ -390,6 +393,9 @@ class _DeferredManager:
 
     def get_cached(self, filepath):
         return None
+
+    def cached_count(self, filepaths):
+        return sum(1 for f in filepaths if self.get_cached(f) is not None)
 
     def get_stats(self):
         return {"cachedFiles": 0, "activeProcesses": 0, "maxConcurrent": 1}
@@ -691,6 +697,9 @@ class _RaisingOnFile:
 
     def get_cached(self, filepath):
         return self.inner.get_cached(filepath)
+
+    def cached_count(self, filepaths):
+        return self.inner.cached_count(filepaths)
 
     def get_stats(self):
         return self.inner.get_stats()

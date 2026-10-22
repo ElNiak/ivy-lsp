@@ -14,6 +14,8 @@ Contains handlers for:
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import logging
 import os
 from typing import Any, Dict
@@ -53,7 +55,14 @@ async def _handle_compiled_model(server: Any, params: Any = None) -> Dict[str, A
     if manager is None:
         return {"success": False, "error": "CompilerManager not available"}
 
-    ir = manager.get_cached(filepath)
+    # Off the event loop: the lookup reads, hashes and lexes every file of
+    # the compile's include closure. Run under a copy of the request's
+    # context, so the lookup's log records keep the request's call id.
+    loop = asyncio.get_running_loop()
+    context = contextvars.copy_context()
+    ir = await loop.run_in_executor(
+        None, functools.partial(context.run, manager.get_cached, filepath)
+    )
     if ir is None:
         return {
             "success": False,
