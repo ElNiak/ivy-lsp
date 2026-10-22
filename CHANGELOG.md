@@ -17,6 +17,17 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Changed
 
+- The editor's `ivy/verify`, `ivy/compile` and `ivy/showModel` start Ivy through one
+  runner, `IvyRunner` in `ivy_lsp/core/ivy_run.py`, and the server's status reads its
+  readiness. `ivy/verify` publishes only the diagnostics whose file is the document (by
+  basename) and those that name no file; it published every diagnostic of a run on the
+  document, at its own line number, whatever file Ivy named. Its `diagnosticCount`
+  counts what is published. When Ivy cannot run, the three commands answer with one
+  sentence naming every Ivy module the server's interpreter cannot import. The status's
+  `toolAvailability` (`ivyCheck`, `ivyc`, `ivyShow`) says whether that interpreter can
+  import each Ivy module, read at each request; it reported console scripts on `PATH`,
+  read once per process. A compile's staged file that cannot be removed is logged at
+  WARNING with its path.
 - The engine runs on Python 3.11 and later only. `requires-python` is `>=3.11`,
   with one version classifier, a CI matrix of 3.11, and 3.11 for black, mypy and
   pyright. Every engine start checks the interpreter first
