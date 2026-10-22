@@ -1,7 +1,8 @@
 """Tests for the conversion of an Ivy check's output into diagnostics.
 
-Asserts that ``diagnostics_from_run`` over ``parse_ivy_output`` returns List[IvyDiagnostic] with
-verify-namespaced codes and registry-matching source strings.
+Asserts that ``diagnostics_from_run`` over ``parse_ivy_output`` returns
+List[IvyDiagnostic] with verify-namespaced codes and registry-matching source
+strings.
 """
 
 import pytest
