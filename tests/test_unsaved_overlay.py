@@ -1,11 +1,11 @@
-"""Tests for ivy_lsp.core.workspace.session_overlay."""
+"""Tests for ivy_lsp.core.workspace.unsaved_overlay."""
 
 from __future__ import annotations
 
 import threading
 import time
 
-from ivy_lsp.core.workspace.session_overlay import OverlayEntry, SessionOverlay
+from ivy_lsp.core.workspace.unsaved_overlay import UnsavedDocument, UnsavedOverlay
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -35,13 +35,13 @@ action foo = {
 
 
 # ---------------------------------------------------------------------------
-# OverlayEntry defaults
+# UnsavedDocument defaults
 # ---------------------------------------------------------------------------
 
 
-class TestOverlayEntry:
+class TestUnsavedDocument:
     def test_defaults(self):
-        entry = OverlayEntry()
+        entry = UnsavedDocument()
         assert entry.symbols == []
         assert entry.includes == []
         assert entry.exports is None
@@ -50,14 +50,14 @@ class TestOverlayEntry:
 
 
 # ---------------------------------------------------------------------------
-# SessionOverlay — basic operations
+# UnsavedOverlay — basic operations
 # ---------------------------------------------------------------------------
 
 
-class TestSessionOverlayBasic:
+class TestUnsavedOverlayBasic:
     def test_modify_file_with_content_returns_parsed_symbols(self):
         """Modify file with content, get_effective_symbols returns parsed symbols."""
-        overlay = SessionOverlay()
+        overlay = UnsavedOverlay()
         overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_SYMBOLS)
 
         symbols = overlay.get_effective_symbols("/tmp/test.ivy")
@@ -72,7 +72,7 @@ class TestSessionOverlayBasic:
 
     def test_modify_file_with_content_returns_parsed_includes(self):
         """Modify file with include, get_effective_includes returns include names."""
-        overlay = SessionOverlay()
+        overlay = UnsavedOverlay()
         overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_INCLUDE)
 
         includes = overlay.get_effective_includes("/tmp/test.ivy")
@@ -87,7 +87,7 @@ class TestSessionOverlayBasic:
 export quic.send
 import tls.handshake
 """
-        overlay = SessionOverlay()
+        overlay = UnsavedOverlay()
         overlay.notify_file_change("/tmp/test.ivy", content)
 
         exports = overlay.get_effective_exports("/tmp/test.ivy")
@@ -97,25 +97,25 @@ import tls.handshake
 
 
 # ---------------------------------------------------------------------------
-# dirty_files
+# unsaved_paths
 # ---------------------------------------------------------------------------
 
 
-class TestDirtyFiles:
-    def test_dirty_files_returns_created_and_modified(self):
-        """dirty_files returns every changed file."""
-        overlay = SessionOverlay()
+class TestUnsavedPaths:
+    def test_unsaved_paths_returns_every_changed_file(self):
+        """unsaved_paths returns every changed file."""
+        overlay = UnsavedOverlay()
         overlay.notify_file_change("/tmp/new.ivy", IVY_CONTENT_WITH_INCLUDE)
         overlay.notify_file_change("/tmp/existing.ivy", IVY_CONTENT_WITH_SYMBOLS)
 
-        dirty = overlay.dirty_files()
+        dirty = overlay.unsaved_paths()
         assert "/tmp/new.ivy" in dirty
         assert "/tmp/existing.ivy" in dirty
         assert len(dirty) == 2
 
-    def test_dirty_files_empty_initially(self):
-        overlay = SessionOverlay()
-        assert overlay.dirty_files() == set()
+    def test_unsaved_paths_empty_initially(self):
+        overlay = UnsavedOverlay()
+        assert overlay.unsaved_paths() == set()
 
 
 # ---------------------------------------------------------------------------
@@ -126,13 +126,13 @@ class TestDirtyFiles:
 class TestClear:
     def test_clear_resets_all_state(self):
         """Clear resets all state."""
-        overlay = SessionOverlay()
+        overlay = UnsavedOverlay()
         overlay.notify_file_change("/tmp/new.ivy", IVY_CONTENT_WITH_INCLUDE)
         overlay.notify_file_change("/tmp/mod.ivy", IVY_CONTENT_WITH_SYMBOLS)
 
         overlay.clear()
 
-        assert overlay.dirty_files() == set()
+        assert overlay.unsaved_paths() == set()
         assert overlay.get_effective_symbols("/tmp/new.ivy") is None
         assert overlay.get_effective_symbols("/tmp/mod.ivy") is None
 
@@ -145,24 +145,24 @@ class TestClear:
 class TestEdgeCases:
     def test_unknown_file_returns_none(self):
         """Query for unknown file returns None (fall through to index)."""
-        overlay = SessionOverlay()
+        overlay = UnsavedOverlay()
         assert overlay.get_effective_symbols("/tmp/unknown.ivy") is None
         assert overlay.get_effective_includes("/tmp/unknown.ivy") is None
         assert overlay.get_effective_exports("/tmp/unknown.ivy") is None
 
     def test_modify_nonexistent_file_creates_entry(self):
         """Modify non-existent file creates an entry (implicit create)."""
-        overlay = SessionOverlay()
+        overlay = UnsavedOverlay()
         overlay.notify_file_change("/tmp/brand_new.ivy", IVY_CONTENT_WITH_SYMBOLS)
 
         symbols = overlay.get_effective_symbols("/tmp/brand_new.ivy")
         assert symbols is not None
         assert len(symbols) > 0
-        assert "/tmp/brand_new.ivy" in overlay.dirty_files()
+        assert "/tmp/brand_new.ivy" in overlay.unsaved_paths()
 
     def test_empty_content_returns_empty_symbols(self):
         """Empty content produces an entry with no symbols."""
-        overlay = SessionOverlay()
+        overlay = UnsavedOverlay()
         overlay.notify_file_change("/tmp/empty.ivy", "")
 
         symbols = overlay.get_effective_symbols("/tmp/empty.ivy")
@@ -170,8 +170,8 @@ class TestEdgeCases:
         assert symbols == []
 
     def test_dirty_since_is_set(self):
-        """OverlayEntry.dirty_since is set to approximately now."""
-        overlay = SessionOverlay()
+        """UnsavedDocument.dirty_since is set to approximately now."""
+        overlay = UnsavedOverlay()
         before = time.time()
         overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_SYMBOLS)
         after = time.time()
@@ -188,7 +188,7 @@ class TestEdgeCases:
 class TestThreadSafety:
     def test_concurrent_modifications_dont_crash(self):
         """Concurrent modifications from multiple threads don't crash."""
-        overlay = SessionOverlay()
+        overlay = UnsavedOverlay()
         errors: list = []
         barrier = threading.Barrier(4)
 
@@ -205,7 +205,7 @@ class TestThreadSafety:
             try:
                 barrier.wait(timeout=5)
                 for _ in range(100):
-                    dirty = overlay.dirty_files()
+                    dirty = overlay.unsaved_paths()
                     for path in list(dirty)[:5]:
                         overlay.get_effective_symbols(path)
                         overlay.get_effective_includes(path)
@@ -227,7 +227,7 @@ class TestThreadSafety:
 
     def test_clear_during_writes(self):
         """Clear during concurrent writes doesn't crash."""
-        overlay = SessionOverlay()
+        overlay = UnsavedOverlay()
         errors: list = []
         stop = threading.Event()
 

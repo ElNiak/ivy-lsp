@@ -872,9 +872,9 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
 
         # Notify session overlay of file open (fast Tier 2/3 indexing)
         ws_ctx = getattr(server, "_workspace_context", None)
-        if ws_ctx is not None and hasattr(ws_ctx, "overlay") and source:
+        if ws_ctx is not None and hasattr(ws_ctx, "unsaved_overlay") and source:
             try:
-                ws_ctx.overlay.notify_file_change(filepath, source)
+                ws_ctx.unsaved_overlay.notify_file_change(filepath, source)
             except Exception:
                 logger.debug("Overlay notification failed on open", exc_info=True)
         if (
@@ -902,9 +902,9 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
 
             # Notify session overlay of file change (fast Tier 2/3 indexing)
             ws_ctx = getattr(server, "_workspace_context", None)
-            if ws_ctx is not None and hasattr(ws_ctx, "overlay"):
+            if ws_ctx is not None and hasattr(ws_ctx, "unsaved_overlay"):
                 try:
-                    ws_ctx.overlay.notify_file_change(filepath, source)
+                    ws_ctx.unsaved_overlay.notify_file_change(filepath, source)
                 except Exception:
                     logger.debug("Overlay notification failed", exc_info=True)
             fast_diags = check_structural_issues(source, filepath, server.indexer)

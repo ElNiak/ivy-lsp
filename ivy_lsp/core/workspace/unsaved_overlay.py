@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
-class OverlayEntry:
+class UnsavedDocument:
     """Entry for a modified file in the overlay."""
 
     symbols: List[IvySymbol] = field(default_factory=list)
@@ -40,11 +40,11 @@ class OverlayEntry:
 
 
 # ---------------------------------------------------------------------------
-# SessionOverlay
+# UnsavedOverlay
 # ---------------------------------------------------------------------------
 
 
-class SessionOverlay:
+class UnsavedOverlay:
     """In-memory dirty layer tracking file mutations during a session.
 
     Thread-safe: all mutation methods acquire ``_lock``.  Read methods
@@ -53,7 +53,7 @@ class SessionOverlay:
 
     def __init__(self) -> None:
         """Initialize empty overlay state."""
-        self._modified_files: Dict[str, OverlayEntry] = {}
+        self._modified_files: Dict[str, UnsavedDocument] = {}
         self._lock = threading.Lock()
 
     # -- Mutation methods (acquire lock) ------------------------------------
@@ -62,7 +62,7 @@ class SessionOverlay:
         """Handle file modification.  Fast-indexes content immediately.
 
         Extracts symbols, includes, and exports outside the lock, then
-        stores the resulting ``OverlayEntry`` under the lock.
+        stores the resulting ``UnsavedDocument`` under the lock.
         """
         entry = self._fast_index(path, content)
 
@@ -107,14 +107,14 @@ class SessionOverlay:
             return entry.exports
         return None
 
-    def dirty_files(self) -> Set[str]:
+    def unsaved_paths(self) -> Set[str]:
         """Return all files with overlay entries."""
         return set(self._modified_files.keys())
 
     # -- Internal -----------------------------------------------------------
 
     @staticmethod
-    def _fast_index(path: str, content: str) -> OverlayEntry:
+    def _fast_index(path: str, content: str) -> UnsavedDocument:
         """Extract symbols, includes, and exports using Tier 2/3 only.
 
         Runs *outside* the lock so that extraction does not block
@@ -153,7 +153,7 @@ class SessionOverlay:
             )
             exports = ExportImportInfo(file=path)
 
-        return OverlayEntry(
+        return UnsavedDocument(
             symbols=symbols,
             includes=includes,
             exports=exports,

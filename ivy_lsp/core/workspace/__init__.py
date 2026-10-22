@@ -11,7 +11,7 @@ from ivy_lsp.core.workspace.detection import (
     WorkspaceLayer,
     detect_ivy_workspace,
 )
-from ivy_lsp.core.workspace.session_overlay import OverlayEntry, SessionOverlay
+from ivy_lsp.core.workspace.unsaved_overlay import UnsavedDocument, UnsavedOverlay
 
 __all__ = [
     "ActiveWorkspace",
@@ -21,6 +21,6 @@ __all__ = [
     "WorkspaceConfig",
     "WorkspaceLayer",
     "detect_ivy_workspace",
-    "SessionOverlay",
-    "OverlayEntry",
+    "UnsavedOverlay",
+    "UnsavedDocument",
 ]

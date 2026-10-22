@@ -37,7 +37,7 @@ from ivy_lsp.core.workspace.active_workspace import (
     restore_session_selection,
 )
 from ivy_lsp.core.workspace.detection import WorkspaceConfig, detect_ivy_workspace
-from ivy_lsp.core.workspace.session_overlay import SessionOverlay
+from ivy_lsp.core.workspace.unsaved_overlay import UnsavedOverlay
 from ivy_lsp.infra.utils.hashing import content_unchanged
 
 logger = logging.getLogger(__name__)
@@ -121,7 +121,7 @@ class WorkspaceContext:
         self.project_type = project_type
         self.workspace_config = workspace_config
         self.protocol_indexes: Dict[str, ProtocolIndex] = protocol_indexes or {}
-        self.overlay = SessionOverlay()
+        self.unsaved_overlay = UnsavedOverlay()
         self.active_workspace: ActiveWorkspace = ActiveWorkspace.cleared()
         # False until load_active_workspace has run: until then the cleared
         # selection above is a default, not this session's selection.
