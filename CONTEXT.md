@@ -27,6 +27,15 @@ ready starts nothing and says why.
 _Avoid_: availability on PATH (a console script never runs), install mismatch (a separate gate on
 the tools: the Ivy a process imports differs from the canonical one).
 
+**Include closure**:
+The files one compile reads: the file and every file its includes reach, resolved as the compiler
+resolves them, in the compile's directory and then Ivy's standard library for the file's language
+version. A compile's cache key covers the text it was given, the real path and bytes of every
+other file in its closure, the include names that resolved nowhere, and the compile's directory.
+_Avoid_: include graph (the indexer's stored graph, resolved by the parser's rule, which looks in
+the including file's own directory first and can name a different file), dependencies (a layer's
+dependency layers, or a package's), imports (an Ivy `import` declares an action and reads no file).
+
 ### Unsaved documents
 
 **Unsaved text**:
