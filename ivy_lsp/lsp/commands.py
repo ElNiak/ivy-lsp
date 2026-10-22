@@ -8,7 +8,12 @@ from typing import Any, Dict
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
-from ivy_lsp.core.verification import run_ivy_check, run_ivy_compile, run_ivy_show
+from ivy_lsp.core.ivy_run import (
+    IvyRunner,
+    RunWorkspace,
+    ServerInterpreter,
+    document_diagnostics,
+)
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
 from ivy_lsp.infra.utils import uri_to_path
@@ -16,15 +21,16 @@ from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_p
 from ivy_lsp.lsp.commands_helpers import (
     _collect_all_isolates,
     _detect_isolate_from_params,
+    _editor_result,
     _find_enclosing_test,
-    _ivy_missing_result,
     _redirect_to_enclosing_test,
     _refresh_open_diagnostics_async,
-    _run_runner,
+    _refusal_unless_ready,
     _runner_staging,
     _track_end,
     _track_error,
     _track_start,
+    _work_done_progress,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,49 +38,63 @@ slog = StructuredLogAdapter(logger, {})
 
 
 def register(server: Any) -> None:
-    """Register custom Ivy command handlers."""
+    """Register custom Ivy command handlers, and the runner they start Ivy through.
+
+    ``server.ivy`` is the server's Ivy runner. It reads the include resolver,
+    its staging root and the workspace root when each run starts, so a
+    resolver the indexer builds later is the one a run stages through.
+    """
+
+    def _run_workspace() -> RunWorkspace:
+        staging = _runner_staging(server)
+        indexer = getattr(server, "indexer", None)
+        return RunWorkspace(
+            resolver=staging["resolver"],
+            staging_dir=staging["staging_dir"],
+            workspace_root=getattr(indexer, "_workspace_root", ""),
+        )
+
+    server.ivy = IvyRunner(ServerInterpreter(), _run_workspace)
 
     @server.feature("ivy/verify")
     async def ivy_verify(params) -> Dict[str, Any]:
         uri = params.textDocument.uri
-        filepath = uri_to_path(uri)
+        document = uri_to_path(uri)
         token = getattr(params, "workDoneToken", None)
 
         isolate, _ = _detect_isolate_from_params(server, uri, params)
 
         # Redirect module files to their enclosing test
         filepath, isolate, redirected = _redirect_to_enclosing_test(
-            server, uri, filepath, isolate, "verify"
+            server, uri, document, isolate, "verify"
         )
 
         op_id = _track_start(server, "verify", filepath)
-        missing = _ivy_missing_result("ivy_check", "ivy/verify")
-        if missing is not None:
-            _track_end(server, op_id, missing)
-            return missing
+        refusal = _refusal_unless_ready(server, "check")
+        if refusal is not None:
+            _track_end(server, op_id, refusal)
+            return refusal
         checked_isolate = _validate_ivy_param(isolate) if isolate else None
 
         try:
-            result = await _run_runner(
-                server,
-                token,
-                "ivy_check",
-                run_ivy_check(
+            async with _work_done_progress(server, token, "ivy_check"):
+                run = await server.ivy.check(
                     filepath,
                     isolate=checked_isolate,
                     timeout=get_config().verify_timeout,
                     coi=not (redirected and not isolate),
-                    **_runner_staging(server),
-                ),
-            )
+                )
+            result = _editor_result(run)
             result["isolate"] = isolate
 
-            # Parse output into diagnostics
-            from ivy_lsp.lsp.diagnostics.compute import parse_ivy_check_output
+            # A run of a test reports on every file it includes; the
+            # document shows only its own diagnostics.
+            from ivy_lsp.lsp.diagnostics.compute import diagnostics_from_run
 
-            combined = "\n".join(result["output"])
-            deep_diags_ir = parse_ivy_check_output(combined)
-            deep_diags = [d.to_lsp() for d in deep_diags_ir]
+            deep_diags = [
+                d.to_lsp()
+                for d in diagnostics_from_run(document_diagnostics(run, document))
+            ]
             result["diagnosticCount"] = len(deep_diags)
 
             # Publish merged diagnostics
@@ -121,25 +141,20 @@ def register(server: Any) -> None:
             filepath = enclosing_test
 
         op_id = _track_start(server, "compile", filepath)
-        missing = _ivy_missing_result("ivy_to_cpp", "ivy/compile")
-        if missing is not None:
-            _track_end(server, op_id, missing)
-            return missing
+        refusal = _refusal_unless_ready(server, "compile")
+        if refusal is not None:
+            _track_end(server, op_id, refusal)
+            return refusal
         checked_target = _validate_ivy_param(target)
 
         try:
-            result = await _run_runner(
-                server,
-                token,
-                "ivyc",
-                run_ivy_compile(
+            async with _work_done_progress(server, token, "ivyc"):
+                run = await server.ivy.compile(
                     filepath,
-                    workspace_root=getattr(server.indexer, "_workspace_root", ""),
                     target=checked_target,
                     timeout=get_config().tool_compile_timeout,
-                    **_runner_staging(server),
-                ),
-            )
+                )
+            result = _editor_result(run)
             _track_end(server, op_id, result)
             return result
         except Exception as e:
@@ -177,25 +192,21 @@ def register(server: Any) -> None:
         )
 
         op_id = _track_start(server, "showModel", filepath)
-        missing = _ivy_missing_result("ivy_show", "ivy/showModel")
-        if missing is not None:
-            _track_end(server, op_id, missing)
-            return missing
+        refusal = _refusal_unless_ready(server, "show")
+        if refusal is not None:
+            _track_end(server, op_id, refusal)
+            return refusal
         checked_isolate = _validate_ivy_param(isolate) if isolate else None
 
         try:
-            result = await _run_runner(
-                server,
-                token,
-                "ivy_show",
-                run_ivy_show(
+            async with _work_done_progress(server, token, "ivy_show"):
+                run = await server.ivy.show(
                     filepath,
                     isolate=checked_isolate,
                     timeout=get_config().show_model_timeout,
                     coi=not (redirected and not isolate),
-                    **_runner_staging(server),
-                ),
-            )
+                )
+            result = _editor_result(run)
             result["isolate"] = isolate
             _track_end(server, op_id, result)
             return result

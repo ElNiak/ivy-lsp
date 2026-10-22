@@ -771,18 +771,33 @@ def compute_diagnostics(
 def parse_ivy_check_output(output: str) -> List[IvyDiagnostic]:
     """Parse ivy_check stderr/stdout into IvyDiagnostic IR.
 
-    Uses ``parse_ivy_output`` so the ``source`` field is available for
-    granular code selection:
+    The output is parsed by ``parse_ivy_output`` and converted by
+    :func:`diagnostics_from_run`. Callers at LSP boundaries must call
+    ``.to_lsp()`` on each result.
+    """
+    from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
+
+    return diagnostics_from_run(parse_ivy_output(output))
+
+
+def diagnostics_from_run(entries: List[Dict[str, Any]]) -> List[IvyDiagnostic]:
+    """Convert an Ivy run's diagnostics into IvyDiagnostic IR.
+
+    Each entry's ``source`` selects its code:
     - ``cpp_compiler`` source -> ``ivy.verify.compileError``
     - error severity         -> ``ivy.verify.checkError``
     - warning severity       -> ``ivy.verify.checkWarning``
 
-    Callers at LSP boundaries must call ``.to_lsp()`` on each result.
-    """
-    from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
+    Args:
+        entries: Diagnostics as an Ivy run returns them (``file``, ``line``,
+            ``severity``, ``message``, ``source``).
 
+    Returns:
+        One IvyDiagnostic per entry, spanning its whole line. Callers at LSP
+        boundaries must call ``.to_lsp()`` on each result.
+    """
     diags: List[IvyDiagnostic] = []
-    for entry in parse_ivy_output(output):
+    for entry in entries:
         lineno = max(0, entry["line"] - 1)
         severity_str = entry["severity"]
         source_str = entry.get("source", "ivy_check")

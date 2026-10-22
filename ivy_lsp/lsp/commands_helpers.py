@@ -5,14 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import sys
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, Awaitable, Dict, List, Optional, Sequence, Union
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Union
 
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
-from ivy_lsp.core.environment import ivy_entry_importable
+from ivy_lsp.core.ivy_run import RunResult
 from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
 from ivy_lsp.infra.utils import uri_to_path
 
@@ -21,12 +21,12 @@ slog = StructuredLogAdapter(logger, {})
 
 
 def _runner_staging(server: Any) -> Dict[str, Any]:
-    """Return the ``staging_dir`` and ``resolver`` a runner stages a file with.
+    """Return the ``staging_dir`` and ``resolver`` a run stages a file with.
 
-    The runners of :mod:`ivy_lsp.core.verification` pick the directory Ivy runs
-    in from these two: the file's own layer staging directory in a layered
-    workspace, the flat root only in an unlayered one. The MCP tools pass the
-    same pair, read from the same include resolver.
+    An Ivy run picks the directory Ivy runs in from these two: the file's own
+    layer staging directory in a layered workspace, the flat root only in an
+    unlayered one. The MCP tools pass the same pair, read from the same
+    include resolver.
 
     Args:
         server: The language server.
@@ -43,29 +43,23 @@ def _runner_staging(server: Any) -> Dict[str, Any]:
     }
 
 
-def _ivy_missing_result(module: str, command: str) -> Optional[Dict[str, Any]]:
-    """Return the editor's refusal when ``ivy.<module>`` cannot be imported.
-
-    The runners start Ivy under this server's own interpreter, so Ivy must be
-    importable there; a console script on PATH does not count.
+def _refusal_unless_ready(server: Any, run: str) -> Optional[Dict[str, Any]]:
+    """Return the editor's refusal when *run* cannot start Ivy here.
 
     Args:
-        module: The Ivy entry module, e.g. ``"ivy_check"``.
-        command: The editor command's name, as the refusal names it.
+        server: The language server; ``server.ivy`` is its Ivy runner.
+        run: ``"check"``, ``"compile"`` or ``"show"``.
 
     Returns:
-        None when the module is importable; otherwise a failed result in the
-        shape the editor reads.
+        None when the run is ready; otherwise a failed result in the shape the
+        editor reads, whose message is the runner's readiness sentence.
     """
-    if ivy_entry_importable(module):
+    readiness = server.ivy.readiness()
+    if readiness["ready"][run]:
         return None
     return {
         "success": False,
-        "message": (
-            f"ivy.{module} is not importable by this server's interpreter "
-            f"({sys.executable}). {command} runs Ivy in that interpreter, so "
-            "Ivy must be installed into it."
-        ),
+        "message": readiness["refusal"],
         "output": [],
         "duration": 0.0,
     }
@@ -209,28 +203,23 @@ def _find_enclosing_test(
     return None
 
 
-async def _run_runner(
-    server: Any,
-    token: Optional[Union[str, int]],
-    tool: str,
-    run: Awaitable[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """Await one Ivy runner under work-done progress; return the editor's shape.
+@asynccontextmanager
+async def _work_done_progress(
+    server: Any, token: Optional[Union[str, int]], tool: str
+) -> AsyncIterator[None]:
+    """Report one Ivy run to the client as work-done progress.
 
-    The VS Code extension reads ``success``, ``message``, ``output`` (one
-    string per line) and ``duration``. A runner returns ``success``,
-    ``error_summary``, ``raw_output`` and ``duration_seconds``; this converts
-    one into the other. ``message`` is ``"OK"`` on success and the runner's
-    error summary otherwise.
+    Progress begins with "Running <tool>..." and ends with "Done", also when
+    the run raises. Without a token, or when the client does not support
+    work-done progress, nothing is reported.
 
     Args:
         server: The language server.
         token: The client's work-done progress token, or None.
         tool: The Ivy tool's name, shown in the progress message.
-        run: The runner call, not yet awaited.
 
-    Returns:
-        ``success``, ``message``, ``output`` and ``duration``.
+    Yields:
+        Nothing; the run happens inside the ``async with`` block.
     """
     if token is not None:
         # Skip progress if the client doesn't support work-done progress
@@ -253,7 +242,7 @@ async def _run_runner(
                 token = None  # fall back to no progress
 
     try:
-        result = await run
+        yield
     finally:
         if token is not None:
             try:
@@ -267,11 +256,25 @@ async def _run_runner(
                     exc_info=True,
                 )
 
+
+def _editor_result(run: RunResult) -> Dict[str, Any]:
+    """Return an Ivy run in the shape the VS Code extension reads.
+
+    The extension reads ``success``, ``message``, ``output`` (one string per
+    line) and ``duration``. ``message`` is ``"OK"`` on success and the run's
+    error summary otherwise.
+
+    Args:
+        run: The Ivy run's result.
+
+    Returns:
+        ``success``, ``message``, ``output`` and ``duration``.
+    """
     return {
-        "success": result["success"],
-        "message": "OK" if result["success"] else result["error_summary"],
-        "output": result["raw_output"].splitlines(),
-        "duration": result["duration_seconds"],
+        "success": run["success"],
+        "message": "OK" if run["success"] else run["error_summary"],
+        "output": run["raw_output"].splitlines(),
+        "duration": run["duration_seconds"],
     }
 
 
