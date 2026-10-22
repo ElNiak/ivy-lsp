@@ -260,7 +260,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.core.workspace.detection", "_resolve_git_worktree"),
             ("ivy_lsp.core.workspace.detection", "_walk_down_for_marker"),
             ("ivy_lsp.core.workspace.detection", "_walk_up_for_marker"),
-            ("ivy_lsp.core.workspace.session_overlay", "_created_files"),
             ("ivy_lsp.core.workspace.session_overlay", "_lock"),
             ("ivy_lsp.core.workspace.session_overlay", "_modified_files"),
         }

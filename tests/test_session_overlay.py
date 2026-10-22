@@ -55,24 +55,6 @@ class TestOverlayEntry:
 
 
 class TestSessionOverlayBasic:
-    def test_create_file_returns_empty_symbols(self):
-        """Create file, get_effective_symbols returns empty (no content yet)."""
-        overlay = SessionOverlay()
-        overlay.notify_file_create("/tmp/test.ivy")
-
-        symbols = overlay.get_effective_symbols("/tmp/test.ivy")
-        assert symbols is not None
-        assert symbols == []
-
-    def test_create_file_returns_empty_includes(self):
-        """Create file, get_effective_includes returns empty (no content yet)."""
-        overlay = SessionOverlay()
-        overlay.notify_file_create("/tmp/test.ivy")
-
-        includes = overlay.get_effective_includes("/tmp/test.ivy")
-        assert includes is not None
-        assert includes == []
-
     def test_modify_file_with_content_returns_parsed_symbols(self):
         """Modify file with content, get_effective_symbols returns parsed symbols."""
         overlay = SessionOverlay()
@@ -113,45 +95,6 @@ import tls.handshake
         assert "quic.send" in exports.exports
         assert "tls.handshake" in exports.imports
 
-    def test_delete_file_is_deleted_returns_true(self):
-        """Delete file, is_deleted returns True."""
-        overlay = SessionOverlay()
-        overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_SYMBOLS)
-        overlay.notify_file_delete("/tmp/test.ivy")
-
-        assert overlay.is_deleted("/tmp/test.ivy") is True
-
-    def test_deleted_file_symbols_returns_empty_list(self):
-        """Deleted file returns empty lists (not None) for symbols."""
-        overlay = SessionOverlay()
-        overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_SYMBOLS)
-        overlay.notify_file_delete("/tmp/test.ivy")
-
-        symbols = overlay.get_effective_symbols("/tmp/test.ivy")
-        assert symbols is not None  # Must NOT be None (would cause fallthrough)
-        assert symbols == []
-
-    def test_deleted_file_includes_returns_empty_list(self):
-        """Deleted file returns empty list (not None) for includes."""
-        overlay = SessionOverlay()
-        overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_INCLUDE)
-        overlay.notify_file_delete("/tmp/test.ivy")
-
-        includes = overlay.get_effective_includes("/tmp/test.ivy")
-        assert includes is not None
-        assert includes == []
-
-    def test_deleted_file_exports_returns_empty_info(self):
-        """Deleted file returns empty ExportImportInfo (not None)."""
-        overlay = SessionOverlay()
-        overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_SYMBOLS)
-        overlay.notify_file_delete("/tmp/test.ivy")
-
-        exports = overlay.get_effective_exports("/tmp/test.ivy")
-        assert exports is not None
-        assert exports.exports == []
-        assert exports.imports == []
-
 
 # ---------------------------------------------------------------------------
 # dirty_files
@@ -160,26 +103,15 @@ import tls.handshake
 
 class TestDirtyFiles:
     def test_dirty_files_returns_created_and_modified(self):
-        """dirty_files returns all created + modified files."""
+        """dirty_files returns every changed file."""
         overlay = SessionOverlay()
-        overlay.notify_file_create("/tmp/new.ivy")
+        overlay.notify_file_change("/tmp/new.ivy", IVY_CONTENT_WITH_INCLUDE)
         overlay.notify_file_change("/tmp/existing.ivy", IVY_CONTENT_WITH_SYMBOLS)
 
         dirty = overlay.dirty_files()
         assert "/tmp/new.ivy" in dirty
         assert "/tmp/existing.ivy" in dirty
         assert len(dirty) == 2
-
-    def test_dirty_files_excludes_deleted(self):
-        """Deleted files are removed from dirty_files."""
-        overlay = SessionOverlay()
-        overlay.notify_file_change("/tmp/a.ivy", IVY_CONTENT_WITH_SYMBOLS)
-        overlay.notify_file_change("/tmp/b.ivy", IVY_CONTENT_WITH_SYMBOLS)
-        overlay.notify_file_delete("/tmp/a.ivy")
-
-        dirty = overlay.dirty_files()
-        assert "/tmp/a.ivy" not in dirty
-        assert "/tmp/b.ivy" in dirty
 
     def test_dirty_files_empty_initially(self):
         overlay = SessionOverlay()
@@ -195,14 +127,12 @@ class TestClear:
     def test_clear_resets_all_state(self):
         """Clear resets all state."""
         overlay = SessionOverlay()
-        overlay.notify_file_create("/tmp/new.ivy")
+        overlay.notify_file_change("/tmp/new.ivy", IVY_CONTENT_WITH_INCLUDE)
         overlay.notify_file_change("/tmp/mod.ivy", IVY_CONTENT_WITH_SYMBOLS)
-        overlay.notify_file_delete("/tmp/del.ivy")
 
         overlay.clear()
 
         assert overlay.dirty_files() == set()
-        assert overlay.is_deleted("/tmp/del.ivy") is False
         assert overlay.get_effective_symbols("/tmp/new.ivy") is None
         assert overlay.get_effective_symbols("/tmp/mod.ivy") is None
 
@@ -219,64 +149,16 @@ class TestEdgeCases:
         assert overlay.get_effective_symbols("/tmp/unknown.ivy") is None
         assert overlay.get_effective_includes("/tmp/unknown.ivy") is None
         assert overlay.get_effective_exports("/tmp/unknown.ivy") is None
-        assert overlay.is_deleted("/tmp/unknown.ivy") is False
 
     def test_modify_nonexistent_file_creates_entry(self):
         """Modify non-existent file creates an entry (implicit create)."""
         overlay = SessionOverlay()
         overlay.notify_file_change("/tmp/brand_new.ivy", IVY_CONTENT_WITH_SYMBOLS)
 
-        # Should be in modified (not created), but accessible.
         symbols = overlay.get_effective_symbols("/tmp/brand_new.ivy")
         assert symbols is not None
         assert len(symbols) > 0
         assert "/tmp/brand_new.ivy" in overlay.dirty_files()
-
-    def test_create_then_modify_updates_created_entry(self):
-        """Create file then modify it updates the created entry."""
-        overlay = SessionOverlay()
-        overlay.notify_file_create("/tmp/test.ivy")
-
-        # Initially empty.
-        symbols = overlay.get_effective_symbols("/tmp/test.ivy")
-        assert symbols == []
-
-        # Now modify with content.
-        overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_SYMBOLS)
-
-        symbols = overlay.get_effective_symbols("/tmp/test.ivy")
-        assert symbols is not None
-        assert len(symbols) > 0
-
-        # Should still be in _created_files, not _modified_files.
-        assert "/tmp/test.ivy" in overlay._created_files
-        assert "/tmp/test.ivy" not in overlay._modified_files
-
-    def test_delete_then_recreate(self):
-        """Delete then recreate a file un-deletes it."""
-        overlay = SessionOverlay()
-        overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_SYMBOLS)
-        overlay.notify_file_delete("/tmp/test.ivy")
-        assert overlay.is_deleted("/tmp/test.ivy") is True
-
-        overlay.notify_file_create("/tmp/test.ivy")
-        assert overlay.is_deleted("/tmp/test.ivy") is False
-        # It should now be in created_files with an empty entry.
-        symbols = overlay.get_effective_symbols("/tmp/test.ivy")
-        assert symbols is not None
-        assert symbols == []
-
-    def test_modify_after_delete_undeletes(self):
-        """Modifying a deleted file un-deletes it."""
-        overlay = SessionOverlay()
-        overlay.notify_file_delete("/tmp/test.ivy")
-        assert overlay.is_deleted("/tmp/test.ivy") is True
-
-        overlay.notify_file_change("/tmp/test.ivy", IVY_CONTENT_WITH_SYMBOLS)
-        assert overlay.is_deleted("/tmp/test.ivy") is False
-        symbols = overlay.get_effective_symbols("/tmp/test.ivy")
-        assert symbols is not None
-        assert len(symbols) > 0
 
     def test_empty_content_returns_empty_symbols(self):
         """Empty content produces an entry with no symbols."""
@@ -315,10 +197,7 @@ class TestThreadSafety:
                 barrier.wait(timeout=5)
                 for i in range(50):
                     path = f"/tmp/file_{idx}_{i}.ivy"
-                    overlay.notify_file_create(path)
                     overlay.notify_file_change(path, f"type t{idx}_{i} = {{a, b}}\n")
-                    if i % 3 == 0:
-                        overlay.notify_file_delete(path)
             except Exception as exc:
                 errors.append(exc)
 
@@ -330,7 +209,6 @@ class TestThreadSafety:
                     for path in list(dirty)[:5]:
                         overlay.get_effective_symbols(path)
                         overlay.get_effective_includes(path)
-                        overlay.is_deleted(path)
             except Exception as exc:
                 errors.append(exc)
 
