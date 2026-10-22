@@ -16,6 +16,24 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- The compile cache is keyed on a compile's include closure: the file's text and every
+  file its includes reach, resolved as the compiler resolves them (the compile's
+  directory, then Ivy's standard library for the file's `#lang` version), each by its
+  real path and the hash of its bytes. An edit to any included file, made by any means,
+  makes the next compile of the file run afresh. The key was the file's own text only,
+  so an edit the Language Server never heard of (a shell, a git checkout, another
+  session), or one made while a compile ran, was served the old compile for up to
+  `compile_cache_ttl`. The closure is walked when a compile is submitted and again
+  before its result is delivered: a result whose closure changed in between is
+  delivered but not cached, and a closure file that cannot be read or lexed leaves the
+  compile uncached. The MCP process's compile manager (`ivy_assumptions`) caches again,
+  with `compile_cache_ttl`, which now only bounds an entry's age. The compiled-model
+  command (`ivy/compiledModel`) and the bulk compile's start estimate count an entry
+  only while its closure is unchanged, and the on-save compile enriches the
+  requirement graph from the record it delivered (`CompileResult.ir`), never from a
+  lookup by path. Each walk lexes every closure file with Ivy's lexer: about 0.45 to
+  0.6 s on QUIC and apt tests (about 1 s per compile, two walks) and about 0.1 s on
+  bgp and minip tests.
 
 - A save's deep check runs through the server's Ivy runner, on the document or the
   test that includes it, and the document shows only the diagnostics whose file is its
