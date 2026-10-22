@@ -37,7 +37,7 @@ from ivy_lsp.core.workspace.active_workspace import (
     restore_session_selection,
 )
 from ivy_lsp.core.workspace.detection import WorkspaceConfig, detect_ivy_workspace
-from ivy_lsp.core.workspace.session_overlay import SessionOverlay, TestScopeView
+from ivy_lsp.core.workspace.session_overlay import SessionOverlay
 from ivy_lsp.infra.utils.hashing import content_unchanged
 
 logger = logging.getLogger(__name__)
@@ -122,7 +122,6 @@ class WorkspaceContext:
         self.workspace_config = workspace_config
         self.protocol_indexes: Dict[str, ProtocolIndex] = protocol_indexes or {}
         self.overlay = SessionOverlay()
-        self.active_views: Dict[str, TestScopeView] = {}
         self.active_workspace: ActiveWorkspace = ActiveWorkspace.cleared()
         # False until load_active_workspace has run: until then the cleared
         # selection above is a default, not this session's selection.
@@ -453,29 +452,6 @@ class WorkspaceContext:
             if scope is not None:
                 return scope
         return None
-
-    def create_view(self, name: str, test_name: str) -> Optional[TestScopeView]:
-        """Create a scoped view for a test, returns None if scope not found.
-
-        Args:
-            name: Unique name for this view (used as key in ``active_views``).
-            test_name: The test name to scope the view to.
-
-        Returns:
-            A :class:`TestScopeView` if the test scope exists, else ``None``.
-        """
-        scope = self.get_test_scope(test_name)
-        if scope is None:
-            return None
-        # Determine protocol from scope
-        protocol = ""
-        for proto_name, proto_idx in self.protocol_indexes.items():
-            if test_name in proto_idx.scopes:
-                protocol = proto_name
-                break
-        view = TestScopeView(name, test_name, protocol, scope, self.overlay)
-        self.active_views[name] = view
-        return view
 
 
 # ---------------------------------------------------------------------------

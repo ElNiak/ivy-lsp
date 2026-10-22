@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set
 
-from ivy_lsp.core.analysis.test_scope import ExportImportInfo, TestScope
+from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 from ivy_lsp.core.parsing.symbols import IvySymbol
 
 logger = logging.getLogger(__name__)
@@ -221,75 +221,3 @@ class SessionOverlay:
             completeness=completeness,
             dirty_since=now,
         )
-
-
-# ---------------------------------------------------------------------------
-# TestScopeView
-# ---------------------------------------------------------------------------
-
-
-class TestScopeView:
-    """Lightweight filter over index+overlay for one test's transitive closure.
-
-    Provides a scoped view of workspace data filtered to a specific test's
-    include closure. When overlay files are dirty, the view reports stale.
-    """
-
-    def __init__(
-        self,
-        name: str,
-        test_name: str,
-        protocol: str,
-        scope: TestScope,
-        overlay: SessionOverlay,
-    ) -> None:
-        """Initialize a scoped view for a specific test."""
-        self.name = name
-        self.test_name = test_name
-        self.protocol = protocol
-        self._scope = scope
-        self._overlay = overlay
-        self._is_stale = False
-
-    @property
-    def is_stale(self) -> bool:
-        """True if overlay has touched a file in this scope."""
-        for path in self._overlay.dirty_files():
-            if self._scope.is_file_in_scope(path):
-                return True
-        return self._is_stale
-
-    def files_in_scope(self) -> List[str]:
-        """Return all files in scope, including overlay additions."""
-        base = set(self._scope.include_closure)
-        # Add overlay files that might be relevant (new files)
-        for path in self._overlay.dirty_files():
-            if self._scope.is_file_in_scope(path):
-                base.add(path)
-        # Remove deleted files
-        base = {f for f in base if not self._overlay.is_deleted(f)}
-        return sorted(base)
-
-    def symbols_in_scope(self) -> List[IvySymbol]:
-        """Return symbols from all files in scope, preferring overlay data."""
-        symbols: List[IvySymbol] = []
-        for path in self.files_in_scope():
-            overlay_syms = self._overlay.get_effective_symbols(path)
-            if overlay_syms is not None:
-                symbols.extend(overlay_syms)
-            # When overlay_syms is None, caller should fall through to index
-        return symbols
-
-    def refresh(self) -> None:
-        """Mark the view as fresh (acknowledge overlay changes)."""
-        self._is_stale = False
-
-    def completeness(self) -> str:
-        """'complete' if all files exist and are indexed, else 'partial' or 'building'."""
-        files = self.files_in_scope()
-        if not files:
-            return "building"
-        for path in files:
-            if self._overlay.is_deleted(path):
-                return "partial"
-        return "complete"

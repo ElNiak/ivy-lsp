@@ -11,11 +11,7 @@ from ivy_lsp.core.workspace.detection import (
     WorkspaceLayer,
     detect_ivy_workspace,
 )
-from ivy_lsp.core.workspace.session_overlay import (
-    OverlayEntry,
-    SessionOverlay,
-    TestScopeView,
-)
+from ivy_lsp.core.workspace.session_overlay import OverlayEntry, SessionOverlay
 
 __all__ = [
     "ActiveWorkspace",
@@ -26,6 +22,5 @@ __all__ = [
     "WorkspaceLayer",
     "detect_ivy_workspace",
     "SessionOverlay",
-    "TestScopeView",
     "OverlayEntry",
 ]
