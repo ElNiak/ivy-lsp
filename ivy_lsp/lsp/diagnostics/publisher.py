@@ -24,14 +24,20 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
+from ivy_lsp.core.ivy_run import document_diagnostics
 from ivy_lsp.core.patterns import EXPORT_RE as _EXPORT_RE
 from ivy_lsp.infra.config import get_config
-from ivy_lsp.infra.observability.core import LogCategory, log_phase
+from ivy_lsp.infra.observability.core import (
+    LogCategory,
+    LogEvent,
+    StructuredLogAdapter,
+    log_phase,
+)
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.lsp.diagnostics.compute import (
     check_structural_issues,
     compute_diagnostics,
-    run_deep_diagnostics,
+    diagnostics_from_run,
 )
 
 logger = logging.getLogger(__name__)
@@ -1056,10 +1062,7 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
 
         async def _deep():
             try:
-                from ivy_lsp.lsp.commands_helpers import (
-                    _find_enclosing_test,
-                    _runner_staging,
-                )
+                from ivy_lsp.lsp.commands_helpers import _find_enclosing_test
 
                 enclosing = _find_enclosing_test(server, filepath)
                 if enclosing is not None:
@@ -1079,9 +1082,31 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                     return
                 else:
                     deep_filepath = filepath
-                deep = await run_deep_diagnostics(
-                    deep_filepath, **_runner_staging(server)
-                )
+                result = await server.ivy.check(deep_filepath, timeout=30.0)
+                if result["timed_out"]:
+                    StructuredLogAdapter(logger, {}).warning(
+                        "Deep diagnostics timed out for %s",
+                        deep_filepath,
+                        extra={
+                            "event": LogEvent(
+                                LogCategory.DIAGNOSTIC,
+                                "diagnostics",
+                                {"filepath": deep_filepath},
+                            )
+                        },
+                    )
+                # A check that cannot run or timed out leaves no deep diagnostics.
+                # A run of a test reports on every file it includes: the document
+                # shows those whose file is its own, and those that name no file.
+                if result["cannot_run"] or result["timed_out"]:
+                    deep = []
+                else:
+                    deep = [
+                        d.to_lsp()
+                        for d in diagnostics_from_run(
+                            document_diagnostics(result, filepath)
+                        )
+                    ]
                 server.diagnostic_cache.update_deep(uri, deep)
                 _publish_cached(uri, doc_version, diags + deep)
                 # Notify pull-mode clients to re-request diagnostics

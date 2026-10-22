@@ -27,6 +27,7 @@ from ivy_lsp.core.adapters.null_adapter import (
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.scope_manager import OpenCheck, ReindexPass
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+from ivy_lsp.core.ivy_run import IvyRunner, ProcessRun, RunWorkspace
 from ivy_lsp.core.parsing import parser_session
 from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 from ivy_lsp.core.parsing.tiered_extractor import tier1_available
@@ -35,7 +36,9 @@ from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.workspace.unsaved_overlay import UnsavedOverlay
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability.core import call_context, get_call_id
+from ivy_lsp.lsp import commands_helpers
 from ivy_lsp.lsp.diagnostics import publisher as pub_module
+from tests.helpers.scripted_interpreter import ScriptedInterpreter
 from tests.test_index_build_lock import _CountingLock
 from tests.test_pull_diagnostics import (
     _make_diag,
@@ -156,6 +159,23 @@ def _server_with(indexer: MagicMock):
     server.indexer = indexer
     handlers, _ = _register_handlers(server)
     return server, handlers
+
+
+class _GatedInterpreter(ScriptedInterpreter):
+    """A scripted interpreter whose runs end only once ``may_finish`` is set."""
+
+    def __init__(self, *output: str, **kwargs) -> None:
+        super().__init__(*output, **kwargs)
+        self.may_finish = asyncio.Event()
+
+    async def run(self, argv, **kwargs) -> ProcessRun:
+        await self.may_finish.wait()
+        return await super().run(argv, **kwargs)
+
+
+def _give_runner(server, interpreter: ScriptedInterpreter) -> None:
+    """Give *server* the Ivy runner a save checks through, on *interpreter*."""
+    server.ivy = IvyRunner(interpreter, lambda: RunWorkspace(None, None, ""))
 
 
 def _event(handlers, method: str, uri: str = URI):
@@ -923,20 +943,12 @@ class TestDeepDiagnosticsAndARepublishCompose:
         """Return a server whose save runs a scripted deep check and republishes.
 
         The fast diagnostics read ``first`` for the save and ``fresh`` for the
-        republish; the deep check returns ``deep`` once ``deep_may_land`` is set.
+        republish; the deep check reports ``deep`` once ``deep_may_land`` is set.
         """
-        deep_may_land = asyncio.Event()
-
-        async def run_deep(_path, staging_dir=None, resolver=None):
-            await deep_may_land.wait()
-            return [_make_diag("deep")]
 
         def compute(_parser, _source, _filepath, _indexer, _model, parse_result):
             return [_make_diag("fresh" if parse_result is not None else "first")]
 
-        from ivy_lsp.lsp import commands_helpers
-
-        monkeypatch.setattr(pub_module, "run_deep_diagnostics", run_deep)
         monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
         monkeypatch.setattr(commands_helpers, "_find_enclosing_test", lambda *a: None)
 
@@ -944,10 +956,12 @@ class TestDeepDiagnosticsAndARepublishCompose:
         indexer.indexed_parse.return_value = MagicMock(success=True)
         gate = script.gate("includers") if includers_gate else None
         server, handlers = _server_with(indexer)
+        interpreter = _GatedInterpreter("saved.ivy:2: error: deep", ok=False)
+        _give_runner(server, interpreter)
         doc = server.workspace.get_text_document.return_value
         doc.source = "#lang ivy1.7\nexport action send\n"
         server.workspace.text_documents = {URI: doc}
-        return server, handlers, deep_may_land, gate
+        return server, handlers, interpreter.may_finish, gate
 
     @staticmethod
     def _published(server) -> list[list[str]]:
@@ -1924,3 +1938,122 @@ class TestACloseOfUnsavedTextReReadsTheDisk:
 
         # The open read the clock at 1, the close's analysis at 2.
         assert closing.indexer.check_unchanged_open.call_args.args[2] == 2
+
+
+# ===========================================================================
+# 12. A save's deep check: the including test, the document's own diagnostics
+# ===========================================================================
+
+
+class TestASavesDeepCheck:
+    """A save checks the test that includes the document, through the Ivy runner.
+
+    A run of a test reports on every file it includes; the document shows the
+    diagnostics whose file is its own, and those that name no file. A check
+    that cannot run or times out leaves the document no deep diagnostics.
+    """
+
+    TEST = "/ws/test.ivy"
+
+    def _saved_module(self, monkeypatch, interpreter: ScriptedInterpreter):
+        """Return a server whose saved document is a module the test includes."""
+        monkeypatch.setattr(
+            commands_helpers, "_find_enclosing_test", lambda *a: self.TEST
+        )
+        monkeypatch.setattr(
+            pub_module, "compute_diagnostics", lambda *a: [_make_diag("fast")]
+        )
+        indexer, _script = _make_indexer()
+        server, handlers = _server_with(indexer)
+        _give_runner(server, interpreter)
+        return server, handlers
+
+    @staticmethod
+    def _published(server) -> list[list[str]]:
+        calls = server.text_document_publish_diagnostics.call_args_list
+        return [[d.message for d in call.args[0].diagnostics] for call in calls]
+
+    async def _save_and_check(self, server, handlers) -> None:
+        """Save, then wait for the fast publish and the deep check's."""
+        published = len(self._published(server))
+        await _save(handlers)
+        await _until(lambda: len(self._published(server)) == published + 2)
+
+    @pytest.mark.asyncio
+    async def test_the_module_shows_its_own_and_the_fileless_diagnostics(
+        self, monkeypatch
+    ):
+        server, handlers = self._saved_module(
+            monkeypatch,
+            ScriptedInterpreter(
+                "test.ivy:3: error: elsewhere",
+                "saved.ivy:5: error: here",
+                "ValueError: no file named",
+                ok=False,
+            ),
+        )
+
+        await self._save_and_check(server, handlers)
+
+        last = server.text_document_publish_diagnostics.call_args.args[0]
+        assert [d.message for d in last.diagnostics] == [
+            "fast",
+            "here",
+            "ValueError: no file named",
+        ]
+        assert [d.range.start.line for d in last.diagnostics[1:]] == [4, 0]
+
+    @pytest.mark.asyncio
+    async def test_the_check_runs_on_the_including_test_for_30_s(self, monkeypatch):
+        interpreter = ScriptedInterpreter()
+        server, handlers = self._saved_module(monkeypatch, interpreter)
+
+        await self._save_and_check(server, handlers)
+
+        [call] = interpreter.calls
+        assert call.argv[-1] == "test.ivy"
+        assert call.timeout == 30.0
+
+    @pytest.mark.asyncio
+    async def test_ivy_that_cannot_run_starts_nothing_and_leaves_no_deep_diagnostics(
+        self, monkeypatch
+    ):
+        interpreter = ScriptedInterpreter(missing={"ivy_check"})
+        server, handlers = self._saved_module(monkeypatch, interpreter)
+
+        await self._save_and_check(server, handlers)
+
+        assert interpreter.calls == []
+        assert self._published(server) == [["fast"], ["fast"]]
+        assert server.diagnostic_cache.get(URI).deep_diagnostics == []
+        server.workspace_diagnostic_refresh.assert_called_with(None)
+
+    @pytest.mark.asyncio
+    async def test_a_timed_out_check_clears_the_last_saves_deep_diagnostics(
+        self, monkeypatch, caplog
+    ):
+        interpreter = ScriptedInterpreter("saved.ivy:5: error: here", ok=False)
+        server, handlers = self._saved_module(monkeypatch, interpreter)
+        await self._save_and_check(server, handlers)
+        assert self._published(server)[-1] == ["fast", "here"]
+        interpreter.reply = ProcessRun(
+            ok=False,
+            output_lines=["saved.ivy:7: error: partial"],
+            message="Timed out after 30.0s",
+            duration=30.0,
+            timed_out=True,
+        )
+        server.workspace_diagnostic_refresh.reset_mock()
+
+        with caplog.at_level(logging.WARNING, logger="ivy_lsp.lsp.diagnostics"):
+            await self._save_and_check(server, handlers)
+
+        # The same text again: the cache held the first save's deep list.
+        assert self._published(server)[-1] == ["fast"]
+        assert server.diagnostic_cache.get(URI).deep_diagnostics == []
+        server.workspace_diagnostic_refresh.assert_called_with(None)
+        assert [
+            r.levelno
+            for r in caplog.records
+            if f"Deep diagnostics timed out for {self.TEST}" in r.getMessage()
+        ] == [logging.WARNING]
