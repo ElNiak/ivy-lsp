@@ -105,6 +105,13 @@ CLAUDE_UNDETERMINED = "undetermined"
 def _ps_start_utc(pid: int) -> tuple[str | None, str]:
     """Ask ``ps`` when ``pid`` started; "no such process" is not "no answer".
 
+    ``ps`` runs in UTC and the C locale. It orders ``lstart`` by the locale it
+    is handed, and Claude Code records ``procStart`` month first whatever the
+    user's locale: under ``LANG=en_NZ.UTF-8`` ``ps`` prints
+    ``Wed 21 Oct 14:46:43 2026`` where the record holds
+    ``Wed Oct 21 14:46:43 2026``. ``LC_ALL=C`` gives the record's order,
+    whichever of ``LC_ALL``, ``LC_TIME`` or ``LANG`` the process inherited.
+
     Returns:
         ``(start, "")`` with the whitespace-normalised UTC start time when
         ``ps`` printed one. Otherwise ``(None, why)``: :data:`CLAUDE_ABSENT`
@@ -119,7 +126,7 @@ def _ps_start_utc(pid: int) -> tuple[str | None, str]:
             capture_output=True,
             text=True,
             timeout=2,
-            env={**os.environ, "TZ": "UTC"},
+            env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
         )
     except (OSError, subprocess.SubprocessError):
         return None, CLAUDE_UNDETERMINED

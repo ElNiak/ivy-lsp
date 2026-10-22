@@ -365,6 +365,14 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A Language Server confirms its own Claude Code process again, whatever the user's
+  locale. The engine compares Claude Code's record of a process's start, written
+  month first (`Wed Oct 21 14:46:43 2026`), with `ps -o lstart=`, which ran in the
+  inherited locale and under a day-first one such as `en_NZ.UTF-8` printed
+  `Wed 21 Oct 14:46:43 2026`. So no process was confirmed: a Language Server wrote
+  no MCP session slot, the MCP server never confirmed its owner, and the engine's
+  session id fell past Claude Code's record to the shared hint. `ps` now runs with
+  `LC_ALL=C` beside `TZ=UTC`, as the plugin's reader already does.
 - A syntax error is published at its own line. Ivy's parser raises
   `ParseError(lineno, token, message)` with `.lineno` a plain int and the text in
   `.message`, which `_convert_error_to_diagnostic` read as neither form it knew, so

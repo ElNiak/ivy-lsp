@@ -20,6 +20,7 @@ from ivy_lsp.infra.observability.session import (
     CLAUDE_UNDETERMINED,
     claude_process_state,
     process_start_utc,
+    read_claude_session_record,
 )
 
 pytestmark = pytest.mark.unit
@@ -182,3 +183,59 @@ class TestProcessStartKeepsItsAnswers:
         _fake_ps(monkeypatch, **ps)
 
         assert process_start_utc(_PID) is None
+
+
+#: A ``ps`` that prints ``lstart`` as the real one does: the month before the day
+#: under the C or POSIX locale, the day before the month under ``en_NZ`` and its
+#: like (measured on macOS with ``LANG=en_NZ.UTF-8``: ``Wed 21 Oct 14:46:43 2026``
+#: against Claude Code's ``Wed Oct 21 14:46:43 2026``). ``LC_ALL`` decides before
+#: ``LC_TIME``, and ``LC_TIME`` before ``LANG``.
+_LOCALE_PS = """#!/bin/sh
+locale="${LC_ALL:-${LC_TIME:-${LANG:-C}}}"
+case "$locale" in
+    C|C.*|POSIX) echo "Mon Oct  5 10:12:49 2026" ;;
+    *) echo "Mon  5 Oct 10:12:49 2026" ;;
+esac
+"""
+
+_LOCALE_VARIABLES = ("LANG", "LC_TIME", "LC_ALL")
+
+
+@pytest.fixture(params=_LOCALE_VARIABLES)
+def day_first_locale(request, tmp_path, monkeypatch):
+    """A ``ps`` on ``PATH`` that answers by its locale, under a day-first locale.
+
+    The locale is inherited through one variable at a time, with the other two
+    unset, so a machine that exports ``LC_ALL=C`` passes nothing by itself.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ps = bin_dir / "ps"
+    ps.write_text(_LOCALE_PS)
+    ps.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    for name in _LOCALE_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(request.param, "en_NZ.UTF-8")
+
+
+@pytest.mark.usefixtures("day_first_locale")
+class TestTheStartIsReadInTheRecordsFormWhateverTheLocale:
+    """Claude Code records ``procStart`` month first, whatever the user's locale.
+
+    Read day first, the live start never equals the record: no Claude Code
+    process is confirmed, and no session id is read from its record.
+    """
+
+    def test_the_live_start_reads_month_first(self):
+        assert process_start_utc(_PID) == "Mon Oct 5 10:12:49 2026"
+
+    def test_a_month_first_record_is_confirmed(self, sessions_dir):
+        _write_record(sessions_dir)
+
+        assert claude_process_state(_PID) == CLAUDE_CONFIRMED
+
+    def test_a_month_first_record_gives_its_session_id(self, sessions_dir):
+        _write_record(sessions_dir)
+
+        assert read_claude_session_record(_PID) == "a-session-id"
