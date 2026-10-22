@@ -16,6 +16,11 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- Importing the engine no longer builds its configuration. A parser session reads the
+  configured lock timeout (`IVY_LSP_LOCK_TIMEOUT`, or `lock_timeout` in `.ivy-lsp.yaml`)
+  when it is built, not once when `ivy_lsp.core.parsing.parser_session` is imported, so a
+  session built after the configuration is rebuilt waits the new value. The module
+  constant `_DEFAULT_LOCK_TIMEOUT` is removed.
 - The compile cache is keyed on a compile's include closure: the file's text and every
   file its includes reach, resolved as the compiler resolves them (the compile's
   directory, then Ivy's standard library for the file's `#lang` version), each by its
