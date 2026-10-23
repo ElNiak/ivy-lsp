@@ -5,10 +5,10 @@ when a term here conflicts with wording in a docstring, a comment, the README or
 wins and the other should be corrected. The plugin that drives the engine keeps its own glossary,
 and a term defined there keeps its meaning there.
 
-It currently covers how the engine runs Ivy, under "Running Ivy"; what it answers about a document the
-client has not saved, under "Unsaved documents"; how it refreshes the workspace, under "Refreshing the
-workspace"; and where it serves its MCP tools, under "Serving the tools". Add other areas here as they are
-settled, never in a docstring.
+It currently covers how the engine runs Ivy, under "Running Ivy"; what it counts as a test, under
+"Tests"; what it answers about a document the client has not saved, under "Unsaved documents"; how it
+refreshes the workspace, under "Refreshing the workspace"; and where it serves its MCP tools, under
+"Serving the tools". Add other areas here as they are settled, never in a docstring.
 
 ## Language
 
@@ -43,6 +43,31 @@ or its own file on disk no longer holds the text it compiled, when it held it at
 the compile manager withdrew it (superseded by a submission of the same file asked for later, or
 cancelled). Re-analysing a file, or holding unsaved text, never makes a compile result stale.
 _Avoid_: generation (the re-index's event counter), outdated.
+
+### Tests
+
+**Test entry point**:
+A file placed and named as a test (a folder on its path ends in `_tests`, its name contains `_test`)
+such that a file its includes reach in the include graph has exports. The engine compiles it as a
+tester.
+_Avoid_: test file (`list_test_files` lists every test scope, harnesses included), file with exports (a
+harness has them; a stream test has none of its own), entry file.
+
+**Test scope**:
+The files a test entry point's or a verification harness's includes reach in the include graph, and
+their exports.
+_Avoid_: include closure (what one compile reads, resolved as the compiler resolves; a scope is built
+from the include graph), mirror (the endpoint view built from a scope).
+
+**Test base**:
+A file with its own export lines that tests include, such as `quic_server_test.ivy`; it is itself a
+test entry point.
+_Avoid_: shared test, test helper (a test base is itself a test entry point).
+
+**Verification harness**:
+A file with its own export lines outside the test placement; it is verified, never compiled as a
+tester.
+_Avoid_: verification test, test (it is never compiled as a tester).
 
 ### Unsaved documents
 

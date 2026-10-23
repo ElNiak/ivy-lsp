@@ -16,6 +16,21 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- A test is identified by its placement and name, not by its own `export` lines. A file
+  with `_test` in its name and a folder on its path, below its protocol directory, that
+  ends in `_tests`, whose include graph reaches exports, is a test entry point and is
+  compiled as a tester; a file with export lines of its own that is not placed and named
+  as a test is a verification harness, which keeps its test scope and its on-save check
+  but is never compiled as a tester. Tier 3, `ivy/compile`, the start-up bulk compile
+  and "Recompile all" take test entry points only; the deep check, `ivy/verify`,
+  `ivy/showModel` and `ivy_model_info` fall back to an enclosing harness. A test whose
+  exports all come from what it includes, such as the QUIC stream tests, is now a test
+  on a cold start too, and is compiled and checked on its save. `ivy/compile` says when no
+  test entry point encloses a file, or when the index is still being built or is not
+  available. Export rows hold only their own file's declarations, and
+  `INDEX_FORMAT_VERSION` is 3: a stored index of another format is not loaded (a WARNING
+  says to rebuild it) and reads `stale_major`, so a build of all protocols rebuilds it.
+  See `docs/adr/0005-a-test-is-identified-by-placement-and-name.md`.
 - A compile result is also stale when its own file on disk no longer holds the text it
   compiled, if the file held that text when the compile was submitted (a compile of
   unsaved text is never checked against the disk). A compile that delivers after its
