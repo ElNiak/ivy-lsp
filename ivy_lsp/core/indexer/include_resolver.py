@@ -8,7 +8,8 @@ import os
 import shutil
 import threading
 from collections import deque
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 from ivy_lsp.core.environment import ivy_stdlib_dir
 
@@ -16,6 +17,18 @@ if TYPE_CHECKING:
     from ivy_lsp.core.staging.flat import FlatStagingStrategy
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class DiskRefresh:
+    """The workspace files a refresh from disk found added and removed.
+
+    Paths are as :meth:`IncludeResolver.find_all_ivy_files` reports them.
+    """
+
+    added: FrozenSet[str] = frozenset()
+    removed: FrozenSet[str] = frozenset()
+
 
 # Directory basenames that should be excluded from workspace scanning.
 # These patterns avoid indexing build artifacts, VCS internals, and
@@ -933,8 +946,24 @@ class IncludeResolver:
             Mapping of layer_id -> list of absolute .ivy file paths.
         """
         _layers = layers if layers is not None else self._workspace_layers
+        layer_files, file_to_layer = self._walk_layers(_layers)
+        self._file_to_layer.update(file_to_layer)
+        return layer_files
+
+    def _walk_layers(self, layers: List) -> Tuple[Dict[str, List[str]], Dict[str, str]]:
+        """Walk each layer's include paths as they read on disk now.
+
+        Args:
+            layers: The layers to scan.
+
+        Returns:
+            ``(layer_files, file_to_layer)``: layer_id -> its sorted absolute
+            .ivy paths, and each path -> the last layer that walked it. Nothing
+            on the resolver is changed.
+        """
         layer_files: Dict[str, List[str]] = {}
-        for layer in _layers:
+        file_to_layer: Dict[str, str] = {}
+        for layer in layers:
             roots = [
                 os.path.join(self._workspace_root, ip) for ip in layer.include_paths
             ]
@@ -954,9 +983,9 @@ class IncludeResolver:
                         if fn.endswith(".ivy"):
                             filepath = os.path.realpath(os.path.join(dirpath, fn))
                             files.append(filepath)
-                            self._file_to_layer[filepath] = layer.id
+                            file_to_layer[filepath] = layer.id
             layer_files[layer.id] = sorted(files)
-        return layer_files
+        return layer_files, file_to_layer
 
     def _validate_layer_deps(self) -> bool:
         """Check workspace layer dependencies for cycles using DFS.
@@ -1040,117 +1069,15 @@ class IncludeResolver:
                 )
 
         layer_files = self._find_source_files_by_layer(layers=_layers)
-
-        for layer in _layers:
-            layer_id = layer.id
-            layer_dir = os.path.join(self._staging_dir, f"layer_{layer_id}")
-            os.makedirs(layer_dir, exist_ok=True)
-            self._partition_staging[layer_id] = layer_dir
-
-            # Clean stale symlinks
-            for entry in os.scandir(layer_dir):
-                if entry.is_symlink():
-                    os.unlink(entry.path)
-
-            # Create symlinks (first-wins within layer)
-            staged: Dict[str, str] = {}
-            for filepath in layer_files.get(layer_id, []):
-                basename = os.path.basename(filepath)
-                link_path = os.path.join(layer_dir, basename)
-                if basename in staged:
-                    continue
-                if os.path.lexists(link_path):
-                    os.unlink(link_path)
-                try:
-                    os.symlink(filepath, link_path)
-                    staged[basename] = filepath
-                except OSError as exc:
-                    logger.warning(
-                        "Layer %s: symlink failed for %s: %s",
-                        layer_id,
-                        filepath,
-                        exc,
-                    )
-
-            logger.info(
-                "Layer '%s' staging: %d own files in %s",
-                layer_id,
-                len(staged),
-                layer_dir,
-            )
-
-        # Inject dependency files from depends_on layers.
-        # Own files (already symlinked above) take precedence.
         self._layer_by_id = {l.id: l for l in _layers}
-        if has_deps and deps_valid:
-            for layer in _layers:
-                if not layer.depends_on:
-                    continue
-                layer_dir = self._partition_staging[layer.id]
-                injected_count = 0
-                visited = {layer.id}
-                visit_order: List[str] = []
-                pending = deque(layer.depends_on)
-                while pending:
-                    dep_id = pending.popleft()
-                    if dep_id in visited:
-                        continue
-                    if dep_id not in self._layer_by_id:
-                        continue  # Already warned in _validate_layer_deps
-                    visited.add(dep_id)
-                    visit_order.append(dep_id)
-                    pending.extend(self._layer_by_id[dep_id].depends_on)
-                    for filepath in layer_files.get(dep_id, []):
-                        basename = os.path.basename(filepath)
-                        link_path = os.path.join(layer_dir, basename)
-                        if os.path.lexists(link_path):
-                            continue  # Own files or earlier dep takes precedence
-                        try:
-                            os.symlink(filepath, link_path)
-                            injected_count += 1
-                        except OSError as exc:
-                            logger.warning(
-                                "Layer %s: dep injection symlink failed "
-                                "for %s (from %s): %s",
-                                layer.id,
-                                basename,
-                                dep_id,
-                                exc,
-                            )
-                if injected_count:
-                    transitive = [d for d in visit_order if d not in layer.depends_on]
-                    log_fmt = "Layer '%s' dependency injection: %d files from %s"
-                    log_args: List[Any] = [layer.id, injected_count, layer.depends_on]
-                    if transitive:
-                        log_fmt += " (transitive: %s)"
-                        log_args.append(transitive)
-                    logger.info(log_fmt, *log_args)
-
-        # Stage stdlib modules as shared symlinks in all layer dirs.
-        # Layer's own files take precedence (symlink already exists → skip).
-        std_dir = self._get_std_include_dir()
-        stdlib_staged = 0
-        if std_dir and os.path.isdir(std_dir):
-            for fn in os.listdir(std_dir):
-                if not fn.endswith(".ivy"):
-                    continue
-                src = os.path.join(std_dir, fn)
-                for layer in _layers:
-                    link_path = os.path.join(self._partition_staging[layer.id], fn)
-                    if os.path.lexists(link_path):
-                        continue  # Layer's own file takes precedence
-                    try:
-                        os.symlink(src, link_path)
-                        stdlib_staged += 1
-                    except OSError:
-                        pass
-            if stdlib_staged:
-                logger.info(
-                    "Stdlib staging: %d symlinks across %d layers (from %s)",
-                    stdlib_staged,
-                    len(_layers),
-                    std_dir,
-                )
+        self._partition_staging.update(
+            self._relink_layers(
+                _layers,
+                layer_files,
+                has_deps and deps_valid,
+                self._get_std_include_dir(),
+            )
+        )
 
         # Map files to their layer: resolve() routes through it
         # (_resolve_via_layers), and get_partition_for_file reads it.
@@ -1161,6 +1088,176 @@ class IncludeResolver:
             "Layered staging active: %d layers, %d files mapped to partitions",
             len(self._partition_staging),
             len(self._file_to_partition),
+        )
+
+    @staticmethod
+    def _stdlib_links(std_dir: Optional[str]) -> Dict[str, str]:
+        """Return each standard-library ``.ivy`` file name in *std_dir* -> its path."""
+        if not std_dir or not os.path.isdir(std_dir):
+            return {}
+        return {
+            fn: os.path.join(std_dir, fn)
+            for fn in os.listdir(std_dir)
+            if fn.endswith(".ivy")
+        }
+
+    def _relink_layers(
+        self,
+        layers: List,
+        layer_files: Dict[str, List[str]],
+        inject: bool,
+        std_dir: Optional[str],
+    ) -> Dict[str, str]:
+        """Link each layer's staging directory, ``<root>/layer_<id>``, in place.
+
+        A layer's directory holds its own files (the first sorted path wins a
+        basename); then, when *inject* is set, the files of its ``depends_on``
+        closure, walked breadth-first in declared order, under the basenames
+        still free; then the standard library under the names left. A directory
+        that already exists is re-linked one name at a time (see
+        ``relink_in_place``), so a compile reading it never finds a kept name
+        missing.
+
+        Args:
+            layers: The layers to stage.
+            layer_files: layer_id -> its files, as walked.
+            inject: Whether to inject the ``depends_on`` closures.
+            std_dir: The standard-library directory, or None.
+
+        Returns:
+            layer_id -> its staging directory.
+        """
+        from ivy_lsp.core.staging.flat import relink_in_place
+
+        assert self._staging_dir is not None
+        layer_by_id = {layer.id: layer for layer in layers}
+        stdlib_links = self._stdlib_links(std_dir)
+        stdlib_staged = 0
+        directories: Dict[str, str] = {}
+        for layer in layers:
+            layer_dir = os.path.join(self._staging_dir, f"layer_{layer.id}")
+            os.makedirs(layer_dir, exist_ok=True)
+            directories[layer.id] = layer_dir
+
+            own: Dict[str, str] = {}
+            for filepath in layer_files.get(layer.id, []):
+                own.setdefault(os.path.basename(filepath), filepath)
+            wanted = dict(own)
+
+            # Own files take precedence, then the earlier dependency.
+            injected: Dict[str, str] = {}
+            visit_order: List[str] = []
+            if inject and layer.depends_on:
+                visited = {layer.id}
+                pending = deque(layer.depends_on)
+                while pending:
+                    dep_id = pending.popleft()
+                    if dep_id in visited:
+                        continue
+                    if dep_id not in layer_by_id:
+                        continue  # Already warned in _validate_layer_deps
+                    visited.add(dep_id)
+                    visit_order.append(dep_id)
+                    pending.extend(layer_by_id[dep_id].depends_on)
+                    for filepath in layer_files.get(dep_id, []):
+                        basename = os.path.basename(filepath)
+                        if basename not in wanted:
+                            wanted[basename] = filepath
+                            injected[basename] = filepath
+
+            # Stdlib modules are shared by every layer; a layer's own name wins.
+            stdlib = {
+                name: path for name, path in stdlib_links.items() if name not in wanted
+            }
+            wanted.update(stdlib)
+
+            linked = relink_in_place(layer_dir, wanted)
+            logger.info(
+                "Layer '%s' staging: %d own files in %s",
+                layer.id,
+                len(own.keys() & linked),
+                layer_dir,
+            )
+            injected_count = len(injected.keys() & linked)
+            if injected_count:
+                transitive = [d for d in visit_order if d not in layer.depends_on]
+                log_fmt = "Layer '%s' dependency injection: %d files from %s"
+                log_args: List[Any] = [layer.id, injected_count, layer.depends_on]
+                if transitive:
+                    log_fmt += " (transitive: %s)"
+                    log_args.append(transitive)
+                logger.info(log_fmt, *log_args)
+            stdlib_staged += len(stdlib.keys() & linked)
+
+        if stdlib_staged:
+            logger.info(
+                "Stdlib staging: %d symlinks across %d layers (from %s)",
+                stdlib_staged,
+                len(layers),
+                std_dir,
+            )
+        return directories
+
+    def refresh_from_disk(self) -> DiskRefresh:
+        """Read the workspace's files from disk again and re-link staging in place.
+
+        The workspace is walked again, by layer when layers are configured, so
+        files added since the last walk are found and files removed are
+        dropped. The flat staging root and every layer directory keep their
+        paths and are re-linked one name at a time (see ``relink_in_place``):
+        a compile running in them meanwhile never finds a kept name missing,
+        and names gone from disk are removed last. The file maps that
+        :meth:`resolve` and the staging lookup read are then swapped in whole,
+        under the staging lock. Scope partitions are left to the next index.
+
+        Returns:
+            The files added and removed, as :meth:`find_all_ivy_files`
+            reports them before and after.
+        """
+        before = set(self.find_all_ivy_files())
+        std_dir = self._get_std_include_dir()
+        if self._workspace_layers:
+            layer_files, file_to_layer = self._walk_layers(self._workspace_layers)
+            source_files = sorted(file_to_layer)
+        else:
+            layer_files, file_to_layer = {}, {}
+            source_files = self._find_source_files()
+
+        staged = None
+        if self._staging_strategy is not None and self._staging_dir:
+            staged = self._staging_strategy.relink(
+                source_files, self._stdlib_links(std_dir)
+            )
+        directories: Dict[str, str] = {}
+        if self._workspace_layers and self._staging_dir and self._partition_staging:
+            deps_valid = True
+            if any(layer.depends_on for layer in self._workspace_layers):
+                deps_valid = self._validate_layer_deps()
+            directories = self._relink_layers(
+                self._workspace_layers, layer_files, deps_valid, std_dir
+            )
+
+        with self._staging_lock:
+            if staged is not None:
+                self._staged_files = dict(staged.staged_files)
+                self._collision_map = dict(staged.collision_map)
+            if self._workspace_layers:
+                self._file_to_layer = file_to_layer
+            if directories:
+                self._partition_staging = directories
+                self._file_to_partition = dict(file_to_layer)
+                self._layer_by_id = {
+                    layer.id: layer for layer in self._workspace_layers
+                }
+
+        after = set(self.find_all_ivy_files())
+        logger.info(
+            "Workspace files read again from disk: %d added, %d removed",
+            len(after - before),
+            len(before - after),
+        )
+        return DiskRefresh(
+            added=frozenset(after - before), removed=frozenset(before - after)
         )
 
     def set_active_workspace(self, active_layers: set) -> None:

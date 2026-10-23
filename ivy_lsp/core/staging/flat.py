@@ -19,11 +19,17 @@ import logging
 import os
 import shutil
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Mapping, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
+
+# Prefixes a link's name while it is made, before it is renamed over its real
+# name. No include can name it (an Ivy module name never starts with a dot), and
+# the sweep at the end of every relink removes one a crashed relink left behind.
+_RELINK_PREFIX = ".ivy-lsp-relink-"
 
 _STALE_THRESHOLD_SECS = 3600
 
@@ -66,6 +72,83 @@ def _owner_is_alive(staging_dir: str) -> bool:
     return True
 
 
+def relink_in_place(directory: str, links: Mapping[str, str]) -> Set[str]:
+    """Make the links in *directory* exactly *links*, never leaving a kept name missing.
+
+    A name whose link is absent or points elsewhere gets a new link under a
+    temporary name in the same directory, renamed over the name in one step, so
+    a compile reading the directory meanwhile finds either the old link or the
+    new one. Links whose names are not in *links* are removed last. Regular
+    files and folders in *directory* (the owner marker, the per-layer folders)
+    are never touched.
+
+    Args:
+        directory: An existing staging directory.
+        links: Link name -> the path the link points to.
+
+    Returns:
+        The names that point to their target when the call returns; a link
+        that could not be made is logged and left out.
+    """
+    linked: Set[str] = set()
+    tag = f"{_RELINK_PREFIX}{os.getpid()}-{threading.get_ident()}-"
+    for name, target in links.items():
+        path = os.path.join(directory, name)
+        try:
+            if os.path.islink(path) and os.readlink(path) == target:
+                linked.add(name)
+                continue
+        except OSError:
+            pass
+        temporary = os.path.join(directory, tag + name)
+        try:
+            if os.path.lexists(temporary):
+                os.unlink(temporary)
+            os.symlink(target, temporary)
+            os.replace(temporary, path)
+            linked.add(name)
+        except OSError as exc:
+            logger.warning("Failed to link %s to %s: %s", path, target, exc)
+            if os.path.lexists(temporary):
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+    for entry in os.scandir(directory):
+        if entry.name in links or not entry.is_symlink():
+            continue
+        try:
+            os.unlink(entry.path)
+        except OSError as exc:
+            logger.warning("Failed to remove stale link %s: %s", entry.path, exc)
+    return linked
+
+
+def _plan_links(source_files: List[str]) -> Tuple[Dict[str, str], Dict[str, List[str]]]:
+    """Plan a flat directory's links: one per basename, the first sorted path wins.
+
+    Args:
+        source_files: Absolute paths of the files to stage.
+
+    Returns:
+        ``(links, collision_map)``: basename -> the path it links to, and
+        basename -> every path sharing it, for the basenames more than one
+        file has.
+    """
+    basename_to_paths: Dict[str, List[str]] = {}
+    for filepath in source_files:
+        basename_to_paths.setdefault(os.path.basename(filepath), []).append(filepath)
+    collision_map = {
+        basename: list(paths)
+        for basename, paths in basename_to_paths.items()
+        if len(paths) > 1
+    }
+    links: Dict[str, str] = {}
+    for filepath in sorted(source_files):
+        links.setdefault(os.path.basename(filepath), filepath)
+    return links, collision_map
+
+
 @dataclass(frozen=True)
 class StagingResult:
     """Result of a staging preparation operation.
@@ -95,21 +178,10 @@ class FlatStagingStrategy:
         self._staging_dir = staging
         self._write_owner_marker(staging)
         self._staged_files.clear()
-        self._collision_map.clear()
-
-        # Build collision map (basename -> all source paths)
-        basename_to_paths: Dict[str, List[str]] = {}
-        for filepath in source_files:
-            basename = os.path.basename(filepath)
-            basename_to_paths.setdefault(basename, []).append(filepath)
-
-        for basename, paths in basename_to_paths.items():
-            if len(paths) > 1:
-                self._collision_map[basename] = list(paths)
+        links, self._collision_map = _plan_links(source_files)
 
         # Create symlinks (sorted order, first wins)
-        for filepath in sorted(source_files):
-            basename = os.path.basename(filepath)
+        for basename, filepath in links.items():
             link_path = os.path.join(staging, basename)
             if os.path.lexists(link_path):
                 continue
@@ -130,6 +202,48 @@ class FlatStagingStrategy:
 
         return StagingResult(
             staging_dir=staging,
+            staged_files=dict(self._staged_files),
+            collision_map=dict(self._collision_map),
+        )
+
+    def relink(
+        self, source_files: List[str], stdlib_links: Mapping[str, str]
+    ) -> StagingResult:
+        """Re-link the existing staging directory in place for *source_files*.
+
+        The links are planned by :meth:`prepare`'s rule. A standard-library
+        link is kept under each name no source file takes, as
+        ``IncludeResolver.create_staging_directory`` stages them at start. The
+        directory keeps its path; see :func:`relink_in_place`. A directory
+        removed from under the server is made again at the same path, with
+        its owner marker.
+
+        Args:
+            source_files: Absolute paths of the files to stage now.
+            stdlib_links: Standard-library file name -> its path.
+
+        Returns:
+            The directory, the files staged and the collision map.
+
+        Raises:
+            RuntimeError: When no staging directory has been prepared.
+        """
+        if self._staging_dir is None:
+            raise RuntimeError("no staging directory to re-link")
+        if not os.path.isdir(self._staging_dir):
+            os.makedirs(self._staging_dir, exist_ok=True)
+            self._write_owner_marker(self._staging_dir)
+        links, collision_map = _plan_links(source_files)
+        wanted = dict(links)
+        for name, target in stdlib_links.items():
+            wanted.setdefault(name, target)
+        linked = relink_in_place(self._staging_dir, wanted)
+        self._staged_files = {
+            name: path for name, path in links.items() if name in linked
+        }
+        self._collision_map = collision_map
+        return StagingResult(
+            staging_dir=self._staging_dir,
             staged_files=dict(self._staged_files),
             collision_map=dict(self._collision_map),
         )

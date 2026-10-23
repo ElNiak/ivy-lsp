@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import shutil
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from lsprotocol import types as lsp
 
 from ivy_lsp import __version__
 from ivy_lsp.core.ivy_run import readiness
@@ -86,35 +87,114 @@ def handle_operation_history(server: IvyServerProtocol) -> Dict[str, Any]:
     return {"operations": ops}
 
 
-def handle_reindex(server: IvyServerProtocol) -> Dict[str, Any]:
-    """Trigger a workspace re-index and return the result."""
+def handle_reindex(
+    server: IvyServerProtocol,
+    on_removed: Optional[Callable[[List[str]], None]] = None,
+) -> Dict[str, Any]:
+    """Read the workspace from disk again, re-index it, and return the result.
+
+    A file found gone from disk leaves the semantic model, the analysis
+    pipeline's record, the compile cache and the diagnostic cache; the removed
+    paths are then handed to *on_removed*, which clears them in the editor.
+
+    Args:
+        server: The language server.
+        on_removed: Receives the removed files' paths, sorted, when any file
+            was removed.
+
+    Returns:
+        ``success`` and a ``message`` for the editor.
+    """
     if server.indexer is None:
         return {"success": False, "message": "No indexer available"}
     try:
         server.state_tracker.set_indexing()
         start = time.time()
-        server.indexer.reindex()
+        refresh = server.indexer.reindex()
+        removed = sorted(refresh.removed)
+        _forget_removed_files(server, removed)
         duration = time.time() - start
         server.state_tracker.set_indexed(duration)
+        if removed and on_removed is not None:
+            on_removed(removed)
         return {"success": True, "message": f"Re-indexed in {duration:.1f}s"}
     except Exception as e:
         server.state_tracker.set_index_error(str(e))
         return {"success": False, "message": str(e)}
 
 
-def handle_clear_cache(server: IvyServerProtocol) -> Dict[str, Any]:
-    """Clear the resolver staging cache and re-index the workspace."""
-    if server.indexer is None:
-        return {"success": False, "message": "No indexer available"}
+def handle_clear_cache(
+    server: IvyServerProtocol,
+    on_removed: Optional[Callable[[List[str]], None]] = None,
+) -> Dict[str, Any]:
+    """Re-index the workspace, then forget every compile result the server holds.
+
+    Everything :func:`handle_reindex` does happens first, so the staging
+    folder is re-linked in place, never removed. Then the language server's
+    compiler manager forgets every cached result, and its next bulk compile
+    compiles every test again. The MCP process's manager is not reached.
+
+    Args:
+        server: The language server.
+        on_removed: As for :func:`handle_reindex`.
+
+    Returns:
+        ``success`` and a ``message`` for the editor.
+    """
+    result = handle_reindex(server, on_removed)
+    if not result["success"]:
+        return result
     try:
-        resolver = server.indexer.resolver
-        staging = getattr(resolver, "_staging_dir", None) if resolver else None
-        if staging and os.path.exists(staging):
-            shutil.rmtree(staging)
-        server.indexer.reindex()
+        if server.compiler_manager is not None:
+            server.compiler_manager.invalidate_all()
         return {"success": True, "message": "Cache cleared and re-indexed"}
     except Exception as e:
         return {"success": False, "message": str(e)}
+
+
+def _forget_removed_files(server: IvyServerProtocol, removed: List[str]) -> None:
+    """Drop files gone from disk from the model, the record and the caches."""
+    if not removed:
+        return
+    model = server.semantic_model
+    manager = server.compiler_manager
+    diagnostics = getattr(server, "diagnostic_cache", None)
+    for path in removed:
+        if model is not None:
+            model.remove_file(path)
+        if manager is not None:
+            manager.invalidate(path)
+        if diagnostics is not None:
+            diagnostics.invalidate(Path(path).as_uri())
+    if server.analysis_pipeline is not None:
+        server.analysis_pipeline.invalidate_files(set(removed))
+
+
+def _publish_empty(server: Any, paths: List[str]) -> None:
+    """Publish an empty diagnostics list for each file, as a closed document gets."""
+    for path in paths:
+        uri = Path(path).as_uri()
+        try:
+            server.text_document_publish_diagnostics(
+                lsp.PublishDiagnosticsParams(uri=uri, diagnostics=[])
+            )
+        except Exception:
+            logger.warning("Clearing the diagnostics of %s failed", uri, exc_info=True)
+
+
+def _clear_in_editor(
+    server: Any, loop: asyncio.AbstractEventLoop
+) -> Callable[[List[str]], None]:
+    """Return a hand-off that clears files' diagnostics in the editor, on *loop*.
+
+    The handlers run in a worker thread, and a publish belongs on the event
+    loop, so the hand-off only schedules it there.
+    """
+
+    def clear(paths: List[str]) -> None:
+        loop.call_soon_threadsafe(_publish_empty, server, paths)
+
+    return clear
 
 
 def handle_feature_status(server: IvyServerProtocol) -> Dict[str, Any]:
@@ -601,12 +681,16 @@ def register(server: Any) -> None:
     @server.feature("ivy/reindex")
     async def on_reindex(params: Any = None) -> Dict[str, Any]:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, handle_reindex, server)
+        return await loop.run_in_executor(
+            None, handle_reindex, server, _clear_in_editor(server, loop)
+        )
 
     @server.feature("ivy/clearCache")
     async def on_clear_cache(params: Any = None) -> Dict[str, Any]:
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, handle_clear_cache, server)
+        return await loop.run_in_executor(
+            None, handle_clear_cache, server, _clear_in_editor(server, loop)
+        )
 
     @server.feature("ivy/featureStatus")
     async def on_feature_status(params: Any = None) -> Dict[str, Any]:

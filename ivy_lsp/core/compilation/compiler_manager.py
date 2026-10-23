@@ -1001,6 +1001,15 @@ class CompilerManager:
         with self._lock:
             self._cache.pop(filepath, None)
 
+    def invalidate_all(self) -> None:
+        """Forget every cached compilation.
+
+        A compile already running still delivers, and its result is stored as
+        any other result is.
+        """
+        with self._lock:
+            self._cache.clear()
+
     def invalidate_dependents(self, filepath: str, include_graph: Any) -> None:
         """Invalidate *filepath* and all files that directly include it."""
         self.invalidate(filepath)

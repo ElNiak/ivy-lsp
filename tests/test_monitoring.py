@@ -130,11 +130,11 @@ class TestReindex:
 
 
 class TestClearCache:
-    def test_clears_and_reindexes(self, mock_server):
-        # handle_clear_cache resolves staging via resolver._staging_dir
-        mock_server.indexer.resolver._staging_dir = None
+    def test_reindexes_then_forgets_every_compile_result(self, mock_server):
         result = handle_clear_cache(mock_server)
         assert result["success"] is True
+        mock_server.indexer.reindex.assert_called_once()
+        mock_server.compiler_manager.invalidate_all.assert_called_once()
 
     def test_no_indexer_returns_error(self, mock_server):
         mock_server.indexer = None

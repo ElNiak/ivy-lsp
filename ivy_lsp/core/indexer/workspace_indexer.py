@@ -21,7 +21,7 @@ from ivy_lsp.core.analysis.mirror import MirrorRegistry
 from ivy_lsp.core.analysis.test_scope import ExportImportInfo, ScopedRequirementModel
 from ivy_lsp.core.indexer.deep_indexer import DeepIndexMixin
 from ivy_lsp.core.indexer.file_cache import FileCache
-from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+from ivy_lsp.core.indexer.include_resolver import DiskRefresh, IncludeResolver
 from ivy_lsp.core.indexer.scope_manager import ScopeManagerMixin, content_hash
 from ivy_lsp.core.parsing.symbols import IncludeGraph, IvySymbol, SymbolTable
 from ivy_lsp.infra.config import get_config
@@ -892,10 +892,21 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
                 covered |= closure & workspace_files
         return sorted(covered)
 
-    def reindex(self) -> None:
-        """Clear caches and fully re-index the workspace."""
+    def reindex(self) -> DiskRefresh:
+        """Read the workspace from disk again, clear caches and fully re-index it.
+
+        The resolver first walks the workspace again and re-links its staging
+        folder in place, so the scan covers the files on disk now: an added
+        file is indexed, and a removed one leaves every table the scan
+        rebuilds.
+
+        Returns:
+            The files the resolver found added and removed.
+        """
+        refresh = self._resolver.refresh_from_disk()
         self._cache = FileCache()
         self.index_workspace()
+        return refresh
 
     def detect_stale_files(self) -> List[str]:
         """Return indexed file paths that no longer exist on disk."""
