@@ -51,3 +51,11 @@ document (its symbols, its includes, its requirements, the references and edits 
 text, not from the file on disk, and an MCP result that used any names those documents.
 _Avoid_: session overlay (a session is a Claude Code session in the plugin's glossary), overlay alone
 (the plugin's workflow overlay), dirty layer, view.
+
+### Refreshing the workspace
+
+**Staging folder**:
+The server's folder of links, one set per layer, through which an Ivy file's includes resolve the way the Ivy
+compiler finds them; an Ivy run opens a file through its staged copy there. It lives as long as the server and is
+rebuilt in place, never moved.
+_Avoid_: cache, staging cache.
