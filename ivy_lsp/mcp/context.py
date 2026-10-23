@@ -9,6 +9,7 @@ from __future__ import annotations
 import concurrent.futures
 import logging
 import os
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -28,6 +29,14 @@ from ivy_lsp.core.structural_lint import (
 from ivy_lsp.infra.utils.basename_cache import BasenameCache
 
 logger = logging.getLogger(__name__)
+
+# Held while a sidecar looks for, or builds, its compile manager, so two first
+# calls at once build one.
+_SIDECAR_COMPILE_MANAGER_LOCK = threading.Lock()
+
+
+class NoWorkspaceIndex(Exception):
+    """The Language Server has no indexer yet: its sidecar builds no compile manager."""
 
 
 def _validate_path(root: str, relative_path: str) -> str:
@@ -210,9 +219,13 @@ class ToolContext:
     # preventing thread pool starvation during heavy background compilation.
     tool_executor: concurrent.futures.ThreadPoolExecutor | None = None
 
-    # The MCP process's own subprocess compiler manager (start_mcp builds it);
+    # The MCP process's own subprocess compile manager (start_mcp builds it);
     # None in a sidecar context, and when it could not be built.
     compiler_manager: Any = None
+    # A Language Server's sidecar only (from_lsp_server sets it): returns the
+    # compile manager the sidecar builds for itself at its first call once the
+    # server's indexer exists, and raises NoWorkspaceIndex before then.
+    sidecar_compile_manager: Callable[[], Any] | None = None
 
     # RFC service (set by McpServerState.build_tool_context)
     rfc_service: Any = None
@@ -427,6 +440,39 @@ class ToolContext:
             return resolver.resolve if resolver is not None else None
 
         ctx.make_resolve_callback = _make_resolve_callback
+
+        def _sidecar_compile_manager():
+            # The sidecar never borrows the Language Server's own manager: a
+            # submission of a path withdraws any running or queued one of the
+            # same path, so a tool's compile and the server's on-save or bulk
+            # compile of one file would cancel each other. Built at the first
+            # call once the indexer exists, whose resolver and staging folder
+            # are set by then and never replaced, so it is never rebuilt. A
+            # build that raises keeps nothing: the next call tries again.
+            with _SIDECAR_COMPILE_MANAGER_LOCK:
+                built = server._sidecar_compiler_manager
+                if built is not None:
+                    return built
+                if _get_live_indexer() is None:
+                    raise NoWorkspaceIndex()
+                from ivy_lsp.core.compilation.compiler_manager import CompilerManager
+                from ivy_lsp.infra.config import get_config
+
+                # The MCP process's keys; the server owns the manager and shuts
+                # it down beside its own.
+                compile_cfg = get_config()
+                built = CompilerManager(
+                    ctx.staging_dir,
+                    timeout=compile_cfg.compile_timeout,
+                    cache_ttl=compile_cfg.compile_cache_ttl,
+                    max_concurrent=compile_cfg.compile_workers,
+                    resolver=ctx.include_resolver,
+                    queue_timeout=compile_cfg.compile_queue_timeout,
+                )
+                server._sidecar_compiler_manager = built
+                return built
+
+        ctx.sidecar_compile_manager = _sidecar_compile_manager
 
         # Visualization server proxy (canonical definitions in server.py)
         from ivy_lsp.mcp.server import _IndexerProxy, _ServerProxy

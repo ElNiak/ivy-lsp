@@ -12,13 +12,14 @@ from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
 from ivy_lsp.core.adapters.protocols import CompileResult
 from ivy_lsp.core.analysis.assumptions import audit_assumptions, collect_assumptions
 from ivy_lsp.infra.observability import trace_tool
+from ivy_lsp.mcp.context import NoWorkspaceIndex
 from ivy_lsp.mcp.tools import error_response, safe_tool
 from ivy_lsp.mcp.tools._helpers import validated_path_or_error
 
 logger = logging.getLogger(__name__)
 
 # One lock per file, so two calls on one file take turns: a second compile of
-# a path supersedes the first in the compiler manager.
+# a path supersedes the first in the compile manager.
 _file_locks: dict[str, threading.Lock] = {}
 _file_locks_guard = threading.Lock()
 
@@ -46,7 +47,7 @@ def _compile_alone(
     compiles the text as it is then.
 
     Args:
-        manager: The compiler manager.
+        manager: The compile manager.
         abs_path: The file's absolute path.
         cancelled: Set when the call's await was cancelled (its budget ran
             out); a call still waiting its turn then leaves without compiling.
@@ -98,26 +99,64 @@ def _no_snapshot_message(result: CompileResult) -> str:
     return f"Could not build a module snapshot: {what}; nothing was audited.{detail}"
 
 
-async def _compile_snapshot(abs_path: str, ctx: Any):
-    """Compile one file through the compiler manager; return its ModuleSnapshot.
+def _compile_manager(ctx: Any):
+    """Return the compile manager a call on *ctx* compiles through.
 
-    The compile runs in a subprocess, on the tool executor, keyed by the
-    file's full path, so it compiles in the file's own layer directory. Calls
-    on one file take turns; calls on different files run at once.
+    The MCP process's is ``ctx.compiler_manager``. A Language Server's sidecar
+    has none there, and builds its own through ``ctx.sidecar_compile_manager``.
+
+    Args:
+        ctx: The tool context.
+
+    Returns:
+        ``(manager, None)``, or ``(None, error dict)``.
+    """
+    if ctx.compiler_manager is not None:
+        return ctx.compiler_manager, None
+    if ctx.sidecar_compile_manager is None:
+        return None, error_response(
+            "This server has no compile manager, so ivy_assumptions cannot "
+            "compile; the MCP server log says why it did not start."
+        )
+    try:
+        return ctx.sidecar_compile_manager(), None
+    except NoWorkspaceIndex:
+        return None, error_response(
+            "This server has no workspace index yet, so ivy_assumptions cannot "
+            "compile; call it again once the Language Server has started indexing."
+        )
+    except Exception:
+        # The sidecar runs inside the Language Server, so this lands in its log.
+        logger.warning(
+            "The sidecar could not build its compile manager; "
+            "ivy_assumptions cannot compile",
+            exc_info=True,
+        )
+        return None, error_response(
+            "This server could not build its compile manager, so ivy_assumptions "
+            "cannot compile; the Language Server's log says why."
+        )
+
+
+async def _compile_snapshot(abs_path: str, ctx: Any):
+    """Compile one file through a compile manager; return its ModuleSnapshot.
+
+    The compile runs in a subprocess, on the tool executor (on a sidecar, which
+    has none, its event loop's default pool), keyed by the file's full path, so
+    it compiles in the file's own layer directory. Calls on one file take
+    turns; calls on different files run at once.
 
     Args:
         abs_path: The file's absolute path.
-        ctx: The tool context; its ``compiler_manager`` runs the compile.
+        ctx: The tool context; the manager ``_compile_manager`` finds on it
+            runs the compile.
 
     Returns:
         ``(snapshot, None)``, or ``(None, error dict)``.
     """
-    manager = ctx.compiler_manager
-    if manager is None:
-        return None, error_response(
-            "This server has no compiler manager, so ivy_assumptions cannot "
-            "compile; the MCP server log says why it did not start."
-        )
+    manager, err = _compile_manager(ctx)
+    if err:
+        return None, err
 
     loop = asyncio.get_running_loop()
     cancelled = threading.Event()

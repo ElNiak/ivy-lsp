@@ -59,6 +59,9 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         self._shutdown_event: threading.Event = threading.Event()
         self.state_tracker: ServerStateTracker = ServerStateTracker()
         self._compiler_manager: "Optional[CompilerManager]" = None
+        # The MCP sidecar's own compile manager, for ivy_assumptions: built at
+        # the first such call on the sidecar (mcp/context.py), never otherwise.
+        self._sidecar_compiler_manager: "Optional[CompilerManager]" = None
         self._last_active_uri: Optional[str] = None
         self._code_lens_enabled: bool = True
         self._rfc_coverage_enabled: bool = True
@@ -545,6 +548,8 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
                 self._indexer.request_stop()
             if self._compiler_manager is not None:
                 self._compiler_manager.shutdown()
+            if self._sidecar_compiler_manager is not None:
+                self._sidecar_compiler_manager.shutdown()
             self._stop_mcp_sidecar()
             self._cleanup_staging()
             from ivy_lsp.infra.utils.async_subprocess import kill_all_registered

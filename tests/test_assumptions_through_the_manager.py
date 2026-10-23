@@ -1,12 +1,14 @@
-"""``ivy_assumptions`` compiles through the MCP process's subprocess manager.
+"""``ivy_assumptions`` compiles through a subprocess compile manager of its own.
 
-The tool runs in the MCP process only (``local_only``) and compiles through
-the ``CompilerManager`` that ``start_mcp`` builds beside the include resolver,
-on the tool executor, keyed by the file's full path: the file compiles in its
-own layer's staging directory. The in-process compile path is gone, so no
-compile holds the parser lock. A snapshot built from the compiler's IR prints
-each axiom as Ivy prints a labelled formula, and a Language Server whose
-manager cannot be built runs with Tier 3 compilation off.
+The tool is never delegated (``local_only``). In the MCP process it compiles
+through the ``CompilerManager`` that ``start_mcp`` builds beside the include
+resolver, on the tool executor, keyed by the file's full path: the file
+compiles in its own layer's staging directory. On a Language Server's sidecar
+it compiles through a manager the sidecar builds at its first call once the
+server's indexer exists, never the server's own. The in-process compile path
+is gone, so no compile holds the parser lock. A snapshot built from the
+compiler's IR prints each axiom as Ivy prints a labelled formula, and a
+Language Server whose manager cannot be built runs with Tier 3 compilation off.
 """
 
 from __future__ import annotations
@@ -18,8 +20,10 @@ import json
 import logging
 import os
 import threading
+import time
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from _silent_handlers import find_silent_broad_handlers
@@ -182,7 +186,8 @@ async def test_without_a_manager_the_tool_returns_a_plain_error(tmp_path):
     payload = await _assumptions(ctx, relative_path="a.ivy")
 
     assert payload["success"] is False
-    assert "no compiler" in payload["message"]
+    assert "no compile manager" in payload["message"]
+    assert "MCP server log" in payload["message"]
 
 
 async def test_the_compile_runs_on_the_tool_executor_with_the_full_path(tmp_path):
@@ -211,15 +216,215 @@ def test_the_state_carries_its_manager_into_the_context(tmp_path):
     assert ToolContext(root=str(tmp_path)).compiler_manager is None
 
 
-def test_a_sidecar_context_carries_no_manager():
+# -- a Language Server's sidecar builds its own manager ----------------------
+
+
+def _fake_indexer(root: Path) -> SimpleNamespace:
+    """A Language Server's indexer, as the sidecar's bridge and the shutdown read it."""
+    resolver = SimpleNamespace(
+        _staging_dir=str(root / "staging"),
+        _exclude_paths=(),
+        find_all_ivy_files=lambda filter_active=False: [],
+        resolve=lambda name, base: None,
+        cleanup_staging=lambda: None,
+    )
+    return SimpleNamespace(
+        resolver=resolver,
+        _workspace_root=str(root),
+        requirement_graph=None,
+        request_stop=lambda: None,
+    )
+
+
+def _sidecar_server(root: Path, *, indexed: bool = True) -> SimpleNamespace:
+    """A Language Server as the sidecar's bridge reads it.
+
+    Every attribute the bridge reads is set, so nothing reads as already built.
+    The server's own manager records its compiles, so a test can show that a
+    sidecar call never reaches it.
+    """
+    (root / "a.ivy").write_text("#lang ivy1.7\ntype t\n")
+    return SimpleNamespace(
+        _indexer=_fake_indexer(root) if indexed else None,
+        _workspace_context=None,
+        _semantic_model=None,
+        _initializing=False,
+        _analysis_pipeline=None,
+        _compiler_manager=_RecordingManager(),
+        _sidecar_compiler_manager=None,
+    )
+
+
+def _sidecar_context(server: SimpleNamespace, root: Path):
+    """The sidecar's tool context, rooted as ``start_mcp_http_thread`` roots it."""
     from ivy_lsp.mcp.context import ToolContext
 
-    server = MagicMock()
-    server._indexer = None
-    server._semantic_model = None
-    server._initializing = False
+    ctx = ToolContext.from_lsp_server(server)
+    # With no indexer yet, the sidecar falls back to IVY_WORKSPACE_ROOT.
+    ctx.root = ctx.root or str(root)
+    return ctx
 
-    assert ToolContext.from_lsp_server(server).compiler_manager is None
+
+async def test_a_sidecar_call_compiles_through_its_own_manager_never_the_servers(
+    tmp_path, monkeypatch
+):
+    from ivy_lsp.infra.config import reset_config
+
+    monkeypatch.setenv("IVY_LSP_COMPILE_TIMEOUT", "77")
+    monkeypatch.setenv("IVY_LSP_COMPILE_CACHE_TTL", "11")
+    monkeypatch.setenv("IVY_LSP_COMPILE_WORKERS", "3")
+    monkeypatch.setenv("IVY_LSP_COMPILE_QUEUE_TIMEOUT", "7.5")
+    reset_config()
+    server = _sidecar_server(tmp_path)
+    ctx = _sidecar_context(server, tmp_path)
+    own = _RecordingManager()
+
+    with patch(_CM_TARGET, return_value=own) as made:
+        payload = await _assumptions(ctx, relative_path="a.ivy", mode="list")
+
+    assert payload["axiom_count"] == 0, payload
+    # Built from the live resolver and staging folder, with the MCP process's keys.
+    made.assert_called_once()
+    assert made.call_args.args == (str(tmp_path / "staging"),)
+    assert made.call_args.kwargs == {
+        "timeout": 77.0,
+        "cache_ttl": 11.0,
+        "max_concurrent": 3,
+        "resolver": server._indexer.resolver,
+        "queue_timeout": 7.5,
+    }
+    ((_, filepath),) = own.calls
+    assert os.path.realpath(filepath) == os.path.realpath(tmp_path / "a.ivy")
+    assert server._compiler_manager.calls == []  # the server's own is never used
+    assert ctx.compiler_manager is None
+
+
+async def test_a_second_sidecar_call_reuses_the_sidecars_manager(tmp_path):
+    server = _sidecar_server(tmp_path)
+    ctx = _sidecar_context(server, tmp_path)
+    own = _RecordingManager()
+
+    with patch(_CM_TARGET, return_value=own) as made:
+        await _assumptions(ctx, relative_path="a.ivy", mode="list")
+        await _assumptions(ctx, relative_path="a.ivy", mode="list")
+
+    made.assert_called_once()
+    assert len(own.calls) == 2
+
+
+def test_two_first_sidecar_calls_at_once_build_one_manager(tmp_path):
+    ctx = _sidecar_context(_sidecar_server(tmp_path), tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    built: list = []
+
+    def slow_build(*args, **kwargs):
+        built.append(object())
+        entered.set()
+        release.wait(5)
+        return built[-1]
+
+    got: list = []
+    with patch(_CM_TARGET, side_effect=slow_build):
+        first = threading.Thread(
+            target=lambda: got.append(ctx.sidecar_compile_manager())
+        )
+        first.start()
+        assert entered.wait(5)
+        second = threading.Thread(
+            target=lambda: got.append(ctx.sidecar_compile_manager())
+        )
+        second.start()
+        time.sleep(0.2)  # the second call is in, while the first still builds
+        release.set()
+        first.join(5)
+        second.join(5)
+
+    assert len(built) == 1
+    assert got == [built[0], built[0]]
+
+
+async def test_a_sidecar_call_before_the_index_exists_builds_nothing(tmp_path):
+    server = _sidecar_server(tmp_path, indexed=False)
+    ctx = _sidecar_context(server, tmp_path)
+
+    with patch(_CM_TARGET) as made:
+        payload = await _assumptions(ctx, relative_path="a.ivy", mode="list")
+
+    assert payload["success"] is False
+    assert "no workspace index yet" in payload["message"]
+    # Readiness means "the interpreter can import Ivy", which is not this.
+    assert "ready" not in payload["message"]
+    made.assert_not_called()
+
+
+async def test_a_sidecar_manager_that_fails_to_build_points_at_the_servers_log(
+    tmp_path, caplog
+):
+    caplog.set_level(logging.WARNING, logger="ivy_lsp.mcp.tools.assumptions")
+    server = _sidecar_server(tmp_path)
+    ctx = _sidecar_context(server, tmp_path)
+
+    with patch(_CM_TARGET, side_effect=OSError("no scratch dir")) as made:
+        first = await _assumptions(ctx, relative_path="a.ivy", mode="list")
+        second = await _assumptions(ctx, relative_path="a.ivy", mode="list")
+
+    assert first["success"] is False
+    assert "could not build its compile manager" in first["message"]
+    assert "Language Server's log" in first["message"]
+    assert second["message"] == first["message"]
+    # Nothing is kept, so the next call tries again.
+    assert made.call_count == 2
+    warnings = [
+        r
+        for r in caplog.records
+        if r.name == "ivy_lsp.mcp.tools.assumptions"
+        and "compile manager" in r.getMessage()
+    ]
+    assert len(warnings) == 2
+    assert all(w.levelno == logging.WARNING and w.exc_info for w in warnings)
+
+
+def _shut_down(root: Path, *, sidecar_called: bool) -> MagicMock:
+    """Shut a Language Server down; return its managers' and sidecar's calls in order.
+
+    When *sidecar_called*, its sidecar first builds its own manager, as at a
+    first ``ivy_assumptions`` call, so the server shuts down what it owns.
+    """
+    from lsprotocol import types as lsp
+
+    from ivy_lsp.lsp.server import IvyLanguageServer
+    from ivy_lsp.mcp.context import ToolContext
+
+    order = MagicMock()
+    server = IvyLanguageServer()
+    server._indexer = _fake_indexer(root)
+    server._compiler_manager = order.servers
+    if sidecar_called:
+        with patch(_CM_TARGET, return_value=order.sidecars):
+            ToolContext.from_lsp_server(server).sidecar_compile_manager()
+    with (
+        patch.object(server, "_stop_mcp_sidecar", order.stop_sidecar),
+        patch("ivy_lsp.infra.utils.async_subprocess.kill_all_registered"),
+    ):
+        server.protocol.fm.features[lsp.SHUTDOWN](None)
+    return order
+
+
+def test_the_server_shuts_the_sidecars_manager_down_beside_its_own(tmp_path):
+    order = _shut_down(tmp_path, sidecar_called=True)
+
+    assert order.mock_calls == [
+        call.servers.shutdown(),
+        call.sidecars.shutdown(),
+        call.stop_sidecar(),
+    ]
+
+
+def test_a_sidecar_manager_never_built_is_not_shut_down(tmp_path):
+    order = _shut_down(tmp_path, sidecar_called=False)
+
+    assert order.mock_calls == [call.servers.shutdown(), call.stop_sidecar()]
 
 
 def _start_returning_app(tmp_path):
