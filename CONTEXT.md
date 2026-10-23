@@ -5,9 +5,10 @@ when a term here conflicts with wording in a docstring, a comment, the README or
 wins and the other should be corrected. The plugin that drives the engine keeps its own glossary,
 and a term defined there keeps its meaning there.
 
-It currently covers how the engine runs Ivy, under "Running Ivy", and what it answers about a document the
-client has not saved, under "Unsaved documents". Add other areas here as they are settled, never in a
-docstring.
+It currently covers how the engine runs Ivy, under "Running Ivy"; what it answers about a document the
+client has not saved, under "Unsaved documents"; how it refreshes the workspace, under "Refreshing the
+workspace"; and where it serves its MCP tools, under "Serving the tools". Add other areas here as they are
+settled, never in a docstring.
 
 ## Language
 
@@ -65,3 +66,10 @@ The server's folder of links, one set per layer, through which an Ivy file's inc
 compiler finds them; an Ivy run opens a file through its staged copy there. It lives as long as the server and is
 rebuilt in place, never moved.
 _Avoid_: cache, staging cache.
+
+### Serving the tools
+
+**Sidecar**:
+The MCP server a Language Server runs inside its own process, so an editor and an agent share one
+index.
+_Avoid_: MCP process (the standalone server the plugin launches).
