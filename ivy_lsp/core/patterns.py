@@ -74,7 +74,14 @@ NAVIGABLE_DECL_KW = "action|relation|function|individual|type|module|object|isol
 # Grandfathered: statements and annotations, not declarations (see charter)
 # ---------------------------------------------------------------------------
 
-ASSERTION_RE = re.compile(r"^\s*(require|ensure|assume|assert)\s+.+;\s*$", re.MULTILINE)
+# Whitespace other than a line break (`[^\S\n]`), not `\s`: under MULTILINE
+# `\s` also matches a newline, so a match could start on a blank line above
+# the keyword and run past the `;` onto the lines below it, and a range taken
+# from the match would leave the assertion's line. The trailing whitespace is a
+# lookahead, so a match ends right after its `;`.
+ASSERTION_RE = re.compile(
+    r"^[^\S\n]*(require|ensure|assume|assert)[^\S\n]+.+;(?=[^\S\n]*$)", re.MULTILINE
+)
 
 BRACKET_TAG_RE = re.compile(r"#\s*\[")
 

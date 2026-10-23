@@ -262,3 +262,42 @@ class TestRfcMissingTagQuickFix:
         # Template content
         assert "rfc" in edit.new_text.lower()
         assert "[" in edit.new_text and "]" in edit.new_text
+
+    def test_template_follows_the_semicolon_when_a_blank_indented_line_follows(self):
+        """The hint the server computes leads the quick fix past the `;`.
+
+        A whitespace-only line after the assertion, indented as deep as the
+        keyword, must not move the insertion point to the keyword's column:
+        the template would then precede `require` and comment it out.
+        """
+        from ivy_lsp.core.semantic.model import SemanticModel
+        from ivy_lsp.lsp.code_action import compute_code_actions
+        from ivy_lsp.lsp.diagnostics.compute import compute_semantic_diagnostics
+
+        source = (
+            "#lang ivy1.7\n"
+            "object a = {\n"
+            "    action f = {\n"
+            "        require src = server.ep;\n"
+            "        \n"
+            "    }\n"
+            "}\n"
+        )
+        hints = [
+            d.to_lsp()
+            for d in compute_semantic_diagnostics(
+                SemanticModel(), "/tmp/test.ivy", source
+            )
+            if d.code == "ivy.rfc.missingBracketTag"
+        ]
+        assert len(hints) == 1
+        actions = compute_code_actions("file:///test.ivy", source, hints)
+        fix = [a for a in actions if a.kind == CodeActionKind.QuickFix]
+        assert len(fix) == 1
+        (edit,) = fix[0].edit.changes["file:///test.ivy"]
+        lines = source.split("\n")
+        line = lines[edit.range.start.line]
+        col = edit.range.start.character
+        fixed = line[:col] + edit.new_text + line[col:]
+        assert fixed.startswith("        require src = server.ep;")
+        assert fixed.rstrip().endswith("]")

@@ -4,12 +4,18 @@ Asserts the function returns List[IvyDiagnostic] with registry-validated
 codes. RFC-tag and shadow-declaration paths covered.
 """
 
+from types import SimpleNamespace
+
 import pytest
 
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic, RelatedLocation
+from ivy_lsp.core.patterns import ASSERTION_RE
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement, SymbolNode
-from ivy_lsp.lsp.diagnostics.compute import compute_semantic_diagnostics
+from ivy_lsp.lsp.diagnostics.compute import (
+    compute_diagnostics,
+    compute_semantic_diagnostics,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -246,3 +252,89 @@ class TestRangePrecision:
         assert d.character == line_text.index("require")
         # Span ends at the `;`.
         assert d.end_character == line_text.index(";") + 1
+
+    def test_assertion_match_stays_on_its_keyword_line(self):
+        """A match takes in neither the blank line above nor the one below.
+
+        A match that started on the blank line above its keyword, or ran past
+        the `;` onto the blank line below, would place a diagnostic on a line
+        the assertion is not on.
+        """
+        source = "before foo {\n\n    require x > 0;\n\n}\n"
+        matches = list(ASSERTION_RE.finditer(source))
+        assert len(matches) == 1
+        m = matches[0]
+        keyword_line = source[: m.start(1)].count("\n")
+        assert keyword_line == 2
+        assert source[: m.start()].count("\n") == keyword_line
+        assert source[: m.end()].count("\n") == keyword_line
+        assert source[m.end() - 1] == ";"
+
+    def test_missing_bracket_tag_before_a_blank_line_ends_at_the_semicolon(self):
+        """An assertion followed by a blank line keeps its span on its own line.
+
+        The blank line starts at column 0, before the keyword's column, so a
+        span ending there would end before it starts.
+        """
+        model = _make_empty_model()
+        source = "#lang ivy1.7\nbefore foo {\n    require x > 0;\n\n}\n"
+        diags = compute_semantic_diagnostics(
+            model=model,
+            filepath="/tmp/x.ivy",
+            source=source,
+        )
+        hints = [x for x in diags if x.code == "ivy.rfc.missingBracketTag"]
+        assert len(hints) == 1
+        d = hints[0]
+        line_text = source.splitlines()[2]
+        assert d.line == 2
+        assert d.end_line == 2
+        assert d.character == line_text.index("require")
+        assert d.end_character == line_text.index(";") + 1
+
+    def test_tagged_assertion_before_a_blank_line_has_no_missing_tag_hint(self):
+        """A tagged assertion gets no hint.
+
+        It holds because the assertion pattern does not match a line whose `;`
+        is followed by a comment, so the tag is never looked for.
+        """
+        model = _make_empty_model()
+        source = (
+            "#lang ivy1.7\nbefore foo {\n    require x > 0;  # [rfc9000:4.1]\n\n}\n"
+        )
+        diags = compute_semantic_diagnostics(
+            model=model,
+            filepath="/tmp/x.ivy",
+            source=source,
+        )
+        assert not [x for x in diags if x.code == "ivy.rfc.missingBracketTag"]
+
+
+class TestFileDiagnosticsWithAssertions:
+    def test_assertion_before_a_blank_line_keeps_the_files_diagnostics(self):
+        """A file whose assertion precedes a blank line keeps its diagnostics.
+
+        Every hint stays on its own assertion's line.
+        """
+        source = (
+            "#lang ivy1.7\n"
+            "before foo {\n"
+            "    require x > 0;\n"
+            "\n"
+            "}\n"
+            "before bar {\n"
+            "    require y > 0;\n"
+            "}\n"
+        )
+        diags = compute_diagnostics(
+            parser=None,
+            source=source,
+            filepath="/tmp/x.ivy",
+            semantic_model=_make_empty_model(),
+            parse_result=SimpleNamespace(success=True, errors=[]),
+        )
+        hints = [d for d in diags if d.code == "ivy.rfc.missingBracketTag"]
+        assert [h.range.start.line for h in hints] == [2, 6]
+        for h in hints:
+            assert h.range.end.line == h.range.start.line
+            assert h.range.end.character > h.range.start.character
