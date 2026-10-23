@@ -1,11 +1,12 @@
 """ivy_model_info reports a redirect it could not look up.
 
-Without ``isolate``, ``ivy_model_info`` redirects to a test entry point that
-includes the file, so ``ivy_show`` has context. The lookup used to swallow
-every failure: a raise, or a requirement graph that was never built, looked
-exactly like "no test entry point includes this file". These tests pin the
-ruled shape (engine-landing ticket 45): a failed lookup logs a WARNING and adds
-``redirect: "failed (...)"`` to the result; every other outcome adds no
+Without ``isolate``, ``ivy_model_info`` shows the file's check target, so
+``ivy_show`` has context: the file itself when it has a test scope, else an
+enclosing test entry point, else an enclosing verification harness. The lookup
+used to swallow every failure: a raise, or a requirement graph that was never
+built, looked exactly like "no test entry point includes this file". These
+tests pin how a failed lookup is reported instead: it logs a WARNING and adds
+``redirect: "failed (...)"`` to the result, and every other outcome adds no
 ``redirect`` key. They also pin the sibling silent handler in
 ``_detect_isolates`` and the formatter line that renders the reason.
 """
@@ -17,6 +18,10 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _silent_handlers import find_silent_broad_handlers  # noqa: E402
 
+from ivy_lsp.core.analysis.test_scope import (  # noqa: E402
+    ScopedRequirementModel,
+    TestScope,
+)
 from ivy_lsp.mcp.context import ToolContext  # noqa: E402
 from ivy_lsp.mcp.tools import verification  # noqa: E402
 from ivy_lsp.mcp.tools.formatters.verification import (  # noqa: E402
@@ -57,16 +62,18 @@ class _FakeMcp:
 
 
 class _Graph:
-    """A requirement graph whose test lookup returns a fixed set, or raises."""
+    """A requirement graph whose check target is a fixed answer, or raises."""
 
-    def __init__(self, tests=(), raises: Exception | None = None) -> None:
-        self._tests = set(tests)
+    def __init__(
+        self, target: str | None = None, raises: Exception | None = None
+    ) -> None:
+        self._target = target
         self._raises = raises
 
-    def get_tests_for_file(self, path: str) -> set:
+    def check_target(self, path: str) -> str | None:
         if self._raises is not None:
             raise self._raises
-        return set(self._tests)
+        return self._target
 
 
 def _register(tmp_path, get_req_graph):
@@ -118,7 +125,7 @@ def _warnings(caplog):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("site", ["get_req_graph", "get_tests_for_file"])
+@pytest.mark.parametrize("site", ["get_req_graph", "check_target"])
 async def test_a_lookup_that_raises_is_reported_and_warned(tmp_path, caplog, site):
     """Either raise site yields the same ruled reason and a WARNING with exc_info."""
     boom = RuntimeError("boom")
@@ -161,8 +168,8 @@ async def test_an_unbuilt_graph_is_reported_and_warned(tmp_path, caplog):
 # ---------------------------------------------------------------------------
 
 
-async def test_a_graph_with_no_tests_adds_no_redirect(tmp_path, caplog):
-    """No entry point includes the file: a fact, not a failure."""
+async def test_a_graph_with_no_target_adds_no_redirect(tmp_path, caplog):
+    """No scope is the file or encloses it: a fact, not a failure."""
     ivy_model_info, _ = _register(tmp_path, AsyncMock(return_value=_Graph()))
     show = _show_stub()
 
@@ -178,7 +185,7 @@ async def test_a_successful_redirect_adds_no_redirect_key(tmp_path):
     """The redirect happened; ``redirected_to`` says where, ``redirect`` stays out."""
     entry = str(tmp_path / "test_entry.ivy")
     ivy_model_info, _ = _register(
-        tmp_path, AsyncMock(return_value=_Graph(tests={entry}))
+        tmp_path, AsyncMock(return_value=_Graph(target=entry))
     )
     show = _show_stub()
 
@@ -187,6 +194,85 @@ async def test_a_successful_redirect_adds_no_redirect_key(tmp_path):
     assert show.await_args.kwargs["filepath"] == entry
     assert data["redirected_from"] == "model.ivy"
     assert data["redirected_to"] == "test_entry.ivy"
+    assert "redirect" not in data
+
+
+# ---------------------------------------------------------------------------
+# ivy_model_info: the file's check target, read from the requirement graph
+# ---------------------------------------------------------------------------
+
+
+def _scoped_graph(tmp_path, scopes):
+    """A requirement graph of ``(test file, include closure, kind)`` scopes."""
+    graph = ScopedRequirementModel()
+    for test_file, closure, kind in scopes:
+        graph.register_test_scope(
+            TestScope(
+                test_file=str(tmp_path / test_file),
+                include_closure=frozenset(
+                    {str(tmp_path / test_file), *(str(tmp_path / f) for f in closure)}
+                ),
+                exported_actions=frozenset(),
+                imported_actions=frozenset(),
+                tester_role="unknown",
+                kind=kind,
+            )
+        )
+    return graph
+
+
+@pytest.mark.parametrize(
+    "scopes, runs_on",
+    [
+        (
+            [
+                ("a_verify.ivy", {"model.ivy"}, "harness"),
+                ("e_test.ivy", {"model.ivy"}, "entry_point"),
+            ],
+            "e_test.ivy",
+        ),
+        ([("a_verify.ivy", {"model.ivy"}, "harness")], "a_verify.ivy"),
+    ],
+    ids=["an enclosing entry point first", "else an enclosing harness"],
+)
+async def test_a_module_is_redirected_to_its_check_target(tmp_path, scopes, runs_on):
+    """An enclosing entry point is chosen before a harness that sorts first."""
+    graph = _scoped_graph(tmp_path, scopes)
+    ivy_model_info, _ = _register(tmp_path, AsyncMock(return_value=graph))
+    show = _show_stub()
+
+    data = await _call(ivy_model_info, show)
+
+    assert show.await_args.kwargs["filepath"] == str(tmp_path / runs_on)
+    assert data["redirected_from"] == "model.ivy"
+    assert data["redirected_to"] == runs_on
+
+
+@pytest.mark.parametrize(
+    "scopes",
+    [
+        [
+            ("model.ivy", {"lib.ivy"}, "harness"),
+            ("e_test.ivy", {"model.ivy"}, "entry_point"),
+        ],
+        [
+            ("model.ivy", {"lib.ivy"}, "entry_point"),
+            ("a_stream_test.ivy", {"model.ivy"}, "entry_point"),
+        ],
+    ],
+    ids=["a harness an entry point includes", "a test base a stream test includes"],
+)
+async def test_a_scoped_file_resolves_to_itself(tmp_path, scopes):
+    """A file with its own scope is shown as itself, even inside another scope."""
+    graph = _scoped_graph(tmp_path, scopes)
+    ivy_model_info, _ = _register(tmp_path, AsyncMock(return_value=graph))
+    show = _show_stub()
+
+    data = await _call(ivy_model_info, show)
+
+    assert show.await_args.kwargs["filepath"] == str(tmp_path / "model.ivy")
+    assert "redirected_from" not in data
+    assert "redirected_to" not in data
     assert "redirect" not in data
 
 

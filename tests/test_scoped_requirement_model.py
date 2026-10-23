@@ -526,6 +526,91 @@ class TestEnclosingScopeOfKind:
     def test_file_in_no_scope(self, kinded_model):
         assert kinded_model.enclosing_scope_of_kind("/p/x.ivy", "entry_point") is None
 
+    def test_active_entry_point_does_not_enclose_itself(self, kinded_model):
+        kinded_model.set_active_test(_ENTRY_A)
+        assert kinded_model.enclosing_scope_of_kind(_ENTRY_A, "entry_point") is None
+
+    def test_active_harness_does_not_enclose_itself(self, kinded_model):
+        kinded_model.set_active_test(_HARNESS)
+        assert kinded_model.enclosing_scope_of_kind(_HARNESS, "harness") is None
+
+
+_LONE_HARNESS = "/p/stack/lone_verify.ivy"
+_LONE_HARNESS_LIB = "/p/stack/lone_lib.ivy"
+
+
+@pytest.fixture
+def target_model(kinded_model):
+    """The kinded model, plus a harness no entry point includes, and its library."""
+    kinded_model.register_test_scope(
+        _scope(_LONE_HARNESS, {_LONE_HARNESS_LIB}, "harness")
+    )
+    return kinded_model
+
+
+class TestTesterTarget:
+    """Only a test entry point is compiled as a tester."""
+
+    def test_an_entry_point_is_its_own_target(self, target_model):
+        assert target_model.tester_target(_ENTRY_B) == _ENTRY_B
+
+    def test_a_module_targets_the_first_enclosing_entry_point_by_path(
+        self, target_model
+    ):
+        assert target_model.tester_target(_SHARED) == _ENTRY_A
+
+    def test_the_active_entry_point_is_preferred(self, target_model):
+        target_model.set_active_test(_ENTRY_B)
+        assert target_model.tester_target(_SHARED) == _ENTRY_B
+
+    def test_an_active_harness_is_passed_over(self, target_model):
+        target_model.set_active_test(_HARNESS)
+        assert target_model.tester_target(_SHARED) == _ENTRY_A
+
+    def test_a_harness_an_entry_point_includes_targets_that_entry_point(
+        self, target_model
+    ):
+        assert target_model.tester_target(_HARNESS) == _ENTRY_B
+
+    def test_a_harness_no_entry_point_includes_has_no_target(self, target_model):
+        assert target_model.tester_target(_LONE_HARNESS) is None
+
+    def test_a_module_under_a_harness_only_has_no_target(self, target_model):
+        assert target_model.tester_target(_LONE_HARNESS_LIB) is None
+
+    def test_a_file_in_no_scope_has_no_target(self, target_model):
+        assert target_model.tester_target("/p/x.ivy") is None
+
+
+class TestCheckTarget:
+    """A file with a scope, else an enclosing entry point, else a harness."""
+
+    def test_an_entry_point_is_its_own_target(self, target_model):
+        assert target_model.check_target(_ENTRY_B) == _ENTRY_B
+
+    def test_a_harness_is_its_own_target_even_inside_an_entry_point(self, target_model):
+        assert target_model.check_target(_HARNESS) == _HARNESS
+
+    def test_a_lone_harness_is_its_own_target(self, target_model):
+        assert target_model.check_target(_LONE_HARNESS) == _LONE_HARNESS
+
+    def test_a_module_targets_an_enclosing_entry_point_first(self, target_model):
+        assert target_model.check_target(_SHARED) == _ENTRY_A
+
+    def test_an_entry_point_comes_before_the_active_harness(self, target_model):
+        target_model.set_active_test(_HARNESS)
+        assert target_model.check_target(_SHARED) == _ENTRY_A
+
+    def test_the_active_entry_point_is_preferred(self, target_model):
+        target_model.set_active_test(_ENTRY_B)
+        assert target_model.check_target(_SHARED) == _ENTRY_B
+
+    def test_a_module_under_a_harness_only_targets_that_harness(self, target_model):
+        assert target_model.check_target(_LONE_HARNESS_LIB) == _LONE_HARNESS
+
+    def test_a_file_in_no_scope_has_no_target(self, target_model):
+        assert target_model.check_target("/p/x.ivy") is None
+
 
 class TestRemapPathsKeepsKind:
     @pytest.mark.parametrize("kind", ["entry_point", "harness"])

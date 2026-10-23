@@ -339,6 +339,28 @@ def test_the_first_scan_reaches_what_the_active_tests_include(layered):
     assert _scanned(indexer) == layered.paths(*_APT_COVERED)
 
 
+def test_the_first_scan_lists_the_protocol_directories_once(layered):
+    """The seeds' placement reads one listing, not one per scanned file."""
+    import ivy_lsp.core.workspace.context as context_module
+
+    layered.activate("apt")
+    indexer = WorkspaceIndexer(
+        str(layered.root), FallbackOnlyParser(), layered.resolver
+    )
+    listings = []
+    real = context_module.protocol_directories
+
+    def _counted(root):
+        listings.append(root)
+        return real(root)
+
+    with patch.object(context_module, "protocol_directories", _counted):
+        indexer._fast_index_all_files()
+
+    assert listings == [str(layered.root)]
+    assert _scanned(indexer) == layered.paths(*_APT_COVERED)
+
+
 def test_the_covered_files_are_the_active_layers_and_the_included_files(layered):
     layered.activate("apt")
     assert layered.indexer().covered_files() == layered.paths(*_APT_COVERED)

@@ -572,6 +572,60 @@ class ScopeManagerMixin(_ScopeManagerBase):
         """
         self._requirement_graph.wire_coverage_edges(keys_by_protocol_dir)
 
+    def holds_export_row(self, filepath: str) -> bool:
+        """Return whether the index holds an export/import row for *filepath*.
+
+        A row with no exports counts: the question is whether the index has
+        read the file's declarations, not what they are.
+
+        Args:
+            filepath: The file to ask about.
+
+        Returns:
+            True when the file has a row.
+        """
+        abs_path = os.path.abspath(filepath)
+        with self._exports_lock:
+            return abs_path in self._file_export_imports
+
+    def is_file_placed_as_test(
+        self, filepath: str, *, real_protocol_dirs: Optional[List[str]] = None
+    ) -> bool:
+        """Return whether *filepath* is placed and named as a test.
+
+        Placement (:func:`is_placed_as_test`) is read on the path below the
+        protocol directory that holds the file, or below the workspace root
+        for a file under no protocol directory. The file need not exist or be
+        indexed.
+
+        Args:
+            filepath: The file to ask about.
+            real_protocol_dirs: What :meth:`_real_protocol_dirs` returned, for
+                a caller asking about many files in one pass; listed afresh
+                when omitted.
+
+        Returns:
+            True when the file's path is placed as a test.
+        """
+        if real_protocol_dirs is None:
+            real_protocol_dirs = self._real_protocol_dirs()
+        return is_placed_as_test(
+            self._path_below_protocol_root(
+                os.path.abspath(filepath), real_protocol_dirs
+            )
+        )
+
+    def _real_protocol_dirs(self) -> List[str]:
+        """Return the workspace's protocol directories, each symlink-resolved.
+
+        Returns:
+            One real path per directory under ``protocol-testing/``.
+        """
+        # Lazy: core.workspace.context imports the indexer's analysis modules.
+        from ivy_lsp.core.workspace.context import protocol_directories
+
+        return [os.path.realpath(d) for d in protocol_directories(self._workspace_root)]
+
     def _path_below_protocol_root(
         self, filepath: str, real_protocol_dirs: List[str]
     ) -> str:
@@ -610,12 +664,7 @@ class ScopeManagerMixin(_ScopeManagerBase):
                 entries for files in the transitive scope of dirty files'
                 test scopes. If None, clear the entire cache (full rebuild).
         """
-        # Lazy: core.workspace.context imports the indexer's analysis modules.
-        from ivy_lsp.core.workspace.context import protocol_directories
-
-        real_protocol_dirs = [
-            os.path.realpath(d) for d in protocol_directories(self._workspace_root)
-        ]
+        real_protocol_dirs = self._real_protocol_dirs()
         self._mirror_registry.clear()
         with self._exports_lock:
             export_rows = dict(self._file_export_imports)

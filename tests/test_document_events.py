@@ -39,6 +39,7 @@ from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability.core import call_context, get_call_id
 from ivy_lsp.lsp import commands_helpers
 from ivy_lsp.lsp.diagnostics import publisher as pub_module
+from tests.helpers import save_targets
 from tests.helpers.scripted_interpreter import ScriptedInterpreter
 from tests.test_index_build_lock import _CountingLock
 from tests.test_pull_diagnostics import (
@@ -951,7 +952,11 @@ class TestDeepDiagnosticsAndARepublishCompose:
             return [_make_diag("fresh" if parse_result is not None else "first")]
 
         monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
-        monkeypatch.setattr(commands_helpers, "_find_enclosing_test", lambda *a: None)
+        monkeypatch.setattr(
+            commands_helpers,
+            "resolve_check_target",
+            lambda _server, filepath, _source: filepath,
+        )
 
         indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
         indexer.indexed_parse.return_value = MagicMock(success=True)
@@ -1993,7 +1998,7 @@ class TestASavesDeepCheck:
     def _saved_module(self, monkeypatch, interpreter: ScriptedInterpreter):
         """Return a server whose saved document is a module the test includes."""
         monkeypatch.setattr(
-            commands_helpers, "_find_enclosing_test", lambda *a: self.TEST
+            commands_helpers, "resolve_check_target", lambda *a: self.TEST
         )
         monkeypatch.setattr(
             pub_module, "compute_diagnostics", lambda *a: [_make_diag("fast")]
@@ -2092,3 +2097,42 @@ class TestASavesDeepCheck:
             for r in caplog.records
             if f"Deep diagnostics timed out for {self.TEST}" in r.getMessage()
         ] == [logging.WARNING]
+
+
+class TestTheDeepCheckRunsOnTheCheckTarget:
+    """A save's deep check runs on the check target, or refreshes when it has none.
+
+    The indexer answers from one layout: an entry point and a harness, each with
+    a module, and files the index holds no row for yet.
+    """
+
+    @staticmethod
+    def _saved(monkeypatch, case, interpreter):
+        monkeypatch.setattr(
+            pub_module, "compute_diagnostics", lambda *a: [_make_diag("fast")]
+        )
+        index = save_targets.save_index()
+        indexer, _script = _make_indexer()
+        indexer.requirement_graph = index.requirement_graph
+        indexer.holds_export_row.side_effect = index.holds_export_row
+        indexer.is_file_placed_as_test.side_effect = index.is_file_placed_as_test
+        server, handlers = _server_with(indexer)
+        _give_runner(server, interpreter)
+        server.workspace.get_text_document.return_value.source = case.text
+        return server, handlers
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", save_targets.CASES, ids=save_targets.CASE_IDS)
+    async def test_deep_check(self, monkeypatch, case):
+        interpreter = ScriptedInterpreter()
+        server, handlers = self._saved(monkeypatch, case, interpreter)
+
+        await _save(handlers, uri=f"file://{case.filepath}")
+        await _until(lambda: server.workspace_diagnostic_refresh.called)
+
+        if case.check is None:
+            assert interpreter.calls == []
+            assert server.text_document_publish_diagnostics.call_count == 1
+        else:
+            [call] = interpreter.calls
+            assert call.argv[-1] == os.path.basename(case.check)

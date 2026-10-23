@@ -22,14 +22,16 @@ from ivy_lsp.lsp.commands_helpers import (
     _collect_all_isolates,
     _detect_isolate_from_params,
     _editor_result,
-    _find_enclosing_test,
     _redirect_to_enclosing_test,
     _refresh_open_diagnostics_async,
     _refusal_unless_ready,
+    _scoped_graph,
     _track_end,
     _track_error,
     _track_start,
+    _unready_index_state,
     _work_done_progress,
+    resolve_tester_target,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,7 +65,8 @@ def register(server: Any) -> None:
 
         isolate, _ = _detect_isolate_from_params(server, uri, params)
 
-        # Redirect module files to their enclosing test
+        # Redirect a file to its check target: an enclosing test entry point,
+        # else an enclosing verification harness
         filepath, isolate, redirected = _redirect_to_enclosing_test(
             server, uri, document, isolate, "verify"
         )
@@ -122,28 +125,69 @@ def register(server: Any) -> None:
         token = getattr(params, "workDoneToken", None)
         target = getattr(params, "target", "test")
 
-        # Redirect module files to their enclosing test
-        enclosing_test = _find_enclosing_test(server, filepath)
-        if enclosing_test is not None:
+        refusal = _refusal_unless_ready(server, "compile")
+        if refusal is not None:
+            op_id = _track_start(server, "compile", filepath)
+            _track_end(server, op_id, refusal)
+            return refusal
+
+        # Only a test entry point compiles to a tester: the file itself, or
+        # the one enclosing it. While the index is being built only its graph
+        # is asked: a file it cannot place yet is not denied, and its own text
+        # is not read as a stand-in. Once it is built, the document's text
+        # (the open buffer, else the file on disk) decides only for a file
+        # the index has no row for.
+        unready = _unready_index_state(server)
+        if unready is not None:
+            graph = _scoped_graph(getattr(server, "indexer", None))
+            tester = graph.tester_target(filepath) if graph is not None else None
+        else:
+            try:
+                source = server.workspace.get_text_document(uri).source or ""
+            except (OSError, UnicodeDecodeError):
+                logger.warning(
+                    "Could not read %s for ivy/compile", filepath, exc_info=True
+                )
+                source = ""
+            tester = resolve_tester_target(server, filepath, source)
+        if tester is None:
+            if unready is not None:
+                message = (
+                    f"The workspace index {unready}, so ivy/compile cannot yet "
+                    f"tell whether a test entry point encloses {filepath}. Try "
+                    "again when indexing finishes."
+                )
+            else:
+                message = (
+                    f"No test entry point encloses {filepath}: ivy/compile "
+                    "compiles only a test entry point, the file itself or one "
+                    "that includes it."
+                )
+            op_id = _track_start(server, "compile", filepath)
+            answer = {
+                "success": False,
+                "message": message,
+                "output": [],
+                "duration": 0.0,
+            }
+            _track_end(server, op_id, answer)
+            return answer
+        if tester != filepath:
             slog.info(
                 "Redirecting ivyc from module %s to test %s",
                 filepath,
-                enclosing_test,
+                tester,
                 extra={
                     "event": LogEvent(
                         LogCategory.ACTIVITY,
                         "compile",
-                        {"module": filepath, "test": enclosing_test},
+                        {"module": filepath, "test": tester},
                     )
                 },
             )
-            filepath = enclosing_test
+            filepath = tester
 
         op_id = _track_start(server, "compile", filepath)
-        refusal = _refusal_unless_ready(server, "compile")
-        if refusal is not None:
-            _track_end(server, op_id, refusal)
-            return refusal
         checked_target = _validate_ivy_param(target)
 
         try:
@@ -184,8 +228,9 @@ def register(server: Any) -> None:
                     "availableIsolates": all_isolates,
                 }
 
-        # Redirect module files to their enclosing test to avoid
-        # circular-include "redefining" errors (mirrors ivy_to_cpp.py).
+        # Redirect a file to its check target (an enclosing test entry point,
+        # else an enclosing verification harness) to avoid circular-include
+        # "redefining" errors (mirrors ivy_to_cpp.py).
         filepath, isolate, redirected = _redirect_to_enclosing_test(
             server, uri, filepath, isolate, "show_model"
         )

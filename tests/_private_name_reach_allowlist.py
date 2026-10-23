@@ -306,7 +306,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.lsp.bulk_orchestrator", "_validate_changes"),
             ("ivy_lsp.lsp.commands_helpers", "_detect_isolate_at_position"),
             ("ivy_lsp.lsp.commands_helpers", "_extract_param"),
-            ("ivy_lsp.lsp.commands_helpers", "_find_enclosing_test"),
             ("ivy_lsp.lsp.completion", "_symbol_kind_to_completion_kind"),
             ("ivy_lsp.lsp.diagnostics.publisher", "_REINDEX_RETRY_DELAYS_S"),
             ("ivy_lsp.lsp.diagnostics.publisher", "_hash"),

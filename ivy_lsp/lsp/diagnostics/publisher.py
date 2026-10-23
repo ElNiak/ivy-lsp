@@ -25,7 +25,6 @@ from lsprotocol import types as lsp
 
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
 from ivy_lsp.core.ivy_run import document_diagnostics
-from ivy_lsp.core.patterns import EXPORT_RE as _EXPORT_RE
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability.core import (
     LogCategory,
@@ -1062,13 +1061,11 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
 
         async def _deep():
             try:
-                from ivy_lsp.lsp.commands_helpers import _find_enclosing_test
+                from ivy_lsp.lsp.commands_helpers import resolve_check_target
 
-                enclosing = _find_enclosing_test(server, filepath)
-                if enclosing is not None:
-                    deep_filepath = enclosing
-                elif not _EXPORT_RE.search(source):
-                    # Module file without test scope — can't compile standalone.
+                deep_filepath = resolve_check_target(server, filepath, source)
+                if deep_filepath is None:
+                    # No check target: nothing to check.
                     # Still trigger a diagnostic refresh so pull clients re-request
                     # (previous fast diagnostics may have cached a stale result_id).
                     try:
@@ -1080,8 +1077,6 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                             exc_info=True,
                         )
                     return
-                else:
-                    deep_filepath = filepath
                 result = await server.ivy.check(deep_filepath, timeout=30.0)
                 if result["timed_out"]:
                     StructuredLogAdapter(logger, {}).warning(

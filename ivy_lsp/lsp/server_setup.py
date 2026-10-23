@@ -707,11 +707,11 @@ class ServerSetupMixin(_SetupBase):
                 enrichment = NullAstEnrichmentAdapter()
                 compiler = NullCompilerAdapter()
 
-            def _resolve_test_file(filepath: str):
-                """Resolve a module file to its enclosing test file for T3."""
-                from ivy_lsp.lsp.commands_helpers import _find_enclosing_test
+            def _resolve_test_file(filepath: str, source: str) -> Optional[str]:
+                """Return the test entry point T3 compiles for a saved file."""
+                from ivy_lsp.lsp.commands_helpers import resolve_tester_target
 
-                return _find_enclosing_test(self, filepath)
+                return resolve_tester_target(self, filepath, source)
 
             requirement_graph = getattr(self._indexer, "requirement_graph", None)
             assert self._parser is not None

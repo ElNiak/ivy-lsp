@@ -3,18 +3,24 @@
 import logging
 import time
 import unittest.mock as mock
+from types import SimpleNamespace
+
+import pytest
 
 from ivy_lsp.core.adapters.null_adapter import (
     NullAstEnrichmentAdapter,
     NullCompilerAdapter,
 )
 from ivy_lsp.core.adapters.protocols import TypeAnnotation
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.parsing.parser_session import ParseResult
 from ivy_lsp.core.semantic import analysis_pipeline as ap
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, SymbolNode, TypeNode
+from ivy_lsp.lsp.commands_helpers import resolve_tester_target
+from tests.helpers import save_targets
 from tests.helpers.null_parser import NullParserAdapter
 
 # ---------------------------------------------------------------------------
@@ -858,142 +864,199 @@ class TestTier2ParseResultReuse:
 # ---------------------------------------------------------------------------
 
 
+class _RecordingCompiler:
+    """A compiler that records each (source, filename) it is asked to compile."""
+
+    def __init__(self):
+        self.calls = []
+
+    def compile(self, source, filename):
+        from ivy_lsp.core.adapters.protocols import CompileResult
+
+        self.calls.append((source, filename))
+        return CompileResult(success=True, errors=[])
+
+
+def _t3_pipeline(compiler, resolver=None):
+    kwargs = {} if resolver is None else {"test_file_resolver": resolver}
+    return AnalysisPipeline(
+        model=SemanticModel(),
+        parser_adapter=NullParserAdapter(),
+        enrichment_adapter=NullAstEnrichmentAdapter(),
+        compiler_adapter=compiler,
+        **kwargs,
+    )
+
+
 class TestT3TestFileRedirection:
-    """Verify T3 compilation redirects to the enclosing test file."""
+    """Verify T3 compiles what the resolver names, and only that."""
 
     def test_save_trigger_redirects_t3_to_test_file(self, tmp_path):
         """When resolver returns a test file, T3 should compile that instead."""
         # Create a fake test file on disk so the pipeline can read it
         test_file = tmp_path / "test_quic.ivy"
         test_file.write_text("include quic_time\ninclude quic_stack\n")
+        compiler = _RecordingCompiler()
 
-        # Track what source/filepath T3 receives
-        t3_calls = []
-
-        class RecordingCompiler:
-            def compile(self, source, filename):
-                t3_calls.append((source, filename))
-                from ivy_lsp.core.adapters.protocols import CompileResult
-
-                return CompileResult(success=True, errors=[])
-
-        def resolver(filepath):
+        def resolver(filepath, source):
             if filepath == "module.ivy":
                 return str(test_file)
             return None
 
-        model = SemanticModel()
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=RecordingCompiler(),
-            test_file_resolver=resolver,
+        _t3_pipeline(compiler, resolver).analyze(
+            "action foo = {}", "module.ivy", trigger="save"
         )
 
-        pipeline.analyze("action foo = {}", "module.ivy", trigger="save")
+        assert compiler.calls == [
+            ("include quic_time\ninclude quic_stack\n", str(test_file))
+        ]
 
-        assert len(t3_calls) == 1
-        compiled_source, compiled_filepath = t3_calls[0]
-        assert compiled_filepath == str(test_file)
-        assert compiled_source == "include quic_time\ninclude quic_stack\n"
+    def test_the_resolver_is_handed_the_saved_text(self):
+        seen = []
+        _t3_pipeline(
+            _RecordingCompiler(), lambda fp, src: seen.append((fp, src))
+        ).analyze("type cid\n", "module.ivy", trigger="save")
 
-    def test_save_trigger_no_redirect_when_resolver_returns_none(self):
-        """When resolver returns None, T3 compiles the original file."""
-        t3_calls = []
+        assert seen == [("module.ivy", "type cid\n")]
 
-        class RecordingCompiler:
-            def compile(self, source, filename):
-                t3_calls.append((source, filename))
-                from ivy_lsp.core.adapters.protocols import CompileResult
+    def test_a_target_that_is_the_file_itself_compiles_the_saved_text(self):
+        """No file is read: the path does not exist, the saved text is compiled."""
+        compiler = _RecordingCompiler()
+        saved = "/nowhere/quic_tests/e_test.ivy"
 
-                return CompileResult(success=True, errors=[])
-
-        model = SemanticModel()
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=RecordingCompiler(),
-            test_file_resolver=lambda fp: None,
+        _t3_pipeline(compiler, lambda fp, src: fp).analyze(
+            "export action bar = {}", saved, trigger="save"
         )
 
-        pipeline.analyze("export action bar = {}", "test_file.ivy", trigger="save")
+        assert compiler.calls == [("export action bar = {}", saved)]
 
-        assert len(t3_calls) == 1
-        compiled_source, compiled_filepath = t3_calls[0]
-        assert compiled_filepath == "test_file.ivy"
-        assert compiled_source == "export action bar = {}"
+    def test_save_trigger_skips_t3_when_resolver_returns_none(self, caplog):
+        """The resolver alone decides: export lines in the text do not compile."""
+        compiler = _RecordingCompiler()
+
+        with caplog.at_level(logging.DEBUG, logger=ap.__name__):
+            _t3_pipeline(compiler, lambda fp, src: None).analyze(
+                "export action bar = {}", "verify.ivy", trigger="save"
+            )
+
+        assert compiler.calls == []
+        assert any(
+            "no enclosing test entry point" in r.getMessage()
+            and "verify.ivy" in r.getMessage()
+            for r in caplog.records
+            if r.levelno == logging.DEBUG
+        )
 
     def test_save_trigger_no_redirect_without_resolver(self):
-        """Without a resolver, T3 compiles the original file as before."""
-        t3_calls = []
+        """Without a resolver, T3 compiles a file with an export line."""
+        compiler = _RecordingCompiler()
 
-        class RecordingCompiler:
-            def compile(self, source, filename):
-                t3_calls.append((source, filename))
-                from ivy_lsp.core.adapters.protocols import CompileResult
-
-                return CompileResult(success=True, errors=[])
-
-        model = SemanticModel()
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=RecordingCompiler(),
+        _t3_pipeline(compiler).analyze(
+            "export action baz = {}", "module.ivy", trigger="save"
         )
 
-        pipeline.analyze("export action baz = {}", "module.ivy", trigger="save")
+        assert compiler.calls == [("export action baz = {}", "module.ivy")]
 
-        assert len(t3_calls) == 1
-        assert t3_calls[0] == ("export action baz = {}", "module.ivy")
+    def test_without_resolver_a_file_without_export_lines_is_skipped(self):
+        compiler = _RecordingCompiler()
+
+        _t3_pipeline(compiler).analyze("type cid\n", "module.ivy", trigger="save")
+
+        assert compiler.calls == []
 
     def test_change_trigger_does_not_invoke_resolver(self):
         """Change trigger (T1+T2 only) should not touch the resolver."""
         resolver_calls = []
 
-        def resolver(filepath):
+        def resolver(filepath, source):
             resolver_calls.append(filepath)
             return "/some/test.ivy"
 
-        model = SemanticModel()
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=NullCompilerAdapter(),
-            test_file_resolver=resolver,
+        _t3_pipeline(NullCompilerAdapter(), resolver).analyze(
+            "action x = {}", "module.ivy", trigger="change"
         )
-
-        pipeline.analyze("action x = {}", "module.ivy", trigger="change")
 
         assert len(resolver_calls) == 0
 
-    def test_t3_redirect_falls_back_on_unreadable_test_file(self):
-        """If the test file can't be read, T3 falls back to original."""
-        t3_calls = []
+    def test_t3_skips_with_a_warning_on_an_unreadable_target(self, caplog):
+        """An unreadable test entry point compiles nothing, not the module."""
+        compiler = _RecordingCompiler()
 
-        class RecordingCompiler:
-            def compile(self, source, filename):
-                t3_calls.append((source, filename))
-                from ivy_lsp.core.adapters.protocols import CompileResult
+        with caplog.at_level(logging.WARNING, logger=ap.__name__):
+            _t3_pipeline(compiler, lambda fp, src: "/nonexistent/test.ivy").analyze(
+                "export action x = {}", "module.ivy", trigger="save"
+            )
 
-                return CompileResult(success=True, errors=[])
+        assert compiler.calls == []
+        assert [
+            r.levelno
+            for r in caplog.records
+            if "/nonexistent/test.ivy" in r.getMessage()
+        ] == [logging.WARNING]
 
-        model = SemanticModel()
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=RecordingCompiler(),
-            test_file_resolver=lambda fp: "/nonexistent/test.ivy",
+    def test_t3_skips_with_a_warning_on_an_undecodable_target(self, tmp_path, caplog):
+        """A test entry point whose bytes are not text compiles nothing either."""
+        target = tmp_path / "test.ivy"
+        target.write_bytes(b"#lang ivy1.7\n\xff\xfe\n")
+        compiler = _RecordingCompiler()
+
+        with caplog.at_level(logging.WARNING, logger=ap.__name__):
+            _t3_pipeline(compiler, lambda fp, src: str(target)).analyze(
+                "export action x = {}", "module.ivy", trigger="save"
+            )
+
+        assert compiler.calls == []
+        levels = [r.levelno for r in caplog.records if str(target) in r.getMessage()]
+        assert levels == [logging.WARNING]
+
+
+_SELF_OR_NOTHING = [c for c in save_targets.CASES if c.tester in (None, c.filepath)]
+
+
+class TestT3FollowsTheTesterTarget:
+    """Through the language server's resolver: only a test entry point compiles."""
+
+    @staticmethod
+    def _resolver(index):
+        server = SimpleNamespace(indexer=index)
+        return lambda fp, src: resolve_tester_target(server, fp, src)
+
+    @pytest.mark.parametrize(
+        "case", _SELF_OR_NOTHING, ids=[c.name for c in _SELF_OR_NOTHING]
+    )
+    def test_the_file_itself_or_nothing(self, case):
+        compiler = _RecordingCompiler()
+
+        _t3_pipeline(compiler, self._resolver(save_targets.save_index())).analyze(
+            case.text, case.filepath, trigger="save"
         )
 
-        pipeline.analyze("export action x = {}", "module.ivy", trigger="save")
+        expected = [] if case.tester is None else [(case.text, case.filepath)]
+        assert compiler.calls == expected
 
-        assert len(t3_calls) == 1
-        assert t3_calls[0] == ("export action x = {}", "module.ivy")
+    def test_a_module_under_an_entry_point_compiles_the_entry_points_text(
+        self, tmp_path
+    ):
+        entry = tmp_path / "quic_tests" / "e_test.ivy"
+        entry.parent.mkdir()
+        entry.write_text("include frame\nexport action send\n")
+        module = str(tmp_path / "frame.ivy")
+        graph = ScopedRequirementModel()
+        graph.register_test_scope(
+            save_targets.scope(str(entry), {module}, "entry_point")
+        )
+        index = save_targets.SaveIndex(
+            graph,
+            rows=frozenset({str(entry), module}),
+            placed=frozenset({str(entry)}),
+        )
+        compiler = _RecordingCompiler()
+
+        _t3_pipeline(compiler, self._resolver(index)).analyze(
+            save_targets.PLAIN_TEXT, module, trigger="save"
+        )
+
+        assert compiler.calls == [("include frame\nexport action send\n", str(entry))]
 
 
 # ---------------------------------------------------------------------------

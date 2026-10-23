@@ -486,6 +486,47 @@ class TestScopeKindAtTheLiveBuild:
         )
 
 
+class TestTheIndexAnswersTheSavePathsQuestions:
+    """Whether the index holds a file's row, and whether its path is placed."""
+
+    def test_a_file_with_a_row_is_held_even_when_the_row_has_no_exports(self, tmp_path):
+        indexer, _, _ = _make_indexer(str(tmp_path))
+        held = str(tmp_path / "frame.ivy")
+        indexer._file_export_imports = {held: _make_export_import_info(held)}
+
+        assert indexer.holds_export_row(held)
+        assert not indexer.holds_export_row(str(tmp_path / "new.ivy"))
+
+    def test_placement_is_read_below_the_protocol_directory(self, tmp_path):
+        quic = tmp_path / "protocol-testing" / "quic"
+        quic.mkdir(parents=True)
+        indexer, _, _ = _make_indexer(str(tmp_path))
+
+        assert indexer.is_file_placed_as_test(
+            str(quic / "quic_tests/server_tests/quic_server_test_new.ivy")
+        )
+        assert not indexer.is_file_placed_as_test(str(quic / "quic_stack/frame.ivy"))
+        assert not indexer.is_file_placed_as_test(str(quic / "quic_stack/x_test.ivy"))
+
+    def test_tests_folders_at_or_above_the_protocol_root_do_not_place(self, tmp_path):
+        workspace = tmp_path / "outer_tests" / "ws"
+        proto = workspace / "protocol-testing" / "proto_tests"
+        proto.mkdir(parents=True)
+        indexer, _, _ = _make_indexer(str(workspace))
+
+        assert not indexer.is_file_placed_as_test(str(proto / "stack/stack_test.ivy"))
+
+    def test_a_file_under_no_protocol_directory_is_placed_from_the_workspace_root(
+        self, tmp_path
+    ):
+        (tmp_path / "protocol-testing" / "quic").mkdir(parents=True)
+        indexer, _, _ = _make_indexer(str(tmp_path))
+
+        assert indexer.is_file_placed_as_test(
+            str(tmp_path / "scratch_tests/probe_test.ivy")
+        )
+
+
 # ===================================================================
 # TestReindexInvalidation
 # ===================================================================

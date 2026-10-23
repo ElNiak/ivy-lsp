@@ -18,11 +18,7 @@ from ivy_lsp.core.analysis.light_mode_extractor import (
     extract_requirements_light,
 )
 from ivy_lsp.core.analysis.mirror import MirrorRegistry
-from ivy_lsp.core.analysis.test_scope import (
-    ExportImportInfo,
-    ScopedRequirementModel,
-    is_placed_as_test,
-)
+from ivy_lsp.core.analysis.test_scope import ExportImportInfo, ScopedRequirementModel
 from ivy_lsp.core.indexer.deep_indexer import DeepIndexMixin
 from ivy_lsp.core.indexer.file_cache import FileCache
 from ivy_lsp.core.indexer.include_resolver import DiskRefresh, IncludeResolver
@@ -466,21 +462,16 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         workspace_files = set(self._resolver.find_all_ivy_files())
         if scanned >= workspace_files:
             return
-        # Lazy: core.workspace.context imports the indexer's analysis modules.
-        from ivy_lsp.core.workspace.context import protocol_directories
-
-        real_protocol_dirs = [
-            os.path.realpath(d) for d in protocol_directories(self._workspace_root)
-        ]
         with self._exports_lock:
             with_exports = {
                 f for f, info in self._file_export_imports.items() if info.has_exports
             }
+        real_protocol_dirs = self._real_protocol_dirs()
         seeds = sorted(
             f
             for f in scanned
             if f in with_exports
-            or is_placed_as_test(self._path_below_protocol_root(f, real_protocol_dirs))
+            or self.is_file_placed_as_test(f, real_protocol_dirs=real_protocol_dirs)
         )
         while not scanned >= workspace_files:
             included: Set[str] = set()

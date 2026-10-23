@@ -3,7 +3,8 @@
 import os
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 from lsprotocol import types as lsp
@@ -17,9 +18,12 @@ from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
 from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_param
 from ivy_lsp.lsp.commands_helpers import (
     _detect_isolate_at_position,
-    _find_enclosing_test,
+    resolve_check_target,
+    resolve_tester_target,
 )
 from ivy_lsp.lsp.diagnostics.compute import diagnostics_from_run
+from ivy_lsp.lsp.ui.status import ServerStateTracker
+from tests.helpers import save_targets
 from tests.helpers.scripted_interpreter import ScriptedInterpreter
 
 
@@ -35,6 +39,17 @@ def _plain_resolver(staging_dir=None, file_to_layer=None, partition_staging=None
     resolver._partition_staging = partition_staging or {}
     resolver._staging_lock = None
     return resolver
+
+
+def _as_entry_point(server, path) -> None:
+    """Give *server*'s index a graph in which *path* is a test entry point.
+
+    ``ivy/compile`` compiles only a test entry point; a test of what a compile
+    does with its file makes the file one.
+    """
+    graph = ScopedRequirementModel()
+    graph.register_test_scope(save_targets.scope(str(path), (), "entry_point"))
+    server.indexer.requirement_graph = graph
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +283,9 @@ def _make_registered_handlers(interpreter=None):
     if interpreter is None:
         interpreter = ScriptedInterpreter("ok")
     server = MagicMock()
+    # A server whose start-up and indexing are over, as a real one reports it.
+    server.initializing = False
+    server.state_tracker = ServerStateTracker()
     registered = {}
 
     def fake_feature(method, _options=None):
@@ -322,6 +340,7 @@ class TestCompileHandlerParams:
         source.write_text("#lang ivy1.7\n")
         _server, registered, _ = _make_registered_handlers()
         _server.indexer.resolver = _plain_resolver()
+        _as_entry_point(_server, source)
 
         params = _make_namedtuple_params(
             {
@@ -341,6 +360,7 @@ class TestCompileHandlerParams:
         source.write_text("#lang ivy1.7\n")
         server, registered, interpreter = _make_registered_handlers()
         server.indexer.resolver = _plain_resolver()
+        _as_entry_point(server, source)
         params = _make_namedtuple_params(
             {
                 "textDocument": {"uri": source.as_uri()},
@@ -441,6 +461,7 @@ class TestHandlersStageInTheFilesLayer:
         server, registered, interpreter = _make_registered_handlers()
         server.indexer.resolver = resolver
         server.indexer._workspace_root = str(tmp_path)
+        _as_entry_point(server, source)
         params = _make_namedtuple_params(
             {
                 "textDocument": {"uri": source.as_uri()},
@@ -543,6 +564,7 @@ class TestHandlersStageInTheFilesLayer:
         )
         server.indexer.resolver = _plain_resolver()
         server.indexer._workspace_root = str(tmp_path / "elsewhere")
+        _as_entry_point(server, test)
         params = _make_namedtuple_params(
             {
                 "textDocument": {"uri": test.as_uri()},
@@ -573,6 +595,7 @@ class TestHandlersRefuseWithoutIvy:
             ScriptedInterpreter(missing={module})
         )
         server.indexer.resolver = _plain_resolver()
+        _as_entry_point(server, "/tests/test_quic.ivy")
         server.work_done_progress.create_async = AsyncMock()
         params = _make_namedtuple_params(
             {
@@ -632,112 +655,38 @@ class TestValidateIvyParam:
 
 
 # ---------------------------------------------------------------------------
-# _find_enclosing_test
+# The save path's two targets: the graph, then the index's no-row fallback
 # ---------------------------------------------------------------------------
 
 
-def _make_scoped_server(
-    test_scopes: dict,
-    active_test: str | None = None,
-) -> MagicMock:
-    """Build a mock server with a ScopedRequirementModel containing the given test scopes.
+class TestSaveTargetLookups:
+    @pytest.mark.parametrize("case", save_targets.CASES, ids=save_targets.CASE_IDS)
+    def test_tester_target(self, case):
+        server = SimpleNamespace(indexer=save_targets.save_index())
+        assert resolve_tester_target(server, case.filepath, case.text) == case.tester
 
-    *test_scopes* maps test_file -> frozenset of included files.
-    """
-    graph = ScopedRequirementModel()
-    for test_file, include_closure in test_scopes.items():
-        scope = TestScope(
-            test_file=test_file,
-            include_closure=frozenset(include_closure) | {test_file},
-            exported_actions=frozenset(),
-            imported_actions=frozenset(),
-            tester_role="unknown",
-            kind="entry_point",
+    @pytest.mark.parametrize("case", save_targets.CASES, ids=save_targets.CASE_IDS)
+    def test_check_target(self, case):
+        server = SimpleNamespace(indexer=save_targets.save_index())
+        assert resolve_check_target(server, case.filepath, case.text) == case.check
+
+    def test_without_an_index_no_file_is_compiled_as_a_tester(self):
+        server = SimpleNamespace(indexer=None)
+        assert (
+            resolve_tester_target(
+                server, save_targets.NEW_PLACED, save_targets.EXPORT_TEXT
+            )
+            is None
         )
-        graph.register_test_scope(scope)
-    if active_test is not None:
-        graph.set_active_test(active_test)
 
-    server = MagicMock()
-    server.indexer.requirement_graph = graph
-    return server
-
-
-class TestFindEnclosingTest:
-    def test_returns_none_for_test_file(self):
-        server = _make_scoped_server(
-            {
-                "/tests/test_quic.ivy": {"/modules/quic_packet.ivy"},
-            }
+    def test_without_an_index_the_check_reads_the_saved_text(self):
+        server = SimpleNamespace(indexer=None)
+        new_check, new_module = save_targets.NEW_UNPLACED, save_targets.NEW_MODULE
+        assert (
+            resolve_check_target(server, new_check, save_targets.EXPORT_TEXT)
+            == new_check
         )
-        result = _find_enclosing_test(server, "/tests/test_quic.ivy")
-        assert result is None
-
-    def test_returns_active_test_when_covering(self):
-        server = _make_scoped_server(
-            {
-                "/tests/test_a.ivy": {"/modules/mod.ivy"},
-                "/tests/test_b.ivy": {"/modules/mod.ivy"},
-            },
-            active_test="/tests/test_a.ivy",
-        )
-        result = _find_enclosing_test(server, "/modules/mod.ivy")
-        assert result == "/tests/test_a.ivy"
-
-    def test_returns_any_test_when_no_active(self):
-        server = _make_scoped_server(
-            {
-                "/tests/test_b.ivy": {"/modules/mod.ivy"},
-                "/tests/test_a.ivy": {"/modules/mod.ivy"},
-            }
-        )
-        result = _find_enclosing_test(server, "/modules/mod.ivy")
-        # Deterministic: sorted picks test_a first
-        assert result == "/tests/test_a.ivy"
-
-    def test_returns_none_when_no_test_covers(self):
-        server = _make_scoped_server(
-            {
-                "/tests/test_quic.ivy": {"/modules/quic_packet.ivy"},
-            }
-        )
-        result = _find_enclosing_test(server, "/modules/other.ivy")
-        assert result is None
-
-    def test_returns_none_when_no_indexer(self):
-        server = MagicMock(spec=[])
-        result = _find_enclosing_test(server, "/modules/mod.ivy")
-        assert result is None
-
-    def test_returns_none_when_no_scoped_model(self):
-        server = MagicMock()
-        server.indexer.requirement_graph = "not a ScopedRequirementModel"
-        result = _find_enclosing_test(server, "/modules/mod.ivy")
-        assert result is None
-
-    def test_prefers_active_over_other_tests(self):
-        """When active test covers the file, prefer it over alphabetically earlier tests."""
-        server = _make_scoped_server(
-            {
-                "/tests/test_a.ivy": {"/modules/mod.ivy"},
-                "/tests/test_z.ivy": {"/modules/mod.ivy"},
-            },
-            active_test="/tests/test_z.ivy",
-        )
-        result = _find_enclosing_test(server, "/modules/mod.ivy")
-        assert result == "/tests/test_z.ivy"
-
-    def test_falls_back_when_active_does_not_cover(self):
-        """Active test exists but doesn't include the module."""
-        server = _make_scoped_server(
-            {
-                "/tests/test_a.ivy": {"/modules/mod.ivy"},
-                "/tests/test_z.ivy": {"/modules/other.ivy"},
-            },
-            active_test="/tests/test_z.ivy",
-        )
-        result = _find_enclosing_test(server, "/modules/mod.ivy")
-        assert result == "/tests/test_a.ivy"
+        assert resolve_check_target(server, new_module, save_targets.PLAIN_TEXT) is None
 
 
 # ---------------------------------------------------------------------------
@@ -1099,6 +1048,435 @@ class TestCompileRedirection:
         (call,) = interpreter.calls
         assert call.argv[-1] == "test_quic.ivy"
         assert call.cwd == str(test_file.parent)
+
+
+def _no_entry_point_answer(filepath) -> dict:
+    """The failed result ``ivy/compile`` answers for a file it does not compile."""
+    return {
+        "success": False,
+        "message": (
+            f"No test entry point encloses {filepath}: ivy/compile compiles only "
+            "a test entry point, the file itself or one that includes it."
+        ),
+        "output": [],
+        "duration": 0.0,
+    }
+
+
+class TestCompileFollowsTheTesterTarget:
+    """``ivy/compile`` compiles a test entry point: the file, or one enclosing it.
+
+    Any other file, a verification harness among them, is answered in the
+    editor's failed-result shape, and nothing is compiled.
+    """
+
+    @staticmethod
+    def _layout(tmp_path):
+        """An entry point over a module, a harness over another, and a lone file."""
+        layout = SimpleNamespace(
+            entry=tmp_path / "quic_tests" / "e_test.ivy",
+            module=tmp_path / "stack" / "frame.ivy",
+            harness=tmp_path / "stack" / "check.ivy",
+            harness_module=tmp_path / "stack" / "check_lib.ivy",
+            lone=tmp_path / "stack" / "lone.ivy",
+            new_test=tmp_path / "quic_tests" / "new_test.ivy",
+        )
+        for path in vars(layout).values():
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("#lang ivy1.7\n")
+        graph = ScopedRequirementModel()
+        graph.register_test_scope(
+            save_targets.scope(str(layout.entry), {str(layout.module)}, "entry_point")
+        )
+        graph.register_test_scope(
+            save_targets.scope(
+                str(layout.harness), {str(layout.harness_module)}, "harness"
+            )
+        )
+        layout.graph = graph
+        return layout
+
+    @staticmethod
+    def _server(graph, text="#lang ivy1.7\n", held=True, placed=False):
+        """A server whose index holds *graph*; its document has *text*.
+
+        *held* says whether the index holds an export/import row for the
+        file, *placed* whether its path is placed as a test.
+        """
+        server, registered, interpreter = _make_registered_handlers()
+        server.indexer.requirement_graph = graph
+        server.indexer.resolver = _plain_resolver()
+        server.indexer.holds_export_row.return_value = held
+        server.indexer.is_file_placed_as_test.return_value = placed
+        doc = MagicMock()
+        doc.source = text
+        server.workspace.get_text_document.return_value = doc
+        return server, registered, interpreter
+
+    @staticmethod
+    async def _compile(registered, path):
+        params = _make_namedtuple_params(
+            {
+                "textDocument": {"uri": path.as_uri()},
+                "workDoneToken": None,
+                "target": "test",
+            }
+        )
+        return await registered["ivy/compile"](params)
+
+    @staticmethod
+    def _redirect_records(caplog):
+        return [r for r in caplog.records if "Redirecting ivyc" in r.getMessage()]
+
+    @pytest.mark.asyncio
+    async def test_an_entry_point_compiles_as_itself(self, tmp_path, caplog):
+        layout = self._layout(tmp_path)
+        _server, registered, interpreter = self._server(layout.graph)
+
+        with caplog.at_level("INFO", logger="ivy_lsp.lsp.commands"):
+            result = await self._compile(registered, layout.entry)
+
+        assert result["output"] == ["ok"]
+        (call,) = interpreter.calls
+        assert call.argv[-1] == "e_test.ivy"
+        assert call.cwd == str(layout.entry.parent)
+        assert self._redirect_records(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_a_module_under_an_entry_point_compiles_that_entry_point(
+        self, tmp_path, caplog
+    ):
+        layout = self._layout(tmp_path)
+        _server, registered, interpreter = self._server(layout.graph)
+
+        with caplog.at_level("INFO", logger="ivy_lsp.lsp.commands"):
+            result = await self._compile(registered, layout.module)
+
+        assert result["output"] == ["ok"]
+        (call,) = interpreter.calls
+        assert call.argv[-1] == "e_test.ivy"
+        assert call.cwd == str(layout.entry.parent)
+        assert len(self._redirect_records(caplog)) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "name", ["harness", "harness_module", "lone"], ids=lambda name: name
+    )
+    async def test_a_file_no_entry_point_encloses_is_not_compiled(self, tmp_path, name):
+        layout = self._layout(tmp_path)
+        _server, registered, interpreter = self._server(
+            layout.graph, text="#lang ivy1.7\nexport action send\n"
+        )
+        path = getattr(layout, name)
+
+        result = await self._compile(registered, path)
+
+        assert interpreter.calls == []
+        assert result == _no_entry_point_answer(str(path))
+
+    @pytest.mark.asyncio
+    async def test_a_graph_without_test_scopes_compiles_nothing(self, tmp_path):
+        # The index is built: a graph that carries no test scopes names no test.
+        layout = self._layout(tmp_path)
+        _server, registered, interpreter = self._server(MagicMock())
+
+        result = await self._compile(registered, layout.entry)
+
+        assert interpreter.calls == []
+        assert result == _no_entry_point_answer(str(layout.entry))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "text, compiled",
+        [("#lang ivy1.7\nexport action send\n", True), ("#lang ivy1.7\n", False)],
+        ids=["export text", "no export text"],
+    )
+    async def test_a_placed_file_the_index_holds_no_row_for_is_judged_by_its_text(
+        self, tmp_path, text, compiled
+    ):
+        layout = self._layout(tmp_path)
+        server, registered, interpreter = self._server(
+            layout.graph, text=text, held=False, placed=True
+        )
+
+        result = await self._compile(registered, layout.new_test)
+
+        server.workspace.get_text_document.assert_called_with(layout.new_test.as_uri())
+        if compiled:
+            (call,) = interpreter.calls
+            assert call.argv[-1] == "new_test.ivy"
+        else:
+            assert interpreter.calls == []
+            assert result == _no_entry_point_answer(str(layout.new_test))
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_document_still_follows_the_graph(
+        self, tmp_path, caplog
+    ):
+        layout = self._layout(tmp_path)
+        server, registered, interpreter = self._server(layout.graph)
+        doc = MagicMock()
+        type(doc).source = PropertyMock(side_effect=OSError("gone"))
+        server.workspace.get_text_document.return_value = doc
+
+        with caplog.at_level("WARNING", logger="ivy_lsp.lsp.commands"):
+            await self._compile(registered, layout.module)
+
+        (call,) = interpreter.calls
+        assert call.argv[-1] == "e_test.ivy"
+        assert any(
+            str(layout.module) in r.getMessage() and r.exc_info for r in caplog.records
+        )
+
+
+def _index_not_ready_answer(filepath, state="is still being built") -> dict:
+    """The failed result ``ivy/compile`` answers while the index cannot name a test."""
+    return {
+        "success": False,
+        "message": (
+            f"The workspace index {state}, so ivy/compile cannot yet tell whether "
+            f"a test entry point encloses {filepath}. Try again when indexing "
+            "finishes."
+        ),
+        "output": [],
+        "duration": 0.0,
+    }
+
+
+class TestCompileWaitsForTheIndex:
+    """While the index is being built, ``ivy/compile`` does not deny a test.
+
+    A full index pass empties the graph and computes test scopes only at its
+    end, so a real entry point has a row but no scope until then. A file the
+    graph cannot place yet is answered that the index is still being built,
+    never that no test entry point encloses it, and its own text is not read
+    as a stand-in. What the graph already answers still compiles.
+    """
+
+    @staticmethod
+    def _entry(tmp_path):
+        entry = tmp_path / "quic_tests" / "e_test.ivy"
+        entry.parent.mkdir()
+        entry.write_text("#lang ivy1.7\nexport action send\n")
+        return entry
+
+    @staticmethod
+    def _server(graph, held=True, placed=True):
+        """A server mid-way through an index pass, its graph *graph*."""
+        server, registered, interpreter = TestCompileFollowsTheTesterTarget._server(
+            graph, text="#lang ivy1.7\nexport action send\n", held=held, placed=placed
+        )
+        server.state_tracker.set_indexing()
+        return server, registered, interpreter
+
+    @staticmethod
+    async def _compile(registered, path):
+        return await TestCompileFollowsTheTesterTarget._compile(registered, path)
+
+    @pytest.mark.asyncio
+    async def test_an_entry_point_with_a_row_but_no_scope_yet_is_not_denied(
+        self, tmp_path
+    ):
+        entry = self._entry(tmp_path)
+        _server, registered, interpreter = self._server(ScopedRequirementModel())
+
+        result = await self._compile(registered, entry)
+
+        assert interpreter.calls == []
+        assert result == _index_not_ready_answer(str(entry))
+
+    @pytest.mark.asyncio
+    async def test_a_file_the_scan_has_not_reached_is_not_judged_by_its_text(
+        self, tmp_path
+    ):
+        entry = self._entry(tmp_path)
+        _server, registered, interpreter = self._server(
+            ScopedRequirementModel(), held=False, placed=True
+        )
+
+        result = await self._compile(registered, entry)
+
+        assert interpreter.calls == []
+        assert result == _index_not_ready_answer(str(entry))
+
+    @pytest.mark.asyncio
+    async def test_a_server_still_initializing_is_still_building_its_index(
+        self, tmp_path
+    ):
+        entry = self._entry(tmp_path)
+        server, registered, interpreter = self._server(ScopedRequirementModel())
+        server.state_tracker.set_indexed(0.0)
+        server.initializing = True
+
+        result = await self._compile(registered, entry)
+
+        assert interpreter.calls == []
+        assert result == _index_not_ready_answer(str(entry))
+
+    @pytest.mark.asyncio
+    async def test_after_a_failed_index_build_the_index_is_not_available(
+        self, tmp_path
+    ):
+        entry = self._entry(tmp_path)
+        server, registered, interpreter = self._server(ScopedRequirementModel())
+        server.state_tracker.set_index_error("the scan failed")
+
+        result = await self._compile(registered, entry)
+
+        assert interpreter.calls == []
+        assert result == _index_not_ready_answer(str(entry), "is not available")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "initializing, state",
+        [(False, "is not available"), (True, "is still being built")],
+        ids=["after start-up", "during start-up"],
+    )
+    async def test_a_server_without_an_indexer_says_so(
+        self, tmp_path, initializing, state
+    ):
+        entry = self._entry(tmp_path)
+        server, registered, interpreter = _make_registered_handlers()
+        server.indexer = None
+        server.initializing = initializing
+        doc = MagicMock()
+        doc.source = "#lang ivy1.7\nexport action send\n"
+        server.workspace.get_text_document.return_value = doc
+
+        result = await self._compile(registered, entry)
+
+        assert interpreter.calls == []
+        assert result == _index_not_ready_answer(str(entry), state)
+
+    @pytest.mark.asyncio
+    async def test_what_the_graph_already_answers_compiles(self, tmp_path):
+        entry = self._entry(tmp_path)
+        graph = ScopedRequirementModel()
+        graph.register_test_scope(save_targets.scope(str(entry), (), "entry_point"))
+        _server, registered, interpreter = self._server(graph)
+
+        result = await self._compile(registered, entry)
+
+        assert result["output"] == ["ok"]
+        (call,) = interpreter.calls
+        assert call.argv[-1] == "e_test.ivy"
+
+    @pytest.mark.asyncio
+    async def test_once_scopes_are_computed_the_entry_point_compiles(self, tmp_path):
+        entry = self._entry(tmp_path)
+        graph = ScopedRequirementModel()
+        server, registered, interpreter = self._server(graph)
+        assert (await self._compile(registered, entry)) == _index_not_ready_answer(
+            str(entry)
+        )
+
+        graph.register_test_scope(save_targets.scope(str(entry), (), "entry_point"))
+        server.state_tracker.set_indexed(0.0)
+        result = await self._compile(registered, entry)
+
+        assert result["output"] == ["ok"]
+        (call,) = interpreter.calls
+        assert call.argv[-1] == "e_test.ivy"
+
+    @pytest.mark.asyncio
+    async def test_a_readiness_refusal_comes_first(self, tmp_path):
+        entry = self._entry(tmp_path)
+        server, registered, interpreter = _make_registered_handlers(
+            ScriptedInterpreter(missing={"ivy_to_cpp"})
+        )
+        server.indexer = None
+        server.initializing = True
+
+        result = await self._compile(registered, entry)
+
+        assert interpreter.calls == []
+        assert result["message"].startswith("Ivy cannot run here: ivy.ivy_to_cpp")
+        assert list(result) == ["success", "message", "output", "duration"]
+
+    @pytest.mark.asyncio
+    async def test_each_answer_is_tracked_once(self, tmp_path):
+        entry = self._entry(tmp_path)
+        server, registered, _interpreter = self._server(ScopedRequirementModel())
+
+        await self._compile(registered, entry)
+
+        tracker = server.state_tracker.operation_tracker
+        assert tracker.get_active() == []
+        (record,) = tracker.get_history()
+        assert record.type == "compile"
+        assert record.success is False
+
+
+class TestVerifyAndShowModelFollowTheCheckTarget:
+    """``ivy/verify`` and ``ivy/showModel`` run on the file's check target.
+
+    That is the file itself when it has a test scope, else the enclosing test
+    entry point, else the enclosing verification harness. A file no scope
+    encloses runs as itself, as does every file when the graph has no scopes.
+    """
+
+    @staticmethod
+    def _server(graph):
+        server, registered, interpreter = _make_registered_handlers()
+        server.indexer.requirement_graph = graph
+        server.indexer.resolver = _plain_resolver()
+        server.indexer.include_graph.get_transitive_includes.return_value = []
+        doc = MagicMock()
+        doc.source = "#lang ivy1.7\n"
+        doc.version = 1
+        server.workspace.get_text_document.return_value = doc
+        server.parser = MagicMock()
+        return server, registered, interpreter
+
+    @staticmethod
+    async def _run(registered, method, filepath):
+        params = _make_namedtuple_params(
+            {"textDocument": {"uri": Path(filepath).as_uri()}, "workDoneToken": None}
+        )
+        return await registered[method](params)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["ivy/verify", "ivy/showModel"])
+    @pytest.mark.parametrize(
+        "filepath, runs_on",
+        [
+            # A harness that sorts first also includes this module.
+            (save_targets.MODULE, save_targets.ENTRY),
+            (save_targets.HARNESS_MODULE, save_targets.HARNESS),
+            (save_targets.HARNESS, save_targets.HARNESS),
+            (save_targets.ENTRY, save_targets.ENTRY),
+            (save_targets.NEW_MODULE, save_targets.NEW_MODULE),
+        ],
+        ids=[
+            "module under an entry point and a harness",
+            "module under a harness only",
+            "harness",
+            "entry point",
+            "file in no scope",
+        ],
+    )
+    async def test_runs_on_the_check_target(self, method, filepath, runs_on):
+        _server, registered, interpreter = self._server(save_targets.target_graph())
+
+        result = await self._run(registered, method, filepath)
+
+        assert result["success"] is True
+        (call,) = interpreter.calls
+        assert call.argv[-1] == os.path.basename(runs_on)
+        assert call.cwd == os.path.dirname(runs_on)
+        # Only a redirected run without an isolate turns cone-of-influence off.
+        assert ("coi=false" in call.argv) == (runs_on != filepath)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["ivy/verify", "ivy/showModel"])
+    async def test_a_graph_without_test_scopes_runs_the_file_itself(self, method):
+        _server, registered, interpreter = self._server(MagicMock())
+
+        await self._run(registered, method, save_targets.MODULE)
+
+        (call,) = interpreter.calls
+        assert call.argv[-1] == os.path.basename(save_targets.MODULE)
+        assert "coi=false" not in call.argv
 
 
 class TestVerifyPublishesOnlyTheDocumentsDiagnostics:

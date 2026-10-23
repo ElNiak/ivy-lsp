@@ -326,7 +326,8 @@ class AnalysisPipeline:
         enrichment_adapter: IAstEnrichmentAdapter,
         compiler_adapter: ICompilerAdapter,
         compiler_manager: Any = None,
-        test_file_resolver: Optional[Callable[[str], Optional[str]]] = None,
+        # (filepath, saved text) -> the file Tier 3 compiles, or None for none.
+        test_file_resolver: Optional[Callable[[str, str], Optional[str]]] = None,
         requirement_graph: Any = None,
         notification_callback: Optional[Callable[..., None]] = None,
     ) -> None:
@@ -1495,25 +1496,37 @@ class AnalysisPipeline:
             )
         if trigger in ("save", "command"):
             t3_source, t3_filepath = source, filepath
-            redirected = False
             if self._test_file_resolver is not None:
-                test_file = self._test_file_resolver(filepath)
-                if test_file is not None:
+                # The resolver alone decides what compiles as a tester.
+                test_file = self._test_file_resolver(filepath, source)
+                if test_file is None:
+                    logger.debug(
+                        "T3 skipped for %s: no enclosing test entry point", filepath
+                    )
+                    return tier2_result
+                if test_file != filepath:
                     try:
                         with open(test_file) as f:
                             t3_source = f.read()
-                        t3_filepath = test_file
-                        redirected = True
-                        logger.debug(
-                            "T3 redirected from %s to enclosing test %s",
+                    except (OSError, UnicodeDecodeError) as exc:
+                        logger.warning(
+                            "T3 skipped for %s: cannot read its test entry point "
+                            "%s: %s",
                             filepath,
                             test_file,
+                            exc,
                         )
-                    except OSError:
-                        logger.debug("T3 redirect failed: cannot read %s", test_file)
-            # Non-test module files cannot compile standalone — skip T3
-            if not redirected and not re.search(r"^\s*export\s", source, re.MULTILINE):
-                logger.debug("T3 skipped for module %s: no enclosing test", filepath)
+                        return tier2_result
+                    t3_filepath = test_file
+                    logger.debug(
+                        "T3 redirected from %s to enclosing test %s",
+                        filepath,
+                        test_file,
+                    )
+            elif not re.search(r"^\s*export\s", source, re.MULTILINE):
+                # Without a resolver, a file with no export line cannot compile
+                # standalone.
+                logger.debug("T3 skipped for module %s: no export line", filepath)
                 return tier2_result
             self.run_tier3_background(t3_source, t3_filepath)
         return tier2_result

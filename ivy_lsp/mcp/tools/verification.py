@@ -2161,8 +2161,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     _tt[0] = error_response(str(exc))
                     return _tt[0]
 
-            # Auto-redirect: if no isolate specified, try finding a test
-            # entry point that includes this file so ivy_show has context.
+            # Auto-redirect: with no isolate, show the file's check target so
+            # ivy_show has context: the file itself when it has a test scope,
+            # else an enclosing test entry point, else an enclosing harness.
             effective_path = abs_path
             redirect_failure: str | None = None
             if not isolate:
@@ -2175,10 +2176,10 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                             "not redirected to a test entry point",
                             relative_path,
                         )
-                    elif hasattr(graph, "get_tests_for_file"):
-                        tests = sorted(graph.get_tests_for_file(abs_path))
-                        if tests:
-                            effective_path = tests[0]
+                    elif hasattr(graph, "check_target"):
+                        target = graph.check_target(abs_path)
+                        if target is not None and target != abs_path:
+                            effective_path = target
                             logger.debug(
                                 "[ivy_model_info] auto-redirected %s → %s",
                                 os.path.basename(abs_path),

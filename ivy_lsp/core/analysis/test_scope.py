@@ -358,24 +358,26 @@ class ScopedRequirementModel(RequirementGraph):
     ) -> Optional[TestScope]:
         """Return a scope of *kind* whose include closure holds *filepath*.
 
-        The active scope is preferred when it has that kind and its closure
-        holds the file. Otherwise the answer is the first scope of that kind,
-        by test file path, among the scopes that hold the file, the file's own
-        scope excluded.
+        "Enclosing" means another file's scope: the file's own scope is never
+        the answer. The active scope is preferred when it has that kind, is
+        not the file's own, and its closure holds the file. Otherwise the
+        answer is the first scope of that kind, by test file path, among the
+        other scopes that hold the file.
 
         Args:
             filepath: The file, as it appears in include closures.
             kind: The kind of scope wanted.
 
         Returns:
-            The enclosing scope, or None when no scope of that kind holds the
-            file.
+            The enclosing scope, or None when no other file's scope of that
+            kind holds the file.
         """
         with self._lock:
             active = self.get_active_scope()
             if (
                 active is not None
                 and active.kind == kind
+                and active.test_file != filepath
                 and filepath in active.include_closure
             ):
                 return active
@@ -386,6 +388,50 @@ class ScopedRequirementModel(RequirementGraph):
                 if scope is not None and scope.kind == kind:
                     return scope
             return None
+
+    def tester_target(self, filepath: str) -> Optional[str]:
+        """Return the test entry point to compile as a tester for *filepath*.
+
+        The file itself when it is a test entry point; otherwise the enclosing
+        test entry point (:meth:`enclosing_scope_of_kind`). A verification
+        harness is never the answer. Only the graph is read: a file the index
+        holds no row for yet is the caller's to judge.
+
+        Args:
+            filepath: The file, as its scope and include closures name it.
+
+        Returns:
+            The entry point's path, or None when no test entry point is the
+            file or encloses it, so nothing is compiled.
+        """
+        with self._lock:
+            if self.is_test_entry_point(filepath):
+                return filepath
+            enclosing = self.enclosing_scope_of_kind(filepath, "entry_point")
+            return None if enclosing is None else enclosing.test_file
+
+    def check_target(self, filepath: str) -> Optional[str]:
+        """Return the file to verify (``ivy_check``) for *filepath*.
+
+        The file itself when it has a test scope, of either kind; otherwise
+        the enclosing test entry point, else the enclosing verification
+        harness (:meth:`enclosing_scope_of_kind`). Only the graph is read: a
+        file the index holds no row for yet is the caller's to judge.
+
+        Args:
+            filepath: The file, as its scope and include closures name it.
+
+        Returns:
+            The path to check, or None when no scope is the file or encloses
+            it.
+        """
+        with self._lock:
+            if self.has_test_scope(filepath):
+                return filepath
+            enclosing = self.enclosing_scope_of_kind(filepath, "entry_point")
+            if enclosing is None:
+                enclosing = self.enclosing_scope_of_kind(filepath, "harness")
+            return None if enclosing is None else enclosing.test_file
 
     def merge_from(self, other: "RequirementGraph") -> None:
         """Merge *other*, carrying its test-scope layer across too.
