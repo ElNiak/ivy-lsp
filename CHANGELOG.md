@@ -16,7 +16,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
-- A compile result is stale only when a file it read changed while it compiled (its
+- A compile result is also stale when its own file on disk no longer holds the text it
+  compiled, if the file held that text when the compile was submitted (a compile of
+  unsaved text is never checked against the disk). A compile that delivers after its
+  file on disk stopped holding the text it compiled (a newer save, say) gives no
+  enrichment, and the bulk run counts it `stale`. Of two submissions of one file, the
+  one asked for later wins: an older one that registers after a newer one is delivered
+  `superseded` without compiling, and a file's Tier 3 row keeps the result of the
+  submission asked for last, whatever the wall clock does. Every delivered result, a
+  cache hit's included, carries `submission_order`.
+- A compile result is stale when a file it read changed while it compiled (its
   include closure, walked when the compile is submitted and again before its result is
   delivered, differs between the two walks: `closure_changed` on the result and on
   `CompileResult`) or when the compile manager withdrew it. A compile whose closure
