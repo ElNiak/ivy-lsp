@@ -16,6 +16,18 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- `ivy/reindex` reads the workspace from disk again. A file added since the server
+  started is found, staged in its layer folder and indexed, so a test that includes it
+  resolves the include and compiles. A file removed leaves the file list, its layer
+  folder, the indexes, the semantic model, the analysis pipeline's record of analysed
+  files and the compile cache, and the editor is sent an empty diagnostics list for it.
+  The staging folder keeps its path: each name is re-linked in place, a new link renamed
+  over the old one, and names gone from disk are removed last, so a compile running
+  meanwhile never finds a kept name missing. `ivy/clearCache` no longer deletes the
+  staging folder, which left every include unresolved until the server restarted: it
+  does what `ivy/reindex` does, then forgets every compile result the language server
+  holds, so its next bulk compile compiles every test again. The MCP process's compile
+  cache is not touched.
 - Importing the engine no longer builds its configuration. A parser session reads the
   configured lock timeout (`IVY_LSP_LOCK_TIMEOUT`, or `lock_timeout` in `.ivy-lsp.yaml`)
   when it is built, not once when `ivy_lsp.core.parsing.parser_session` is imported, so a
