@@ -584,10 +584,19 @@ def start_mcp_http_thread(
     ):
         ctx = ToolContext.from_lsp_server(lsp_server)
 
-        # Fallback: indexer not initialized yet, use env var from start-ivy-server.sh
-        if not ctx.root:
-            ctx.root = os.environ.get("IVY_WORKSPACE_ROOT", os.getcwd())
-            logger.info("Sidecar using workspace root from env: %s", ctx.root)
+        # Fallback: the indexer has no root yet, so the launcher's export is used.
+        from_env = not ctx.root
+        given = ctx.root or os.environ.get("IVY_WORKSPACE_ROOT", os.getcwd())
+        # The root names both slots, and the delegator's monitor polls them under
+        # the root workspace detection gives it, which is the real path. A root
+        # spelled through a symlink or with a trailing slash would name slots no
+        # delegator polls, so it is resolved here as detection resolves it.
+        ctx.root = os.path.realpath(os.path.abspath(given))
+        if from_env:
+            resolved_from = "" if ctx.root == given else f" (resolved from {given})"
+            logger.info(
+                "Sidecar using workspace root from env: %s%s", ctx.root, resolved_from
+            )
 
         if port <= 0:
             port = _DEFAULT_MCP_PORT

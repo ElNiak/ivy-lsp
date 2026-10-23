@@ -308,12 +308,13 @@ def _bind_errno(port: int) -> int | None:
     return None
 
 
-def _fake_start(monkeypatch, serve, seen: dict) -> None:
+def _fake_start(monkeypatch, serve, seen: dict, root: str = _ROOT) -> None:
     """Fake everything ``start_mcp_http_thread`` reaches but the bind and slots.
 
     The bind is the real one, from a port no socket holds, so a test sees the
     socket the start hands its sidecar. The fakes record into *seen*, which
-    also gets the port to request under ``"requested"``.
+    also gets the port to request under ``"requested"``. *root* is the root the
+    Language Server hands over; ``""`` is an indexer with no root yet.
     """
     seen["reaped"] = threading.Event()
 
@@ -327,7 +328,7 @@ def _fake_start(monkeypatch, serve, seen: dict) -> None:
     monkeypatch.setattr(
         context_mod.ToolContext,
         "from_lsp_server",
-        staticmethod(lambda _server: types.SimpleNamespace(root=_ROOT)),
+        staticmethod(lambda _server: types.SimpleNamespace(root=root)),
     )
     monkeypatch.setattr(server_mod, "create_mcp_app", lambda _ctx: object())
     monkeypatch.setattr(sidecar, "_serve_mcp_http", serve)
@@ -433,6 +434,94 @@ class TestStartWritesTheSlots:
 
         assert started["reaped"].wait(timeout=10)
         assert started["reap"] == (_ROOT, session_slot)
+
+
+class TestTheSlotsAreNamedByTheResolvedRoot:
+    """A root spelled through a symlink names the slots the delegator polls.
+
+    The delegator's monitor hashes the root workspace detection gives it, which
+    is the real path. Until the sidecar resolved its own root, one handed over
+    through a symlink (``/tmp`` on macOS) or with a trailing slash named both
+    slots with a hash no delegator polls, so every delegable call stayed local.
+    """
+
+    @pytest.fixture
+    def link(self, tmp_path):
+        """A workspace directory and a symlink to it."""
+        real = tmp_path / "workspace" / "real"
+        real.mkdir(parents=True)
+        link = tmp_path / "workspace" / "link"
+        link.symlink_to(real, target_is_directory=True)
+        return link
+
+    @staticmethod
+    def _polled_hash(spelling: str) -> str:
+        """The hash the delegator polls for a root given as *spelling*."""
+        from ivy_lsp.core.workspace.detection import detect_ivy_workspace
+
+        detected = detect_ivy_workspace(start_dir=spelling, explicit_workspace=spelling)
+        return workspace_hash(detected.workspace_root)
+
+    def _start(self, monkeypatch, root: str) -> tuple[dict, str, str]:
+        """Start with *root* from the Language Server; the slots and what was reaped."""
+        seen: dict = {}
+
+        async def _fake_serve(
+            mcp_app, sock, workspace_root, ctx=None, start=None, owner_pid=None
+        ):
+            start.serving()
+
+        _fake_start(monkeypatch, _fake_serve, seen, root=root)
+        monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: _PID)
+        thread, _port, port_file, session_slot = sidecar.start_mcp_http_thread(
+            object(), port=seen["requested"]
+        )
+        thread.join(timeout=10)
+        assert seen["reaped"].wait(timeout=10)
+        return seen, port_file, session_slot
+
+    @pytest.mark.parametrize("suffix", ["", "/"], ids=["link", "link-slash"])
+    @pytest.mark.usefixtures("runtime_dir")
+    def test_a_root_from_the_environment_names_the_polled_slots(
+        self, link, monkeypatch, suffix
+    ):
+        """Red before the fix: the slots carried the hash of the spelling itself."""
+        spelling = str(link) + suffix
+        monkeypatch.setenv("IVY_WORKSPACE_ROOT", spelling)
+
+        seen, port_file, session_slot = self._start(monkeypatch, root="")
+
+        polled = self._polled_hash(spelling)
+        assert session_slot == sidecar_client.session_slot_path(polled, _PID)
+        assert port_file == sidecar_client.port_file_path(polled)
+        assert seen["reap"] == (os.path.realpath(link), session_slot)
+
+    @pytest.mark.usefixtures("runtime_dir")
+    def test_a_root_from_the_language_server_names_the_polled_slots(
+        self, link, monkeypatch
+    ):
+        """Red before the fix: a root given through a symlink was hashed as given."""
+        _seen, port_file, session_slot = self._start(monkeypatch, root=str(link))
+
+        polled = self._polled_hash(str(link))
+        assert session_slot == sidecar_client.session_slot_path(polled, _PID)
+        assert port_file == sidecar_client.port_file_path(polled)
+
+    @pytest.mark.usefixtures("runtime_dir")
+    def test_the_fallback_line_names_both_spellings(self, link, monkeypatch, caplog):
+        """Red before the fix: the line named the spelling only."""
+        monkeypatch.setenv("IVY_WORKSPACE_ROOT", str(link))
+        caplog.set_level(logging.INFO, logger=_SIDECAR_LOGGER)
+
+        self._start(monkeypatch, root="")
+
+        [line] = [
+            r.getMessage()
+            for r in caplog.records
+            if r.getMessage().startswith("Sidecar using workspace root from env")
+        ]
+        assert str(link) in line
+        assert os.path.realpath(link) in line
 
 
 async def _returns(sock):

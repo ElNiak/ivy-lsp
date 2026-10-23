@@ -439,6 +439,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A Language Server whose workspace root reaches its sidecar spelled through a symlink
+  (on macOS, any root under `/tmp`) or with a trailing slash now names its session slot
+  and its workspace port file as its own session's ivy-tools server polls them. The
+  sidecar hashed the root as it was given, while the ivy-tools server hashes the real
+  path workspace detection returns, so the two named the slot differently: the ivy-tools
+  server never found its own session's Language Server, and every delegable call ran
+  locally, from the model it built at start-up, with nothing saying so. The sidecar now
+  resolves its root as detection does, whether the indexer hands it over or it falls back
+  to `IVY_WORKSPACE_ROOT`, and the fallback's start-up line names the spelling it
+  resolved.
 - An assertion followed by a blank or whitespace-only line no longer stops its file's
   diagnostics. `ASSERTION_RE` took the line breaks around an assertion into its match
   (under `MULTILINE`, `\s` matches a newline), so the missing-tag hint's range, which
