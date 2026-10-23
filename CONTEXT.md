@@ -127,6 +127,13 @@ The MCP server a Language Server runs inside its own process, so an editor and a
 index.
 _Avoid_: MCP process (the standalone server the plugin launches).
 
+**Tool line**:
+A line of an `.ivy` file as an MCP tool's result shows it, or as a tool takes it as input: counted
+from 1, as an editor and `Read` count it, in the text and the structured fields alike; 0 means the
+item has no location. The Language Server's own requests and the rows the engine stores count from
+0, and a requirement or invariant id, a graph key, keeps the 0-based line it was built with.
+_Avoid_: line number (say which count), offset.
+
 ### Measuring coverage
 
 **Coverage baseline**:

@@ -16,6 +16,22 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- Every MCP tool result shows a source line counted from 1, as an editor and `Read` count
+  it, in its structured fields and its text alike: `ivy_coverage`'s matrix assertions and
+  their Location column, its trivial-assertion witness (also inside the outcome's
+  evidence) and the `gaps` lines; `ivy_visualize`'s actions, monitors, state variables,
+  rows and nodes; `ivy_search`'s `line` and its `<file>:<line>` id; and the lines of
+  `ivy_patterns` and `ivy_propagation`. A line of 0 means the item has no location (a
+  pattern with no single line, a state variable with no symbol), as it already did for
+  diagnostics. The two tools that take a line, `ivy_readback(mode="prepare")` and
+  `ivy_quality(mode="suggestions")`, take it counted from 1 too, and `ivy_readback`
+  refuses a line below 1. The Language Server's own requests (`ivy/actionRequirements`,
+  `ivy/coverageGaps` and the other views an editor client reads) and the rows the engine
+  stores keep counting from 0, and a requirement or invariant id, a graph key, keeps the
+  0-based line it was built with. Lines from Ivy's own output (`ivy_verify`,
+  `ivy_compile`, `ivy_model_info`) and from `ivy_diagnostics` already counted from 1 and
+  are unchanged. A preserved coverage output written before this change holds 0-based
+  lines.
 - A stored index (`.ivy-index/`) holds the include graph as the server resolves it: each
   file's own `include` lines, resolved from the including file's folder, then the
   workspace's layers, then Ivy's standard library, into another protocol's files, which
