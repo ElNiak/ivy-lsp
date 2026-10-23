@@ -199,3 +199,50 @@ class TestQualityModeValidation:
             await mcp.call_tool("ivy_quality", {"mode": "bogus"})
         # The error should reference valid modes
         assert "gate" in str(exc_info.value) or "literal" in str(exc_info.value).lower()
+
+
+# ---------------------------------------------------------------------------
+# Tests: the suggestions line is 1-based at the tool, 0-based at the handler
+# ---------------------------------------------------------------------------
+
+
+async def _suggest_with_handler_spy(args: dict) -> tuple[dict, dict]:
+    """Call ivy_quality(suggestions) and return (result, params the handler got).
+
+    The shared handler also serves the Language Server's 0-based
+    ``ivy/smartSuggestions`` request; the spy wraps the real one.
+    """
+    from unittest.mock import patch
+
+    from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+    from ivy_lsp.lsp import viz_suggestions
+    from ivy_lsp.mcp.startup import start_mcp
+
+    mcp = start_mcp(
+        workspace_root="/tmp/test-workspace",
+        requirement_graph=ScopedRequirementModel(),
+        _return_app=True,
+    )
+    real = viz_suggestions.handle_smart_suggestions
+    with patch(
+        "ivy_lsp.lsp.viz_suggestions.handle_smart_suggestions", wraps=real
+    ) as spy:
+        result = await mcp.call_tool("ivy_quality", {"mode": "suggestions", **args})
+    (_server, params), _ = spy.call_args
+    return json.loads(extract_text(result)), params
+
+
+class TestSuggestionsLineIsOneBased:
+    @pytest.mark.asyncio
+    async def test_a_one_based_line_reaches_the_handler_zero_based(self):
+        result, handler_params = await _suggest_with_handler_spy({"line": 10})
+
+        assert handler_params["line"] == 9
+        assert result["context"]["line"] == 10
+
+    @pytest.mark.asyncio
+    async def test_no_line_echoes_zero(self):
+        result, handler_params = await _suggest_with_handler_spy({})
+
+        assert "line" not in handler_params
+        assert result["context"]["line"] == 0

@@ -133,3 +133,52 @@ class TestChangeImpact:
     def test_unknown_type_returns_error(self):
         result = change_impact_impl("nonexistent", "add_field", MINIP_DIR)
         assert "error" in result
+
+
+# 1-based: object pkt@2, its serdes instance@6, the frame variant@11. No blank
+# line precedes a declaration, so each detector's match starts on its own line.
+_PROPAGATION_LINES_SOURCE = """#lang ivy1.7
+object pkt = {
+    type this = struct {
+        len : u16
+    }
+    instance ser : serdes(pkt, bytes, pkt_ser, pkt_deser)
+}
+object frame = {
+    type this
+    object ping = {
+        variant this of frame = struct {
+            data : u16
+        }
+    }
+}
+"""
+
+
+def _write_propagation_line_fixture(tmp_path) -> str:
+    protocol_dir = tmp_path / "linep"
+    (protocol_dir / "linep_stack").mkdir(parents=True)
+    (protocol_dir / "linep_stack" / "linep_frame.ivy").write_text(
+        _PROPAGATION_LINES_SOURCE
+    )
+    return str(protocol_dir)
+
+
+class TestPropagationLinesAreOneBased:
+    def test_a_struct_is_reported_at_its_one_based_line(self, tmp_path):
+        result = find_variants_impl("pkt", _write_propagation_line_fixture(tmp_path))
+        assert result["kind"] == "struct"
+        assert result["line"] == 2
+
+    def test_a_variant_is_reported_at_its_one_based_line(self, tmp_path):
+        result = find_variants_impl("frame", _write_propagation_line_fixture(tmp_path))
+        assert result["kind"] == "variant"
+        assert result["line"] == 11
+
+    def test_a_serdes_instance_is_reported_at_its_one_based_line(self, tmp_path):
+        result = serdes_correlation_impl(
+            "pkt", _write_propagation_line_fixture(tmp_path)
+        )
+        (correlation,) = result["correlations"]
+        assert correlation["instance"]["name"] == "ser"
+        assert correlation["instance"]["line"] == 6

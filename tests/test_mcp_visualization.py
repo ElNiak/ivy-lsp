@@ -312,6 +312,58 @@ class TestIvyCoverageGapsTool:
         assert parsed["unguardedStateVars"] == []
         assert parsed["summary"]["totalActions"] == 0
 
+    @pytest.mark.asyncio
+    async def test_gap_lines_are_one_based_and_ids_stay_keys(self):
+        mcp = _get_mcp_app(requirement_graph=_build_graph_for_one_based_gap_lines())
+        result = await mcp.call_tool("ivy_coverage", {"mode": "gaps"})
+        parsed = json.loads(_extract_text(result))
+
+        assert {v["name"]: v["line"] for v in parsed["unguardedStateVars"]} == {
+            "retries": 8,
+            "phantom": 0,
+        }
+        # A requirement id is a graph key, not a location: it is not shifted.
+        assert [(o["id"], o["line"]) for o in parsed["orphanRequirements"]] == [
+            ("/test/orphan.ivy:40", 41)
+        ]
+
+
+def _build_graph_for_one_based_gap_lines() -> ScopedRequirementModel:
+    """``_build_test_graph`` plus gap rows on known 0-based engine lines.
+
+    ``retries`` (line 7) and ``phantom`` (no symbol: ``file=""``, line 0) are
+    state variables no requirement reads; the requirement at
+    ``/test/orphan.ivy:40`` monitors an action the graph does not hold.
+    """
+    graph = _build_test_graph()
+    graph.add_file_requirements(
+        "/test/orphan.ivy",
+        [
+            RequirementNode(
+                id="/test/orphan.ivy:40",
+                kind="require",
+                formula_text="y > 0",
+                line=40,
+                col=0,
+                file="/test/orphan.ivy",
+                monitor_action="missing",
+                mixin_kind="before",
+            )
+        ],
+    )
+    for var_id, file, line in (("retries", "/test/q.ivy", 7), ("phantom", "", 0)):
+        graph.add_state_var(
+            StateVarNode(
+                id=var_id,
+                name=var_id,
+                qualified_name=var_id,
+                file=file,
+                line=line,
+                is_relation=False,
+            )
+        )
+    return graph
+
 
 # ---------------------------------------------------------------------------
 # Helpers: richer graph for visualization tools (dependency graph / state machine)
@@ -573,3 +625,113 @@ def _extract_text(result) -> str:
         elif isinstance(block, dict) and "text" in block:
             texts.append(block["text"])
     return "\n".join(texts)
+
+
+# ---------------------------------------------------------------------------
+# Test: every ivy_visualize line is 1-based; ids stay graph keys
+# ---------------------------------------------------------------------------
+
+
+def _build_graph_for_one_based_view_lines() -> ScopedRequirementModel:
+    """The dependency graph plus a no-symbol state variable and an invariant.
+
+    Engine lines are 0-based: actions send@10, recv@20; requirements @12, @15,
+    @22; state vars conn_open@5, pkt_sent@6; invariant @30. ``ghost`` is a
+    state variable with no symbol, built as ``file=""`` and line 0 -- it has
+    no location, so its MCP line must be 0, never 1.
+    """
+    from ivy_lsp.core.analysis.requirement_graph import PropertyNode
+
+    graph = _build_dependency_graph()
+    graph.add_state_var(
+        StateVarNode(
+            id="ghost",
+            name="ghost",
+            qualified_name="ghost",
+            file="",
+            line=0,
+            is_relation=False,
+        )
+    )
+    graph.add_edge("/test/q.ivy:22", EdgeType.READS, "ghost")
+    # stateVarsWritten correlates a "file:line:write:var" WRITES source with
+    # the files of the requirements that CONSTRAIN the action.
+    graph.add_edge("/test/q.ivy:15", EdgeType.CONSTRAINS, "send")
+    graph.add_edge("/test/q.ivy:16:write:pkt_sent", EdgeType.WRITES, "pkt_sent")
+    graph.add_property(
+        PropertyNode(
+            id="/test/q.ivy:30",
+            kind="invariant",
+            name="open_before_sent",
+            formula_text="pkt_sent -> conn_open",
+            file="/test/q.ivy",
+            line=30,
+        )
+    )
+    graph.add_edge("/test/q.ivy:30", EdgeType.READS, "conn_open")
+    return graph
+
+
+async def _call_visualize_for_one_based_lines(args: dict) -> dict:
+    mcp = _get_mcp_app(requirement_graph=_build_graph_for_one_based_view_lines())
+    return json.loads(_extract_text(await mcp.call_tool("ivy_visualize", args)))
+
+
+def _view_lines_by_key(entries: list, key: str) -> dict:
+    return {e[key]: e["line"] for e in entries}
+
+
+class TestVisualizeLinesAreOneBased:
+    @pytest.mark.asyncio
+    async def test_requirements_mode_shows_every_line_one_based(self):
+        parsed = await _call_visualize_for_one_based_lines({"mode": "requirements"})
+        actions = {a["actionName"]: a for a in parsed["actions"]}
+
+        assert actions["send"]["line"] == 11
+        assert actions["recv"]["line"] == 21
+        before = actions["send"]["monitors"]["before"][0]
+        after = actions["send"]["monitors"]["after"][0]
+        assert (before["line"], after["line"]) == (13, 16)
+        # A requirement id is a graph key, not a location: it is not shifted.
+        assert before["id"] == "/test/q.ivy:12"
+        assert _view_lines_by_key(actions["send"]["stateVarsRead"], "name") == {
+            "conn_open": 6
+        }
+        assert _view_lines_by_key(actions["send"]["stateVarsWritten"], "name") == {
+            "pkt_sent": 7
+        }
+        assert _view_lines_by_key(actions["recv"]["stateVarsRead"], "name") == {
+            "pkt_sent": 7,
+            "ghost": 0,
+        }
+
+    @pytest.mark.asyncio
+    async def test_summary_mode_rows_are_one_based(self):
+        parsed = await _call_visualize_for_one_based_lines({"mode": "summary"})
+        assert _view_lines_by_key(parsed["rows"], "actionName") == {
+            "send": 11,
+            "recv": 21,
+        }
+
+    @pytest.mark.asyncio
+    async def test_dependencies_mode_nodes_are_one_based_and_keep_their_ids(self):
+        parsed = await _call_visualize_for_one_based_lines(
+            {"mode": "dependencies", "include_state_vars": True}
+        )
+        assert _view_lines_by_key(parsed["nodes"], "id") == {
+            "send": 11,
+            "recv": 21,
+            "conn_open": 6,
+            "pkt_sent": 7,
+            "ghost": 0,
+        }
+
+    @pytest.mark.asyncio
+    async def test_state_machine_mode_nodes_are_one_based_and_keep_their_ids(self):
+        parsed = await _call_visualize_for_one_based_lines({"mode": "state_machine"})
+        assert _view_lines_by_key(parsed["nodes"], "id") == {
+            "conn_open": 6,
+            "pkt_sent": 7,
+            "ghost": 0,
+            "/test/q.ivy:30": 31,
+        }

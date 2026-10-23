@@ -35,7 +35,9 @@ from ivy_lsp.mcp.tools._helpers import (
     get_model_if_ready,
     get_model_or_error,
     load_requirements_from_manifests,
+    one_based_line,
     resolve_effective_protocol,
+    show_entry_line_one_based,
     validated_identifier_or_error,
 )
 
@@ -227,8 +229,9 @@ def _trivial_assertion_witness(
         req_ids: Manifest requirement ids, for exact tag resolution.
 
     Returns:
-        ``(trivial_sites, vacuous_ids)``. Site ``line`` numbers are 0-based,
-        matching the sibling ``assertions`` records in the same payload.
+        ``(trivial_sites, vacuous_ids)``. Site ``line`` numbers are 1-based,
+        as an MCP result shows them, matching the sibling ``assertions``
+        records in the same payload.
     """
     from ivy_lsp.core.semantic.rfc_annotations import (
         credit_exact_ids,
@@ -263,7 +266,7 @@ def _trivial_assertion_witness(
             trivial_sites.append(
                 {
                     "file": ann.file,
-                    "line": ann.line,
+                    "line": one_based_line(ann.line),
                     "tags": list(ann.tags),
                     "text": code.strip(),
                 }
@@ -410,7 +413,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 if exact_id is not None:
                     exact_covered_ids.add(exact_id)
                     covered_tags.setdefault(exact_id, []).append(
-                        {"file": ann.file, "line": ann.line, "exact": True}
+                        {
+                            "file": ann.file,
+                            "line": one_based_line(ann.line),
+                            "exact": True,
+                        }
                     )
                 else:
                     warnings.append(
@@ -418,7 +425,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                     )
                     for rfc_id in resolution.matched_ids:
                         covered_tags.setdefault(rfc_id, []).append(
-                            {"file": ann.file, "line": ann.line, "exact": False}
+                            {
+                                "file": ann.file,
+                                "line": one_based_line(ann.line),
+                                "exact": False,
+                            }
                         )
 
         # Warn when the semantic model has no annotations despite having
@@ -773,6 +784,10 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return err
         server_proxy = await ctx.make_viz_server_proxy()
         result = handle_coverage_gaps(server_proxy, params)
+        # The handler also answers the Language Server's own 0-based request.
+        for key in ("unguardedStateVars", "orphanRequirements"):
+            for entry in result.get(key, []):
+                show_entry_line_one_based(entry)
         result["extraction_tiers"] = _extraction_tiers(await ctx.get_req_graph())
 
         # C4 fix: override RFC uncovered requirements using the same

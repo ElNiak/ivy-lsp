@@ -38,11 +38,17 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
         if err:
             return err
         server_proxy = await ctx.make_viz_server_proxy()
-        if line is not None:
-            params["line"] = line
+        # The tool takes a 1-based line (0 or less = none); the handler also
+        # serves the Language Server's 0-based request, so it gets line - 1,
+        # and the echoed context shows the caller's own value back.
+        one_based = line if line is not None and line >= 1 else 0
+        if one_based:
+            params["line"] = one_based - 1
         if context:
             params["context"] = context
         result = handle_smart_suggestions(server_proxy, params)
+        if isinstance(result.get("context"), dict):
+            result["context"]["line"] = one_based
 
         # Apply output size limit
         suggestions = result.get("suggestions", [])
@@ -314,7 +320,7 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
         Args:
             mode: Quality analysis mode ("suggestions" or "gate").
             relative_path: File to analyze. Used by mode="suggestions".
-            line: Optional line number for cursor-local suggestions.
+            line: Optional 1-based line for cursor-local suggestions.
                 Used by mode="suggestions".
             context: Optional context hint (e.g., "monitor", "property").
                 Used by mode="suggestions".

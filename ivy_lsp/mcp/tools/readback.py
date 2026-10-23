@@ -42,10 +42,11 @@ def prepare_readback(
 
     Args:
         abs_path: Absolute path to the ``.ivy`` file.
-        line: 0-based line index. Either the comment line carrying the RFC
-            tag or the code line it annotates works -- `_annotated_code`
-            accepts both shapes and resolves a tag comment to the code
-            beneath it.
+        line: 0-based line index (the ``ivy_readback`` tool takes a 1-based
+            line and passes it minus one). Either the comment line carrying
+            the RFC tag or the code line it annotates works --
+            `_annotated_code` accepts both shapes and resolves a tag comment
+            to the code beneath it.
         formula_text: The predicate alone, without the keyword.
         kind: The statement keyword, e.g. ``"require"``.
 
@@ -257,7 +258,7 @@ def register_readback_tools(mcp: Any, ctx: Any) -> None:
         Args:
             mode: Operation to perform ("prepare", "record", or "report").
             relative_path: Workspace-relative ``.ivy`` file (prepare).
-            line: 0-based annotation line (prepare).
+            line: 1-based annotation line (prepare).
             formula_text: The predicate alone, without the keyword
                 (prepare and record; it derives the witness hash).
             kind: Statement keyword, e.g. "require" (prepare and record).
@@ -284,14 +285,14 @@ def register_readback_tools(mcp: Any, ctx: Any) -> None:
             if mode == "prepare":
                 if not relative_path:
                     return error_response("prepare requires relative_path.")
-                if line < 0:
-                    return error_response("prepare requires a 0-based line >= 0.")
+                if line < 1:
+                    return error_response("prepare requires a 1-based line >= 1.")
                 try:
                     abs_path = ctx.validate_path(relative_path)
                 except ValueError as exc:
                     return error_response(str(exc))
                 try:
-                    return prepare_readback(abs_path, line, formula_text, kind)
+                    return prepare_readback(abs_path, line - 1, formula_text, kind)
                 except OSError as exc:
                     return error_response(f"Cannot read {relative_path}: {exc}")
 

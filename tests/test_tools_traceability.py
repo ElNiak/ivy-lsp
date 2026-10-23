@@ -469,3 +469,62 @@ class TestImpactAnalysisNote:
 
         source = Path(traceability.__file__).read_text()
         assert "No cross-reference edges found for this symbol" in source
+
+
+# ---------------------------------------------------------------------------
+# Every ivy_coverage line is 1-based, as an editor counts it
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def trivial_tag_workspace(tmp_path):
+    """One exact tag on a trivial ``require true``, on line 8 counted from 1."""
+    (tmp_path / "test_requirements.yaml").write_text(
+        "rfc: RFC9000\n"
+        "requirements:\n"
+        "  rfc9000:8.1:\n"
+        "    text: Receiver SHOULD validate address.\n"
+        "    section: '8.1'\n"
+        "    level: SHOULD\n"
+        "    layer: transport\n"
+        "    testable: true\n"
+    )
+    (tmp_path / "types.ivy").write_text("#lang ivy1.7\n\ntype cid\n")
+    (tmp_path / "monitor.ivy").write_text(
+        "#lang ivy1.7\n"
+        "\n"
+        "include types\n"
+        "\n"
+        "action send(src:cid, dst:cid)\n"
+        "\n"
+        "before send {\n"
+        "    require true; # [rfc9000:8.1]\n"
+        "}\n"
+    )
+    return tmp_path
+
+
+class TestCoverageLinesAreOneBased:
+    @pytest.mark.asyncio
+    async def test_matrix_assertion_lines_are_one_based(self, coarse_tag_workspace):
+        mcp = get_mcp_app(workspace_root=str(coarse_tag_workspace))
+        result = await mcp.call_tool("ivy_coverage", {"mode": "matrix"})
+        by_id = {row["id"]: row for row in json.loads(extract_text(result))["matrix"]}
+
+        # monitor.ivy counted from 1: the coarse tag's require is line 8, the
+        # exact tag's line 9.
+        assert [a["line"] for a in by_id["rfc9000:6.1"]["assertions"]] == [8]
+        assert [a["line"] for a in by_id["rfc9000:8.1"]["assertions"]] == [9]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["matrix", "stats"])
+    async def test_trivial_assertion_lines_are_one_based(
+        self, trivial_tag_workspace, mode
+    ):
+        mcp = get_mcp_app(workspace_root=str(trivial_tag_workspace))
+        result = await mcp.call_tool("ivy_coverage", {"mode": mode})
+        data = json.loads(extract_text(result))
+
+        assert [s["line"] for s in data["trivial_assertions"]] == [8]
+        witness = data["outcome"]["evidence"]["witness"]
+        assert [s["line"] for s in witness["trivial_assertions"]] == [8]

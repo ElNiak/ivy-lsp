@@ -9,6 +9,7 @@ from typing import Any, Literal
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
+    one_based_line,
     protocol_files_or_no_match,
     validated_identifier_or_error,
 )
@@ -18,6 +19,32 @@ logger = logging.getLogger(__name__)
 _VALID_PATTERN_MODES: frozenset[str] = frozenset(
     {"analyze", "validate", "compare", "check", "scaffold"}
 )
+
+
+def _show_pattern_lines_one_based(result: dict) -> dict:
+    """Rewrite a pattern analysis's engine lines as the 1-based lines MCP shows.
+
+    The pattern library keeps 0-based lines, and ``None`` where a pattern has
+    no single line, which shows as 0. ``details`` is the library's own dict,
+    so its includes are copied rather than rewritten in place. A comparison
+    carries no line.
+    """
+    if result.get("mode") == "detect":
+        for entry in result.get("patterns", []):
+            entry["line"] = one_based_line(entry.get("line"))
+            details = entry.get("details")
+            if isinstance(details, dict) and "includes" in details:
+                entry["details"] = {
+                    **details,
+                    "includes": [
+                        {**inc, "line": one_based_line(inc.get("line"))}
+                        for inc in details["includes"]
+                    ],
+                }
+    elif result.get("mode") == "validate":
+        for issue in result.get("issues", []):
+            issue["line"] = one_based_line(issue.get("line"))
+    return result
 
 
 def register_pattern_tools(mcp: Any, ctx: Any) -> None:
@@ -37,7 +64,7 @@ def register_pattern_tools(mcp: Any, ctx: Any) -> None:
             params["pattern"] = pattern
         if reference_protocol:
             params["reference_protocol"] = reference_protocol
-        return handle_pattern_analysis(ctx.root, params)
+        return _show_pattern_lines_one_based(handle_pattern_analysis(ctx.root, params))
 
     async def _ivy_scaffold_check(protocol: str) -> dict:
         """Check which layers/patterns are present or missing in a protocol model."""

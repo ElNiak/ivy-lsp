@@ -27,6 +27,42 @@ def validated_path_or_error(ctx: Any, path: str) -> tuple[str | None, dict | Non
         return None, error_response(str(exc))
 
 
+def one_based_line(line: int | None) -> int:
+    """Turn an engine line into the line an MCP result shows.
+
+    MCP results show source lines 1-based, the way an editor and ``Read``
+    count them. The Language Server's own requests and the engine's stored
+    rows stay 0-based, so the conversion happens here, at the MCP boundary,
+    and nowhere upstream.
+
+    Args:
+        line: A 0-based engine line, or ``None`` when the producer has no
+            location for the item.
+
+    Returns:
+        ``line + 1``, or ``0`` for ``None``: 0 means "no line" in an MCP
+        result, never the first line.
+    """
+    return 0 if line is None else line + 1
+
+
+def show_entry_line_one_based(entry: Any) -> None:
+    """Rewrite a located entry's engine line, in place, as the line MCP shows.
+
+    For the dicts a Language Server handler returns: its own ``ivy/*``
+    requests keep them 0-based, so the MCP wrapper rewrites the fresh dict
+    each call returns. An entry with no file (a state variable with no
+    symbol) has no location and shows 0. Ids are graph keys and stay as
+    they are.
+
+    Args:
+        entry: One entry of a handler's result; anything that is not a dict
+            with a ``line`` key is left alone.
+    """
+    if isinstance(entry, dict) and "line" in entry:
+        entry["line"] = one_based_line(entry["line"]) if entry.get("file") else 0
+
+
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_-]+")
 
 

@@ -9,9 +9,28 @@ from pydantic import Field
 
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
-from ivy_lsp.mcp.tools._helpers import build_viz_params
+from ivy_lsp.mcp.tools._helpers import build_viz_params, show_entry_line_one_based
 
 logger = logging.getLogger(__name__)
+
+
+def _show_requirements_lines_one_based(result: dict) -> dict:
+    for action in result.get("actions", []):
+        show_entry_line_one_based(action)
+        for monitors in (action.get("monitors") or {}).values():
+            for requirement in monitors:
+                show_entry_line_one_based(requirement)
+        for state_var in action.get("stateVarsRead", []):
+            show_entry_line_one_based(state_var)
+        for state_var in action.get("stateVarsWritten", []):
+            show_entry_line_one_based(state_var)
+    return result
+
+
+def _show_entry_lines_one_based(result: dict, list_key: str) -> dict:
+    for entry in result.get(list_key, []):
+        show_entry_line_one_based(entry)
+    return result
 
 
 def register_visualization_tools(mcp: Any, ctx: Any) -> None:
@@ -43,7 +62,9 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
             params["offset"] = offset
         if limit is not None:
             params["limit"] = limit
-        return handle_action_requirements(server_proxy, params)
+        return _show_requirements_lines_one_based(
+            handle_action_requirements(server_proxy, params)
+        )
 
     async def _ivy_model_summary_logic(
         test_file: str | None = None,
@@ -58,7 +79,9 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         if err:
             return err
         server_proxy = await ctx.make_viz_server_proxy()
-        result = handle_model_summary_table(server_proxy, params)
+        result = _show_entry_lines_one_based(
+            handle_model_summary_table(server_proxy, params), "rows"
+        )
 
         # P1: Post-process rows with sort_by and limit
         rows = result.get("rows", [])
@@ -95,7 +118,9 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         if include_state_vars:
             params["includeStateVars"] = True
         params["maxItems"] = max_items
-        return handle_action_dependency_graph(server_proxy, params)
+        return _show_entry_lines_one_based(
+            handle_action_dependency_graph(server_proxy, params), "nodes"
+        )
 
     async def _ivy_state_machine_view(
         test_file: str | None,
@@ -113,7 +138,9 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         if state_var_filter:
             params["stateVarFilter"] = state_var_filter
         params["maxItems"] = max_items
-        return handle_state_machine_view(server_proxy, params)
+        return _show_entry_lines_one_based(
+            handle_state_machine_view(server_proxy, params), "nodes"
+        )
 
     async def _ivy_layered_overview(
         test_file: str | None,

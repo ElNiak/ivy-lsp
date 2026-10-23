@@ -150,7 +150,7 @@ def test_detect_monitors_covers_mixins_finalize_export_and_weight():
         ("before.handle_open", 35),
         ("after.handle_open", 39),
         ("around.send_raw", 43),
-        ("_finalize", 0),
+        ("_finalize", None),
         ("export.handle_open", 15),
         ("export.handle_notify", 17),
         ("weight.handle_open", 22),

@@ -141,3 +141,58 @@ class TestModeValidation:
         mcp = get_mcp_app(workspace_root=str(tmp_path))
         with pytest.raises(mcp_exc.ToolError, match="Input should be"):
             await mcp.call_tool("ivy_patterns", {"protocol": "test", "mode": "bogus"})
+
+
+# ---------------------------------------------------------------------------
+# Tests: lines are 1-based; a pattern with no location shows 0
+# ---------------------------------------------------------------------------
+
+# 0-based: include@1, object pkt@2, instance ser@6, implement@8. No blank line
+# precedes a declaration, so every detector's match starts on its own line.
+_PATTERN_LINES_SOURCE = """#lang ivy1.7
+include linep_types
+object pkt = {
+    type this = struct {
+        len : u16
+    }
+    instance ser : serdes(this, bytes, pkt_ser, pkt_deser)
+}
+implement send_raw {
+    call _finalize;
+}
+"""
+
+
+async def _call_patterns_on_line_fixture(tmp_path, mode: str) -> dict:
+    stack = tmp_path / "protocol-testing" / "linep" / "linep_stack"
+    stack.mkdir(parents=True)
+    (stack / "linep_frame.ivy").write_text(_PATTERN_LINES_SOURCE)
+    mcp = get_mcp_app(workspace_root=str(tmp_path))
+    result = await mcp.call_tool("ivy_patterns", {"protocol": "linep", "mode": mode})
+    return json.loads(extract_text(result))
+
+
+class TestPatternLinesAreOneBased:
+    @pytest.mark.asyncio
+    async def test_analyze_shows_real_lines_one_based_and_placeholders_as_zero(
+        self, tmp_path
+    ):
+        data = await _call_patterns_on_line_fixture(tmp_path, "analyze")
+        by_name = {(p["kind"], p["name"]): p for p in data["patterns"]}
+
+        assert by_name[("serdes", "ser")]["line"] == 7
+        assert by_name[("variants", "pkt")]["line"] == 3
+        # Placeholders: the library has no single line for these.
+        assert by_name[("monitors", "_finalize")]["line"] == 0
+        chain = by_name[("include_chain", "includes")]
+        assert chain["line"] == 0
+        assert chain["details"]["includes"] == [{"name": "linep_types", "line": 2}]
+
+    @pytest.mark.asyncio
+    async def test_validate_issue_lines_are_one_based(self, tmp_path):
+        data = await _call_patterns_on_line_fixture(tmp_path, "validate")
+        serdes_issues = [i for i in data["issues"] if i["pattern"] == "serdes"]
+
+        assert serdes_issues, data["issues"]
+        assert {i["line"] for i in serdes_issues} == {7}
+        assert all(isinstance(i["line"], int) for i in data["issues"])

@@ -38,7 +38,7 @@ from pydantic import Field
 
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, safe_tool
-from ivy_lsp.mcp.tools._helpers import _typed, infer_protocol_from_path
+from ivy_lsp.mcp.tools._helpers import _typed, infer_protocol_from_path, one_based_line
 
 logger = logging.getLogger(__name__)
 
@@ -121,15 +121,18 @@ def build_corpus(graph: Any, root: str) -> List[Dict[str, Any]]:
             # Different drives on Windows; the absolute path is the only
             # honest answer, and a wrong-looking id beats a fabricated one.
             rel = node.file
+        # The id is built here and searched, so it carries the same 1-based
+        # line as "line"; the graph node's own id is a key and stays 0-based.
+        line = one_based_line(node.line)
         records.append(
             {
-                "id": f"{rel}:{node.line}",
+                "id": f"{rel}:{line}",
                 "kind": node.kind,
                 "formula_text": node.formula_text,
                 "description": " ".join(sorted(descriptions)),
                 "req_ids": sorted(req_ids),
                 "file": rel,
-                "line": node.line,
+                "line": line,
                 # The RELATIVE path: infer_protocol_from_path's fallback tests
                 # parts[0] against the known protocol names, and parts[0] of an
                 # absolute path is always "" -- so passing node.file would

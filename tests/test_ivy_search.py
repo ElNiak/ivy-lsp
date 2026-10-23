@@ -101,14 +101,31 @@ def test_the_corpus_joins_each_predicate_to_its_rfc_description():
     """
     records = {r["id"]: r for r in build_corpus(_graph(), ROOT)}
 
-    tagged = records["protocol-testing/bgp/bgp_stack/bgp_connection.ivy:12"]
+    tagged = records["protocol-testing/bgp/bgp_stack/bgp_connection.ivy:13"]
     assert tagged["description"] == "Hold Time MUST be zero or at least three seconds."
     assert tagged["req_ids"] == ["rfc4271:4.2.2"]
     assert tagged["formula_text"] == "h = 0 | h >= 3"
 
-    untagged = records["protocol-testing/bgp/bgp_stack/bgp_connection.ivy:20"]
+    untagged = records["protocol-testing/bgp/bgp_stack/bgp_connection.ivy:21"]
     assert untagged["description"] == ""
     assert untagged["req_ids"] == []
+
+
+@pytest.mark.unit
+def test_a_record_shows_its_line_one_based_in_both_line_and_id():
+    """The graph stores line 12 (0-based); a reader opens the file at line 13.
+
+    The id is built by this tool and searched, so it carries the same 1-based
+    line as ``line``; the graph node's own id is a key and is not touched.
+    """
+    graph = RequirementGraph()
+    graph.add_requirement(_node(BGP_FILE, 12, "h = 0 | h >= 3", []))
+
+    (record,) = build_corpus(graph, ROOT)
+
+    assert record["line"] == 13
+    assert record["id"] == "protocol-testing/bgp/bgp_stack/bgp_connection.ivy:13"
+    assert f"{BGP_FILE}:12" in graph.requirements
 
 
 @pytest.mark.unit
@@ -316,9 +333,9 @@ async def test_results_come_back_in_corpus_order():
     result = await tool_fn(q=".ivy")
 
     assert [r["id"] for r in result["results"]] == [
-        "protocol-testing/bgp/bgp_stack/bgp_connection.ivy:12",
-        "protocol-testing/bgp/bgp_stack/bgp_connection.ivy:20",
-        "protocol-testing/quic/quic_stack/quic_frame.ivy:5",
+        "protocol-testing/bgp/bgp_stack/bgp_connection.ivy:13",
+        "protocol-testing/bgp/bgp_stack/bgp_connection.ivy:21",
+        "protocol-testing/quic/quic_stack/quic_frame.ivy:6",
     ]
 
 

@@ -105,7 +105,7 @@ class PatternInstance:
 
     kind: PatternKind
     file: str
-    line: int
+    line: Optional[int]  # 0-based; None when the pattern has no single line
     name: str
     details: Dict[str, Any] = field(default_factory=dict)
 
@@ -153,7 +153,7 @@ def detect_serdes(source: str, filepath: str) -> List[PatternInstance]:
                 PatternInstance(
                     kind=PatternKind.SERDES,
                     file=filepath,
-                    line=impl.impl_blocks[0].line if impl.impl_blocks else 0,
+                    line=impl.impl_blocks[0].line if impl.impl_blocks else None,
                     name=cls.name,
                     details={
                         "type": "serializer",
@@ -169,7 +169,7 @@ def detect_serdes(source: str, filepath: str) -> List[PatternInstance]:
                 PatternInstance(
                     kind=PatternKind.SERDES,
                     file=filepath,
-                    line=impl.impl_blocks[0].line if impl.impl_blocks else 0,
+                    line=impl.impl_blocks[0].line if impl.impl_blocks else None,
                     name=cls.name,
                     details={
                         "type": "deserializer",
@@ -327,7 +327,7 @@ def detect_monitors(source: str, filepath: str) -> List[PatternInstance]:
             PatternInstance(
                 kind=PatternKind.MONITORS,
                 file=filepath,
-                line=0,
+                line=None,
                 name="_finalize",
                 details={"type": "finalize"},
             )
@@ -432,7 +432,7 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
                 PatternInstance(
                     kind=PatternKind.SHIM,
                     file=filepath,
-                    line=0,
+                    line=None,
                     name="connection_state",
                     details={
                         "type": "state_tracking",
@@ -448,7 +448,7 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
             PatternInstance(
                 kind=PatternKind.SHIM,
                 file=filepath,
-                line=impl.impl_blocks[0].line if impl.impl_blocks else 0,
+                line=impl.impl_blocks[0].line if impl.impl_blocks else None,
                 name="socket_ops",
                 details={
                     "type": "socket_operations",
@@ -468,7 +468,7 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
             PatternInstance(
                 kind=PatternKind.SHIM,
                 file=filepath,
-                line=0,
+                line=None,
                 name=f"transport_{transport}",
                 details={"type": "transport", "protocol": transport},
             )
@@ -599,7 +599,7 @@ def detect_include_chain(
 
     if pre_extracted_includes is not None:
         for name in pre_extracted_includes:
-            includes.append({"name": name, "line": 0})
+            includes.append({"name": name, "line": None})
     else:
         for m in INCLUDE_RE.finditer(source):
             line = _line_of(source, m)
@@ -610,7 +610,7 @@ def detect_include_chain(
             PatternInstance(
                 kind=PatternKind.INCLUDE_CHAIN,
                 file=filepath,
-                line=0,
+                line=None,
                 name="includes",
                 details={
                     "type": "include_chain",

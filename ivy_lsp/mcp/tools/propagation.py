@@ -7,7 +7,7 @@ import os
 import re
 from typing import Any, Dict, List, Literal, Optional
 
-from ivy_lsp.mcp.tools._helpers import existing_protocol_dir_or_error
+from ivy_lsp.mcp.tools._helpers import existing_protocol_dir_or_error, one_based_line
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +111,7 @@ def find_variants_impl(
             "type_name": type_name,
             "kind": "struct",
             "file": rel_file,
-            "line": pat.line,
+            "line": one_based_line(pat.line),
             "fields": enriched,
         }
 
@@ -292,13 +292,12 @@ def _find_variant_type(
         )
 
     rel_file = os.path.relpath(first.file, protocol_dir)
-    line = first.line
 
     return {
         "type_name": type_name,
         "kind": "variant",
         "file": rel_file,
-        "line": line,
+        "line": one_based_line(first.line),
         "members": enriched,
     }
 
@@ -553,7 +552,7 @@ def serdes_correlation_impl(
                 "instance": {
                     "name": pat.name,
                     "file": os.path.relpath(pat.file, protocol_dir),
-                    "line": pat.line,
+                    "line": one_based_line(pat.line),
                 },
             }
         )

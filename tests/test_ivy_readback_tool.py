@@ -338,6 +338,43 @@ async def test_prepare_refuses_a_negative_line(tmp_path):
 
 
 @pytest.mark.mcp
+async def test_prepare_takes_the_line_one_based(tmp_path):
+    """SOURCE has five lines; line 5, its last, is in range when 1-based.
+
+    Masking renders the same witness for every in-range line of this file, so
+    the end of the file is where the base shows: read 0-based, 5 is past the
+    end and the witness comes back empty.
+    """
+    assert len(SOURCE.splitlines()) == 5
+    (tmp_path / "bgp.ivy").write_text(SOURCE)
+    ctx = _StubCtx({"bgp": _StubIndex(str(tmp_path))}, root=str(tmp_path))
+    tool_fn = _register_and_capture(ctx)
+
+    result = await tool_fn(
+        mode="prepare",
+        relative_path="bgp.ivy",
+        line=5,
+        formula_text="h = 0 | h >= 3",
+    )
+
+    assert "h = 0 | h >= 3" in result["blind_input"]
+
+
+@pytest.mark.mcp
+async def test_prepare_refuses_line_zero_as_not_a_one_based_line(tmp_path):
+    (tmp_path / "bgp.ivy").write_text(SOURCE)
+    ctx = _StubCtx({"bgp": _StubIndex(str(tmp_path))}, root=str(tmp_path))
+    tool_fn = _register_and_capture(ctx)
+
+    result = await tool_fn(
+        mode="prepare", relative_path="bgp.ivy", line=0, formula_text="h = 0"
+    )
+
+    assert result["success"] is False
+    assert "1-based line >= 1" in result["message"]
+
+
+@pytest.mark.mcp
 async def test_a_recorded_rendering_comes_back_as_a_pair_through_the_tool(tmp_path):
     """The success path both invariants live on, driven through ``tool_fn``.
 
@@ -396,7 +433,7 @@ async def test_a_prepare_result_carries_no_file_path(tmp_path):
     result = await tool_fn(
         mode="prepare",
         relative_path="bgp.ivy",
-        line=3,
+        line=4,
         formula_text="h = 0 | h >= 3",
         kind="require",
     )
@@ -457,7 +494,7 @@ async def test_every_mode_stamps_its_dispatch_key(tmp_path):
     tool_fn = _register_and_capture(ctx)
 
     prepared = await tool_fn(
-        mode="prepare", relative_path="bgp.ivy", line=3, formula_text="h = 0 | h >= 3"
+        mode="prepare", relative_path="bgp.ivy", line=4, formula_text="h = 0 | h >= 3"
     )
     recorded = await tool_fn(
         mode="record", formula_text="h = 0 | h >= 3", rendering="Asserts.", model="m"
