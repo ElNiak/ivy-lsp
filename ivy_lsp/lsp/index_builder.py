@@ -9,7 +9,8 @@ The build pipeline:
 1. Discover ``.ivy`` files via :class:`IncludeResolver`.
 2. Parse each file with :class:`TieredExtractor` (Tier 1 -> 2 -> 3).
 3. Collect symbols, includes, exports, and requirements per file.
-4. Build an :class:`IncludeGraph` from resolved includes.
+4. Build an :class:`IncludeGraph`, resolving each include as the server
+   does, into other protocols' files and the standard library.
 5. Compute test scopes for files with exports.
 6. Optionally build a :class:`SemanticModel` and
    :class:`ScopedRequirementModel`.
@@ -39,9 +40,10 @@ from ivy_lsp.core.workspace.context import (
     empty_manifest_status,
     has_ivy_sources,
     protocol_directories,
+    vouched_files,
 )
 from ivy_lsp.core.workspace.detection import detect_ivy_workspace
-from ivy_lsp.infra.utils.hashing import content_unchanged
+from ivy_lsp.infra.utils.hashing import content_unchanged, file_sha256
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +82,11 @@ TIER_UNKNOWN = "unknown"
 # 3: every exports.json row holds only its own file's declarations (no
 # included file's exports or line numbers), and every stored test scope
 # carries its kind (entry point or harness).
-INDEX_FORMAT_VERSION = 3
+# 4: the stored include graph and test scopes are resolved as the server
+# resolves an include, so they can name another protocol's file or a
+# standard-library file, by a path relative to the protocol directory; the
+# manifest vouches for those files under ``foreign_files``.
+INDEX_FORMAT_VERSION = 4
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names
@@ -132,6 +138,31 @@ def _error_manifest_entry(
         "completeness": completeness,
         "parse_tier": TIER_UNKNOWN,
     }
+
+
+def _foreign_manifest_entry(path: str) -> dict:
+    """Build the manifest entry that vouches for a file outside the protocol.
+
+    It carries what an own file's entry carries for staleness, and nothing
+    about parsing: the builder never parses such a file. A file that cannot be
+    read gets no mtime, so both staleness checks count it as changed.
+
+    Args:
+        path: The file's absolute path.
+
+    Returns:
+        ``{"mtime", "size", "sha256"}``.
+    """
+    try:
+        stat = os.stat(path)
+        return {
+            "mtime": stat.st_mtime,
+            "size": stat.st_size,
+            "sha256": file_sha256(path),
+        }
+    except OSError as exc:
+        logger.warning("Cannot read %s for the manifest: %s", path, exc)
+        return {"mtime": None, "size": 0, "sha256": ""}
 
 
 def _tier_label(tier: int) -> str:
@@ -467,6 +498,121 @@ class IndexBuilder:
             return None
         return resolver, ivy_files, layers
 
+    def _resolve_include_graph(
+        self,
+        protocol_dir: str,
+        resolver,
+        ivy_files: List[str],
+    ) -> tuple:
+        """Resolve every file's includes as the server does, across protocols.
+
+        A file's includes are the ``include`` lines of its own text, read as a
+        server's scan reads them; a full parse's include names list every
+        module the parser pulled in, which is not what the file includes. Each
+        resolves through *resolver*: the including file's own folder first,
+        then the workspace's layers, then Ivy's standard library. The walk
+        starts from the protocol's own files. A file it reaches under another
+        protocol directory is read in turn, until nothing new is reached, as a
+        scan reads the workspace files a test includes, and it gets an
+        export/import row from that scan's extractor. A standard-library file
+        is a leaf, as a scan never reads one. A file outside the workspace root
+        has no protocol-relative path that a copy of the workspace keeps, so it
+        is left out, and one WARNING per build names what was left out.
+
+        Paths are relative to the protocol directory, so another protocol's
+        file reads ``../quic/...`` and a standard-library file
+        ``../../ivy/include/1.7/...``. The resolver answers with real paths, so
+        they are taken against the directory's real path.
+
+        Args:
+            protocol_dir: The protocol directory being built.
+            resolver: The protocol's :class:`IncludeResolver`.
+            ivy_files: The protocol's own ``.ivy`` files, as absolute paths.
+
+        Returns:
+            ``(include_graph, foreign_rows, foreign_files)``: the graph; the
+            rows of the other protocols' files it reaches, which decide a
+            scope's kind and actions and are never stored; and every file
+            outside the protocol the graph names, by protocol-relative path,
+            with its absolute path.
+        """
+        from ivy_lsp.core.analysis.light_mode_extractor import (
+            extract_exports_imports_light,
+        )
+        from ivy_lsp.core.indexer.workspace_indexer import _try_tokenize
+        from ivy_lsp.core.parsing.symbols import IncludeGraph
+        from ivy_lsp.core.patterns import INCLUDE_RE
+
+        protocol_real = os.path.realpath(protocol_dir)
+        root_real = os.path.realpath(self.workspace_root)
+        other_protocols = [
+            real
+            for real in map(os.path.realpath, protocol_directories(self.workspace_root))
+            if real != protocol_real
+        ]
+
+        def _inside(path: str, directory: str) -> bool:
+            return path.startswith(directory + os.sep)
+
+        include_graph = IncludeGraph()
+        foreign_rows: Dict[str, Any] = {}
+        foreign_files: Dict[str, str] = {}
+        left_out: Dict[str, str] = {}
+        walk = [(path, os.path.relpath(path, protocol_dir)) for path in ivy_files]
+        while walk:
+            from_path, from_rel = walk.pop()
+            try:
+                # Include lines are ASCII; a file in another encoding keeps them.
+                with open(from_path, encoding="utf-8", errors="replace") as fh:
+                    source = fh.read()
+            except OSError as exc:
+                logger.warning("Cannot read %s for its includes: %s", from_rel, exc)
+                continue
+            if from_rel in foreign_files:
+                # The scan's own reading: one token stream, and the regex
+                # extractor when the lexer reports errors.
+                try:
+                    foreign_rows[from_rel] = extract_exports_imports_light(
+                        source,
+                        from_path,
+                        token_stream=_try_tokenize(source, from_path),
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Cannot read the export lines of %s: %s", from_rel, exc
+                    )
+            for name in INCLUDE_RE.findall(source):
+                target = resolver.resolve(name, from_path)
+                if target is None:
+                    continue
+                target = os.path.realpath(target)
+                own = _inside(target, protocol_real)
+                if not own and not _inside(target, root_real):
+                    left_out.setdefault(target, from_rel)
+                    continue
+                target_rel = os.path.relpath(target, protocol_real)
+                include_graph.add_edge(from_rel, target_rel)
+                if own or target_rel in foreign_files:
+                    continue
+                foreign_files[target_rel] = target
+                if any(_inside(target, other) for other in other_protocols):
+                    walk.append((target, target_rel))
+
+        if left_out:
+            logger.warning(
+                "[%s] %d included file(s) outside the workspace root %s are left "
+                "out of the stored include graph, which names files by a path "
+                "relative to the protocol directory: %s",
+                os.path.basename(protocol_dir),
+                len(left_out),
+                root_real,
+                "; ".join(
+                    f"{target} (included by {from_rel})"
+                    for target, from_rel in sorted(left_out.items())[:3]
+                ),
+            )
+        return include_graph, foreign_rows, foreign_files
+
     def _build_models(
         self,
         protocol_dir: str,
@@ -672,8 +818,6 @@ class IndexBuilder:
         logger.info("Found %d .ivy files for protocol %s", len(ivy_files), protocol)
 
         # -- 2-4. Parse files, collect artifacts ---------------------------
-        from ivy_lsp.core.parsing.symbols import IncludeGraph
-
         manifest_files: Dict[str, dict] = {}
         symbols_map: Dict[str, list] = {}
         includes_raw: Dict[str, List[str]] = {}
@@ -808,21 +952,10 @@ class IndexBuilder:
                 cache_hits,
             )
 
-        # -- 5. Build IncludeGraph from resolved includes ------------------
-        include_graph = IncludeGraph()
-
-        # Map basenames to relative paths for resolution
-        basename_to_rel: Dict[str, str] = {}
-        for rel_path in manifest_files:
-            stem = os.path.splitext(os.path.basename(rel_path))[0]
-            basename_to_rel.setdefault(stem, rel_path)
-
-        for rel_path, inc_names in includes_raw.items():
-            for inc_name in inc_names:
-                # Try to resolve to a relative path in this protocol
-                target_rel = basename_to_rel.get(inc_name)
-                if target_rel is not None:
-                    include_graph.add_edge(rel_path, target_rel)
+        # -- 5. Build the include graph as the server resolves it ----------
+        include_graph, foreign_rows, foreign_files = self._resolve_include_graph(
+            protocol_dir, resolver, ivy_files
+        )
 
         # -- 6-7. Compute test scopes -------------------------------------
         from ivy_lsp.core.analysis.test_scope import (
@@ -847,12 +980,14 @@ class IndexBuilder:
                 )
 
         # Paths here are relative to the protocol directory, which is where
-        # test placement is read.
+        # test placement is read. Only the protocol's own files are judged; the
+        # other protocols' rows count towards a closure, as a scan's do.
+        closure_row_of: Dict[str, ExportImportInfo] = {**foreign_rows, **file_exports}
         scopes: Dict[str, TestScope] = {}
         for rel_path, info in file_exports.items():
             closure = {rel_path}
             closure |= include_graph.get_transitive_includes(rel_path)
-            closure_rows = [file_exports[f] for f in closure if f in file_exports]
+            closure_rows = [closure_row_of[f] for f in closure if f in closure_row_of]
             kind = scope_kind(is_placed_as_test(rel_path), info, closure_rows)
             if kind is None:
                 continue
@@ -908,6 +1043,12 @@ class IndexBuilder:
             "default_parse_tier": default_tier,
             "tier1_available": tier1_available(),
             "files": manifest_files,
+            # Beside "files", never in it: "files" is the protocol's own, the
+            # extraction candidates and the stored rows' keys.
+            "foreign_files": {
+                rel_path: _foreign_manifest_entry(path)
+                for rel_path, path in sorted(foreign_files.items())
+            },
         }
 
         # A fast build writes `lexer` as policy, not because parsing failed, and
@@ -1250,7 +1391,7 @@ class IndexBuilder:
         # its sources are. Reading it fresh made a build of all protocols
         # skip it, leaving the protocol with no loadable index.
         if manifest.get("version") != INDEX_FORMAT_VERSION:
-            stored = len(files_meta) if isinstance(files_meta, dict) else 0
+            stored = len(vouched_files(manifest))
             return {
                 "protocol": protocol,
                 "status": "stale_major",
@@ -1266,10 +1407,11 @@ class IndexBuilder:
                 "total_files": 0,
             }
 
-        total = len(files_meta)
+        vouched = vouched_files(manifest)
+        total = len(vouched)
         changed = 0
 
-        for rel_path, meta in files_meta.items():
+        for rel_path, meta in vouched.items():
             expected_mtime = meta.get("mtime") if isinstance(meta, dict) else None
             if expected_mtime is None:
                 changed += 1

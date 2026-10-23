@@ -29,7 +29,9 @@ def _validate_changes(staleness: StalenessInfo, protocol_dir: str) -> Set[str]:
     """Hash-validate mtime-flagged files. Returns truly changed abs paths."""
     dirty: Set[str] = set()
     for fc in staleness.file_changes:
-        abs_path = os.path.join(protocol_dir, fc.rel_path)
+        # Another protocol's or the standard library's file reads "../...";
+        # normalized, it is the include graph's key, so its includers are found.
+        abs_path = os.path.normpath(os.path.join(protocol_dir, fc.rel_path))
         if fc.reason == "removed":
             dirty.add(abs_path)
             continue

@@ -24,6 +24,27 @@ def test_validate_changes_removed_file_is_dirty(tmp_path):
     assert dirty == {os.path.join(str(tmp_path), "gone.ivy")}
 
 
+def test_validate_changes_a_file_outside_the_protocol_reaches_its_includers(tmp_path):
+    """A changed file of another protocol is dirty under the include graph's key."""
+    protocol_dir = tmp_path / "protocol-testing" / "p"
+    protocol_dir.mkdir(parents=True)
+    staleness = StalenessInfo(
+        status="stale_minor",
+        changed_files=1,
+        total_files=10,
+        file_changes=[FileChange("../q/q_lib.ivy", "removed", "abc123")],
+    )
+    foreign = os.path.join(str(tmp_path), "protocol-testing", "q", "q_lib.ivy")
+    test = os.path.join(str(protocol_dir), "p_test.ivy")
+    graph = IncludeGraph()
+    graph.add_edge(test, foreign)
+
+    dirty = _validate_changes(staleness, str(protocol_dir))
+
+    assert dirty == {foreign}
+    assert test in _expand_dirty_set(dirty, graph)
+
+
 def test_validate_changes_hash_match_is_clean(tmp_path):
     """File with same SHA-256 is hash-clean despite mtime change."""
     f = tmp_path / "a.ivy"

@@ -272,12 +272,16 @@ class TestFullRoundtrip:
         scope = ctx.get_test_scope("main")
         assert scope is not None
 
-        # The include closure for main.ivy should contain types.ivy
+        # The include closure for main.ivy should contain types.ivy, loaded as
+        # the canonical path the tools compare a scope's files with
+        quic_dir = os.path.realpath(
+            os.path.join(str(ws_root), "protocol-testing", "quic")
+        )
         assert (
-            "types.ivy" in scope.include_closure
+            os.path.join(quic_dir, "types.ivy") in scope.include_closure
         ), f"Expected types.ivy in closure, got: {scope.include_closure}"
         # And also the test file itself
-        assert "main.ivy" in scope.include_closure
+        assert os.path.join(quic_dir, "main.ivy") in scope.include_closure
 
     def test_roundtrip_staleness_fresh(self, build_index):
         """Immediately after building, the index should be fresh."""
@@ -389,8 +393,12 @@ class TestTwoProtocols:
         assert "main" in minip_idx.scopes
 
         # The include closures should be different
-        quic_closure = quic_idx.scopes["main"].include_closure
-        minip_closure = minip_idx.scopes["main"].include_closure
+        quic_closure = {
+            os.path.basename(f) for f in quic_idx.scopes["main"].include_closure
+        }
+        minip_closure = {
+            os.path.basename(f) for f in minip_idx.scopes["main"].include_closure
+        }
 
         assert "types.ivy" in quic_closure
         assert "types.ivy" not in minip_closure

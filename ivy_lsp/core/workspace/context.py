@@ -26,7 +26,7 @@ import json
 import logging
 import os
 import pickle
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
@@ -39,6 +39,7 @@ from ivy_lsp.core.workspace.active_workspace import (
 from ivy_lsp.core.workspace.detection import WorkspaceConfig, detect_ivy_workspace
 from ivy_lsp.core.workspace.unsaved_overlay import UnsavedOverlay
 from ivy_lsp.infra.utils.hashing import content_unchanged
+from ivy_lsp.infra.utils.path_normalize import PathResolver
 
 logger = logging.getLogger(__name__)
 
@@ -379,10 +380,11 @@ class WorkspaceContext:
             status = empty_manifest_status(protocol_dir)
             return StalenessInfo(status=status, changed_files=0, total_files=0)
 
-        total = len(files_meta)
+        vouched = vouched_files(manifest)
+        total = len(vouched)
         changes: List[FileChange] = []
 
-        for rel_path, meta in files_meta.items():
+        for rel_path, meta in vouched.items():
             if not isinstance(meta, dict):
                 changes.append(
                     FileChange(rel_path=rel_path, reason="modified", cached_sha256=None)
@@ -503,6 +505,30 @@ def empty_manifest_status(protocol_dir: str) -> Literal["empty", "stale_major"]:
         ``"empty"`` when none do.
     """
     return "stale_major" if has_ivy_sources(protocol_dir) else "empty"
+
+
+def vouched_files(manifest: dict) -> Dict[str, Any]:
+    """Return every file a stored index's manifest vouches for.
+
+    The protocol's own files (``files``) and the other protocols' and the
+    standard library's files its stored include graph names
+    (``foreign_files``), by path relative to the protocol directory. A removed
+    or changed file of either kind makes the stored index out of date, so both
+    staleness surfaces count both, in their total as in their changes.
+
+    Args:
+        manifest: A stored index's manifest.
+
+    Returns:
+        The entries of both maps, own files first. A map that is missing or not
+        a mapping contributes nothing.
+    """
+    vouched: Dict[str, Any] = {}
+    for key in ("files", "foreign_files"):
+        entries = manifest.get(key)
+        if isinstance(entries, dict):
+            vouched.update(entries)
+    return vouched
 
 
 def protocol_directories(workspace_root: str) -> List[str]:
@@ -722,10 +748,13 @@ def _load_scopes(index_dir: str, protocol: str) -> Dict[str, TestScope]:
     """Load test scopes from the ``scopes/`` subdirectory.
 
     Reads ``scopes/_meta.json`` (if present) and individual
-    ``scopes/<test>.json`` files.
+    ``scopes/<test>.json`` files. A stored path is relative to the protocol
+    directory, and one into another protocol or the standard library starts
+    with ``..``; each is returned as the real absolute path the tools compare a
+    scope's files with, as the pickled scopes become through ``remap_paths``.
 
     Returns:
-        Mapping of test name to :class:`TestScope`.
+        Mapping of test name to :class:`TestScope`, its paths canonical.
     """
     scopes_dir = os.path.join(index_dir, "scopes")
     if not os.path.isdir(scopes_dir):
@@ -773,4 +802,12 @@ def _load_scopes(index_dir: str, protocol: str) -> Dict[str, TestScope]:
                     protocol,
                 )
 
-    return result
+    canonical = PathResolver(os.path.dirname(index_dir)).canonicalize
+    return {
+        test_name: replace(
+            scope,
+            test_file=canonical(scope.test_file),
+            include_closure=frozenset(canonical(f) for f in scope.include_closure),
+        )
+        for test_name, scope in result.items()
+    }

@@ -240,7 +240,8 @@ class TestLoadWithValidIndex:
         assert "quic_server_test_stream" in idx.scopes
         scope = idx.scopes["quic_server_test_stream"]
         assert scope.tester_role == "client"
-        assert "quic_types.ivy" in scope.include_closure
+        quic_dir = os.path.realpath(str(ws / "protocol-testing" / "quic"))
+        assert os.path.join(quic_dir, "quic_types.ivy") in scope.include_closure
 
     def test_load_with_scopes_meta(self, ws):
         """Scopes load from _meta.json bulk format."""

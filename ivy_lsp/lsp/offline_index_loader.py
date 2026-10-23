@@ -83,11 +83,14 @@ def populate_from_offline_index(
                     last_indexed_at=time.time(),
                 )
 
+        # A stored path into another protocol or the standard library starts
+        # with "..": normalized, it is the key that protocol's own rows and
+        # edges are loaded under, the form every path here is joined into.
         edges = proto_idx.includes.to_edges()
         for from_rel, to_rels in edges.items():
-            abs_from = os.path.join(protocol_dir, from_rel)
+            abs_from = os.path.normpath(os.path.join(protocol_dir, from_rel))
             for to_rel in to_rels:
-                abs_to = os.path.join(protocol_dir, to_rel)
+                abs_to = os.path.normpath(os.path.join(protocol_dir, to_rel))
                 indexer._include_graph.add_edge(abs_from, abs_to)
                 total_edges += 1
 
