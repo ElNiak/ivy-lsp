@@ -279,6 +279,95 @@ def test_the_on_save_compile_enriches_the_graph_from_its_own_result(tmp_path):
     assert set(graph.actions) == {"quic.send"}
 
 
+def test_an_on_save_compile_whose_include_changed_records_nothing(tmp_path):
+    top = _workspace(tmp_path)
+    graph = _RecordingGraph()
+    compiled = CompiledModuleIR(
+        success=True,
+        source_file=top,
+        actions={"quic.send": ActionIR(name="quic.send")},
+    )
+    with _queue(timeout=5.0) as (mgr, h):
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=CompilerAdapter(mgr),
+            compiler_manager=mgr,
+            requirement_graph=graph,
+        )
+        h.plan(top, payload=compiled)
+        pipeline.run_tier3_background(TOP, top)
+        _wait_started(h, top)
+        (tmp_path / "lib.ivy").write_text(LIB_EDITED)
+        h.procs_for(top)[0].channel.finish()
+        _join_waiters()
+
+    assert pipeline.get_tier3_file_results() == []
+    assert graph.actions == {}
+    assert pipeline.get_pipeline_state()["tier3Running"] is False
+
+
+def test_a_save_served_from_the_cache_supersedes_a_running_compile(
+    tmp_path, monkeypatch
+):
+    # Tests (they export), so each save compiles them.
+    new_text = "#lang ivy1.7\ninclude lib\nexport action a\n"
+    old_text = "#lang ivy1.7\ninclude lib\nexport action b\n"
+    top = _workspace(tmp_path, top=new_text)
+    graph = _RecordingGraph()
+
+    def compiled(action: str) -> CompiledModuleIR:
+        return CompiledModuleIR(
+            success=True, source_file=top, actions={action: ActionIR(name=action)}
+        )
+
+    # The superseded compile walks its closure again before it delivers, so
+    # it delivers after the cache hit; held here, it always does.
+    walking, release = threading.Event(), threading.Event()
+    old_walks: list = []
+    real = cm.include_closure_digest
+
+    def held_old_second_walk(top_text, compile_dir, *, filename="<string>", memo=None):
+        if top_text == old_text:
+            old_walks.append(filename)
+            if len(old_walks) == 2:
+                walking.set()
+                release.wait(WAIT)
+        return real(top_text, compile_dir, filename=filename, memo=memo)
+
+    monkeypatch.setattr(cm, "include_closure_digest", held_old_second_walk)
+    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=CompilerAdapter(mgr),
+            compiler_manager=mgr,
+            requirement_graph=graph,
+        )
+        h.plan(top, finish_after=0.0, payload=compiled("new.a"))
+        pipeline.analyze(new_text, top, "save")
+        _join_waiters()
+        h.plan(top, payload=compiled("old.b"))
+        pipeline.analyze(old_text, top, "save")
+        _wait_started(h, top)
+
+        pipeline.analyze(new_text, top, "save")  # served from the cache
+        h.procs_for(top)[1].channel.finish()
+        try:
+            assert walking.wait(WAIT), "the superseded compile never walked again"
+        finally:
+            release.set()
+        _join_waiters()
+
+    assert len(h.procs_for(top)) == 2
+    assert set(graph.actions) == {"new.a"}
+    # The file keeps its newest submission's result: the hit's.
+    (row,) = pipeline.get_tier3_file_results()
+    assert (row["file"], row["success"], row["marker"]) == (top, True, None)
+
+
 # -- the TTL still bounds an entry's age -------------------------------------
 
 
@@ -374,6 +463,8 @@ def test_a_first_walk_that_raises_still_compiles_uncached(
         again = _compile(mgr, h, top)
         assert mgr.get_stats()["cachedFiles"] == 0
     assert first.success is True
+    # Neither walk made a digest: nothing to compare, so nothing changed.
+    assert first.closure_changed is False
     assert again is not first
     assert len(h.procs_for(top)) == 2
     assert any(
@@ -383,6 +474,116 @@ def test_a_first_walk_that_raises_still_compiles_uncached(
         )
         for r in caplog.records
     )
+
+
+# -- whether the closure changed while the compile ran -----------------------
+
+
+@pytest.mark.parametrize("ttl", [600.0, 0.0], ids=["caching", "zero-ttl"])
+def test_an_include_edited_while_its_compile_runs_is_delivered_as_changed(
+    tmp_path, ttl
+):
+    top = _workspace(tmp_path)
+    got = _Collector()
+    with _queue(timeout=5.0, cache_ttl=ttl) as (mgr, h):
+        mgr.compile_async(TOP, top, got.callback("first"))
+        _wait_started(h, top)
+        (tmp_path / "lib.ivy").write_text(LIB_EDITED)
+        h.procs_for(top)[0].channel.finish()
+        first = got.one("first")
+    assert (first.success, first.closure_changed) == (True, True)
+
+
+def test_an_include_that_stops_lexing_while_its_compile_runs_is_changed(tmp_path):
+    top = _workspace(tmp_path)
+    got = _Collector()
+    with _queue(timeout=5.0) as (mgr, h):
+        mgr.compile_async(TOP, top, got.callback("first"))
+        _wait_started(h, top)
+        (tmp_path / "lib.ivy").write_text("#lang ivy1.7\ntype l\nfoo'bar\n")
+        h.procs_for(top)[0].channel.finish()
+        first = got.one("first")
+    assert first.closure_changed is True
+
+
+def test_a_second_walk_that_raises_after_a_first_digest_is_changed(
+    tmp_path, monkeypatch
+):
+    walks: Counter = Counter()
+    real = cm.include_closure_digest
+
+    def second_walk_raises(top_text, compile_dir, *, filename="<string>", memo=None):
+        walks[filename] += 1
+        if walks[filename] == 2:
+            raise RuntimeError("walk broke")
+        return real(top_text, compile_dir, filename=filename, memo=memo)
+
+    monkeypatch.setattr(cm, "include_closure_digest", second_walk_raises)
+    top = _workspace(tmp_path)
+    with _queue(timeout=5.0) as (mgr, h):
+        first = _compile(mgr, h, top)
+    assert walks[top] == 2
+    assert (first.success, first.closure_changed) == (True, True)
+
+
+@pytest.mark.parametrize("second", ["digest", "none"])
+def test_a_first_walk_that_made_no_digest_is_never_changed(
+    tmp_path, monkeypatch, second
+):
+    walks: Counter = Counter()
+    real = cm.include_closure_digest
+
+    def first_walk_makes_none(top_text, compile_dir, *, filename="<string>", memo=None):
+        walks[filename] += 1
+        if walks[filename] == 1 or second == "none":
+            return None
+        return real(top_text, compile_dir, filename=filename, memo=memo)
+
+    monkeypatch.setattr(cm, "include_closure_digest", first_walk_makes_none)
+    top = _workspace(tmp_path)
+    with _queue(timeout=5.0) as (mgr, h):
+        first = _compile(mgr, h, top)
+    assert walks[top] == 2
+    assert first.closure_changed is False
+
+
+def test_an_unchanged_closure_and_a_cache_hit_are_delivered_unchanged(tmp_path):
+    top = _workspace(tmp_path)
+    got = _Collector()
+    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
+        first = _compile(mgr, h, top)
+        mgr.compile_async(TOP, top, got.callback("hit"))
+        ((_, hit, thread),) = got.of("hit")
+    assert first.closure_changed is False
+    # Served from the cache, on the calling thread.
+    assert hit is first
+    assert thread == threading.current_thread().name
+    assert len(h.procs_for(top)) == 1
+
+
+# -- a cache hit supersedes a running compile of the same file ---------------
+
+OLD = "#lang ivy1.7\ninclude lib\ntype old\n"
+
+
+def test_a_cache_hit_supersedes_a_running_compile_of_the_same_file(tmp_path):
+    top = _workspace(tmp_path)
+    got = _Collector()
+    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
+        new = _compile(mgr, h, top)
+        mgr.compile_async(OLD, top, got.callback("old"))
+        _wait_started(h, top)
+        mgr.compile_async(TOP, top, got.callback("hit"))
+        # Killed before the hit returns, so a regression fails here, not on a wait.
+        assert h.procs_for(top)[1].channel.killed is True
+        ((_, hit, thread),) = got.of("hit")
+        old = got.one("old")
+        _join_waiters()
+        assert mgr.get_cached(top) is new  # the withdrawn compile stored nothing
+    assert hit is new
+    assert thread == threading.current_thread().name
+    assert (old.success, old.marker) == (False, "superseded")
+    assert len(h.procs_for(top)) == 2
 
 
 # -- a many-file check shares what it reads within one call ------------------

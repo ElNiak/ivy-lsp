@@ -1,5 +1,7 @@
 """Tests for the three-tier analysis pipeline orchestrator."""
 
+import logging
+import time
 import unittest.mock as mock
 
 from ivy_lsp.core.adapters.null_adapter import (
@@ -8,6 +10,7 @@ from ivy_lsp.core.adapters.null_adapter import (
 )
 from ivy_lsp.core.adapters.protocols import TypeAnnotation
 from ivy_lsp.core.parsing.parser_session import ParseResult
+from ivy_lsp.core.semantic import analysis_pipeline as ap
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.edges import SemanticEdgeType
 from ivy_lsp.core.semantic.model import SemanticModel
@@ -1749,6 +1752,8 @@ class TestBulkTier3SubmittedCount:
 
         mock_ir = mock.MagicMock()
         mock_ir.success = True
+        mock_ir.marker = None
+        mock_ir.closure_changed = False
         callbacks[0](mock_ir)
 
         assert (
@@ -1772,6 +1777,8 @@ class TestBulkTier3SubmittedCount:
         def fire_immediately(source, filepath, callback):
             mock_ir = mock.MagicMock()
             mock_ir.success = True
+            mock_ir.marker = None
+            mock_ir.closure_changed = False
             callback(mock_ir)
 
         mock_compiler.compile_async.side_effect = fire_immediately
@@ -1795,101 +1802,209 @@ class TestBulkTier3SubmittedCount:
 
 
 # ---------------------------------------------------------------------------
-# Stale-generation discard tests (M9 fix coverage)
+# An on-save result is stale only when its include closure changed
 # ---------------------------------------------------------------------------
 
 
-class TestStaleGenerationDiscard:
-    """M9: Per-file generation counter discards stale T3 results."""
+class _WallClock:
+    """The pipeline module's clock, whose wall time moves only when told."""
 
-    def test_tier3_discards_stale_result_after_tier1_rerun(self):
-        """If run_tier1 fires between T3 submit and callback, result is discarded."""
-        model = SemanticModel()
-        mock_compiler_adapter = mock.MagicMock()
+    def __init__(self, now: float) -> None:
+        self.now = now
 
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=mock_compiler_adapter,
-        )
+    def time(self) -> float:
+        return self.now
 
-        filepath = "stale_test.ivy"
-        source_v1 = "# version 1\nrequire x > 0; # [rfc9000:4.1]"
+    @staticmethod
+    def monotonic() -> float:
+        return time.monotonic()
 
-        # T1 sets generation to 1
-        pipeline.run_tier1(source_v1, filepath)
-        assert pipeline._file_generation[filepath] == 1
 
-        # Submit T3 -- capture the callback passed to compile_background
-        captured_callback = []
+class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
+    """Re-analysing a file never discards its on-save compile's result.
 
-        def capture_compile_bg(source, fpath, callback):
-            captured_callback.append(callback)
+    The file's row keeps its newest submission's result, whatever order the
+    results arrive in. Each compile is held: the pipeline hands the compiler a
+    callback, and the test delivers the result through it.
+    """
 
-        mock_compiler_adapter.compile_background.side_effect = capture_compile_bg
+    FILE = "/w/quic_server_test_stream.ivy"
+    # A test (it exports), so a save compiles it.
+    SOURCE = "#lang ivy1.7\nexport action a\n"
+    TYPED = "#lang ivy1.7\nexport action a\nexport action b\n"
+    LOGGER = "ivy_lsp.core.semantic.analysis_pipeline"
 
-        pipeline.run_tier3_background(source_v1, filepath)
-        assert len(captured_callback) == 1
-
-        # Simulate file change: T1 runs again (gen becomes 2)
-        source_v2 = "# version 2\nrequire y > 0; # [rfc9000:5.2]"
-        pipeline.run_tier1(source_v2, filepath)
-        assert pipeline._file_generation[filepath] == 2
-
-        # T3 callback fires with stale gen=1 result
-        from ivy_lsp.core.adapters.protocols import CompileResult
-
-        stale_result = CompileResult(success=True, errors=[])
-        captured_callback[0](stale_result)
-
-        # Stale result should NOT be stored
-        assert filepath not in pipeline._tier3_results
-
-    def test_bulk_tier3_discards_stale_result(self, tmp_path):
-        """Bulk T3 also respects generation counter."""
-        model = SemanticModel()
-        mock_compiler = mock.MagicMock()
-        mock_compiler.cached_count.return_value = 0
-
-        pipeline = AnalysisPipeline(
-            model=model,
-            parser_adapter=NullParserAdapter(),
-            enrichment_adapter=NullAstEnrichmentAdapter(),
-            compiler_adapter=NullCompilerAdapter(),
-            compiler_manager=mock_compiler,
-        )
-
-        test_file = tmp_path / "bulk_stale.ivy"
-        test_file.write_text("# original content")
-
-        # T1 sets gen=1
-        pipeline.run_tier1(test_file.read_text(), str(test_file))
-
-        # Capture bulk callback
+    @staticmethod
+    def _pipeline():
+        """Return a pipeline whose compiles wait, its graph, and the callbacks."""
         callbacks = []
+        compiler = mock.MagicMock()
+        compiler.compile_background.side_effect = (
+            lambda source, filepath, callback: callbacks.append(callback)
+        )
+        graph = _FakeRequirementGraph()
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=compiler,
+            requirement_graph=graph,
+        )
+        return pipeline, graph, callbacks
 
-        def capture(source, fpath, cb):
-            callbacks.append((fpath, cb))
+    @classmethod
+    def _result(cls, *, marker=None, changed=False):
+        """Return a compile result as the adapter makes it from its record.
 
-        mock_compiler.compile_async.side_effect = capture
+        A success carries one action, ``a``; a marked result is withdrawn.
+        """
+        from ivy_lsp.core.adapters.protocols import CompileError, CompileResult
+        from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
 
-        pipeline.run_bulk_tier3([str(test_file)])
-        assert len(callbacks) == 1
+        extra = {"closure_changed": True} if changed else {}
+        if marker is None:
+            ir = CompiledModuleIR(
+                success=True,
+                source_file=cls.FILE,
+                actions={"a": ActionIR(name="a")},
+                **extra,
+            )
+            return CompileResult(success=True, ir=ir, **extra)
+        message = f"Compilation {marker} by a newer submission"
+        ir = CompiledModuleIR(
+            source_file=cls.FILE, errors=(message,), marker=marker, **extra
+        )
+        return CompileResult(
+            success=False,
+            errors=[CompileError(message=message, file=cls.FILE)],
+            marker=marker,
+            ir=ir,
+            **extra,
+        )
 
-        # File changes -> gen becomes 2
-        pipeline.run_tier1("# changed content", str(test_file))
-        assert pipeline._file_generation[str(test_file)] == 2
+    @staticmethod
+    def _closure_lines(caplog, filepath):
+        return [
+            r
+            for r in caplog.records
+            if r.levelno == logging.DEBUG
+            and filepath in r.getMessage()
+            and "include closure changed" in r.getMessage()
+        ]
 
-        # Bulk callback fires with stale gen=1
-        mock_ir = mock.MagicMock()
-        mock_ir.success = True
-        callbacks[0][1](mock_ir)
+    @pytest.mark.parametrize("typed", [False, True], ids=["unchanged", "unsaved"])
+    def test_a_change_with_no_save_keeps_the_result(self, typed):
+        pipeline, graph, callbacks = self._pipeline()
+        pipeline.analyze(self.SOURCE, self.FILE, "save")
+        (deliver,) = callbacks
+        pipeline.analyze(self.TYPED if typed else self.SOURCE, self.FILE, "change")
+        deliver(self._result())
 
-        # Completion counted (for progress) but model NOT enriched
-        assert pipeline._bulk_compile.completed == 1
-        # Stale result not stored
-        assert str(test_file) not in pipeline._tier3_results
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["file"], row["success"], row["marker"]) == (self.FILE, True, None)
+        assert set(graph.actions) == {"a"}
+
+    def test_a_close_re_reading_the_disk_keeps_the_result(self):
+        pipeline, graph, callbacks = self._pipeline()
+        pipeline.analyze(self.SOURCE, self.FILE, "save")
+        (deliver,) = callbacks
+        pipeline.analyze(self.TYPED, self.FILE, "change")
+        # Closed unsaved: the disk text is analysed again, as a change is.
+        pipeline.analyze(self.SOURCE, self.FILE, "change")
+        deliver(self._result())
+
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["success"], row["marker"]) == (True, None)
+        assert set(graph.actions) == {"a"}
+
+    def test_a_second_save_shows_the_first_superseded_until_its_own_result(self):
+        pipeline, graph, callbacks = self._pipeline()
+        pipeline.analyze(self.SOURCE, self.FILE, "save")
+        pipeline.analyze(self.TYPED, self.FILE, "save")
+        first, second = callbacks
+
+        first(self._result(marker="superseded"))
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["success"], row["marker"]) == (False, "superseded")
+        assert graph.actions == {}
+
+        second(self._result())
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["success"], row["marker"]) == (True, None)
+        assert set(graph.actions) == {"a"}
+
+    def test_the_first_saves_late_superseded_result_leaves_the_second_row(
+        self, monkeypatch, caplog
+    ):
+        clock = _WallClock(100.0)
+        monkeypatch.setattr(ap, "time", clock)
+        pipeline, _, callbacks = self._pipeline()
+        pipeline.analyze(self.SOURCE, self.FILE, "save")
+        clock.now = 200.0
+        pipeline.analyze(self.TYPED, self.FILE, "save")
+        first, second = callbacks
+
+        clock.now = 300.0
+        second(self._result())
+        with caplog.at_level(logging.DEBUG, logger=self.LOGGER):
+            first(self._result(marker="superseded"))
+
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["success"], row["marker"], row["duration"]) == (True, None, 100.0)
+        assert any(
+            r.levelno == logging.DEBUG
+            and self.FILE in r.getMessage()
+            and "newer submission" in r.getMessage()
+            for r in caplog.records
+        )
+
+    @pytest.mark.parametrize(
+        "start, replaces",
+        [(100.0, False), (200.0, True), (300.0, True)],
+        ids=["earlier", "equal", "later"],
+    )
+    def test_a_result_replaces_the_row_unless_submitted_before_it(
+        self, monkeypatch, start, replaces
+    ):
+        clock = _WallClock(start)
+        monkeypatch.setattr(ap, "time", clock)
+        pipeline, _, callbacks = self._pipeline()
+        pipeline.run_tier3_background(self.SOURCE, self.FILE)
+        clock.now = 200.0
+        pipeline.run_tier3_background(self.SOURCE, self.FILE)
+        arrives_last, arrives_first = callbacks
+
+        clock.now = 400.0
+        arrives_first(self._result())
+        arrives_last(self._result(marker="superseded"))
+
+        (row,) = pipeline.get_tier3_file_results()
+        assert row["marker"] == ("superseded" if replaces else None)
+        assert row["duration"] == 400.0 - (start if replaces else 200.0)
+
+    def test_a_result_whose_closure_changed_is_not_recorded(self, caplog):
+        pipeline, graph, callbacks = self._pipeline()
+        pipeline.run_tier3_background(self.SOURCE, self.FILE)
+        (deliver,) = callbacks
+        with caplog.at_level(logging.DEBUG, logger=self.LOGGER):
+            deliver(self._result(changed=True))
+
+        assert pipeline.get_tier3_file_results() == []
+        assert graph.actions == {}
+        assert self._closure_lines(caplog, self.FILE)
+        assert pipeline.get_pipeline_state()["tier3Running"] is False
+
+    def test_a_withdrawn_result_keeps_its_marker_whatever_its_closure_did(self, caplog):
+        pipeline, graph, callbacks = self._pipeline()
+        pipeline.run_tier3_background(self.SOURCE, self.FILE)
+        (deliver,) = callbacks
+        with caplog.at_level(logging.DEBUG, logger=self.LOGGER):
+            deliver(self._result(marker="superseded", changed=True))
+
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["success"], row["marker"]) == (False, "superseded")
+        assert graph.actions == {}
+        assert self._closure_lines(caplog, self.FILE) == []
 
 
 # ---------------------------------------------------------------------------

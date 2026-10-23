@@ -350,7 +350,6 @@ class AnalysisPipeline:
         # Mean compile_duration of the real compiles of the last bulk T3 run
         # that had any; None until then.  In memory only, never persisted.
         self._compile_mean_s: Optional[float] = None
-        self._file_generation: Dict[str, int] = {}
         self._scope_provider: Optional[ScopedRequirementModel] = None
 
     def set_scope_provider(self, provider: "ScopedRequirementModel") -> None:
@@ -420,7 +419,6 @@ class AnalysisPipeline:
 
             self._model.update_file(filepath, list(annotations), edges, "tier1")
         with self._state_lock:
-            self._file_generation[filepath] = self._file_generation.get(filepath, 0) + 1
             self._tier1_files.add(filepath)
         log_phase(
             logger,
@@ -566,8 +564,6 @@ class AnalysisPipeline:
         from ivy_lsp.core.adapters.protocols import CompileResult
 
         t3_start = time.time()
-        with self._state_lock:
-            gen_at_submit = self._file_generation.get(filepath, 0)
 
         def _on_result(result: CompileResult) -> None:
             t3_end = time.time()
@@ -575,14 +571,14 @@ class AnalysisPipeline:
             completed_at = t3_end
 
             try:
-                with self._state_lock:
-                    current_gen = self._file_generation.get(filepath, 0)
-                if current_gen != gen_at_submit:
+                # A withdrawn result keeps its marker record below, whatever
+                # its closure did; any other result whose closure changed is
+                # stale, and nothing is recorded or taken from it.
+                if result.marker is None and result.closure_changed:
                     logger.debug(
-                        "Discarding stale T3 result for %s (gen %d vs %d)",
+                        "Tier 3 result for %s not recorded: its include closure "
+                        "changed while it compiled",
                         filepath,
-                        gen_at_submit,
-                        current_gen,
                     )
                     return
                 if not result.success:
@@ -1099,29 +1095,25 @@ class AnalysisPipeline:
                     self._bulk_compile.running = False
 
         def _make_callback(filepath: str):
-            with self._state_lock:
-                gen_at_submit = self._file_generation.get(filepath, 0)
-
             def _on_compile(ir):
-                with self._state_lock:
-                    current_gen = self._file_generation.get(filepath, 0)
                 marker = getattr(ir, "marker", None)
                 cause: Optional[str]
                 if marker in COMPILE_MARKERS:
                     # Withdrawn by the manager: the run's own stale, whatever
-                    # the generation says (69 Q3).
+                    # its closure did.
                     logger.debug(
                         "Bulk T3 result for %s was %s; counted stale",
                         filepath,
                         marker,
                     )
                     cause = "stale"
-                elif current_gen != gen_at_submit:
+                elif getattr(ir, "closure_changed", False):
+                    # Stale; when it is a success or a compile error it is
+                    # still a real compile below, for the duration mean.
                     logger.debug(
-                        "Discarding stale bulk T3 result for %s (gen %d vs %d)",
+                        "Bulk T3 result for %s counted stale: its include "
+                        "closure changed while it compiled",
                         filepath,
-                        gen_at_submit,
-                        current_gen,
                     )
                     cause = "stale"
                 elif ir.success:
@@ -1329,27 +1321,58 @@ class AnalysisPipeline:
     ) -> None:
         """Store a Tier 3 file result, evicting oldest if over capacity.
 
-        Called from background threads -- acquires ``_state_lock``.
+        A file keeps its newest submission's result: a result whose
+        *started_at* is earlier than that of the row already recorded for
+        *filepath* is not stored.  "Newest" is the caller's *started_at*, not
+        the compile manager's submission order.  Called from background
+        threads -- acquires ``_state_lock``.
+
+        Args:
+            filepath: The file the compile was for.
+            success: Whether the compile succeeded.
+            started_at: When the caller submitted the compile (wall clock).
+            completed_at: When its result arrived (wall clock).
+            duration: Seconds from submission to result.
+            error_message: The failure's errors, joined; None on success.
+            marker: One of ``COMPILE_MARKERS`` when the manager withdrew the
+                compile, else None.
         """
         with self._state_lock:
-            self._tier3_results[filepath] = Tier3FileResult(
-                filepath=filepath,
-                success=success,
-                started_at=started_at,
-                completed_at=completed_at,
-                duration=duration,
-                error_message=error_message,
-                marker=marker,
+            recorded = self._tier3_results.get(filepath)
+            # Deliveries after a supersession are not ordered: a cache hit
+            # records at once, while the superseded waiter walks again first.
+            newer_recorded = recorded is not None and recorded.started_at > started_at
+            if not newer_recorded:
+                self._tier3_results[filepath] = Tier3FileResult(
+                    filepath=filepath,
+                    success=success,
+                    started_at=started_at,
+                    completed_at=completed_at,
+                    duration=duration,
+                    error_message=error_message,
+                    marker=marker,
+                )
+                self._tier3.last_file = filepath
+                self._tier3.last_completed_at = completed_at
+                while len(self._tier3_results) > _T3_MAX_RESULTS:
+                    self._tier3_results.popitem(last=False)
+        if newer_recorded:
+            logger.debug(
+                "Tier 3 result for %s not recorded: a newer submission's result "
+                "is already recorded",
+                filepath,
             )
-            self._tier3.last_file = filepath
-            self._tier3.last_completed_at = completed_at
-            while len(self._tier3_results) > _T3_MAX_RESULTS:
-                self._tier3_results.popitem(last=False)
 
     def get_tier3_file_results(self) -> List[Dict[str, Any]]:
-        """Return per-file T3 results sorted by completion time (newest first).
+        """Return the per-file T3 results, the most recently added file first.
 
-        Acquires ``_state_lock`` to snapshot results safely.
+        A later result for a file already listed replaces its row in place, so
+        the order is by when each file's row was added, not by completion
+        time.  Acquires ``_state_lock`` to snapshot results safely.
+
+        Returns:
+            One dict per file: ``file``, ``success``, ``duration``, ``error``
+            and ``marker``.
         """
         with self._state_lock:
             snapshot = list(reversed(self._tier3_results.values()))

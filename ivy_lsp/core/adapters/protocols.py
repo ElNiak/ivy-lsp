@@ -74,6 +74,10 @@ class CompileResult:
     # The compiled module's record this result was made from, when the
     # compile manager delivered one; None otherwise.
     ir: Optional["CompiledModuleIR"] = None
+    # Record-only, from ``ir.closure_changed``: the compile's include closure
+    # changed between its submission and its delivery.  No enrichment is
+    # taken from such a result.
+    closure_changed: bool = False
 
 
 # ---------------------------------------------------------------------------

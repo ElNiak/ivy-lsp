@@ -24,6 +24,7 @@ from ivy_lsp.core.adapters.null_adapter import (
     NullAstEnrichmentAdapter,
     NullCompilerAdapter,
 )
+from ivy_lsp.core.adapters.protocols import CompileResult
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.scope_manager import OpenCheck, ReindexPass
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
@@ -1938,6 +1939,40 @@ class TestACloseOfUnsavedTextReReadsTheDisk:
 
         # The open read the clock at 1, the close's analysis at 2.
         assert closing.indexer.check_unchanged_open.call_args.args[2] == 2
+
+    @pytest.mark.asyncio
+    async def test_an_on_save_compile_running_at_the_close_keeps_its_result(
+        self, closing
+    ):
+        callbacks = []
+        compiler = MagicMock()
+        compiler.compile_background.side_effect = (
+            lambda source, filepath, callback: callbacks.append(callback)
+        )
+        parser = MagicMock()
+        parser.parse.return_value = parser_session.ParseResult()
+        pipeline = AnalysisPipeline(
+            model=closing.model,
+            parser_adapter=parser,
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=compiler,
+        )
+        closing.server.analysis_pipeline = pipeline
+        await self._type(closing)
+        # A compile of the disk text is still running when the document closes.
+        pipeline.run_tier3_background(ON_DISK, closing.path)
+
+        await self._close(closing)
+        assert _tags(closing.model, closing.path) == ["rfc9000:17.2"]
+        (deliver,) = callbacks
+        deliver(CompileResult(success=True))
+
+        (row,) = pipeline.get_tier3_file_results()
+        assert (row["file"], row["success"], row["marker"]) == (
+            closing.path,
+            True,
+            None,
+        )
 
 
 # ===========================================================================

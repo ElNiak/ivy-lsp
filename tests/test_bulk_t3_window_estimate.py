@@ -5,12 +5,16 @@ submission window, the stall abort, a marked result counted ``stale``, the start
 line's estimate and its ``ivy/compilationProgress`` payload, the marker on the
 on-save path, and the manager's ``queue_timeout`` wiring.  Where slots matter a
 real ``CompilerManager`` runs with its subprocess faked: each submission's pipe
-is a ``_Channel`` the test (or a timer) finishes.
+is a ``_Channel`` the test (or a timer) finishes.  A result counts ``stale``
+only when its include closure changed while it compiled, or when the manager
+withdrew it: re-analysing a file never makes it stale.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import os
 import threading
 import time
 from contextlib import contextmanager
@@ -19,6 +23,7 @@ from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
+from test_compile_cache_include_closure import _RecordingGraph
 
 from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
 from ivy_lsp.core.adapters.null_adapter import (
@@ -28,7 +33,7 @@ from ivy_lsp.core.adapters.null_adapter import (
 from ivy_lsp.core.adapters.protocols import CompileResult
 from ivy_lsp.core.compilation import compiler_manager as cm
 from ivy_lsp.core.compilation.compiler_manager import CompilerManager
-from ivy_lsp.core.compilation.ir import CompiledModuleIR
+from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
 from ivy_lsp.core.semantic import analysis_pipeline as ap
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
@@ -296,13 +301,16 @@ class _Notifications:
         assert ok, f"{count} final notification(s) did not arrive within {WAIT}s"
 
 
-def _pipeline(manager, notify=None, compiler_adapter=None) -> AnalysisPipeline:
+def _pipeline(
+    manager, notify=None, compiler_adapter=None, graph=None
+) -> AnalysisPipeline:
     return AnalysisPipeline(
         model=SemanticModel(),
         parser_adapter=NullParserAdapter(),
         enrichment_adapter=NullAstEnrichmentAdapter(),
         compiler_adapter=compiler_adapter or NullCompilerAdapter(),
         compiler_manager=manager,
+        requirement_graph=graph,
         notification_callback=notify,
     )
 
@@ -557,8 +565,8 @@ def test_a_stall_seen_only_in_the_final_drain_aborts_nothing(tmp_path, monkeypat
 
 
 def test_a_stalled_result_counted_stale_still_aborts_the_run(tmp_path, monkeypatch):
-    # R-11: the count reads stale (the generation moved), the abort reads the
-    # result's own queue_timeout.
+    # The count reads stale (its include closure changed while it waited),
+    # the abort reads the result's own queue_timeout.
     monkeypatch.setenv("IVY_LSP_COMPILE_BULK_WINDOW", "1")
     reset_config()
     first, second = (_write(tmp_path, n) for n in ("g0.ivy", "g1.ivy"))
@@ -568,11 +576,13 @@ def test_a_stalled_result_counted_stale_still_aborts_the_run(tmp_path, monkeypat
     with _bulk_records() as records:
         submitter = _Submitter(pipeline, [first, second])
         _until(lambda: len(manager.held) == 1, "the first file was not submitted")
-        pipeline.run_tier1("# edited\n", first)
         manager.deliver(
             0,
-            CompiledModuleIR.empty(
-                first, errors=["Compilation queue stalled"], cause="queue_timeout"
+            CompiledModuleIR(
+                source_file=first,
+                errors=("Compilation queue stalled",),
+                cause="queue_timeout",
+                closure_changed=True,
             ),
         )
         submitter.join()
@@ -589,9 +599,7 @@ def test_a_stalled_result_counted_stale_still_aborts_the_run(tmp_path, monkeypat
 # -- 3. a superseded result counts stale (69 Q3) ------------------------------
 
 
-def test_a_superseded_result_counts_stale_with_its_generation_unchanged(
-    tmp_path, caplog
-):
+def test_a_result_superseded_by_a_redirected_save_counts_stale(tmp_path, caplog):
     test_file = _write(tmp_path, "t.ivy")
     notes = _Notifications()
     with _queue(max_concurrent=2) as (mgr, h):
@@ -603,11 +611,10 @@ def test_a_superseded_result_counts_stale_with_its_generation_unchanged(
             _run_bulk(pipeline, [test_file])
             _until(lambda: h.started_count() == 1, "the bulk compile never started")
             # A save redirected to the enclosing test: the same path, a new
-            # source, no T1 on the test -- its generation does not move.
+            # source, and no Tier 1 on the test.
             mgr.compile_async("type edited\n", test_file, lambda ir: None)
             notes.wait_finals()
 
-    assert pipeline._file_generation.get(test_file, 0) == 0
     (rec,) = _finished(records)
     assert rec["data"]["by_cause"] == {"stale": 1}
     assert rec["data"]["failed"] == 1
@@ -1133,3 +1140,192 @@ def test_tier3_pending_counts_the_outstanding_bulk_submissions(tmp_path):
     notes.wait_finals()
 
     assert pending() == 0
+
+
+# -- 11. stale only when the include closure changed -------------------------
+
+
+def _compiled(filepath: str, **fields: Any) -> CompiledModuleIR:
+    """A success whose one action is named after *filepath*'s base name."""
+    action = os.path.basename(filepath)
+    return CompiledModuleIR(
+        success=True,
+        source_file=filepath,
+        actions={action: ActionIR(name=action)},
+        **fields,
+    )
+
+
+@pytest.mark.parametrize("ttl", [600.0, 0.0], ids=["caching", "zero-ttl"])
+def test_an_include_edited_while_the_bulk_run_compiles_counts_stale(tmp_path, ttl):
+    _write(tmp_path, "lib.ivy", "#lang ivy1.7\ntype l\n")
+    top = _write(tmp_path, "top.ivy", "#lang ivy1.7\ninclude lib\ntype t\n")
+    graph = _RecordingGraph()
+    notes = _Notifications()
+    with _queue(max_concurrent=2, cache_ttl=ttl) as (mgr, h):
+        h.plan(top, payload=_compiled(top))
+        pipeline = _pipeline(mgr, notes, graph=graph)
+        with _bulk_records() as records:
+            _run_bulk(pipeline, [top])
+            _until(lambda: h.started_count() == 1, "the bulk compile never started")
+            _write(tmp_path, "lib.ivy", "#lang ivy1.7\ntype l\ntype m\n")
+            h.channel_for(top).finish()
+            notes.wait_finals()
+
+    (rec,) = _finished(records)
+    assert (rec["data"]["succeeded"], rec["data"]["by_cause"]) == (0, {"stale": 1})
+    assert graph.actions == {}
+
+
+def test_a_tier_1_run_during_a_compile_keeps_its_compile_error(tmp_path):
+    # A fresh start runs Tier 1 on an entry point whose parse failed while the
+    # bulk run compiles it, on the text the compile read.
+    test_file = _write(tmp_path, "p.ivy")
+    manager = _HeldManager()
+    pipeline = _pipeline(manager)
+    with _bulk_records() as records:
+        _run_bulk(pipeline, [test_file])
+        pipeline.run_tier1("type cid\n", test_file)
+        manager.deliver(
+            0, CompiledModuleIR.empty(test_file, errors=["boom"], cause="compile_error")
+        )
+
+    (rec,) = _finished(records)
+    assert rec["data"]["by_cause"] == {"compile_error": 1}
+
+
+@pytest.mark.parametrize("clear", ["reset_tracking", "invalidate_files"])
+def test_a_start_that_re_analyses_the_first_window_loses_no_result(tmp_path, clear):
+    # A start from a stored model clears its entry points' tracking, and the
+    # bulk analysis runs Tier 1 on each again while the first window compiles.
+    files = [_write(tmp_path, f"m{i}.ivy") for i in range(4)]
+    manager = _HeldManager()
+    graph = _RecordingGraph()
+    pipeline = _pipeline(manager, graph=graph)
+    pipeline.mark_files_analyzed(set(files))
+
+    def analysed() -> int:
+        return pipeline.get_pipeline_state()["tier1FileCount"]
+
+    with _bulk_records() as records:
+        _run_bulk(pipeline, files)
+        assert len(manager.held) == 4
+        if clear == "reset_tracking":
+            pipeline.reset_tracking()
+        else:
+            pipeline.invalidate_files(set(files))
+        assert analysed() == 0
+        pipeline.run_bulk_t1_t2(files)
+        assert analysed() == 4
+        for index, test_file in enumerate(files):
+            manager.deliver(index, _compiled(test_file))
+
+    (rec,) = _finished(records)
+    assert (rec["data"]["succeeded"], rec["data"]["by_cause"]) == (4, {})
+    assert set(graph.actions) == {os.path.basename(f) for f in files}
+
+
+def test_an_unchanged_analysis_during_its_compile_keeps_the_result(tmp_path):
+    # An open whose unchanged check fails analyses the same text again.
+    test_file = _write(tmp_path, "o.ivy")
+    manager = _HeldManager()
+    graph = _RecordingGraph()
+    pipeline = _pipeline(manager, graph=graph)
+    with _bulk_records() as records:
+        _run_bulk(pipeline, [test_file])
+        pipeline.analyze("type cid\n", test_file, "change")
+        manager.deliver(0, _compiled(test_file))
+
+    (rec,) = _finished(records)
+    assert (rec["data"]["succeeded"], rec["data"]["by_cause"]) == (1, {})
+    assert set(graph.actions) == {"o.ivy"}
+
+
+def test_a_result_whose_closure_changed_counts_stale_and_in_the_mean(tmp_path, caplog):
+    changed, later = _write(tmp_path, "c.ivy"), _write(tmp_path, "later.ivy")
+    manager = _HeldManager()
+    graph = _RecordingGraph()
+    pipeline = _pipeline(manager, graph=graph)
+    with (
+        caplog.at_level(logging.DEBUG, logger=ap.logger.name),
+        _bulk_records() as records,
+    ):
+        _run_bulk(pipeline, [changed])
+        manager.deliver(
+            0, _compiled(changed, compile_duration=2.0, closure_changed=True)
+        )
+        _run_bulk(pipeline, [later])
+        manager.deliver(1, _compiled(later))
+
+    first, _ = _finished(records)
+    assert (first["data"]["succeeded"], first["data"]["by_cause"]) == (
+        0,
+        {"stale": 1},
+    )
+    assert set(graph.actions) == {"later.ivy"}
+    # It ran to completion, so the next run's estimate measures from it.
+    second_start = _started(records)[1]["data"]
+    assert (second_start["per_file_s"], second_start["basis"]) == (2.0, "measured")
+    assert any(
+        r.levelno == logging.DEBUG
+        and changed in r.getMessage()
+        and "include closure changed" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["unchanged", "changed"])
+def test_a_withdrawn_result_counts_stale_and_stays_out_of_the_mean(tmp_path, changed):
+    ok, withdrawn, later = (
+        _write(tmp_path, n) for n in ("ok.ivy", "w.ivy", "later.ivy")
+    )
+    marked = CompiledModuleIR.empty(
+        withdrawn,
+        errors=["Compilation superseded by a newer submission"],
+        duration=7.0,
+        marker="superseded",
+    )
+    if changed:
+        marked = dataclasses.replace(marked, closure_changed=True)
+    manager = _HeldManager()
+    pipeline = _pipeline(manager)
+    with _bulk_records() as records:
+        _run_bulk(pipeline, [ok, withdrawn])
+        manager.deliver(0, _compiled(ok, compile_duration=1.0))
+        manager.deliver(1, marked)
+        _run_bulk(pipeline, [later])
+        manager.deliver(2, _compiled(later))
+
+    first, _ = _finished(records)
+    assert (first["data"]["succeeded"], first["data"]["by_cause"]) == (
+        1,
+        {"stale": 1},
+    )
+    # Only the real compile's 1 s is a sample: (1 + 7) / 2 would read 4.0.
+    second_start = _started(records)[1]["data"]
+    assert (second_start["per_file_s"], second_start["basis"]) == (1.0, "measured")
+
+
+def test_a_cache_hit_on_a_file_the_bulk_run_compiles_withdraws_its_result(tmp_path):
+    new, old = "type new\n", "type old\n"
+    test_file = _write(tmp_path, "h.ivy", new)
+    notes = _Notifications()
+    hits: List[CompiledModuleIR] = []
+    with _queue(max_concurrent=2) as (mgr, h):
+        h.plan(test_file, finish_after=0.0)
+        assert mgr.compile_sync(new, test_file).success is True
+        _write(tmp_path, "h.ivy", old)
+        pipeline = _pipeline(mgr, notes)
+        with _bulk_records() as records:
+            _run_bulk(pipeline, [test_file])
+            _until(lambda: h.started_count() == 2, "the bulk compile never started")
+            mgr.compile_async(new, test_file, hits.append)
+            # Killed before the hit returns, so a regression fails here, not
+            # on the wait for the final.
+            assert h.channels[1].killed is True
+            notes.wait_finals()
+
+    (hit,) = hits
+    assert hit.success is True
+    (rec,) = _finished(records)
+    assert (rec["data"]["succeeded"], rec["data"]["by_cause"]) == (0, {"stale": 1})

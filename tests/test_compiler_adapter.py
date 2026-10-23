@@ -4,8 +4,11 @@ The adapter compiles through a real ``CompilerManager``; only the spawned child
 is faked, with the compile-queue tests' harness.
 """
 
+import dataclasses
 import threading
+from unittest.mock import patch
 
+import pytest
 from test_compile_queue_manager import WAIT, _queue
 
 from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
@@ -102,3 +105,58 @@ class TestBackgroundCallbackGuarantee:
 
         assert result.success is True
         assert result.module_snapshot is not None
+
+
+class _Delivers:
+    """A manager whose every compile, waited for or not, gives back *ir*."""
+
+    def __init__(self, ir: CompiledModuleIR) -> None:
+        self.ir = ir
+
+    def compile_sync(self, source, filepath):
+        return self.ir
+
+    def compile_async(self, source, filepath, callback):
+        callback(self.ir)
+
+
+def _compile_through(path: str, ir: CompiledModuleIR) -> CompileResult:
+    adapter = CompilerAdapter(_Delivers(ir))
+    if path == "sync":
+        return adapter.compile("#lang ivy1.7\n", "/w/t.ivy")
+    results = []
+    adapter.compile_background("#lang ivy1.7\n", "/w/t.ivy", callback=results.append)
+    (result,) = results
+    return result
+
+
+class TestTheResultSaysWhetherTheClosureChanged:
+    """Every result the adapter makes carries its record's ``closure_changed``."""
+
+    def test_a_result_made_by_hand_has_an_unchanged_closure(self):
+        assert CompileResult().closure_changed is False
+
+    @pytest.mark.parametrize("changed", [True, False])
+    @pytest.mark.parametrize("path", ["sync", "background"])
+    @pytest.mark.parametrize(
+        "outcome", ["success", "compile-error", "snapshot-failure"]
+    )
+    def test_each_result_carries_it_from_the_record(self, outcome, path, changed):
+        if outcome == "compile-error":
+            ir = CompiledModuleIR.empty(
+                "/w/t.ivy", errors=["boom"], cause="compile_error"
+            )
+        else:
+            ir = CompiledModuleIR(success=True, source_file="/w/t.ivy")
+        ir = dataclasses.replace(ir, closure_changed=changed)
+        if outcome == "snapshot-failure":
+            with patch.object(
+                ModuleSnapshot, "from_ir", side_effect=ValueError("no snapshot")
+            ):
+                result = _compile_through(path, ir)
+        else:
+            result = _compile_through(path, ir)
+
+        assert result.success is (outcome == "success")
+        assert result.ir is ir
+        assert result.closure_changed is changed

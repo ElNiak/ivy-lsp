@@ -324,6 +324,11 @@ def _fail(cause, error="boom"):
     )
 
 
+def _closure_changed(filepath):
+    """A success whose include closure changed while it compiled."""
+    return CompiledModuleIR(success=True, source_file=filepath, closure_changed=True)
+
+
 class _SyncManager:
     """Calls back inside compile_async, as a compile-cache hit does."""
 
@@ -746,8 +751,7 @@ def test_stale_final_keeps_its_marker_and_gains_the_counts(tmp_path):
     pipeline = _pipeline(manager, notes)
     with _t3_records() as records:
         pipeline.run_bulk_tier3([filepath])
-        pipeline.run_tier1("# edited\n", filepath)  # a newer generation
-        manager.deliver()
+        manager.deliver(_closure_changed)
 
     (rec,) = records
     assert rec["data"]["by_cause"] == {"stale": 1}
@@ -768,8 +772,7 @@ def test_a_stale_result_before_the_last_is_counted_without_the_marker(tmp_path):
     pipeline = _pipeline(manager)
     with _t3_records() as records:
         pipeline.run_bulk_tier3([a, b])
-        pipeline.run_tier1("# edited\n", a)
-        manager.deliver()  # a: stale
+        manager.deliver(_closure_changed)  # a: stale
         manager.deliver()  # b: ok, and the final
 
     (rec,) = records

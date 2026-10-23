@@ -367,11 +367,14 @@ class CompilerManager:
 
         The call first walks *source*'s include closure, on the calling
         thread, and looks the file up in the cache. A cache hit -- an entry
-        stored under the same closure -- calls *callback* on the calling
-        thread. Every other result -- success, compile error, crash, compile
-        timeout, queue stall, superseded -- is delivered once, on the
-        submission's waiter thread, after its slot (if it won one) is
-        released.
+        stored under the same closure -- supersedes a running or queued
+        submission of the same file, as a compile does, then calls *callback*
+        on the calling thread. Every other result -- success, compile error,
+        crash, compile timeout, queue stall, superseded -- is delivered once,
+        on the submission's waiter thread, after its slot (if it won one) is
+        released. The closure is walked again before delivery, and the result
+        says ``closure_changed`` when that walk no longer matches the digest
+        the submission's walk made (never when that walk made none).
 
         Args:
             source: The file's text, compiled from the scratch dir.
@@ -434,6 +437,9 @@ class CompilerManager:
             digest_at_submit = None
         cached = self._cached_entry(filepath, digest_at_submit)
         if cached is not None:
+            # A hit is the file's newest submission too: an older one still
+            # running or queued is withdrawn, as a compile would withdraw it.
+            self._cancel_if_running(filepath)
             log_phase(
                 logger,
                 category=LogCategory.PERFORMANCE,
@@ -545,6 +551,10 @@ class CompilerManager:
                 )
                 if closure_unchanged and storable:
                     self._put_cache(sub, digest_at_submit, ir)
+                # No digest at submission: nothing to compare, never changed.
+                closure_changed = digest_at_submit is not None and not closure_unchanged
+                if closure_changed:
+                    ir = replace(ir, closure_changed=True)
                 _deliver_once(callback, ir, filepath)
 
             t = threading.Thread(

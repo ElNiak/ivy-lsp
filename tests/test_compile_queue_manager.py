@@ -897,12 +897,21 @@ def test_compile_markers_are_record_only_and_causes_stay_closed():
         "stale",
     )
     assert not set(ir_mod.COMPILE_MARKERS) & set(ir_mod.COMPILE_CAUSES)
-    assert dataclasses.fields(CompiledModuleIR)[-1].name == "marker"
+    names = [f.name for f in dataclasses.fields(CompiledModuleIR)]
+    assert names[-2:] == ["marker", "closure_changed"]
 
 
 def test_ir_marker_defaults_to_none():
     assert CompiledModuleIR(success=True).marker is None
     assert CompiledModuleIR.empty("a.ivy").marker is None
+
+
+def test_a_changed_closure_is_record_only_and_a_success_stays_one():
+    assert CompiledModuleIR(success=True).closure_changed is False
+    assert CompiledModuleIR.empty("a.ivy").closure_changed is False
+    ir = CompiledModuleIR(success=True, closure_changed=True)
+    assert (ir.success, ir.cause, ir.marker) == (True, None, None)
+    assert pickle.loads(pickle.dumps(ir)).closure_changed is True
 
 
 def test_ir_rejects_an_unknown_marker():
