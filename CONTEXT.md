@@ -36,6 +36,12 @@ _Avoid_: include graph (the indexer's stored graph, resolved by the parser's rul
 the including file's own directory first and can name a different file), dependencies (a layer's
 dependency layers, or a package's), imports (an Ivy `import` declares an action and reads no file).
 
+**Stale compile result**:
+A compile result from which no enrichment is taken: its include closure changed while it compiled,
+or the compile manager withdrew it (superseded by a newer submission of the same file, or
+cancelled). Re-analysing a file, or holding unsaved text, never makes a compile result stale.
+_Avoid_: generation (the re-index's event counter), outdated.
+
 ### Unsaved documents
 
 **Unsaved text**:
