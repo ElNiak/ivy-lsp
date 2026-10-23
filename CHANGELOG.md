@@ -16,6 +16,26 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- A compile result is stale only when a file it read changed while it compiled (its
+  include closure, walked when the compile is submitted and again before its result is
+  delivered, differs between the two walks: `closure_changed` on the result and on
+  `CompileResult`) or when the compile manager withdrew it. A compile whose closure
+  made no digest when it was submitted is never stale for a closure change.
+  Re-analysing a file, or holding unsaved text, no longer discards a compile's result:
+  a Tier 1 run during a compile (a fresh start's re-analysis, a start from a stored
+  model, a re-index during the first bulk run, an open, a change with no save, or the
+  close of a document that held unsaved text) used to count the bulk compile's result
+  `stale` and drop the on-save compile's result unrecorded, while an edit to an
+  included module during a compile was never caught. A stale result still gives the
+  requirement graph nothing; a stale bulk result that is a success or a compile error,
+  and not a cache hit, still counts toward the next run's estimate. A cache hit, in
+  the Language Server (a save's or the bulk run's) or the MCP process (a tool's), now
+  supersedes a running or queued compile of the same file, and a bulk compile so
+  withdrawn counts `stale`. When a second save withdraws the first save's compile
+  before its result is in, that compile's `superseded` result is now recorded instead
+  of dropped, unless a later submission's result is already recorded: a file's
+  on-save record is never replaced by the result of an earlier submission. The
+  pipeline's per-file generation counter is removed.
 - `ivy/reindex` reads the workspace from disk again. A file added since the server
   started is found, staged in its layer folder and indexed, so a test that includes it
   resolves the include and compiles. A file removed leaves the file list, its layer
