@@ -439,6 +439,17 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- An assertion followed by a blank or whitespace-only line no longer stops its file's
+  diagnostics. `ASSERTION_RE` took the line breaks around an assertion into its match
+  (under `MULTILINE`, `\s` matches a newline), so the missing-tag hint's range, which
+  ended where the match ended, ran backwards on 57 of the 676 `.ivy` files under
+  `protocol-testing/`: `IvyDiagnostic` refused it, and the open or save published
+  nothing for the file. The pattern now matches whitespace other than a line break and
+  ends right after the assertion's `;`, so every missing-tag hint spans its keyword
+  through its `;` on one line. The same matches also put `ivy_diagnostics`' hint on the
+  blank line above the keyword (165 assertions) and, on three assertions, led the
+  "Append RFC bracket-tag template" fix to insert the template before the keyword,
+  which commented the assertion out.
 - A Language Server confirms its own Claude Code process again, whatever the user's
   locale. The engine compares Claude Code's record of a process's start, written
   month first (`Wed Oct 21 14:46:43 2026`), with `ps -o lstart=`, which ran in the
