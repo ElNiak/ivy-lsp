@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -39,6 +40,30 @@ from ivy_lsp.mcp.tools._helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _CoverageBaseline:
+    """What a coverage ``diff`` compares against: one ``stats`` run's sets, uncut.
+
+    Only ``stats`` writes one, from its result before the reply's cuts, so the
+    ``compact`` strip and the ``max_items`` cap never reach it, and a ``gaps``
+    or ``diff`` call never moves it.
+    """
+
+    covered_ids: frozenset[str]
+    uncovered_ids: frozenset[str]
+    coverage_percent: float
+    extraction_tiers: tuple[str, ...] | None
+
+
+def _baseline_key(effective_protocol: str | None, relative_path: str | None) -> str:
+    """The coverage baseline's key: one scope is one protocol and one path.
+
+    It must include the protocol, else diffing one protocol's coverage against
+    a stale baseline from a different protocol silently succeeds.
+    """
+    return f"{effective_protocol or '__any__'}::{relative_path or '__global__'}"
 
 
 def _extraction_tiers(graph: Any) -> list[str] | None:
@@ -308,11 +333,9 @@ def _model_state(ctx: Any) -> str | None:
 
 def register_traceability_tools(mcp: Any, ctx: Any) -> None:
     """Register traceability-related MCP tools."""
-    # Coverage baseline cache: stores last coverage stats result per scope.
-    # Key is "{effective_protocol or '__any__'}::{relative_path or '__global__'}"
-    # -- must include the protocol, else diffing one protocol's coverage
-    # against a stale baseline from a different protocol silently succeeds.
-    _coverage_baselines: dict[str, dict] = {}
+    # Coverage baselines: the last stats run's sets per scope, keyed by
+    # _baseline_key.
+    _coverage_baselines: dict[str, _CoverageBaseline] = {}
 
     # ------------------------------------------------------------------
     # Private helpers (former standalone tool bodies)
@@ -460,8 +483,22 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
     async def _ivy_requirement_coverage(
         relative_path: str | None = None,
         protocol: str | None = None,
+        *,
+        store_baseline: bool = False,
     ) -> dict:
-        """RFC requirement coverage statistics by level and layer."""
+        """RFC requirement coverage statistics by level and layer.
+
+        Args:
+            relative_path: Optional scope (directory, test entry point or file).
+            protocol: Protocol whose manifests to count against; inferred from
+                ``relative_path`` when omitted.
+            store_baseline: Keep this result's sets as the scope's coverage
+                baseline. Only the ``stats`` mode passes it, so ``gaps`` and
+                ``diff`` compute coverage without moving the baseline.
+
+        Returns:
+            The coverage result, an empty-scope result, or an error response.
+        """
         model, err = await get_model_or_error(ctx, "ivy_coverage")
         if err:
             return err
@@ -674,11 +711,19 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 for m in manifests
             ]
 
-        # Save as baseline for diff mode
-        scope_key = (
-            f"{effective_protocol or '__any__'}::{relative_path or '__global__'}"
-        )
-        _coverage_baselines[scope_key] = result
+        if store_baseline:
+            # Copied from the uncut result: the reply's compact strip and
+            # max_items cap come later and work on the reply alone.
+            _coverage_baselines[_baseline_key(effective_protocol, relative_path)] = (
+                _CoverageBaseline(
+                    covered_ids=frozenset(covered_ids),
+                    uncovered_ids=frozenset(uncovered_ids),
+                    coverage_percent=result["coverage_percent"],
+                    extraction_tiers=(
+                        None if extraction_tiers is None else tuple(extraction_tiers)
+                    ),
+                )
+            )
 
         return result
 
@@ -821,21 +866,20 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         relative_path: str | None = None,
         protocol: str | None = None,
     ) -> dict:
-        """Compare current coverage against the cached baseline.
+        """Compare current coverage against the baseline the last ``stats`` left.
 
         The path must be resolved to a protocol exactly as ``stats`` resolves
-        it, because ``scope_key`` is built from the result and ``stats`` is what
-        wrote the baseline. Inferring on one side only would send this lookup to
-        a key nothing ever stored, and the tool would report "no baseline
-        cached" for a baseline sitting one key away.
+        it, because ``stats`` wrote the baseline under ``_baseline_key`` of that
+        protocol. Inferring on one side only would send this lookup to a key
+        nothing ever stored, and the tool would report "no baseline cached" for
+        a baseline sitting one key away.
         """
         effective_protocol = resolve_effective_protocol(
             protocol, relative_path, ctx.workspace_context
         )
-        scope_key = (
-            f"{effective_protocol or '__any__'}::{relative_path or '__global__'}"
+        baseline = _coverage_baselines.get(
+            _baseline_key(effective_protocol, relative_path)
         )
-        baseline = _coverage_baselines.get(scope_key)
         if baseline is None:
             return error_response(
                 "No coverage baseline cached"
@@ -843,36 +887,25 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 + ". Run ivy_coverage(mode='stats') first."
             )
 
-        # Get current stats (this also updates the baseline). Pass the same
-        # protocol through so "current" is computed under the same
-        # effective_protocol used to look up the baseline above.
+        # Computed, not stored: only stats sets the baseline, so successive
+        # diffs all compare against the last stats. Pass the same protocol
+        # through so "current" is computed under the same effective_protocol
+        # used to look up the baseline above.
         current = await _ivy_requirement_coverage(relative_path, protocol=protocol)
 
         if not current.get("total"):
             return error_response("No requirements found")
 
-        baseline_covered = set(baseline.get("_covered_ids", []))
-        current_covered = set(current.get("_covered_ids", []))
+        current_covered = set(current["_covered_ids"])
+        current_uncovered = set(current["_uncovered_ids_full"])
 
-        all_ids = (
-            baseline_covered
-            | current_covered
-            | set(
-                baseline.get("_uncovered_ids_full", baseline.get("uncovered_ids", []))
-            )
-            | set(current.get("_uncovered_ids_full", current.get("uncovered_ids", [])))
-        )
+        new_gaps = sorted(baseline.covered_ids - current_covered)
+        recovered = sorted(current_covered - baseline.covered_ids)
+        unchanged_covered = len(baseline.covered_ids & current_covered)
+        unchanged_uncovered = len(baseline.uncovered_ids & current_uncovered)
 
-        new_gaps = sorted(baseline_covered - current_covered)
-        recovered = sorted(current_covered - baseline_covered)
-        unchanged_covered = len(baseline_covered & current_covered)
-        unchanged_uncovered = len(all_ids) - len(current_covered) - len(new_gaps)
-        # Clamp to zero in case of data inconsistency
-        if unchanged_uncovered < 0:
-            unchanged_uncovered = 0
-
-        baseline_pct = baseline.get("coverage_percent", 0)
-        current_pct = current.get("coverage_percent", 0)
+        baseline_pct = baseline.coverage_percent
+        current_pct = current["coverage_percent"]
         delta = round(current_pct - baseline_pct, 1)
 
         if delta > 0:
@@ -904,8 +937,12 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             # Two baselines are compared here -- report each side's tier(s)
             # under its own key rather than inventing a single merged value
             # that would hide a tier change on only one side.
-            "baseline_extraction_tiers": baseline.get("extraction_tiers", []),
-            "current_extraction_tiers": current.get("extraction_tiers", []),
+            "baseline_extraction_tiers": (
+                None
+                if baseline.extraction_tiers is None
+                else list(baseline.extraction_tiers)
+            ),
+            "current_extraction_tiers": current["extraction_tiers"],
         }
 
     # ------------------------------------------------------------------
@@ -1115,7 +1152,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return _tc.finish(result_dict)
         else:  # default: stats
             result_dict = await _ivy_requirement_coverage(
-                relative_path, protocol=protocol
+                relative_path, protocol=protocol, store_baseline=True
             )
             _preserve_uncut(result_dict)
             if compact:

@@ -2,7 +2,7 @@
 
 Covers:
 - ivy_extract_requirements (structured and manifest output)
-- Coverage diff uses full uncovered ID set (not truncated)
+- Coverage diff against the baseline only stats sets, counting every uncovered ID
 - ivy_coverage mode dispatch
 """
 
@@ -120,22 +120,66 @@ class TestCoverageDiff:
 
     @pytest.mark.asyncio
     async def test_diff_after_stats_returns_delta(self, annotated_workspace):
-        """ivy_coverage(mode='diff') after stats returns delta with direction."""
+        """A diff right after a default stats on an unchanged tree reports no change.
+
+        stats strips its internal ID lists from the reply by default. The
+        baseline it leaves must keep them, or every covered requirement reads
+        as recovered and no regression can ever be reported.
+        """
         mcp = get_mcp_app(workspace_root=str(annotated_workspace))
-        # First call: build stats baseline
         result1 = await mcp.call_tool("ivy_coverage", {"mode": "stats"})
         data1 = json.loads(extract_text(result1))
-        # The workspace may or may not have coverage, but stats should succeed
-        if data1.get("total", 0) == 0:
-            pytest.skip("No requirements found in annotated_workspace")
+        assert data1["covered"] >= 1
+        assert "_covered_ids" not in data1
 
-        # Second call: diff should work now
-        result2 = await mcp.call_tool("ivy_coverage", {"mode": "diff"})
+        result2 = await mcp.call_tool("ivy_coverage", {"mode": "diff", "max_items": 0})
         data2 = json.loads(extract_text(result2))
-        # Should have diff fields, not an error
-        assert "delta_percent" in data2
-        assert "delta_direction" in data2
-        assert data2["delta_direction"] in ("improved", "regressed", "unchanged")
+        assert data2["delta_direction"] == "unchanged"
+        assert data2["recovered"] == []
+        assert data2["new_gaps"] == []
+        assert data2["unchanged_covered"] == data1["covered"]
+
+    @pytest.mark.asyncio
+    async def test_diff_reports_a_regression_made_after_a_default_stats(
+        self, annotated_workspace
+    ):
+        """A tag removed after a default stats is a new gap, whatever ran between.
+
+        Only stats sets the baseline: a gaps call or an earlier diff between
+        the stats and this diff does not move it, so successive diffs report
+        every change since the last stats.
+        """
+        mcp = get_mcp_app(workspace_root=str(annotated_workspace))
+        stats = json.loads(
+            extract_text(await mcp.call_tool("ivy_coverage", {"mode": "stats"}))
+        )
+        assert stats["covered"] == 1
+
+        monitor = annotated_workspace / "monitor.ivy"
+        tagged = monitor.read_text()
+        untagged = tagged.replace(" # [rfc9000:4.1]", "")
+        assert untagged != tagged
+        monitor.write_text(untagged)
+        # ivy_index drops the cached model, so the next call reads the disk.
+        await mcp.call_tool("ivy_index", {})
+
+        gaps = json.loads(
+            extract_text(await mcp.call_tool("ivy_coverage", {"mode": "gaps"}))
+        )
+        assert "rfc9000:4.1" in {r["id"] for r in gaps["uncoveredRfcRequirements"]}
+
+        for _ in range(2):
+            diff = json.loads(
+                extract_text(
+                    await mcp.call_tool(
+                        "ivy_coverage", {"mode": "diff", "max_items": 0}
+                    )
+                )
+            )
+            assert diff["new_gaps"] == ["rfc9000:4.1"]
+            assert diff["recovered"] == []
+            assert diff["unchanged_covered"] == 0
+            assert diff["delta_direction"] == "regressed"
 
 
 # ---------------------------------------------------------------------------
@@ -325,24 +369,55 @@ class TestCoverageModeValidation:
 
 
 # ---------------------------------------------------------------------------
-# Unit test for _uncovered_ids_full field
+# Coverage diff counts every uncovered requirement, past the reply's cap
 # ---------------------------------------------------------------------------
 
 
-class TestUncoveredIdsFull:
-    def test_stats_result_includes_full_uncovered_ids(self):
-        """The _uncovered_ids_full field is present alongside truncated uncovered_ids."""
-        # Simulate what _ivy_requirement_coverage returns
-        # We verify the field exists and is untruncated by checking the tool source
-        # This is a structural test ensuring the field exists in the result schema.
-        # A more thorough integration test would need a semantic model.
-        # For now, verify the code path exists.
-        from ivy_lsp.mcp.tools import traceability
+class TestCoverageDiffUncoveredCount:
+    @pytest.mark.asyncio
+    async def test_diff_counts_uncovered_requirements_past_the_reply_cap(
+        self, tmp_path
+    ):
+        """unchanged_uncovered counts every uncovered requirement, not the 50 shown.
 
-        source = Path(traceability.__file__).read_text()
-        assert "_uncovered_ids_full" in source
-        # The diff computation should use _uncovered_ids_full
-        assert "_uncovered_ids_full" in source.split("_ivy_coverage_diff")[1]
+        A stats reply lists at most 50 uncovered IDs. The baseline keeps the
+        whole set, and diff counts the IDs uncovered on both sides.
+        """
+        proto_dir = tmp_path / "protocol-testing" / "protoa"
+        proto_dir.mkdir(parents=True)
+        lines = ["rfc: RFCA", "requirements:"]
+        for i in range(1, 61):
+            lines += [
+                f"  protoa:1.{i}:",
+                f"    text: Sender MUST do step {i}.",
+                f"    section: '1.{i}'",
+                "    level: MUST",
+                "    layer: transport",
+                "    testable: true",
+            ]
+        (proto_dir / "protoa_requirements.yaml").write_text("\n".join(lines) + "\n")
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+
+        stats = json.loads(
+            extract_text(
+                await mcp.call_tool(
+                    "ivy_coverage", {"mode": "stats", "protocol": "protoa"}
+                )
+            )
+        )
+        assert stats["total"] == 60
+        assert stats["uncovered"] == 60
+        assert len(stats["uncovered_ids"]) == 50
+
+        diff = json.loads(
+            extract_text(
+                await mcp.call_tool(
+                    "ivy_coverage", {"mode": "diff", "protocol": "protoa"}
+                )
+            )
+        )
+        assert diff["unchanged_uncovered"] == 60
+        assert diff["unchanged_covered"] == 0
 
 
 # ---------------------------------------------------------------------------

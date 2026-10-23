@@ -478,6 +478,14 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_coverage`'s `diff` counts from the coverage baseline the last `stats` run left, whole.
+  The baseline was the `stats` reply itself, and that reply drops its internal ID lists by
+  default, so a `diff` after a default `stats` reported every covered requirement as
+  recovered and could never report a new gap. The baseline is now its own record of the
+  run's covered and uncovered requirements, taken before the reply is cut. Only `stats`
+  sets it: a `gaps` call or an earlier `diff` no longer moves it, so successive diffs count
+  from the same `stats`. `unchanged_uncovered` counts the requirements uncovered on both
+  sides, past the 50 a reply lists.
 - A file's light export/import row (the cold start's fast pass, the unsaved overlay and a
   failed parse's fallback) names the action of `export action NAME(...)`, `import action
   NAME(...)` and `export action NAME = {` lines. Its lexer path read the keyword `action`

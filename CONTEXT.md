@@ -7,8 +7,9 @@ and a term defined there keeps its meaning there.
 
 It currently covers how the engine runs Ivy, under "Running Ivy"; what it counts as a test, under
 "Tests"; what it answers about a document the client has not saved, under "Unsaved documents"; how it
-refreshes the workspace, under "Refreshing the workspace"; and where it serves its MCP tools, under
-"Serving the tools". Add other areas here as they are settled, never in a docstring.
+refreshes the workspace, under "Refreshing the workspace"; where it serves its MCP tools, under
+"Serving the tools"; and how it tells a coverage change, under "Measuring coverage". Add other areas
+here as they are settled, never in a docstring.
 
 ## Language
 
@@ -117,3 +118,14 @@ _Avoid_: cache, staging cache.
 The MCP server a Language Server runs inside its own process, so an editor and an agent share one
 index.
 _Avoid_: MCP process (the standalone server the plugin launches).
+
+### Measuring coverage
+
+**Coverage baseline**:
+The covered and uncovered requirements that the last coverage statistics run left for one scope (a
+protocol and a path), every one of them, whatever its reply listed. A coverage diff counts from it: a
+requirement covered then and not now is a new gap, one covered now and not then is recovered. Only a
+statistics run sets it; a gaps run or a diff leaves it in place, so successive diffs count from the
+same run.
+_Avoid_: snapshot, last result (the statistics reply is cut; the baseline is not), previous run (any
+coverage run, whatever its mode).
