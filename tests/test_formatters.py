@@ -993,6 +993,37 @@ class TestQualityFormatter:
         assert "Suggestions" in md
         assert "monitor" in md
 
+    def test_suggestions_render_reason_text(self):
+        guard = "State var 'conn_state' is written by send but not guarded"
+        uncovered = (
+            "Action 'recv' has no monitor requirements — consider adding "
+            "before/after clauses"
+        )
+        md = format_tool_result(
+            "ivy_quality",
+            {
+                "suggestions": [
+                    {
+                        "type": "missing_guard",
+                        "name": "conn_state",
+                        "file": "conn.ivy",
+                        "reason": guard,
+                        "priority": "high",
+                        "template": "require conn_state(...) ",
+                    },
+                    {
+                        "type": "uncovered_action",
+                        "name": "recv",
+                        "file": "conn.ivy",
+                        "reason": uncovered,
+                        "priority": "high",
+                    },
+                ]
+            },
+        )
+        assert f"- [high] {guard}" in md
+        assert f"- [high] {uncovered}" in md
+
 
 # ---------------------------------------------------------------------------
 # ivy_status (mode="health")

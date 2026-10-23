@@ -439,6 +439,11 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_quality(mode="suggestions")` prints each suggestion's text. The suggestions
+  for a state variable, a missing guard, an uncovered action and an unguarded state
+  carry their text as `reason`, which the formatter never read (it read `message`,
+  `suggestion` and `text`), so each one printed as its priority alone: `- [high] `.
+
 - `ivy_assumptions` compiles when it is called on a Language Server's MCP sidecar. A
   client that reaches the engine only through the sidecar (`python -m ivy_lsp
   --mcp-port <port>`) used to get `This server has no compiler manager`, because only

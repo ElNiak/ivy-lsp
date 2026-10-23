@@ -689,7 +689,7 @@ def _format_quality_suggestions(data: dict) -> str:
     parts = [f"## Quality Suggestions ({len(suggestions)})"]
 
     for s in suggestions:
-        msg = s.get("message", s.get("suggestion", s.get("text", "")))
+        msg = s.get("message", s.get("reason", s.get("suggestion", s.get("text", ""))))
         category = s.get("category", s.get("type", ""))
         severity = s.get("severity", s.get("priority", ""))
         prefix = ""
