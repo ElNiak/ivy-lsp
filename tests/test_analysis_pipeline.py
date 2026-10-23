@@ -1853,7 +1853,7 @@ class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
         return pipeline, graph, callbacks
 
     @classmethod
-    def _result(cls, *, marker=None, changed=False):
+    def _result(cls, *, marker=None, changed=False, submission_order=None):
         """Return a compile result as the adapter makes it from its record.
 
         A success carries one action, ``a``; a marked result is withdrawn.
@@ -1861,7 +1861,9 @@ class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
         from ivy_lsp.core.adapters.protocols import CompileError, CompileResult
         from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
 
-        extra = {"closure_changed": True} if changed else {}
+        extra = {"submission_order": submission_order}
+        if changed:
+            extra["closure_changed"] = True
         if marker is None:
             ir = CompiledModuleIR(
                 success=True,
@@ -1889,7 +1891,7 @@ class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
             for r in caplog.records
             if r.levelno == logging.DEBUG
             and filepath in r.getMessage()
-            and "include closure changed" in r.getMessage()
+            and "changed while it compiled" in r.getMessage()
         ]
 
     @pytest.mark.parametrize("typed", [False, True], ids=["unchanged", "unsaved"])
@@ -1936,21 +1938,21 @@ class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
     def test_the_first_saves_late_superseded_result_leaves_the_second_row(
         self, monkeypatch, caplog
     ):
+        # Both saves at one wall-clock time: only their orders tell them apart.
         clock = _WallClock(100.0)
         monkeypatch.setattr(ap, "time", clock)
         pipeline, _, callbacks = self._pipeline()
         pipeline.analyze(self.SOURCE, self.FILE, "save")
-        clock.now = 200.0
         pipeline.analyze(self.TYPED, self.FILE, "save")
         first, second = callbacks
 
         clock.now = 300.0
-        second(self._result())
+        second(self._result(submission_order=2))
         with caplog.at_level(logging.DEBUG, logger=self.LOGGER):
-            first(self._result(marker="superseded"))
+            first(self._result(marker="superseded", submission_order=1))
 
         (row,) = pipeline.get_tier3_file_results()
-        assert (row["success"], row["marker"], row["duration"]) == (True, None, 100.0)
+        assert (row["success"], row["marker"], row["duration"]) == (True, None, 200.0)
         assert any(
             r.levelno == logging.DEBUG
             and self.FILE in r.getMessage()
@@ -1959,14 +1961,15 @@ class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
         )
 
     @pytest.mark.parametrize(
-        "start, replaces",
-        [(100.0, False), (200.0, True), (300.0, True)],
-        ids=["earlier", "equal", "later"],
+        "row_order, result_order, replaces",
+        [(2, 1, False), (2, 3, True), (2, None, True), (None, 1, True)],
+        ids=["earlier", "later", "result-without-order", "row-without-order"],
     )
     def test_a_result_replaces_the_row_unless_submitted_before_it(
-        self, monkeypatch, start, replaces
+        self, monkeypatch, row_order, result_order, replaces
     ):
-        clock = _WallClock(start)
+        # The wall clock gives each result its duration; the orders decide.
+        clock = _WallClock(100.0)
         monkeypatch.setattr(ap, "time", clock)
         pipeline, _, callbacks = self._pipeline()
         pipeline.run_tier3_background(self.SOURCE, self.FILE)
@@ -1975,12 +1978,12 @@ class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
         arrives_last, arrives_first = callbacks
 
         clock.now = 400.0
-        arrives_first(self._result())
-        arrives_last(self._result(marker="superseded"))
+        arrives_first(self._result(submission_order=row_order))
+        arrives_last(self._result(marker="superseded", submission_order=result_order))
 
         (row,) = pipeline.get_tier3_file_results()
         assert row["marker"] == ("superseded" if replaces else None)
-        assert row["duration"] == 400.0 - (start if replaces else 200.0)
+        assert row["duration"] == 400.0 - (100.0 if replaces else 200.0)
 
     def test_a_result_whose_closure_changed_is_not_recorded(self, caplog):
         pipeline, graph, callbacks = self._pipeline()

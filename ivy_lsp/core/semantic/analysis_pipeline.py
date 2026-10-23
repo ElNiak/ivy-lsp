@@ -62,13 +62,16 @@ class Tier3FileResult:
 
     filepath: str
     success: bool
-    started_at: float
     completed_at: float
     duration: float
     error_message: Optional[str] = None
     # Record-only: a value from COMPILE_MARKERS when the compile manager
     # withdrew the result itself, else None.
     marker: Optional[str] = None
+    # The compile manager's order of the submission this result was
+    # delivered for, comparable only between rows of one file; None when no
+    # manager delivered it.
+    submission_order: Optional[int] = None
 
 
 @dataclass
@@ -572,12 +575,13 @@ class AnalysisPipeline:
 
             try:
                 # A withdrawn result keeps its marker record below, whatever
-                # its closure did; any other result whose closure changed is
-                # stale, and nothing is recorded or taken from it.
+                # its closure did; any other result whose closure or file on
+                # disk changed is stale, and nothing is recorded or taken
+                # from it.
                 if result.marker is None and result.closure_changed:
                     logger.debug(
                         "Tier 3 result for %s not recorded: its include closure "
-                        "changed while it compiled",
+                        "or its file on disk changed while it compiled",
                         filepath,
                     )
                     return
@@ -591,7 +595,7 @@ class AnalysisPipeline:
                     self._record_tier3_result(
                         filepath,
                         success=False,
-                        started_at=t3_start,
+                        submission_order=result.submission_order,
                         completed_at=completed_at,
                         duration=duration,
                         error_message=(
@@ -628,7 +632,7 @@ class AnalysisPipeline:
                 self._record_tier3_result(
                     filepath,
                     success=True,
-                    started_at=t3_start,
+                    submission_order=result.submission_order,
                     completed_at=completed_at,
                     duration=duration,
                 )
@@ -1112,7 +1116,7 @@ class AnalysisPipeline:
                     # still a real compile below, for the duration mean.
                     logger.debug(
                         "Bulk T3 result for %s counted stale: its include "
-                        "closure changed while it compiled",
+                        "closure or its file on disk changed while it compiled",
                         filepath,
                     )
                     cause = "stale"
@@ -1313,7 +1317,7 @@ class AnalysisPipeline:
         filepath: str,
         *,
         success: bool,
-        started_at: float,
+        submission_order: Optional[int],
         completed_at: float,
         duration: float,
         error_message: Optional[str] = None,
@@ -1322,15 +1326,18 @@ class AnalysisPipeline:
         """Store a Tier 3 file result, evicting oldest if over capacity.
 
         A file keeps its newest submission's result: a result whose
-        *started_at* is earlier than that of the row already recorded for
-        *filepath* is not stored.  "Newest" is the caller's *started_at*, not
-        the compile manager's submission order.  Called from background
-        threads -- acquires ``_state_lock``.
+        *submission_order* is earlier than that of the row already recorded
+        for *filepath* is not stored.  "Newest" is the submission asked for
+        last, by the compile manager's order, whatever the wall clock does.
+        A result or row without an order never refuses: the result is
+        stored.  Called from background threads -- acquires ``_state_lock``.
 
         Args:
             filepath: The file the compile was for.
             success: Whether the compile succeeded.
-            started_at: When the caller submitted the compile (wall clock).
+            submission_order: The compile manager's order of the submission
+                the result was delivered for; None when no manager delivered
+                it.
             completed_at: When its result arrived (wall clock).
             duration: Seconds from submission to result.
             error_message: The failure's errors, joined; None on success.
@@ -1341,16 +1348,21 @@ class AnalysisPipeline:
             recorded = self._tier3_results.get(filepath)
             # Deliveries after a supersession are not ordered: a cache hit
             # records at once, while the superseded waiter walks again first.
-            newer_recorded = recorded is not None and recorded.started_at > started_at
+            newer_recorded = (
+                recorded is not None
+                and recorded.submission_order is not None
+                and submission_order is not None
+                and recorded.submission_order > submission_order
+            )
             if not newer_recorded:
                 self._tier3_results[filepath] = Tier3FileResult(
                     filepath=filepath,
                     success=success,
-                    started_at=started_at,
                     completed_at=completed_at,
                     duration=duration,
                     error_message=error_message,
                     marker=marker,
+                    submission_order=submission_order,
                 )
                 self._tier3.last_file = filepath
                 self._tier3.last_completed_at = completed_at

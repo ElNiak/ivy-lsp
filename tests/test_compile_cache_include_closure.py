@@ -19,6 +19,7 @@ import ivy.ivy_utils as ivy_utils
 import pytest
 from test_compile_queue_manager import (
     WAIT,
+    _as_stored,
     _Collector,
     _join_waiters,
     _queue,
@@ -69,7 +70,8 @@ def test_an_included_files_edit_makes_the_next_compile_run_again(tmp_path):
     top = _workspace(tmp_path)
     with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
         first = _compile(mgr, h, top)
-        assert _compile(mgr, h, top) is first  # unchanged closure: served
+        # Unchanged closure: served.
+        assert _as_stored(_compile(mgr, h, top)) == _as_stored(first)
         (tmp_path / "lib.ivy").write_text(LIB_EDITED)
         third = _compile(mgr, h, top)
     assert third is not first
@@ -140,7 +142,7 @@ def test_a_repointed_symlink_to_identical_bytes_is_a_miss(tmp_path):
     top = str(top)
     with _queue(timeout=5.0) as (mgr, h):
         first = _compile(mgr, h, top)
-        assert mgr.get_cached(top) is first
+        assert mgr.get_cached(top) == _as_stored(first)
 
         link.unlink()
         link.symlink_to(tmp_path / "b" / "lib.ivy")
@@ -160,7 +162,7 @@ def test_an_include_absent_at_the_compile_that_later_appears_is_a_miss(tmp_path)
     top = str(path)
     with _queue(timeout=5.0) as (mgr, h):
         first = _compile(mgr, h, top, source)
-        assert mgr.get_cached(top) is first  # an absent name is recorded
+        assert mgr.get_cached(top) == _as_stored(first)  # an absent name is recorded
 
         (tmp_path / "zz_closure_test_absent.ivy").write_text(LIB)
         assert mgr.get_cached(top) is None
@@ -201,7 +203,7 @@ def test_a_version_1_6_file_resolves_stdlib_includes_for_1_6(tmp_path, monkeypat
     top = _workspace(tmp_path, top=source, lib="#lang ivy1.6\ntype l\n")
     with _queue(timeout=5.0) as (mgr, h):
         first = _compile(mgr, h, top, source)
-        assert _compile(mgr, h, top, source) is first
+        assert _as_stored(_compile(mgr, h, top, source)) == _as_stored(first)
 
         (tmp_path / "lib.ivy").write_text("#lang ivy1.6\ntype l\ntype m\n")
         again = _compile(mgr, h, top, source)
@@ -395,7 +397,7 @@ def test_an_entry_older_than_the_ttl_is_not_served(tmp_path, monkeypatch):
     with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
         first = _compile(mgr, h, top)
         clock.now += 599.0
-        assert mgr.get_cached(top) is first
+        assert mgr.get_cached(top) == _as_stored(first)
         assert mgr.cached_count([top]) == 1
 
         clock.now += 2.0
@@ -445,7 +447,7 @@ def test_the_second_walk_holds_no_compile_slot(tmp_path, monkeypatch):
             release.set()
         first = got.one("top")
         assert first.success is True
-        assert mgr.get_cached(top) is first  # its closure held: stored
+        assert mgr.get_cached(top) == _as_stored(first)  # its closure held: stored
 
 
 def test_a_first_walk_that_raises_still_compiles_uncached(
@@ -556,7 +558,7 @@ def test_an_unchanged_closure_and_a_cache_hit_are_delivered_unchanged(tmp_path):
         ((_, hit, thread),) = got.of("hit")
     assert first.closure_changed is False
     # Served from the cache, on the calling thread.
-    assert hit is first
+    assert _as_stored(hit) == _as_stored(first)
     assert thread == threading.current_thread().name
     assert len(h.procs_for(top)) == 1
 
@@ -579,8 +581,9 @@ def test_a_cache_hit_supersedes_a_running_compile_of_the_same_file(tmp_path):
         ((_, hit, thread),) = got.of("hit")
         old = got.one("old")
         _join_waiters()
-        assert mgr.get_cached(top) is new  # the withdrawn compile stored nothing
-    assert hit is new
+        # The withdrawn compile stored nothing.
+        assert mgr.get_cached(top) == _as_stored(new)
+    assert _as_stored(hit) == _as_stored(new)
     assert thread == threading.current_thread().name
     assert (old.success, old.marker) == (False, "superseded")
     assert len(h.procs_for(top)) == 2

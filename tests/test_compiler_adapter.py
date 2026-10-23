@@ -130,6 +130,28 @@ def _compile_through(path: str, ir: CompiledModuleIR) -> CompileResult:
     return result
 
 
+_OUTCOMES = ["success", "compile-error", "snapshot-failure"]
+
+
+def _record_of(outcome: str, **fields) -> CompiledModuleIR:
+    """The record a compile with *outcome* delivers, carrying *fields*."""
+    if outcome == "compile-error":
+        ir = CompiledModuleIR.empty("/w/t.ivy", errors=["boom"], cause="compile_error")
+    else:
+        ir = CompiledModuleIR(success=True, source_file="/w/t.ivy")
+    return dataclasses.replace(ir, **fields)
+
+
+def _result_of(outcome: str, path: str, ir: CompiledModuleIR) -> CompileResult:
+    """The adapter's result for *ir*; a snapshot failure fails the conversion."""
+    if outcome == "snapshot-failure":
+        with patch.object(
+            ModuleSnapshot, "from_ir", side_effect=ValueError("no snapshot")
+        ):
+            return _compile_through(path, ir)
+    return _compile_through(path, ir)
+
+
 class TestTheResultSaysWhetherTheClosureChanged:
     """Every result the adapter makes carries its record's ``closure_changed``."""
 
@@ -138,25 +160,28 @@ class TestTheResultSaysWhetherTheClosureChanged:
 
     @pytest.mark.parametrize("changed", [True, False])
     @pytest.mark.parametrize("path", ["sync", "background"])
-    @pytest.mark.parametrize(
-        "outcome", ["success", "compile-error", "snapshot-failure"]
-    )
+    @pytest.mark.parametrize("outcome", _OUTCOMES)
     def test_each_result_carries_it_from_the_record(self, outcome, path, changed):
-        if outcome == "compile-error":
-            ir = CompiledModuleIR.empty(
-                "/w/t.ivy", errors=["boom"], cause="compile_error"
-            )
-        else:
-            ir = CompiledModuleIR(success=True, source_file="/w/t.ivy")
-        ir = dataclasses.replace(ir, closure_changed=changed)
-        if outcome == "snapshot-failure":
-            with patch.object(
-                ModuleSnapshot, "from_ir", side_effect=ValueError("no snapshot")
-            ):
-                result = _compile_through(path, ir)
-        else:
-            result = _compile_through(path, ir)
+        ir = _record_of(outcome, closure_changed=changed)
+        result = _result_of(outcome, path, ir)
 
         assert result.success is (outcome == "success")
         assert result.ir is ir
         assert result.closure_changed is changed
+
+
+class TestTheResultCarriesItsSubmissionOrder:
+    """Every result the adapter makes carries its record's ``submission_order``."""
+
+    def test_a_result_made_by_hand_has_no_order(self):
+        assert CompileResult().submission_order is None
+
+    @pytest.mark.parametrize("path", ["sync", "background"])
+    @pytest.mark.parametrize("outcome", _OUTCOMES)
+    def test_each_result_carries_it_from_the_record(self, outcome, path):
+        ir = _record_of(outcome, submission_order=7)
+        result = _result_of(outcome, path, ir)
+
+        assert result.success is (outcome == "success")
+        assert result.ir is ir
+        assert result.submission_order == 7

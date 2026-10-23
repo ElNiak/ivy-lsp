@@ -75,9 +75,14 @@ class CompileResult:
     # compile manager delivered one; None otherwise.
     ir: Optional["CompiledModuleIR"] = None
     # Record-only, from ``ir.closure_changed``: the compile's include closure
-    # changed between its submission and its delivery.  No enrichment is
-    # taken from such a result.
+    # changed between its submission and its delivery, or its own file on
+    # disk no longer holds the text it compiled, when it held it at
+    # submission.  No enrichment is taken from such a result.
     closure_changed: bool = False
+    # Record-only, from ``ir.submission_order``: the compile manager's order
+    # of the submission this result was delivered for, comparable only
+    # between results for one file; None when no manager delivered it.
+    submission_order: Optional[int] = None
 
 
 # ---------------------------------------------------------------------------

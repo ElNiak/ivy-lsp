@@ -302,6 +302,11 @@ def _on_disk(tmp_path, name: str, text: str) -> str:
     return str(path)
 
 
+def _as_stored(ir: CompiledModuleIR) -> CompiledModuleIR:
+    """Return *ir* as the cache stores it: a delivered copy carries its order."""
+    return dataclasses.replace(ir, submission_order=None)
+
+
 # -- 1. the stall ------------------------------------------------------------
 
 
@@ -336,6 +341,8 @@ def test_a_stall_fails_the_waiter_once_uncached_and_leaks_no_slot(monkeypatch):
         mgr.compile_async("type c\n", "/w/c.ivy", got.callback("c-again"))
         again = got.one("c-again")
         assert again.cause == "queue_timeout"
+        # A stall carries its order too, in asking order.
+        assert ir.submission_order < again.submission_order
         assert len(h.procs_for("/w/c.ivy")) == 2
         assert all(p.channel.start_count == 0 for p in h.procs_for("/w/c.ivy"))
         assert len(got.of("c")) == 1
@@ -640,8 +647,8 @@ def test_a_superseded_queued_submission_never_starts_and_frees_its_slot():
 
 
 def test_a_resubmission_during_start_kills_the_superseded_compile(tmp_path):
-    # Review I1: the resubmission lands while spawn's start() runs, so
-    # _cancel_if_running sees no live process and cannot kill it.
+    # The resubmission lands while spawn's start() runs, so it finds no
+    # live process and cannot kill it.
     a = _on_disk(tmp_path, "a.ivy", "type new\n")
     got = _Collector()
     gate = threading.Event()
@@ -674,7 +681,7 @@ def test_a_resubmission_during_start_kills_the_superseded_compile(tmp_path):
         new = got.one("new")
         assert new.success is True
         assert new.cause is None
-        assert mgr.get_cached(a) is new
+        assert mgr.get_cached(a) == _as_stored(new)
 
         # The old text is not served: compiling it again starts a process.
         h.plan(a, finish_after=0.0)
@@ -717,7 +724,7 @@ def test_a_superseded_compile_that_survives_its_kill_holds_its_slot_uncached(
         new_channel.finish()
         new = got.one("new")
         assert new.success is True
-        assert mgr.get_cached(a) is new
+        assert mgr.get_cached(a) == _as_stored(new)
     assert "Compiler semaphore timeout" not in h.messages()
 
 
@@ -898,7 +905,7 @@ def test_compile_markers_are_record_only_and_causes_stay_closed():
     )
     assert not set(ir_mod.COMPILE_MARKERS) & set(ir_mod.COMPILE_CAUSES)
     names = [f.name for f in dataclasses.fields(CompiledModuleIR)]
-    assert names[-2:] == ["marker", "closure_changed"]
+    assert names[-3:] == ["marker", "closure_changed", "submission_order"]
 
 
 def test_ir_marker_defaults_to_none():

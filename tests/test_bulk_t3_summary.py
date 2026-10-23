@@ -6,6 +6,7 @@ that carry its counts.
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import itertools
 import logging
@@ -218,7 +219,10 @@ def test_a_cached_failure_keeps_its_cause():
     with _fake_compiler(payload=child) as (mgr, _):
         first = _compile(mgr)
         second = _compile(mgr)  # a content-hash hit calls back synchronously
-    assert second is first
+    # The cached entry: each delivery carries its own order.
+    assert dataclasses.replace(second, submission_order=None) == dataclasses.replace(
+        first, submission_order=None
+    )
     assert second.cause == "compile_error"
 
 

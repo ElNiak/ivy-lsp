@@ -28,7 +28,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 from _silent_handlers import find_silent_broad_handlers
 from test_compile_own_layer_dir import _clash_workspace, _manager, _only, _spied_records
-from test_compile_queue_manager import _Harness, _queue
+from test_compile_queue_manager import _as_stored, _Harness, _queue
 from test_ivy_install_gate import _app_payload
 
 import ivy_lsp
@@ -545,7 +545,7 @@ def test_the_servers_manager_returns_its_cached_compile_without_a_process(
         harness.plan(top, finish_after=0.0)
         second = manager.compile_sync(source, top)
 
-    assert second is first
+    assert _as_stored(second) == _as_stored(first)
     assert len(harness.procs_for(top)) == 1
 
 

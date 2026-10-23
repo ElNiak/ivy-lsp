@@ -4,7 +4,7 @@ import threading
 import time
 from unittest.mock import patch
 
-from test_compile_queue_manager import _Harness
+from test_compile_queue_manager import _as_stored, _Harness
 
 from ivy_lsp.core.compilation import compiler_manager as cm
 from ivy_lsp.core.compilation.ir import CompiledModuleIR
@@ -71,8 +71,8 @@ class TestCompilerManager:
         try:
             ir1 = mgr.compile_sync("type bool", "test.ivy")
             ir2 = mgr.compile_sync("type bool", "test.ivy")
-            # Same object (cached)
-            assert ir1 is ir2
+            # The cached entry (each delivery carries its own order)
+            assert _as_stored(ir1) == _as_stored(ir2)
         finally:
             mgr.shutdown()
 
@@ -84,7 +84,9 @@ class TestCompilerManager:
         try:
             ir1 = mgr.compile_sync("type bool", "test.ivy")
             ir2 = mgr.compile_sync("type cid", "test.ivy")
-            assert ir1 is not ir2
+            # Not the cached entry: a hit would be a copy of it, equal but
+            # for its order.
+            assert _as_stored(ir1) != _as_stored(ir2)
         finally:
             mgr.shutdown()
 

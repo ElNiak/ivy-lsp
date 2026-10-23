@@ -7,6 +7,15 @@ again before delivery, and a result is stored only when the two walks agree;
 every reader walks the closure again before an entry is served. The TTL only
 bounds an entry's age.
 
+A delivered result is stale (``closure_changed``) when its include closure
+changed between the two walks, or when its own file on disk held the
+submitted text at submission and no longer holds it at delivery; a compile of
+text the disk did not hold is never checked against it. Of two submissions of
+one file, the one asked for later wins, whichever ends its first walk first:
+each takes an order when it is asked for, and one that would register after a
+later-asked one is delivered ``superseded`` without compiling. Every delivered
+result carries its ``submission_order``.
+
 Thread-safe for concurrent ``compile_async`` calls (semaphore-guarded).
 Cache reads and writes are protected by an internal lock; the closure walks
 run outside it. Used by AnalysisPipeline for Tier 3 analysis and by bulk
@@ -200,6 +209,26 @@ def _file_facts(path: str) -> _FileFacts:
     return hashlib.sha256(data).hexdigest(), names
 
 
+def _disk_holds(path: str, text: str) -> bool:
+    """Return whether the file at *path* holds *text*, line ends aside.
+
+    The file's bytes are decoded as UTF-8, and both sides are read with
+    universal newlines, as a text-mode read gives them: a client's buffer
+    keeps a file's CRLF line ends, while the bulk run's read translates them.
+    A file that cannot be read or decoded does not hold it.
+    """
+    try:
+        with open(path, "rb") as f:
+            on_disk = f.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.debug("Cannot read %s to compare it with its compile: %s", path, exc)
+        return False
+    return (
+        io.StringIO(on_disk, newline=None).read()
+        == io.StringIO(text, newline=None).read()
+    )
+
+
 def include_closure_digest(
     top_text: str,
     compile_dir: str,
@@ -289,14 +318,16 @@ class _Submission:
     """One ``compile_async`` submission, queued or running, and its clocks.
 
     The fields after ``position`` are written under the manager's lock.
-    Records compare by identity, so a record can sit in a set.
+    Records compare by identity, so a record can sit in a set. A submission
+    withdrawn behind a newer one of its file is never registered: its record
+    has no process and never starts.
     """
 
     filepath: str
-    proc: Any  # Process (spawn or fork)
+    proc: Any  # Process (spawn or fork); None when withdrawn
     staging: str
     submitted_at: float  # time.time() at submission
-    position: int  # 1 + the submissions queued ahead, at registration
+    position: int  # 1 + the submissions queued ahead, at registration; else 0
     started_at: Optional[float] = None  # time.time() at proc.start()
     started_mono: Optional[float] = None  # time.monotonic(), for the budget
     queue_wait_ms: Optional[float] = None
@@ -341,6 +372,13 @@ class CompilerManager:
         self._cache: Dict[str, _CacheEntry] = {}
         self._lock = threading.Lock()
         self._active: Dict[str, _Submission] = {}
+        # The order of each submission, taken when the caller asks: one count
+        # per manager, compared only between submissions of one file. Per
+        # file, the newest order that registered or was served; it outlives
+        # _active, so an older submission still withdraws itself behind a
+        # newer one that has already finished. Both written under self._lock.
+        self._next_order = 0
+        self._newest_order: Dict[str, int] = {}
         # The started submissions holding a slot, superseded ones included
         # (those leave _active): the stall clock's occupants.
         self._slot_holders: Set[_Submission] = set()
@@ -365,25 +403,33 @@ class CompilerManager:
     ) -> None:
         """Start compilation in a subprocess, call back with result.
 
-        The call first walks *source*'s include closure, on the calling
-        thread, and looks the file up in the cache. A cache hit -- an entry
-        stored under the same closure -- supersedes a running or queued
-        submission of the same file, as a compile does, then calls *callback*
-        on the calling thread. Every other result -- success, compile error,
-        crash, compile timeout, queue stall, superseded -- is delivered once,
-        on the submission's waiter thread, after its slot (if it won one) is
+        The call first takes the submission's order, then walks *source*'s
+        include closure, on the calling thread, and looks the file up in the
+        cache. Of two submissions of one file, the one asked for later wins,
+        whichever ends its walk first: an older one that would register
+        after a newer one registered or was served is delivered
+        ``superseded`` on a thread of its own, without compiling, and so is a
+        cache hit asked for before it. A served cache hit -- an entry stored
+        under the same closure -- supersedes a running or queued submission
+        of the same file, as a compile does, then calls *callback* on the
+        calling thread. Every other result -- success, compile error, crash,
+        compile timeout, queue stall, superseded -- is delivered once, on the
+        submission's waiter thread, after its slot (if it won one) is
         released. The closure is walked again before delivery, and the result
         says ``closure_changed`` when that walk no longer matches the digest
-        the submission's walk made (never when that walk made none).
+        the submission's walk made (never when that walk made none), or when
+        the file on disk held the submitted text at submission and no longer
+        holds it at delivery; a served hit is checked against the disk too.
+        Every delivered result carries its ``submission_order``.
 
         Args:
             source: The file's text, compiled from the scratch dir.
-            filepath: The file the compile is for; a newer submission of the
-                same path supersedes this one.
+            filepath: The file the compile is for; a submission of the same
+                path asked for later supersedes this one.
             callback: Receives the one result. If it raises on the waiter
                 thread, the error is logged and it is not called again; on a
-                cache hit it runs on the calling thread and its exception
-                propagates to the caller.
+                served cache hit it runs on the calling thread and its
+                exception propagates to the caller.
         """
         self._submit(source, filepath, callback)
 
@@ -401,9 +447,16 @@ class CompilerManager:
             callback: Receives the one result.
 
         Returns:
-            The submission's record, or None on a cache hit (*callback* has
-            already run, on the calling thread).
+            The submission's record, or None on a served cache hit
+            (*callback* has already run, on the calling thread). A withdrawn
+            submission returns its record unregistered: it never starts, and
+            its ``superseded`` result is delivered on a thread of its own.
         """
+        # Taken first, when the caller asks, before anything that may wait.
+        with self._lock:
+            self._next_order += 1
+            order = self._next_order
+
         # Names the scratch file; the worker computes the same name.
         content_hash = hashlib.sha256(source.encode()).hexdigest()
 
@@ -421,6 +474,12 @@ class CompilerManager:
         )
         cwd = os.path.dirname(target)
 
+        # Read before the first walk: the result is checked against the disk
+        # at delivery only when the file held the submitted text from the
+        # start. A compile of text the disk did not hold (an overlay of
+        # unsaved text) is never checked against it.
+        held = _disk_holds(filepath, source)
+
         # On the caller's thread, outside the lock: the entry is served only
         # while every file the compile read is unchanged. A walk that fails
         # leaves this compile uncached, never the caller without a compile.
@@ -437,9 +496,15 @@ class CompilerManager:
             digest_at_submit = None
         cached = self._cached_entry(filepath, digest_at_submit)
         if cached is not None:
-            # A hit is the file's newest submission too: an older one still
-            # running or queued is withdrawn, as a compile would withdraw it.
-            self._cancel_if_running(filepath)
+            # A hit takes its place among the file's submissions as a compile
+            # does: behind a newer one it withdraws itself; otherwise an older
+            # one still running or queued is withdrawn, as a compile would
+            # withdraw it.
+            with self._lock:
+                withdrawn, superseded = self._claim_newest(filepath, order)
+            if withdrawn:
+                return self._deliver_withdrawn(filepath, staging, order, callback)
+            self._kill_superseded(superseded)
             log_phase(
                 logger,
                 category=LogCategory.PERFORMANCE,
@@ -448,10 +513,11 @@ class CompilerManager:
                 data={"filepath": filepath},
                 level=logging.DEBUG,
             )
-            callback(cached)
+            # The disk is read last before delivery, as a waiter reads it;
+            # the entry itself is left as it is.
+            moved = held and not _disk_holds(filepath, source)
+            callback(replace(cached, submission_order=order, closure_changed=moved))
             return None
-
-        self._cancel_if_running(filepath)
 
         ctx = multiprocessing.get_context("spawn")
         parent_conn, child_conn = ctx.Pipe(duplex=False)
@@ -479,18 +545,36 @@ class CompilerManager:
                 level=logging.DEBUG,
             )
 
+            # The order check, the supersession and the registration are one
+            # section: no other submission of the file registers between them.
             with self._lock:
-                queued_ahead = sum(
-                    1 for record in self._active.values() if record.started_at is None
-                )
-                sub = _Submission(
-                    filepath=filepath,
-                    proc=proc,
-                    staging=staging,
-                    submitted_at=time.time(),
-                    position=queued_ahead + 1,
-                )
-                self._active[filepath] = sub
+                withdrawn, superseded = self._claim_newest(filepath, order)
+                if not withdrawn:
+                    queued_ahead = sum(
+                        1
+                        for record in self._active.values()
+                        if record.started_at is None
+                    )
+                    sub = _Submission(
+                        filepath=filepath,
+                        proc=proc,
+                        staging=staging,
+                        submitted_at=time.time(),
+                        position=queued_ahead + 1,
+                    )
+                    self._active[filepath] = sub
+        except Exception:
+            parent_conn.close()
+            child_conn.close()
+            raise
+        if withdrawn:
+            # Never started: its pipe and its process go unused.
+            parent_conn.close()
+            child_conn.close()
+            return self._deliver_withdrawn(filepath, staging, order, callback)
+        # Outside the lock: the join may wait.
+        self._kill_superseded(superseded)
+        try:
 
             def _wait() -> None:
                 dispatched = False
@@ -551,10 +635,17 @@ class CompilerManager:
                 )
                 if closure_unchanged and storable:
                     self._put_cache(sub, digest_at_submit, ir)
-                # No digest at submission: nothing to compare, never changed.
-                closure_changed = digest_at_submit is not None and not closure_unchanged
-                if closure_changed:
-                    ir = replace(ir, closure_changed=True)
+                # Read last before delivery, and never for the store: the
+                # entry stays keyed on the submitted text. A file that held
+                # that text at submission and no longer does has moved on.
+                moved = held and not _disk_holds(filepath, source)
+                # No digest at submission: the closure is never read as changed.
+                closure_changed = (
+                    digest_at_submit is not None and not closure_unchanged
+                ) or moved
+                ir = replace(
+                    ir, submission_order=order, closure_changed=closure_changed
+                )
                 _deliver_once(callback, ir, filepath)
 
             t = threading.Thread(
@@ -761,9 +852,9 @@ class CompilerManager:
         with self._lock:
             marker = sub.marker
         if marker is not None:
-            # Superseded while start() ran: _cancel_if_running found no live
-            # process to kill, so the kill is made here and the end of pipe
-            # reads as marked.
+            # Superseded while start() ran: the superseding submission found
+            # no live process to kill, so the kill is made here and the end
+            # of pipe reads as marked.
             proc.kill()
         child_conn.close()
         if parent_conn.poll(self._timeout):
@@ -886,17 +977,22 @@ class CompilerManager:
 
         The wait ends on the submission's delivery. While the submission is
         queued, the queue's stall clock bounds it, so no clock of this
-        method's own runs. Three deliveries never start a compile: a cache
-        hit (delivered before this method waits), a stall (``queue_timeout``)
-        and a supersession while queued (the ``superseded`` marker). Once the
-        compile starts, the compile budget bounds it; as a safety net, a
-        started compile not delivered ``timeout`` plus ``_OCCUPANT_GRACE_S``
-        seconds after its start returns "Compilation did not complete".
+        method's own runs. Four deliveries never start a compile: a served
+        cache hit (delivered before this method waits), a stall
+        (``queue_timeout``), a supersession while queued, and a withdrawal
+        behind a newer submission of the same file, which a cache hit can be
+        too; the last two carry the ``superseded`` marker. When one of two
+        concurrent calls on one file is withdrawn, it is the one that asked
+        first.
+        Once the compile starts, the compile budget bounds it; as a safety
+        net, a started compile not delivered ``timeout`` plus
+        ``_OCCUPANT_GRACE_S`` seconds after its start returns "Compilation did
+        not complete".
 
         Args:
             source: The file's text.
-            filepath: The file the compile is for; a newer submission of the
-                same path supersedes this one.
+            filepath: The file the compile is for; a submission of the same
+                path asked for later supersedes this one.
 
         Returns:
             The submission's result.
@@ -1131,21 +1227,102 @@ class CompilerManager:
                 ir=ir, closure_digest=closure_digest, timestamp=time.time()
             )
 
-    def _cancel_if_running(self, filepath: str) -> None:
-        with self._lock:
-            record = self._active.pop(filepath, None)
-            if record is not None:
-                # Marked before the kill, so the old waiter reads its end of
-                # pipe as superseded, never crashed -- and a queued one never
-                # starts.
-                record.marker = "superseded"
+    def _claim_newest(
+        self, filepath: str, order: int
+    ) -> Tuple[bool, Optional[_Submission]]:
+        """Make *order* the newest submission of *filepath*, unless a later one is.
+
+        The caller holds ``self._lock``. A submission asked for later that
+        has registered or been served wins: this one is withdrawn, and it
+        supersedes nothing. Otherwise *order* becomes the file's newest, and
+        an older registration still queued or running leaves ``_active``
+        marked ``superseded``.
+
+        Args:
+            filepath: The file the submission is for.
+            order: The submission's order, taken when the caller asked.
+
+        Returns:
+            Whether this submission is withdrawn, and the registration it
+            superseded, if any, for the caller to kill outside the lock.
+        """
+        newest = self._newest_order.get(filepath)
+        if newest is not None and newest > order:
+            return True, None
+        self._newest_order[filepath] = order
+        record = self._active.pop(filepath, None)
         if record is not None:
+            # Marked before the kill, so the old waiter reads its end of
+            # pipe as superseded, never crashed -- and a queued one never
+            # starts.
+            record.marker = "superseded"
+        return False, record
+
+    def _kill_superseded(self, record: Optional[_Submission]) -> None:
+        """Kill and join *record*'s process if it runs; called outside the lock."""
+        if record is None:
+            return
+        try:
+            if record.proc.is_alive():
+                record.proc.kill()
+                record.proc.join(timeout=2)
+        except (OSError, ProcessLookupError, ValueError):
+            logger.debug("Could not cancel process for %s", record.filepath)
+
+    def _deliver_withdrawn(
+        self,
+        filepath: str,
+        staging: str,
+        order: int,
+        callback: Callable[[CompiledModuleIR], None],
+    ) -> _Submission:
+        """Deliver a submission withdrawn behind a newer one, on a thread of its own.
+
+        The submission never registers and never starts. Its ``superseded``
+        result is delivered once, without waiting for a slot, on a thread
+        named as a waiter is, so the caller's thread never reads it as a
+        cache hit.
+
+        Args:
+            filepath: The file the submission was for.
+            staging: The staging lookup's label, for the log record.
+            order: The submission's order.
+            callback: Receives the one result.
+
+        Returns:
+            The submission's record, unregistered, so that ``compile_sync``
+            waits for the delivery.
+        """
+        sub = _Submission(
+            filepath=filepath,
+            proc=None,
+            staging=staging,
+            submitted_at=time.time(),
+            position=0,
+            marker="superseded",
+        )
+        withdrawn = CompiledModuleIR.empty(
+            filepath,
+            errors=["Compilation superseded before it started"],
+            marker="superseded",
+        )
+
+        def _deliver() -> None:
             try:
-                if record.proc.is_alive():
-                    record.proc.kill()
-                    record.proc.join(timeout=2)
-            except (OSError, ProcessLookupError, ValueError):
-                logger.debug("Could not cancel process for %s", filepath)
+                _log_marked(filepath, "superseded", staging)
+            finally:
+                # Whatever the log does: a wait on a record that never starts
+                # has no deadline.
+                _deliver_once(
+                    callback, replace(withdrawn, submission_order=order), filepath
+                )
+
+        threading.Thread(
+            target=_deliver,
+            daemon=True,
+            name=f"ivy-compile-{os.path.basename(filepath)}",
+        ).start()
+        return sub
 
 
 def _worker_entry(

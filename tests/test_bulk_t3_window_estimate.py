@@ -1269,7 +1269,7 @@ def test_a_result_whose_closure_changed_counts_stale_and_in_the_mean(tmp_path, c
     assert any(
         r.levelno == logging.DEBUG
         and changed in r.getMessage()
-        and "include closure changed" in r.getMessage()
+        and "changed while it compiled" in r.getMessage()
         for r in caplog.records
     )
 

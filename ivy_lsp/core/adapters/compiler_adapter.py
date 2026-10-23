@@ -53,6 +53,7 @@ class CompilerAdapter:
                 cause=ir.cause,
                 ir=ir,
                 closure_changed=ir.closure_changed,
+                submission_order=ir.submission_order,
             )
         try:
             module_snap = ModuleSnapshot.from_ir(ir)
@@ -69,6 +70,7 @@ class CompilerAdapter:
                 ],
                 ir=ir,
                 closure_changed=ir.closure_changed,
+                submission_order=ir.submission_order,
             )
 
         return CompileResult(
@@ -77,6 +79,7 @@ class CompilerAdapter:
             signature_snapshot=sig_snap,
             ir=ir,
             closure_changed=ir.closure_changed,
+            submission_order=ir.submission_order,
         )
 
     def compile_background(
@@ -99,6 +102,7 @@ class CompilerAdapter:
                     cause=ir.cause,
                     ir=ir,
                     closure_changed=ir.closure_changed,
+                    submission_order=ir.submission_order,
                 )
             else:
                 try:
@@ -120,6 +124,7 @@ class CompilerAdapter:
                         ],
                         ir=ir,
                         closure_changed=ir.closure_changed,
+                        submission_order=ir.submission_order,
                     )
                 else:
                     result = CompileResult(
@@ -128,6 +133,7 @@ class CompilerAdapter:
                         signature_snapshot=sig_snap,
                         ir=ir,
                         closure_changed=ir.closure_changed,
+                        submission_order=ir.submission_order,
                     )
             if callback:
                 callback(result)

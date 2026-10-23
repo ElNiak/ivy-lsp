@@ -14,7 +14,8 @@ from typing import Dict, FrozenSet, Literal, Optional, Sequence, Tuple
 # Why a compile produced no usable result.  Closed set: never widened.  The
 # parent sets the first four on the path that produced the result; ``stale``
 # is the bulk run's, for a result whose include closure changed while it
-# compiled, or that the manager withdrew.
+# compiled, or whose own file on disk no longer holds the text it compiled
+# when it held it at submission, or that the manager withdrew.
 COMPILE_CAUSES: tuple[str, ...] = (
     "queue_timeout",
     "compile_error",
@@ -183,10 +184,16 @@ class CompiledModuleIR:
     # None.  A marked result is a failure and carries no cause.
     marker: Optional[str] = None
     # True when the manager found the include closure changed between the
-    # compile's submission and its delivery.  Record-only, like the marker:
-    # it is never a cause, and a success stays a success.  The compile child
-    # never sets it (hence the default).
+    # compile's submission and its delivery, or its own file on disk no
+    # longer holds the text it compiled, when it held it at submission.
+    # Record-only, like the marker: it is never a cause, and a success stays
+    # a success.  The compile child never sets it (hence the default).
     closure_changed: bool = False
+    # The manager's count of the submissions it was asked for, set when it
+    # delivers this result.  It is never stored with a cache entry, and is
+    # compared only between results for one file.  The compile child never
+    # sets it; it is None when no manager delivered the result.
+    submission_order: Optional[int] = None
 
     def __post_init__(self) -> None:
         """Validate that success, errors, cause and marker are not contradictory."""

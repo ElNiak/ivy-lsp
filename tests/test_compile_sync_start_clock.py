@@ -3,9 +3,10 @@
 The queue's own clocks (the stall clock, the compile budget) bound a
 submission's wait, so ``compile_sync`` returns whatever the submission
 delivers. Its own bound, ``timeout`` plus ``_OCCUPANT_GRACE_S``, runs only
-from the moment the compile starts. Three deliveries never start a compile: a
-cache hit, a stall (``queue_timeout``) and a supersession while queued. The
-subprocess is faked with the compile-queue tests' harness.
+from the moment the compile starts. Four deliveries never start a compile: a
+cache hit, a stall (``queue_timeout``), a supersession while queued and a
+withdrawal behind a newer submission. The subprocess is faked with the
+compile-queue tests' harness.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import time
 import pytest
 from test_compile_queue_manager import (
     WAIT,
+    _as_stored,
     _ChildConn,
     _Collector,
     _hold_in_start,
@@ -78,7 +80,7 @@ def test_a_cache_hit_returns_at_once():
         again = again_call.join(timeout=1.0)  # a hang fails here, not the run
 
         assert again_call.returned - again_call.submitted < 0.5
-        assert again is first
+        assert _as_stored(again) == _as_stored(first)
         assert len(h.procs_for("/w/a.ivy")) == 1  # no second compile
 
 
@@ -150,7 +152,7 @@ def test_a_positive_ttl_manager_still_caches(tmp_path):
         first = _SyncCall(mgr, "type t\n", a).join()
 
         assert mgr.get_stats()["cachedFiles"] == 1
-        assert mgr.get_cached(a) is first
+        assert mgr.get_cached(a) == _as_stored(first)
 
 
 def test_a_long_queue_wait_still_returns_the_real_result(monkeypatch):
