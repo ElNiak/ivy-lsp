@@ -439,6 +439,20 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_assumptions` compiles when it is called on a Language Server's MCP sidecar. A
+  client that reaches the engine only through the sidecar (`python -m ivy_lsp
+  --mcp-port <port>`) used to get `This server has no compiler manager`, because only
+  the standalone MCP process built a compile manager. The sidecar now builds one of its
+  own at its first such call once the server's indexer exists, with the MCP process's
+  keys (`compile_timeout`, `compile_cache_ttl`, `compile_workers`,
+  `compile_queue_timeout`), and the Language Server shuts it down beside its own. It
+  never borrows the Language Server's manager, where a tool's compile and the server's
+  on-save or bulk compile of one file would withdraw each other. A call made before the
+  indexer exists answers `This server has no workspace index yet …` and builds nothing;
+  a build that raises answers `This server could not build its compile manager …`, the
+  Language Server's log says why, and the next call tries again. The standalone MCP
+  process's error now says "compile manager". The tool stays `local_only`: the
+  plugin's MCP process never delegates it.
 - A Language Server whose workspace root reaches its sidecar spelled through a symlink
   (on macOS, any root under `/tmp`) or with a trailing slash now names its session slot
   and its workspace port file as its own session's ivy-tools server polls them. The
