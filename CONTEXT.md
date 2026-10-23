@@ -34,9 +34,17 @@ The files one compile reads: the file and every file its includes reach, resolve
 resolves them, in the compile's directory and then Ivy's standard library for the file's language
 version. A compile's cache key covers the text it was given, the real path and bytes of every
 other file in its closure, the include names that resolved nowhere, and the compile's directory.
-_Avoid_: include graph (the indexer's stored graph, resolved by the parser's rule, which looks in
-the including file's own directory first and can name a different file), dependencies (a layer's
-dependency layers, or a package's), imports (an Ivy `import` declares an action and reads no file).
+_Avoid_: include graph (which file each `include` names, resolved as the server resolves it, which
+looks in the including file's own folder first and can name a different file), dependencies (a
+layer's dependency layers, or a package's), imports (an Ivy `import` declares an action and reads no
+file).
+
+**Include graph**:
+The engine's record of which file each `include` names, resolved as the server resolves an include:
+the including file's own folder, then the workspace's layers, then Ivy's standard library. So an edge
+can reach another protocol's file. A start from a stored index and a scan hold the same graph.
+_Avoid_: include closure (what one compile reads, resolved as the compiler resolves), dependencies (a
+layer's dependency layers, or a package's).
 
 **Stale compile result**:
 A compile result from which no enrichment is taken: its include closure changed while it compiled,

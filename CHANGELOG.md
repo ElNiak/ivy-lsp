@@ -16,6 +16,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- A stored index (`.ivy-index/`) holds the include graph as the server resolves it: each
+  file's own `include` lines, resolved from the including file's folder, then the
+  workspace's layers, then Ivy's standard library, into another protocol's files, which
+  are read for their own includes in turn, up to a standard-library file. A path outside
+  the protocol is stored relative to the protocol directory
+  (`../quic/quic_utils/quic_time.ivy`) and normalized wherever it is joined, and two files
+  with one basename resolve as the server resolves them. A start from stored indexes thus
+  finds the same test entry points and scopes as a scan, also for a test whose exports sit
+  in another protocol's files, and the scopes the MCP tools read from a stored index name
+  those files. The manifest lists every such file under `foreign_files`, and a removed or
+  changed one makes the protocol stale. A stored scope loads with canonical absolute
+  paths, so a tool's `scope=` argument matches the files it filters. The stored-index
+  format is 4: an index of format 3 is not loaded and must be rebuilt.
 - The analysis pipeline reads the indexer's current requirement graph each time it
   enriches it with a compile's actions or filters a bulk pass by test scope, so after the
   editor's Re-index a compile's actions and a module a test started including reach the
