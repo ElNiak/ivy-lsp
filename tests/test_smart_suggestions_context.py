@@ -21,6 +21,7 @@ class TestResolveScopeFilePath:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
 
@@ -43,6 +44,7 @@ class TestResolveScopeFilePath:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
         graph.set_active_test("/fake/test_quic.ivy")
@@ -66,6 +68,7 @@ class TestResolveScopeFilePath:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
 
@@ -87,6 +90,7 @@ class TestResolveScopeFilePath:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         scope_b = TestScope(
             test_file="/fake/test_b.ivy",
@@ -94,6 +98,7 @@ class TestResolveScopeFilePath:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="server",
+            kind="entry_point",
         )
         graph.register_test_scope(scope_a)
         graph.register_test_scope(scope_b)
@@ -120,6 +125,7 @@ class TestResolveScopeFilePath:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
         graph.set_active_test("/fake/test_quic.ivy")

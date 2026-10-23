@@ -464,8 +464,9 @@ async def apply_scope_filter(
     One parameter, three behaviours, tried in that order:
 
     * a **directory** -- everything beneath it;
-    * a **test entry point the requirement graph knows** -- its transitive
-      include closure, which is the NCT-aligned scoping;
+    * a **file with a test scope the requirement graph knows** (a test entry
+      point or a verification harness) -- its transitive include closure,
+      which is the NCT-aligned scoping;
     * anything else -- that exact file.
 
     This used to be two parameters, ``test_file`` and ``relative_path``, with the

@@ -31,7 +31,7 @@ class DeepIndexMixin(_DeepIndexBase):
     """Deep indexing methods: background parse upgrade and on-demand deep parsing."""
 
     # ------------------------------------------------------------------
-    # Phase 2: Background full-parse from test entry points
+    # Phase 2: Background full-parse from the test scopes
     # ------------------------------------------------------------------
 
     def _notify_progress(self) -> None:
@@ -57,13 +57,14 @@ class DeepIndexMixin(_DeepIndexBase):
             )
 
     def _deep_index_from_tests(self) -> None:
-        """Full-parse from test entry points in a background thread.
+        """Full-parse from the test scopes in a background thread.
 
-        Only the active entry points are parsed: the files with exports (test
-        files) of the active workspace's layers, or every file with exports
-        when no workspace is active.  As each completes,
-        its symbols are upgraded to AST quality.  This progressively enriches
-        the symbol table while keeping lock contention to a minimum.
+        Only the active test scopes are parsed: the files of the active
+        workspace's layers with a test scope, entry point or verification
+        harness, or every such file when no workspace is active.  As each
+        completes, its symbols are upgraded to AST quality.  This
+        progressively enriches the symbol table while keeping lock
+        contention to a minimum.
         """
         try:
             self._deep_index_from_tests_impl()
@@ -82,9 +83,9 @@ class DeepIndexMixin(_DeepIndexBase):
 
         slog = StructuredLogAdapter(logger, {})
 
-        test_files = self.active_entry_points()
+        test_files = self.active_test_scopes()
         slog.info(
-            "Deep index: %d test entry points out of %d files",
+            "Deep index: %d test scopes out of %d files",
             len(test_files),
             len(self._file_export_imports),
             extra={

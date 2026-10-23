@@ -73,7 +73,14 @@ TIER_UNKNOWN = "unknown"
 # cached manifest stamped with a different version instead of silently
 # reusing it -- a stale manifest predates RequirementNode.extraction_tier
 # and its dicts would raise KeyError in RequirementNode.from_dict().
-INDEX_FORMAT_VERSION = 2
+# The Language Server's start-up load refuses any other version too, and
+# check_status() reads it stale_major so that a build of all protocols
+# rebuilds it.
+#
+# 3: every exports.json row holds only its own file's declarations (no
+# included file's exports or line numbers), and every stored test scope
+# carries its kind (entry point or harness).
+INDEX_FORMAT_VERSION = 3
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names
@@ -822,6 +829,8 @@ class IndexBuilder:
             ExportImportInfo,
             TestScope,
             detect_test_role,
+            is_placed_as_test,
+            scope_kind,
         )
 
         # Build export info map keyed by relative path
@@ -837,21 +846,22 @@ class IndexBuilder:
                     exc,
                 )
 
+        # Paths here are relative to the protocol directory, which is where
+        # test placement is read.
         scopes: Dict[str, TestScope] = {}
         for rel_path, info in file_exports.items():
-            if not info.has_exports:
-                continue
-
             closure = {rel_path}
             closure |= include_graph.get_transitive_includes(rel_path)
+            closure_rows = [file_exports[f] for f in closure if f in file_exports]
+            kind = scope_kind(is_placed_as_test(rel_path), info, closure_rows)
+            if kind is None:
+                continue
 
             all_exports: List[str] = []
             all_imports: List[str] = []
-            for f in closure:
-                f_info = file_exports.get(f)
-                if f_info is not None:
-                    all_exports.extend(f_info.exports)
-                    all_imports.extend(f_info.imports)
+            for f_info in closure_rows:
+                all_exports.extend(f_info.exports)
+                all_imports.extend(f_info.imports)
 
             frozen_closure = frozenset(closure)
             scope = TestScope(
@@ -860,6 +870,7 @@ class IndexBuilder:
                 exported_actions=frozenset(all_exports),
                 imported_actions=frozenset(all_imports),
                 tester_role=detect_test_role(frozen_closure),
+                kind=kind,
             )
             test_name = os.path.basename(rel_path).replace(".ivy", "")
             scopes[test_name] = scope
@@ -1184,6 +1195,13 @@ class IndexBuilder:
     def check_status(self, protocol_dir: str) -> dict:
         """Check staleness of existing index without rebuilding.
 
+        An index whose manifest records a format other than
+        ``INDEX_FORMAT_VERSION`` reads ``stale_major``, with every stored file
+        counted as changed, so a build of all protocols rebuilds it.
+
+        Args:
+            protocol_dir: The protocol directory whose ``.ivy-index/`` to check.
+
         Returns:
             Dict with protocol, status, changed_files, total_files.
         """
@@ -1226,6 +1244,20 @@ class IndexBuilder:
             }
 
         files_meta = manifest.get("files", {})
+
+        # An index stored in another format is never loaded and every one of
+        # its entries is a cache miss, so it must be rebuilt however unchanged
+        # its sources are. Reading it fresh made a build of all protocols
+        # skip it, leaving the protocol with no loadable index.
+        if manifest.get("version") != INDEX_FORMAT_VERSION:
+            stored = len(files_meta) if isinstance(files_meta, dict) else 0
+            return {
+                "protocol": protocol,
+                "status": "stale_major",
+                "changed_files": stored,
+                "total_files": stored,
+            }
+
         if not files_meta:
             return {
                 "protocol": protocol,

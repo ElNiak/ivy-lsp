@@ -334,6 +334,33 @@ class TestScopes:
         # The include closure should include types.ivy
         assert "types.ivy" in scope["transitive_includes"]
 
+    def test_stored_scopes_carry_their_kind(self, tmp_path):
+        from ivy_lsp.core.analysis.test_scope import TestScope
+
+        base = "quic_tests/server_tests/quic_server_test.ivy"
+        stream = "quic_tests/server_tests/quic_server_test_stream.ivy"
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path,
+            "quic",
+            {
+                "main.ivy": SAMPLE_IVY_MAIN,
+                "types.ivy": SAMPLE_IVY_TYPES,
+                base: "#lang ivy1.7\n\ntype packet\naction send(p: packet)\n"
+                "export send\n",
+                stream: "#lang ivy1.7\n\ninclude quic_server_test\n",
+            },
+        )
+        builder = IndexBuilder(ws_root, _make_workspace_config(ws_root))
+        builder.build_protocol(proto_dir)
+
+        meta = _read_index_json(proto_dir, os.path.join("scopes", "_meta.json"))
+        kinds = {entry["entry_file"]: TestScope.from_dict(entry).kind for entry in meta}
+        assert kinds == {
+            "main.ivy": "harness",
+            base: "entry_point",
+            stream: "entry_point",
+        }
+
     def test_scope_meta_matches_individual_files(self, tmp_path):
         ws_root, proto_dir = _make_protocol_workspace(
             tmp_path,
@@ -520,6 +547,109 @@ class TestBuildAll:
 
         summaries = builder.build_all()
         assert summaries == []
+
+
+_STATUS_KEYS = {"protocol", "status", "changed_files", "total_files"}
+
+
+def _restamp_manifest(proto_dir, version):
+    """Rewrite the stored manifest's format version, leaving everything else."""
+    path = os.path.join(proto_dir, ".ivy-index", "manifest.json")
+    with open(path) as f:
+        manifest = json.load(f)
+    manifest["version"] = version
+    with open(path, "w") as f:
+        json.dump(manifest, f)
+
+
+class TestAnIndexOfAnotherFormatIsStale:
+    """An index stored in another format reads stale_major, so it is rebuilt."""
+
+    def _built(self, tmp_path):
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path, "quic", {"test.ivy": SAMPLE_IVY_TYPES}
+        )
+        builder = IndexBuilder(ws_root, _make_workspace_config(ws_root), force=True)
+        builder.build_protocol(proto_dir)
+        return ws_root, proto_dir
+
+    def test_an_old_format_index_of_unchanged_sources_reads_stale_major(self, tmp_path):
+        ws_root, proto_dir = self._built(tmp_path)
+        _restamp_manifest(proto_dir, INDEX_FORMAT_VERSION - 1)
+
+        status = IndexBuilder(ws_root, _make_workspace_config(ws_root)).check_status(
+            proto_dir
+        )
+
+        assert status["status"] == "stale_major"
+        assert set(status) == _STATUS_KEYS
+
+    def test_a_manifest_without_a_format_reads_stale_major(self, tmp_path):
+        ws_root, proto_dir = self._built(tmp_path)
+        path = os.path.join(proto_dir, ".ivy-index", "manifest.json")
+        with open(path) as f:
+            manifest = json.load(f)
+        del manifest["version"]
+        with open(path, "w") as f:
+            json.dump(manifest, f)
+
+        status = IndexBuilder(ws_root, _make_workspace_config(ws_root)).check_status(
+            proto_dir
+        )
+
+        assert status["status"] == "stale_major"
+
+    def test_a_bootstrap_stub_manifest_reads_stale_major(self, tmp_path):
+        """The MCP bootstrap's stub: format 1, every file's mtime and digest."""
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path, "quic", {"test.ivy": SAMPLE_IVY_TYPES}
+        )
+        source = os.path.join(proto_dir, "test.ivy")
+        index_dir = os.path.join(proto_dir, ".ivy-index")
+        os.makedirs(index_dir)
+        with open(os.path.join(index_dir, "manifest.json"), "w") as f:
+            json.dump(
+                {
+                    "version": 1,
+                    "protocol": "quic",
+                    "files": {
+                        "test.ivy": {
+                            "mtime": os.path.getmtime(source),
+                            "size": os.path.getsize(source),
+                            "sha256": _file_sha256(source),
+                        }
+                    },
+                },
+                f,
+            )
+
+        status = IndexBuilder(ws_root, _make_workspace_config(ws_root)).check_status(
+            proto_dir
+        )
+
+        assert status["status"] == "stale_major"
+
+    def test_a_current_format_index_of_unchanged_sources_reads_fresh(self, tmp_path):
+        ws_root, proto_dir = self._built(tmp_path)
+
+        status = IndexBuilder(ws_root, _make_workspace_config(ws_root)).check_status(
+            proto_dir
+        )
+
+        assert status["status"] == "fresh"
+        assert set(status) == _STATUS_KEYS
+
+    def test_build_all_rebuilds_an_old_format_index(self, tmp_path):
+        ws_root, proto_dir = self._built(tmp_path)
+        _restamp_manifest(proto_dir, INDEX_FORMAT_VERSION - 1)
+
+        summaries = IndexBuilder(
+            ws_root, _make_workspace_config(ws_root), force=False
+        ).build_all()
+
+        assert [s["status"] for s in summaries] == ["ok"]
+        manifest = _read_index_json(proto_dir, "manifest.json")
+        assert manifest["version"] == INDEX_FORMAT_VERSION
 
 
 # ---------------------------------------------------------------------------
@@ -910,3 +1040,101 @@ class TestExportsUseAstWhenAvailable:
             parsed.ast, main_path, SAMPLE_IVY_EXPORT_IMPORT_SELF_CONTAINED
         ).to_dict()
         assert main_exports == expected
+
+
+_BASE_TEST = "quic_tests/server_tests/quic_server_test.ivy"
+_STREAM_TEST = "quic_tests/server_tests/quic_server_test_stream.ivy"
+
+_BASE_TEST_SOURCE = """\
+#lang ivy1.7
+
+type packet
+
+export action send(p: packet) = {
+}
+
+import action recv(p: packet)
+"""
+
+# The shape of the stream test: nothing of its own but an include of a test
+# whose exports it runs.
+_STREAM_TEST_SOURCE = """\
+#lang ivy1.7
+
+include quic_server_test
+"""
+
+_OWN_EXPORT_SOURCE = """\
+#lang ivy1.7
+
+include quic_server_test
+
+export action close(p: packet) = {
+}
+"""
+
+
+def _row_fields(row):
+    return {k: row[k] for k in ("exports", "imports", "export_lines", "import_lines")}
+
+
+class TestStoredRowsHoldTheFilesOwnDeclarations:
+    """exports.json lists, for each file, only what that file declares."""
+
+    def test_a_test_that_only_includes_another_has_an_empty_row(self, tmp_path):
+        pytest.importorskip("ivy")
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path,
+            "quic",
+            {_BASE_TEST: _BASE_TEST_SOURCE, _STREAM_TEST: _STREAM_TEST_SOURCE},
+        )
+        IndexBuilder(ws_root, _make_workspace_config(ws_root)).build_protocol(proto_dir)
+
+        exports = _read_index_json(proto_dir, "exports.json")
+        assert _row_fields(exports[_STREAM_TEST]) == {
+            "exports": [],
+            "imports": [],
+            "export_lines": {},
+            "import_lines": {},
+        }
+        assert exports[_BASE_TEST]["exports"] == ["send"]
+        assert exports[_BASE_TEST]["imports"] == ["recv"]
+
+        manifest = _read_index_json(proto_dir, "manifest.json")
+        assert manifest["version"] == INDEX_FORMAT_VERSION
+
+    def test_the_included_tests_actions_still_reach_the_stream_scope(self, tmp_path):
+        pytest.importorskip("ivy")
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path,
+            "quic",
+            {_BASE_TEST: _BASE_TEST_SOURCE, _STREAM_TEST: _STREAM_TEST_SOURCE},
+        )
+        IndexBuilder(ws_root, _make_workspace_config(ws_root)).build_protocol(proto_dir)
+
+        meta = _read_index_json(proto_dir, os.path.join("scopes", "_meta.json"))
+        stream = next(e for e in meta if e["entry_file"] == _STREAM_TEST)
+        assert stream["kind"] == "entry_point"
+        assert stream["exported_actions"] == ["send"]
+        assert stream["imported_actions"] == ["recv"]
+
+    def test_rows_are_the_same_under_a_symlinked_workspace_root(self, tmp_path):
+        pytest.importorskip("ivy")
+        real = tmp_path / "real"
+        real.mkdir()
+        _make_protocol_workspace(
+            real,
+            "quic",
+            {_BASE_TEST: _BASE_TEST_SOURCE, _STREAM_TEST: _OWN_EXPORT_SOURCE},
+        )
+        link = tmp_path / "link"
+        link.symlink_to(real, target_is_directory=True)
+        ws_root = str(link)
+        proto_dir = os.path.join(ws_root, "protocol-testing", "quic")
+
+        IndexBuilder(ws_root, _make_workspace_config(ws_root)).build_protocol(proto_dir)
+
+        exports = _read_index_json(proto_dir, "exports.json")
+        assert exports[_STREAM_TEST]["exports"] == ["close"]
+        assert exports[_STREAM_TEST]["imports"] == []
+        assert exports[_BASE_TEST]["exports"] == ["send"]

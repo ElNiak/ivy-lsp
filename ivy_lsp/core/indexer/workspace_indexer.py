@@ -18,7 +18,11 @@ from ivy_lsp.core.analysis.light_mode_extractor import (
     extract_requirements_light,
 )
 from ivy_lsp.core.analysis.mirror import MirrorRegistry
-from ivy_lsp.core.analysis.test_scope import ExportImportInfo, ScopedRequirementModel
+from ivy_lsp.core.analysis.test_scope import (
+    ExportImportInfo,
+    ScopedRequirementModel,
+    is_placed_as_test,
+)
 from ivy_lsp.core.indexer.deep_indexer import DeepIndexMixin
 from ivy_lsp.core.indexer.file_cache import FileCache
 from ivy_lsp.core.indexer.include_resolver import DiskRefresh, IncludeResolver
@@ -293,11 +297,6 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
                 "file_statuses": dict(p.file_statuses),
             }
 
-    def get_file_export_imports(self):
-        """Thread-safe snapshot of file export/import info."""
-        with self._exports_lock:
-            return dict(self._file_export_imports)
-
     def get_cached_file(self, filepath: str):
         """Get cached file data by path."""
         return self._cache.get(filepath) if self._cache else None
@@ -361,9 +360,9 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         The server is marked "ready" immediately after this phase.
 
         Phase 2 (background, progressive): full-parse ONLY from the active
-        entry points (:meth:`active_entry_points`).  Runs in a daemon thread.  As each
-        test file completes, its symbols are upgraded with AST-quality data
-        under ``_table_lock``.
+        test scopes (:meth:`active_test_scopes`), computed before it starts.
+        Runs in a daemon thread.  As each test file completes, its symbols
+        are upgraded with AST-quality data under ``_table_lock``.
         """
         start = time.time()
         self._index_errors = []
@@ -392,7 +391,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         self._last_index_duration = time.time() - start
         self._last_index_time = time.time()
 
-        # Phase 2: background full-parse from test entry points
+        # Phase 2: background full-parse from the active test scopes
         # Only run deep indexing with the real Ivy parser (IvyParserWrapper),
         # not the FallbackOnlyParser which always returns success=False.
         from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
@@ -416,8 +415,8 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         """Scan the covered .ivy files using the fallback lexer scanner.
 
         With no workspace active that is every .ivy file. With one active it
-        is the files of its layers, then the workspace files its entry points
-        include from other layers (see :meth:`covered_files`).
+        is the files of its layers, then the workspace files its tests include
+        from other layers (see :meth:`covered_files`).
 
         Completes in seconds (no background lock contention).
         Provides usable symbols for completion, navigation, and document
@@ -444,23 +443,49 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
     def _fast_index_included_files(
         self, scanned: Set[str], scan: Callable[[List[str]], None]
     ) -> None:
-        """Scan the workspace files active entry points include from other layers.
+        """Scan the workspace files the active layers' tests include elsewhere.
+
+        Test scopes are computed only once the scan is over, and a test whose
+        exports all sit in another layer shows none until that layer's files
+        are read. So the walk starts from what the active layers' own rows
+        already show: each file placed as a test, and each file with export
+        lines of its own. Choosing these seeds decides no test's identity;
+        ``_compute_test_scopes`` does that afterwards.
 
         The include graph grows only as files are scanned, so a file two
         includes away is known only once the file between has been read. Each
-        round scans what the entry points are now known to include, until a
-        round finds nothing new. The standard library is never scanned: only
-        files the resolver discovers in the workspace are.
+        round scans what the seeds are now known to include, until a round
+        finds nothing new. The standard library is never scanned: only files
+        the resolver discovers in the workspace are.
 
         Args:
-            scanned: The files the scan has already read; updated in place.
+            scanned: The files the scan has already read, all of them the
+                active layers' own; updated in place.
             scan: Scans one batch of files.
         """
         workspace_files = set(self._resolver.find_all_ivy_files())
+        if scanned >= workspace_files:
+            return
+        # Lazy: core.workspace.context imports the indexer's analysis modules.
+        from ivy_lsp.core.workspace.context import protocol_directories
+
+        real_protocol_dirs = [
+            os.path.realpath(d) for d in protocol_directories(self._workspace_root)
+        ]
+        with self._exports_lock:
+            with_exports = {
+                f for f, info in self._file_export_imports.items() if info.has_exports
+            }
+        seeds = sorted(
+            f
+            for f in scanned
+            if f in with_exports
+            or is_placed_as_test(self._path_below_protocol_root(f, real_protocol_dirs))
+        )
         while not scanned >= workspace_files:
             included: Set[str] = set()
-            for entry_point in self.active_entry_points():
-                included |= self._include_graph.get_transitive_includes(entry_point)
+            for seed in seeds:
+                included |= self._include_graph.get_transitive_includes(seed)
             batch = sorted((included & workspace_files) - scanned)
             if not batch:
                 return
@@ -856,29 +881,51 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         return self._resolver.find_all_ivy_files()
 
     def active_entry_points(self) -> List[str]:
-        """Return the files with exports that the start-up passes treat as tests.
+        """Return the active layers' test entry points, for the start-up bulk compile.
 
-        With a workspace active these are the files with exports that belong to
-        its layers. A file reached only through an include is covered by the
-        passes but is never an entry point, whichever layer it lives in. With
-        no workspace active, every file with exports is one.
+        Only the bulk compile started after the deep index reads this list.
+        The "Recompile all" command reads the requirement graph's
+        ``list_test_entry_points()`` itself, with no layer filter.
+
+        A file is one when its test scope in the requirement graph has the
+        entry-point kind and its own layer is active; with no workspace active
+        every layer is. A verification harness is not one, and neither is the
+        scope of a file in an inactive layer, such as one a test only
+        includes. Empty until the test scopes are computed.
 
         Returns:
-            Absolute paths, in the order the export map holds them.
+            Sorted absolute paths.
         """
         own_files = set(self._resolver.find_all_ivy_files(filter_active=True))
-        with self._exports_lock:
-            return [
-                filepath
-                for filepath, info in self._file_export_imports.items()
-                if info.has_exports and filepath in own_files
-            ]
+        return [
+            filepath
+            for filepath in self._requirement_graph.list_test_entry_points()
+            if filepath in own_files
+        ]
+
+    def active_test_scopes(self) -> List[str]:
+        """Return the active layers' test scopes, where the start-up passes start.
+
+        The files with a test scope of either kind, test entry point or
+        verification harness, read from the requirement graph. A file's own
+        layer must be active; with no workspace active every layer is. Empty
+        until the test scopes are computed.
+
+        Returns:
+            Sorted absolute paths.
+        """
+        own_files = set(self._resolver.find_all_ivy_files(filter_active=True))
+        return sorted(
+            filepath
+            for filepath in self._requirement_graph.list_test_files()
+            if filepath in own_files
+        )
 
     def covered_files(self) -> List[str]:
         """Return the files the start-up passes cover.
 
-        The active workspace's own files, plus the workspace files its entry
-        points include from other layers. With no workspace active this is
+        The active workspace's own files, plus the workspace files its test
+        scopes include from other layers. With no workspace active this is
         every file. Standard-library files are never part of it.
 
         Returns:
@@ -887,8 +934,8 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         covered = set(self._resolver.find_all_ivy_files(filter_active=True))
         workspace_files = set(self._resolver.find_all_ivy_files())
         if not covered >= workspace_files:
-            for entry_point in self.active_entry_points():
-                closure = self._include_graph.get_transitive_includes(entry_point)
+            for test_file in self.active_test_scopes():
+                closure = self._include_graph.get_transitive_includes(test_file)
                 covered |= closure & workspace_files
         return sorted(covered)
 

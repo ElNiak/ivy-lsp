@@ -611,18 +611,29 @@ def handle_analysis_pipeline_detail(
 
 
 def handle_test_feature_matrix(server: IvyServerProtocol) -> Dict[str, Any]:
-    """Return per-test feature availability matrix."""
+    """Return the feature availability of every test scope, with its kind.
+
+    Args:
+        server: The language server.
+
+    Returns:
+        ``{"tests": [...]}``, one entry per test entry point or verification
+        harness: its file, its scope kind, and each feature's availability.
+    """
     if server.indexer is None:
         return {"tests": []}
-    # Thread-safe snapshots via public accessors.
-    export_imports = server.indexer.get_file_export_imports()
+    graph = server.indexer.requirement_graph
+    if graph is None:
+        return {"tests": []}
+    # Snapshots via public accessors. The progress snapshot is taken under the
+    # indexer's progress lock; iter_test_scopes() sorts the graph's scopes
+    # without taking any lock.
+    scopes = graph.iter_test_scopes()
     progress_snap = server.indexer.get_deep_index_progress()
     file_statuses = progress_snap["file_statuses"]
 
     tests = []
-    for filepath, info in export_imports.items():
-        if not info.has_exports:
-            continue
+    for filepath, scope in scopes:
         status = file_statuses.get(filepath)
         deep_ok = status is not None and status.deep_parse_succeeded
         if deep_ok:
@@ -643,7 +654,7 @@ def handle_test_feature_matrix(server: IvyServerProtocol) -> Dict[str, Any]:
                 "codeLens": "unavailable",
                 "rfcCoverage": "unavailable",
             }
-        tests.append({"file": filepath, "features": features})
+        tests.append({"file": filepath, "kind": scope.kind, "features": features})
     return {"tests": tests}
 
 

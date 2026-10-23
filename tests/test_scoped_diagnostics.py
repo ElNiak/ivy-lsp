@@ -98,6 +98,7 @@ def scoped_graph():
         exported_actions=frozenset({"quic.send"}),
         imported_actions=frozenset(),
         tester_role="client",
+        kind="entry_point",
     )
     scope_b = TestScope(
         test_file=fp_test_b,
@@ -105,6 +106,7 @@ def scoped_graph():
         exported_actions=frozenset({"quic.recv"}),
         imported_actions=frozenset(),
         tester_role="server",
+        kind="entry_point",
     )
     model.register_test_scope(scope_a)
     model.register_test_scope(scope_b)
@@ -161,6 +163,7 @@ class TestActiveScopeFiltersUnmonitored:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope_a)
         model.set_active_test(_abs("test_a.ivy"))
@@ -180,6 +183,7 @@ class TestActiveScopeFiltersUnmonitored:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("test_a.ivy"))
@@ -209,6 +213,7 @@ class TestActiveScopeFiltersUnmonitored:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("test_a.ivy"))
@@ -230,6 +235,7 @@ class TestActiveScopeFiltersUnmonitored:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         scope_b = TestScope(
             test_file=_abs("test_b.ivy"),
@@ -237,6 +243,7 @@ class TestActiveScopeFiltersUnmonitored:
             exported_actions=frozenset({"quic.recv"}),
             imported_actions=frozenset(),
             tester_role="server",
+            kind="entry_point",
         )
         model.register_test_scope(scope_a)
         model.register_test_scope(scope_b)
@@ -267,6 +274,7 @@ class TestActiveScopeFiltersUnmonitored:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         indexer = _make_indexer(graph=model)
@@ -300,6 +308,7 @@ class TestScopedDiagnosticMessage:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("test_a.ivy"))
@@ -333,6 +342,7 @@ class TestScopedDiagnosticProperties:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("test_a.ivy"))
@@ -350,6 +360,7 @@ class TestScopedDiagnosticProperties:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("test_a.ivy"))

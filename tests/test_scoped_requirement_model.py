@@ -58,6 +58,7 @@ def scoped_model():
         exported_actions=frozenset({"quic.send"}),
         imported_actions=frozenset(),
         tester_role="client",
+        kind="entry_point",
     )
     scope_b = TestScope(
         test_file="/test/test_b.ivy",
@@ -67,6 +68,7 @@ def scoped_model():
         exported_actions=frozenset({"quic.recv"}),
         imported_actions=frozenset(),
         tester_role="server",
+        kind="entry_point",
     )
     model.register_test_scope(scope_a)
     model.register_test_scope(scope_b)
@@ -184,6 +186,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset({"tls.handshake"}),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -206,6 +209,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -231,6 +235,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -258,6 +263,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -285,6 +291,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -320,6 +327,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset({"tls.handshake"}),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -352,6 +360,7 @@ class TestScopedNctCounts:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -371,6 +380,7 @@ class TestScopeCacheThreadSafety:
             exported_actions=frozenset(["act"]),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -396,6 +406,7 @@ class TestScopeCacheThreadSafety:
             exported_actions=frozenset(["act1"]),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
 
@@ -438,3 +449,93 @@ class TestScopeCacheThreadSafety:
             t.join(timeout=5)
 
         assert not errors, f"Thread safety errors: {errors}"
+
+
+_ENTRY_A = "/p/quic_tests/a_test.ivy"
+_ENTRY_B = "/p/quic_tests/b_test.ivy"
+_HARNESS = "/p/stack/verify.ivy"
+_SHARED = "/p/stack/shared.ivy"
+
+
+def _scope(test_file, closure, kind):
+    return TestScope(
+        test_file=test_file,
+        include_closure=frozenset({test_file, *closure}),
+        exported_actions=frozenset({"quic.send"}),
+        imported_actions=frozenset(),
+        tester_role="unknown",
+        kind=kind,
+    )
+
+
+@pytest.fixture
+def kinded_model():
+    """Two test entry points and one verification harness.
+
+    Entry point B includes the harness; all three include the shared file.
+    """
+    model = ScopedRequirementModel()
+    model.register_test_scope(_scope(_ENTRY_B, {_SHARED, _HARNESS}, "entry_point"))
+    model.register_test_scope(_scope(_HARNESS, {_SHARED}, "harness"))
+    model.register_test_scope(_scope(_ENTRY_A, {_SHARED}, "entry_point"))
+    return model
+
+
+class TestTestEntryPoints:
+    def test_entry_point_is_a_test_entry_point(self, kinded_model):
+        assert kinded_model.is_test_entry_point(_ENTRY_A)
+
+    def test_harness_is_not_a_test_entry_point(self, kinded_model):
+        assert not kinded_model.is_test_entry_point(_HARNESS)
+
+    def test_file_without_a_scope_is_not_a_test_entry_point(self, kinded_model):
+        assert not kinded_model.is_test_entry_point(_SHARED)
+
+    def test_list_holds_only_entry_points_sorted_by_path(self, kinded_model):
+        assert kinded_model.list_test_entry_points() == [_ENTRY_A, _ENTRY_B]
+
+
+class TestEnclosingScopeOfKind:
+    def test_first_by_path_without_an_active_scope(self, kinded_model):
+        scope = kinded_model.enclosing_scope_of_kind(_SHARED, "entry_point")
+        assert scope.test_file == _ENTRY_A
+
+    def test_active_scope_of_that_kind_is_preferred(self, kinded_model):
+        kinded_model.set_active_test(_ENTRY_B)
+        scope = kinded_model.enclosing_scope_of_kind(_SHARED, "entry_point")
+        assert scope.test_file == _ENTRY_B
+
+    def test_active_scope_of_another_kind_is_passed_over(self, kinded_model):
+        kinded_model.set_active_test(_HARNESS)
+        scope = kinded_model.enclosing_scope_of_kind(_SHARED, "entry_point")
+        assert scope.test_file == _ENTRY_A
+
+    def test_active_scope_not_holding_the_file_is_passed_over(self, kinded_model):
+        kinded_model.set_active_test(_ENTRY_A)
+        scope = kinded_model.enclosing_scope_of_kind(_HARNESS, "entry_point")
+        assert scope.test_file == _ENTRY_B
+
+    def test_harness_kind(self, kinded_model):
+        scope = kinded_model.enclosing_scope_of_kind(_SHARED, "harness")
+        assert scope.test_file == _HARNESS
+
+    def test_file_own_scope_is_excluded(self, kinded_model):
+        assert kinded_model.enclosing_scope_of_kind(_HARNESS, "harness") is None
+        assert kinded_model.enclosing_scope_of_kind(_ENTRY_A, "entry_point") is None
+
+    def test_file_in_no_scope(self, kinded_model):
+        assert kinded_model.enclosing_scope_of_kind("/p/x.ivy", "entry_point") is None
+
+
+class TestRemapPathsKeepsKind:
+    @pytest.mark.parametrize("kind", ["entry_point", "harness"])
+    def test_kind_survives_a_remap(self, tmp_path, kind):
+        model = ScopedRequirementModel()
+        relative = "quic_tests/a_test.ivy"
+        model.register_test_scope(_scope(relative, set(), kind))
+
+        model.remap_paths(str(tmp_path))
+
+        (remapped,) = model.list_test_files()
+        assert remapped != relative
+        assert model.get_test_scope(remapped).kind == kind

@@ -115,11 +115,25 @@ def extract_exports_imports_full(
     filepath: str,
     source: str,
 ) -> "ExportImportInfo":
-    """Extract export/import declarations from full AST.
+    """Extract the file's own export/import declarations from its full AST.
 
     Walks ``ast_obj.decls`` looking for ``ExportDecl`` and ``ImportDecl``
-    nodes.  Falls back to light-mode regex extraction if the ``ivy``
-    package is not importable.
+    nodes, and keeps only those located in *filepath* itself: the parser
+    merges every included file's declarations into this AST, and those
+    belong to the included file's own row, so they are skipped here.  An
+    ``instance`` line expands its module's declarations into this file at
+    the ``instance`` line, so those count as the file's own and are kept
+    at that line.  A declaration that carries no file name is kept.
+
+    Falls back to light-mode regex extraction if the ``ivy`` package is
+    not importable.
+
+    Args:
+        ast_obj: The parsed AST of *filepath*, or ``None``.
+        filepath: The path the file was parsed under, spelled exactly as
+            it was given to the parser (declarations are matched to it by
+            ``os.path.abspath``, not by resolved path).
+        source: The file's source text, used by the light-mode fallback.
 
     Returns:
         An ``ExportImportInfo`` with names and 0-based line numbers.
@@ -138,6 +152,7 @@ def extract_exports_imports_full(
 
         return extract_exports_imports_light(source, filepath)
 
+    abs_filepath = os.path.abspath(filepath)
     exports: List[str] = []
     imports: List[str] = []
     export_lines: Dict[str, int] = {}
@@ -145,6 +160,10 @@ def extract_exports_imports_full(
 
     for decl in ast_obj.decls:
         try:
+            if isinstance(
+                decl, (ia.ExportDecl, ia.ImportDecl)
+            ) and is_from_included_file(decl, abs_filepath):
+                continue
             if isinstance(decl, ia.ExportDecl):
                 line = _get_line(decl)
                 for defn in decl.args:

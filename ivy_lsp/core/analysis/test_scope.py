@@ -11,9 +11,94 @@ import os
 from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, FrozenSet, List, Literal, Optional, Set, Tuple
+from pathlib import PurePath
+from typing import (
+    Any,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+    get_args,
+)
 
 from ivy_lsp.core.analysis.requirement_graph import RequirementGraph, RequirementNode
+
+#: What a test scope is the scope of: a test entry point, which is compiled as
+#: a tester, or a verification harness, which is verified and never compiled
+#: as a tester.
+ScopeKind = Literal["entry_point", "harness"]
+
+
+@dataclass(frozen=True)
+class PlacementPattern:
+    """Where a file must sit, and how it must be named, to be placed as a test.
+
+    Attributes:
+        folder_suffix: Some folder on the file's path ends with this.
+        name_part: The file's name contains this.
+    """
+
+    folder_suffix: str
+    name_part: str
+
+
+#: The one test placement rule, read on a path below the protocol root.
+TEST_PLACEMENT = PlacementPattern(folder_suffix="_tests", name_part="_test")
+
+
+def is_placed_as_test(path_below_protocol_root: str) -> bool:
+    """Return True when a file is placed and named as a test.
+
+    Some folder on the path, the file name excluded, ends in
+    ``TEST_PLACEMENT.folder_suffix``, and the file's name contains
+    ``TEST_PLACEMENT.name_part``. Folder names are compared as written: a
+    folder whose name ends in a space does not end in the suffix.
+
+    Args:
+        path_below_protocol_root: The file's path relative to its protocol
+            root, so that folders at or above that root are not read.
+
+    Returns:
+        Whether the file is placed as a test.
+    """
+    parts = PurePath(path_below_protocol_root).parts
+    if not parts or TEST_PLACEMENT.name_part not in parts[-1]:
+        return False
+    return any(folder.endswith(TEST_PLACEMENT.folder_suffix) for folder in parts[:-1])
+
+
+def scope_kind(
+    placed: bool,
+    own_row: Optional[ExportImportInfo],
+    closure_rows: Iterable[ExportImportInfo],
+) -> Optional[ScopeKind]:
+    """Decide whether a file has a test scope, and of which kind.
+
+    The one identity rule: a file is a test entry point when it is placed as a
+    test and some file its includes reach, itself included, has exports; it is
+    a verification harness when it is not a test entry point but has export
+    lines of its own. Both "is a test entry point" (kind ``"entry_point"``)
+    and "has a test scope" (kind not None) are read from this result.
+
+    Args:
+        placed: What :func:`is_placed_as_test` says of the file.
+        own_row: The file's own export/import row, or None when it has none.
+        closure_rows: The rows of the files its includes reach, the file's
+            own row included; files without a row are left out.
+
+    Returns:
+        ``"entry_point"``, ``"harness"``, or None when the file has no scope.
+    """
+    own_exports = own_row is not None and own_row.has_exports
+    if placed and (own_exports or any(row.has_exports for row in closure_rows)):
+        return "entry_point"
+    if own_exports:
+        return "harness"
+    return None
 
 
 @dataclass
@@ -55,13 +140,23 @@ class ExportImportInfo:
 
 @dataclass(frozen=True)
 class TestScope:
-    """Scope of a single Ivy test file."""
+    """Scope of a test entry point or a verification harness.
+
+    Attributes:
+        test_file: The entry point's or the harness's path.
+        include_closure: The file and every file its includes reach.
+        exported_actions: The exports of every file in the closure.
+        imported_actions: The imports of every file in the closure.
+        tester_role: The tester's role, from the closure's behavior files.
+        kind: Whether the file is a test entry point or a harness.
+    """
 
     test_file: str
     include_closure: FrozenSet[str]
     exported_actions: FrozenSet[str]
     imported_actions: FrozenSet[str]
     tester_role: Literal["client", "server", "mim", "unknown"]
+    kind: ScopeKind
 
     def is_action_exported(self, action_name: str) -> bool:
         """Return True if the action is in this scope's exports."""
@@ -81,17 +176,33 @@ class TestScope:
             "exported_actions": sorted(self.exported_actions),
             "imported_actions": sorted(self.imported_actions),
             "file_count": len(self.include_closure),
+            "kind": self.kind,
         }
 
     @classmethod
     def from_dict(cls, d: dict) -> "TestScope":
-        """Deserialize from a plain dictionary."""
+        """Deserialize from a plain dictionary.
+
+        Args:
+            d: A dictionary :meth:`to_dict` wrote.
+
+        Returns:
+            The scope it describes.
+
+        Raises:
+            KeyError: ``d`` has no ``entry_file`` or no ``kind``.
+            ValueError: ``d``'s ``kind`` is not a scope kind.
+        """
+        kind = d["kind"]
+        if kind not in get_args(ScopeKind):
+            raise ValueError(f"unknown test scope kind: {kind!r}")
         return cls(
             test_file=d["entry_file"],
             include_closure=frozenset(d.get("transitive_includes", [])),
             exported_actions=frozenset(d.get("exported_actions", [])),
             imported_actions=frozenset(d.get("imported_actions", [])),
             tester_role=d.get("role", "unknown"),
+            kind=kind,
         )
 
 
@@ -216,6 +327,66 @@ class ScopedRequirementModel(RequirementGraph):
         """Iterate over (test_file, scope) pairs sorted by filename."""
         return sorted(self._test_scopes.items())
 
+    def is_test_entry_point(self, filepath: str) -> bool:
+        """Return True when *filepath* has a test scope of the entry-point kind.
+
+        Args:
+            filepath: The file's path, as its scope is registered.
+
+        Returns:
+            Whether the file is a test entry point.
+        """
+        scope = self._test_scopes.get(filepath)
+        return scope is not None and scope.kind == "entry_point"
+
+    def list_test_entry_points(self) -> List[str]:
+        """Return the path of every test entry point, sorted.
+
+        Returns:
+            The test files whose scope has the entry-point kind; verification
+            harnesses are left out.
+        """
+        with self._lock:
+            return sorted(
+                path
+                for path, scope in self._test_scopes.items()
+                if scope.kind == "entry_point"
+            )
+
+    def enclosing_scope_of_kind(
+        self, filepath: str, kind: ScopeKind
+    ) -> Optional[TestScope]:
+        """Return a scope of *kind* whose include closure holds *filepath*.
+
+        The active scope is preferred when it has that kind and its closure
+        holds the file. Otherwise the answer is the first scope of that kind,
+        by test file path, among the scopes that hold the file, the file's own
+        scope excluded.
+
+        Args:
+            filepath: The file, as it appears in include closures.
+            kind: The kind of scope wanted.
+
+        Returns:
+            The enclosing scope, or None when no scope of that kind holds the
+            file.
+        """
+        with self._lock:
+            active = self.get_active_scope()
+            if (
+                active is not None
+                and active.kind == kind
+                and filepath in active.include_closure
+            ):
+                return active
+            for test_file in sorted(self.get_tests_for_file(filepath)):
+                if test_file == filepath:
+                    continue
+                scope = self._test_scopes.get(test_file)
+                if scope is not None and scope.kind == kind:
+                    return scope
+            return None
+
     def merge_from(self, other: "RequirementGraph") -> None:
         """Merge *other*, carrying its test-scope layer across too.
 
@@ -282,6 +453,7 @@ class ScopedRequirementModel(RequirementGraph):
                         exported_actions=scope.exported_actions,
                         imported_actions=scope.imported_actions,
                         tester_role=scope.tester_role,
+                        kind=scope.kind,
                     )
                 remapped[abs_path] = scope
             self._test_scopes = remapped

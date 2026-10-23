@@ -2,6 +2,7 @@
 
 from unittest.mock import MagicMock
 
+from ivy_lsp.core.analysis.test_scope import TestScope
 from ivy_lsp.core.indexer.workspace_indexer import FileIndexStatus
 from ivy_lsp.lsp.ui.monitoring import (
     handle_deep_index_progress,
@@ -71,31 +72,35 @@ class TestDeepIndexProgressHandler:
         assert result["fileStatuses"] == []
 
 
+_ENTRY = "/ws/protocol-testing/quic/quic_tests/quic_server_test.ivy"
+_HARNESS = "/ws/protocol-testing/quic/quic_stack/quic_verify.ivy"
+
+
+def _scope(test_file, kind):
+    return TestScope(
+        test_file=test_file,
+        include_closure=frozenset({test_file}),
+        exported_actions=frozenset({"quic.send"}),
+        imported_actions=frozenset(),
+        tester_role="unknown",
+        kind=kind,
+    )
+
+
 class TestTestFeatureMatrixHandler:
     def _make_server(self):
         server = MagicMock()
-        from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 
         file_statuses = {
-            "/ws/test1.ivy": FileIndexStatus(
-                filepath="/ws/test1.ivy",
+            _ENTRY: FileIndexStatus(
+                filepath=_ENTRY,
                 shallow_indexed=True,
                 deep_parse_succeeded=True,
             ),
-            "/ws/test2.ivy": FileIndexStatus(
-                filepath="/ws/test2.ivy",
+            _HARNESS: FileIndexStatus(
+                filepath=_HARNESS,
                 shallow_indexed=True,
                 deep_parse_succeeded=False,
-            ),
-        }
-        export_imports = {
-            "/ws/test1.ivy": ExportImportInfo(
-                file="/ws/test1.ivy",
-                exports=["foo"],
-            ),
-            "/ws/test2.ivy": ExportImportInfo(
-                file="/ws/test2.ivy",
-                exports=["bar"],
             ),
         }
         server.indexer = MagicMock()
@@ -108,32 +113,47 @@ class TestTestFeatureMatrixHandler:
             "file_status_count": len(file_statuses),
             "file_statuses": dict(file_statuses),
         }
-        server.indexer.get_file_export_imports.return_value = dict(export_imports)
+        server.indexer.requirement_graph.iter_test_scopes.return_value = [
+            (_ENTRY, _scope(_ENTRY, "entry_point")),
+            (_HARNESS, _scope(_HARNESS, "harness")),
+        ]
         server.full_mode = True
         return server
 
-    def test_returns_entries_for_test_files_only(self):
+    def test_returns_an_entry_for_every_scope(self):
         server = self._make_server()
         result = handle_test_feature_matrix(server)
         assert "tests" in result
         assert len(result["tests"]) == 2
 
+    def test_every_entry_carries_its_scope_kind(self):
+        server = self._make_server()
+        result = handle_test_feature_matrix(server)
+        kinds = {t["file"]: t["kind"] for t in result["tests"]}
+        assert kinds == {_ENTRY: "entry_point", _HARNESS: "harness"}
+
     def test_deep_parsed_file_has_ready_features(self):
         server = self._make_server()
         result = handle_test_feature_matrix(server)
-        test1 = next(t for t in result["tests"] if t["file"] == "/ws/test1.ivy")
-        assert test1["features"]["completion"] == "ready"
-        assert test1["features"]["diagnostics"] == "ready"
+        entry = next(t for t in result["tests"] if t["file"] == _ENTRY)
+        assert entry["features"]["completion"] == "ready"
+        assert entry["features"]["diagnostics"] == "ready"
 
     def test_shallow_only_file_has_degraded_features(self):
         server = self._make_server()
         result = handle_test_feature_matrix(server)
-        test2 = next(t for t in result["tests"] if t["file"] == "/ws/test2.ivy")
-        assert test2["features"]["completion"] == "degraded"
-        assert test2["features"]["diagnostics"] == "unavailable"
+        harness = next(t for t in result["tests"] if t["file"] == _HARNESS)
+        assert harness["features"]["completion"] == "degraded"
+        assert harness["features"]["diagnostics"] == "unavailable"
 
     def test_no_indexer_returns_empty(self):
         server = MagicMock()
         server.indexer = None
+        result = handle_test_feature_matrix(server)
+        assert result["tests"] == []
+
+    def test_no_requirement_graph_returns_empty(self):
+        server = self._make_server()
+        server.indexer.requirement_graph = None
         result = handle_test_feature_matrix(server)
         assert result["tests"] == []

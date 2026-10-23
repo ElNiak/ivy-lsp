@@ -307,13 +307,14 @@ async def _handle_noop(server: Any, params: Any = None) -> None:
 
 
 async def _handle_recompile_all(server: Any, params: Any = None) -> Dict[str, Any]:
-    """Re-trigger bulk compilation for all test entry points.
+    """Re-trigger bulk compilation for every test entry point.
 
-    Validates that the pipeline, compiler manager, scoped requirement
-    model, and test files are available, and that no bulk compilation
-    is already running.  Spawns a daemon thread that calls
-    ``AnalysisPipeline.run_bulk_tier3()`` and returns immediately
-    with the test file count.
+    A bulk compile takes the test entry points only: a verification
+    harness has a test scope but is not compiled.  Validates that the
+    pipeline, compiler manager, scoped requirement model, and entry
+    points are available, and that no bulk compilation is already
+    running.  Runs ``AnalysisPipeline.run_bulk_tier3()`` on an executor
+    thread and returns immediately with the test file count.
     """
     pipeline = getattr(server, "analysis_pipeline", None)
     if pipeline is None:
@@ -334,7 +335,7 @@ async def _handle_recompile_all(server: Any, params: Any = None) -> Dict[str, An
     if not isinstance(graph, ScopedRequirementModel):
         return {"success": False, "error": "Scoped model not available"}
 
-    test_files = graph.list_test_files()
+    test_files = graph.list_test_entry_points()
     if not test_files:
         return {"success": False, "error": "No test files found"}
 

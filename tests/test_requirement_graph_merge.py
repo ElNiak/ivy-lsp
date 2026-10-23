@@ -20,11 +20,12 @@ from ivy_lsp.core.analysis.requirement_graph import (
     RequirementNode,
 )
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
+from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
 
 pytestmark = pytest.mark.unit
 
 ACCEPTABLE_MANIFEST = {
-    "version": 2,  # INDEX_FORMAT_VERSION at HEAD; see index_builder.py
+    "version": INDEX_FORMAT_VERSION,
     "default_parse_tier": "ast",
     "tier1_available": True,
 }
@@ -87,17 +88,18 @@ def test_merge_from_carries_the_test_scope_layer():
     """A plain base-class merge would silently drop every scope but the first."""
     a = ScopedRequirementModel()
     b = ScopedRequirementModel()
-    b._test_scopes["t.ivy"] = TestScope(
-        test_file="t.ivy",
+    b._test_scopes["quic_tests/quic_test.ivy"] = TestScope(
+        test_file="quic_tests/quic_test.ivy",
         include_closure=frozenset(),
         exported_actions=frozenset(),
         imported_actions=frozenset(),
         tester_role="client",
+        kind="entry_point",
     )
 
     a.merge_from(b)
 
-    assert a.has_test_scope("t.ivy")
+    assert a.has_test_scope("quic_tests/quic_test.ivy")
 
 
 def test_merge_from_tolerates_a_graph_with_no_scope_layer():

@@ -77,6 +77,7 @@ def scoped_server():
         exported_actions=frozenset({"quic.send_packet", "quic.send_frame"}),
         imported_actions=frozenset({"tls.handshake"}),
         tester_role="client",
+        kind="entry_point",
     )
     scope_server = TestScope(
         test_file="/workspace/quic_server_test.ivy",
@@ -89,6 +90,7 @@ def scoped_server():
         exported_actions=frozenset({"quic.recv_packet"}),
         imported_actions=frozenset(),
         tester_role="server",
+        kind="entry_point",
     )
     model.register_test_scope(scope_client)
     model.register_test_scope(scope_server)

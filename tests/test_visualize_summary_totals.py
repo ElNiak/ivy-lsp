@@ -173,6 +173,7 @@ def _p_scope(tmp_path, closure_keys):
         exported_actions=frozenset(),
         imported_actions=frozenset(),
         tester_role="unknown",
+        kind="entry_point",
     )
 
 

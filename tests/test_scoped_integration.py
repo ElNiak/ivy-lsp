@@ -73,6 +73,7 @@ class TestTripleCountingEliminated:
             exported_actions=frozenset({"quic.send", "quic.recv"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         client_scope = TestScope(
             test_file="/ws/quic_client_test.ivy",
@@ -86,6 +87,7 @@ class TestTripleCountingEliminated:
             exported_actions=frozenset({"tls.client_hello"}),
             imported_actions=frozenset(),
             tester_role="server",
+            kind="entry_point",
         )
         model.register_test_scope(server_scope)
         model.register_test_scope(client_scope)

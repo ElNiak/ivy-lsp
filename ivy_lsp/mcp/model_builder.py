@@ -737,9 +737,14 @@ def write_protocol_models(
     pre-existing ``.ivy-index/`` dirs that only ``WorkspaceContext.load()``
     created (which in turn required ``manifest.json`` to exist).
 
-    After this function runs, the next ``WorkspaceContext.load()`` will find
-    ``manifest.json`` files and populate ``protocol_indexes``, so each written
-    protocol loads from its own pickle on subsequent startups.
+    Where a manifest already exists, the pickle is written beside it, and the
+    next ``WorkspaceContext.load()`` reads it only when that manifest records
+    the engine's ``INDEX_FORMAT_VERSION``. The stub manifest this function
+    bootstraps records version 1, which is not that format: the load refuses
+    it, so a protocol whose manifest this function bootstraps is not loaded
+    from its pickle on later starts. ``IndexBuilder.check_status()`` reads the
+    stub as ``stale_major``, so an ``ivy_index`` build of all protocols
+    replaces it with a full index.
 
     Args:
         root: Workspace root directory.
@@ -815,9 +820,10 @@ def write_protocol_models(
                     logger.warning("Failed to write %s", gitignore_path, exc_info=True)
 
             # This is a bootstrap, not a rebuild: an IndexBuilder manifest is
-            # always richer (format v2, per-file parse tiers) and replacing it
-            # with this stub both destroys the index and downgrades the format
-            # version, which invalidates every cached entry.
+            # always richer (the engine's INDEX_FORMAT_VERSION, per-file parse
+            # tiers) and replacing it with this stub both destroys the index
+            # and downgrades the format version, which invalidates every
+            # cached entry.
             if has_manifest:
                 logger.debug(
                     "manifest.json already exists for %s; not overwriting", proto

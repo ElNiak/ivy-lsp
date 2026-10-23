@@ -288,13 +288,13 @@ class BulkOrchestrationMixin(_BulkBase):
         the loop is running, else a daemon thread.
 
         The bulk compile starts first, on every path through here, and runs
-        beside the analysis: it reads only the test scopes the deep index
-        left, and its compiles never take the parser lock.  Only
+        beside the analysis: it reads only the active test entry points,
+        and its compiles never take the parser lock.  Only
         ``bulk_compile`` and a shutdown stop it.
 
         The analysis covers the indexer's ``covered_files()``: every
         workspace file when no workspace is active, otherwise the active
-        workspace's own files and what its entry points include.
+        workspace's own files and what its test scopes include.
         ``bulk_analysis`` turns it off, and a cached semantic model whose
         protocol indexes are fresh, or whose changed files are all
         hash-clean, lets it skip.
@@ -590,9 +590,10 @@ class BulkOrchestrationMixin(_BulkBase):
         """Delegate bulk T3 compilation to the analysis pipeline.
 
         Started on a worker of its own by :meth:`_start_bulk_analysis`, the
-        deep index's done-callback, beside the bulk T1+T2 analysis.  It reads
-        only the requirement graph's test scopes, which exist once the deep
-        index has ended, and blocks until submission ends.  Nothing starts
+        deep index's done-callback, beside the bulk T1+T2 analysis.  It
+        compiles only the indexer's active test entry points, read from the
+        requirement graph's test scopes, and blocks until submission ends.
+        A verification harness has a scope but is not compiled.  Nothing starts
         once shutdown is set: the done-callback also fires after a deep index
         that a shutdown stopped.
         """
@@ -620,11 +621,9 @@ class BulkOrchestrationMixin(_BulkBase):
             if not isinstance(graph, ScopedRequirementModel):
                 return
 
-            # A test scope exists for every file with exports the index holds,
-            # including one a test merely includes; only an active entry point
-            # is compiled as a test.
-            entry_points = set(self._indexer.active_entry_points())
-            test_files = [f for f in graph.list_test_files() if f in entry_points]
+            # A bulk compile takes the test entry points of the active layers
+            # only: a verification harness has a scope but is not compiled.
+            test_files = self._indexer.active_entry_points()
             if not test_files:
                 logger.info("No test files found for bulk compilation")
                 return

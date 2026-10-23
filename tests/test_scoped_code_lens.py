@@ -92,6 +92,7 @@ def scoped_graph():
         exported_actions=frozenset({"quic.send"}),
         imported_actions=frozenset(),
         tester_role="client",
+        kind="entry_point",
     )
     scope_b = TestScope(
         test_file=fp_test_b,
@@ -99,6 +100,7 @@ def scoped_graph():
         exported_actions=frozenset({"quic.recv"}),
         imported_actions=frozenset(),
         tester_role="server",
+        kind="entry_point",
     )
     model.register_test_scope(scope_a)
     model.register_test_scope(scope_b)
@@ -279,6 +281,7 @@ class TestNctCodeLensLabels:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("/test.ivy"))
@@ -304,6 +307,7 @@ class TestNctCodeLensLabels:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset({"tls.handshake"}),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("/test.ivy"))
@@ -335,6 +339,7 @@ class TestNctCodeLensLabels:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("/test.ivy"))
@@ -378,6 +383,7 @@ class TestNctCodeLensLabels:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset({"tls.handshake"}),
             tester_role="client",
+            kind="entry_point",
         )
         model.register_test_scope(scope)
         model.set_active_test(_abs("/test.ivy"))

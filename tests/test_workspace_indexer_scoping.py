@@ -385,6 +385,107 @@ class TestScopeComputation:
         assert call_order.index("wire_coverage") < call_order.index("compute_scopes")
 
 
+class TestScopeKindAtTheLiveBuild:
+    """Each scope's kind comes from placement below the protocol root and exports."""
+
+    @staticmethod
+    def _indexer_over(workspace, protocol_dir, rows, edges=()):
+        """Return an indexer whose scopes were computed over *rows*.
+
+        Args:
+            workspace: The workspace root (a pathlib.Path).
+            protocol_dir: The directory the rows' relative paths are under.
+            rows: Relative path -> the file's own exports.
+            edges: (includer, included) pairs of relative paths.
+        """
+        protocol_dir.mkdir(parents=True, exist_ok=True)
+        indexer, _, _ = _make_indexer(str(workspace))
+        indexer._file_export_imports = {
+            str(protocol_dir / rel): _make_export_import_info(
+                str(protocol_dir / rel), exports=exports
+            )
+            for rel, exports in rows.items()
+        }
+        for src, dst in edges:
+            indexer.include_graph.add_edge(
+                str(protocol_dir / src), str(protocol_dir / dst)
+            )
+        indexer._compute_test_scopes()
+        return indexer
+
+    @staticmethod
+    def _kind(indexer, path):
+        scope = indexer.requirement_graph.get_test_scope(str(path))
+        return None if scope is None else scope.kind
+
+    def test_placed_test_whose_base_has_exports_is_an_entry_point(self, tmp_path):
+        quic = tmp_path / "protocol-testing" / "quic"
+        stream = "quic_tests/server_tests/quic_server_test_stream.ivy"
+        base = "quic_tests/server_tests/quic_server_test.ivy"
+        indexer = self._indexer_over(
+            tmp_path, quic, {stream: [], base: ["quic.send"]}, [(stream, base)]
+        )
+
+        assert self._kind(indexer, quic / stream) == "entry_point"
+        assert self._kind(indexer, quic / base) == "entry_point"
+        assert indexer.requirement_graph.get_test_scope(
+            str(quic / stream)
+        ).exported_actions == frozenset({"quic.send"})
+
+    def test_unplaced_name_with_own_exports_is_a_harness(self, tmp_path):
+        bgp = tmp_path / "protocol-testing" / "bgp"
+        harness = "bgp_tests/verification/bgp_verify_error_queue.ivy"
+        indexer = self._indexer_over(tmp_path, bgp, {harness: ["bgp.step"]})
+
+        assert self._kind(indexer, bgp / harness) == "harness"
+
+    def test_test_name_outside_a_tests_folder_is_a_harness(self, tmp_path):
+        tls = tmp_path / "protocol-testing" / "tls"
+        indexer = self._indexer_over(tmp_path, tls, {"tls_stack/tls_test.ivy": ["x"]})
+
+        assert self._kind(indexer, tls / "tls_stack/tls_test.ivy") == "harness"
+
+    def test_a_harness_keeps_its_mirror(self, tmp_path):
+        bgp = tmp_path / "protocol-testing" / "bgp"
+        harness = bgp / "bgp_tests/verification/bgp_verify_error_queue.ivy"
+        indexer = self._indexer_over(
+            tmp_path, bgp, {"bgp_tests/verification/bgp_verify_error_queue.ivy": ["s"]}
+        )
+
+        assert indexer.mirror_registry.get_by_entry_file(str(harness)) is not None
+
+    def test_placed_test_without_exports_anywhere_has_no_scope(self, tmp_path):
+        quic = tmp_path / "protocol-testing" / "quic"
+        lone = "quic_tests/server_tests/quic_server_test_lone.ivy"
+        indexer = self._indexer_over(
+            tmp_path,
+            quic,
+            {lone: [], "quic_stack/lib.ivy": []},
+            [(lone, "quic_stack/lib.ivy")],
+        )
+
+        assert self._kind(indexer, quic / lone) is None
+
+    def test_tests_folders_at_or_above_the_protocol_root_do_not_count(self, tmp_path):
+        workspace = tmp_path / "outer_tests" / "ws"
+        proto = workspace / "protocol-testing" / "proto_tests"
+        indexer = self._indexer_over(workspace, proto, {"stack/stack_test.ivy": ["x"]})
+
+        assert self._kind(indexer, proto / "stack/stack_test.ivy") == "harness"
+
+    def test_file_under_no_protocol_directory_is_placed_from_the_workspace_root(
+        self, tmp_path
+    ):
+        (tmp_path / "protocol-testing" / "quic").mkdir(parents=True)
+        indexer = self._indexer_over(
+            tmp_path, tmp_path / "scratch_tests", {"probe_test.ivy": ["x"]}
+        )
+
+        assert self._kind(indexer, tmp_path / "scratch_tests/probe_test.ivy") == (
+            "entry_point"
+        )
+
+
 # ===================================================================
 # TestReindexInvalidation
 # ===================================================================
@@ -424,6 +525,7 @@ class TestReindexInvalidation:
             exported_actions=frozenset({"quic.send"}),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         indexer.requirement_graph.register_test_scope(scope)
         indexer.requirement_graph.get_scoped_requirements(test_f)

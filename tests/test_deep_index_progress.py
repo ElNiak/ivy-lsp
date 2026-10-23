@@ -111,6 +111,9 @@ class TestWorkspaceIndexerProgressTracking:
             file=str(f),
             exports=["foo"],
         )
+        # The deep index starts from the test scopes, computed before it as
+        # every start-up path does.
+        idx._compute_test_scopes()
 
         with patch(
             "ivy_lsp.core.parsing.ast_to_symbols.ast_to_symbols", return_value=[]

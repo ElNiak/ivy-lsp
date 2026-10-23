@@ -268,15 +268,33 @@ class WorkspaceContext:
     ) -> Optional[ProtocolIndex]:
         """Load a single protocol's index from its ``.ivy-index/`` directory.
 
-        Returns ``None`` if the manifest is missing or corrupt.
+        Returns ``None`` if the manifest is missing or corrupt, or if it
+        records a stored-index format other than the engine's own; the
+        format is checked before any other artifact is read, so an index of
+        another format never reaches the scope or pickle loaders.
         All other artifacts are optional and default to empty on failure.
         """
+        from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
+
         # 1. manifest.json (required)
         manifest = _load_json(os.path.join(index_dir, "manifest.json"))
         if manifest is None:
             logger.warning(
                 "Skipping protocol %s: manifest.json missing or corrupt in %s",
                 protocol,
+                index_dir,
+            )
+            return None
+
+        found_version = manifest.get("version")
+        if found_version != INDEX_FORMAT_VERSION:
+            logger.warning(
+                "Skipping protocol %s: its stored index has format version %s, "
+                "this engine reads version %s; the index was not loaded and "
+                "must be rebuilt with ivy_index (%s)",
+                protocol,
+                found_version,
+                INDEX_FORMAT_VERSION,
                 index_dir,
             )
             return None

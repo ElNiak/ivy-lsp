@@ -59,8 +59,8 @@ class FakeIndexer:
         self.requirement_graph = graph
 
     def active_entry_points(self):
-        """Every registered test file: these tests set no active workspace."""
-        return self.requirement_graph.list_test_files()
+        """Every test entry point: these tests set no active workspace."""
+        return self.requirement_graph.list_test_entry_points()
 
 
 class _NullAdapter:
@@ -94,6 +94,7 @@ class TestBulkCompilationViaPipeline:
                     exported_actions=frozenset(["ext:send"]),
                     imported_actions=frozenset(),
                     tester_role="client",
+                    kind="entry_point",
                 )
                 graph.register_test_scope(scope)
 

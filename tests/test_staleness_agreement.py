@@ -19,9 +19,9 @@ import os
 
 from ivy_lsp.core.workspace.context import WorkspaceContext
 from ivy_lsp.core.workspace.detection import WorkspaceConfig
-from ivy_lsp.lsp.index_builder import IndexBuilder
+from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, IndexBuilder
 
-EMPTY_MANIFEST = {"version": 2, "files": {}}
+EMPTY_MANIFEST = {"version": INDEX_FORMAT_VERSION, "files": {}}
 
 
 def _make_protocol(tmp_path, with_source: bool):
@@ -131,7 +131,7 @@ def _make_indexed_protocol(
     index_dir = proto_dir / ".ivy-index"
     index_dir.mkdir()
     (index_dir / "manifest.json").write_text(
-        json.dumps({"version": 2, "files": {"main.ivy": meta}})
+        json.dumps({"version": INDEX_FORMAT_VERSION, "files": {"main.ivy": meta}})
     )
     return proto_dir
 

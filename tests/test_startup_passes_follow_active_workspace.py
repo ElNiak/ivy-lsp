@@ -1,12 +1,16 @@
 """A Language Server's start-up passes follow the active workspace.
 
-With a workspace set, the first scan, the deep index, the bulk analysis and the
-bulk compile cover the active entry points and what they include. An entry point
-is a file with exports whose own layer is active. A file reached only through an
-include is covered whichever layer it lives in, and is never an entry point. With
-no workspace set, every pass covers every file.
+With a workspace set, the first scan, the deep index and the bulk analysis cover
+the active test scopes and what they include; the bulk compile, the start-up's
+and "Recompile all"'s, takes only the test entry points. A test scope is active
+when its file's own layer is active. A test placed in a ``_tests`` folder whose
+include closure has exports is an entry point; a file with export lines of its
+own that is not one is a verification harness, with a scope but no compile. A
+file reached only through an include is covered whichever layer it lives in, and
+is never an active scope. With no workspace set, every pass covers every file.
 """
 
+import asyncio
 import logging
 import threading
 from dataclasses import dataclass
@@ -17,6 +21,7 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
+from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
@@ -24,12 +29,15 @@ from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace, selection_f
 from ivy_lsp.core.workspace.context import WorkspaceContext
 from ivy_lsp.core.workspace.detection import WorkspaceConfig, WorkspaceLayer
 from ivy_lsp.infra.config import reset_config
+from ivy_lsp.lsp.commands_extended import register_extended_commands
+from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
 from ivy_lsp.lsp.server import IvyLanguageServer
 
 _GROUPS = {"apt": {"apt", "apt_tests"}, "bgp": {"bgp"}}
 
-# Short name -> (path under the workspace root, body). A file with an ``export``
-# line is a candidate entry point.
+# Short name -> (path under the workspace root, body). A file in a ``_tests``
+# folder whose closure has an ``export`` line is a test entry point; any other
+# file with an ``export`` line of its own is a verification harness.
 _FILES = {
     "quic_types": (
         "protocol-testing/quic/quic_stack/quic_types.ivy",
@@ -44,6 +52,11 @@ _FILES = {
         "protocol-testing/quic/quic_stack/quic_shim.ivy",
         "include quic_types\naction shim_send\nexport shim_send\n",
     ),
+    # A library file with an export that only apt_probe_test includes.
+    "quic_probe": (
+        "protocol-testing/quic/quic_stack/quic_probe.ivy",
+        "action probe_send\nexport probe_send\n",
+    ),
     # Included only by a file no entry point includes.
     "quic_unused": (
         "protocol-testing/quic/quic_stack/quic_unused.ivy",
@@ -57,6 +70,7 @@ _FILES = {
         "protocol-testing/apt/apt_stack/apt_model.ivy",
         "include quic_frame\ninclude quic_shim\ninclude fake_std\ntype apt_model\n",
     ),
+    # Not placed as a test, with an export of its own: a verification harness.
     "apt_entry": (
         "protocol-testing/apt/apt_stack/apt_entry.ivy",
         "include apt_model\naction apt_run\nexport apt_run\n",
@@ -69,9 +83,14 @@ _FILES = {
         "protocol-testing/apt/apt_tests/apt_attack_test.ivy",
         "include apt_model\naction apt_attack\nexport apt_attack\n",
     ),
+    # A placed test whose only exports sit in a dependency layer.
+    "apt_probe_test": (
+        "protocol-testing/apt/apt_tests/apt_probe_test.ivy",
+        "include quic_probe\ntype apt_probe\n",
+    ),
     "bgp_fsm": ("protocol-testing/bgp/bgp_fsm.ivy", "type bgp_state\n"),
     "bgp_test": (
-        "protocol-testing/bgp/bgp_open_test.ivy",
+        "protocol-testing/bgp/bgp_tests/bgp_open_test.ivy",
         "include bgp_fsm\naction bgp_run\nexport bgp_run\n",
     ),
 }
@@ -80,11 +99,15 @@ _APT_COVERED = (
     "apt_entry",
     "apt_model",
     "apt_orphan",
+    "apt_probe_test",
     "apt_test",
     "quic_frame",
+    "quic_probe",
     "quic_shim",
     "quic_types",
 )
+_APT_SCOPES = ("apt_entry", "apt_probe_test", "apt_test")
+_APT_ENTRY_POINTS = ("apt_probe_test", "apt_test")
 
 
 @dataclass
@@ -195,7 +218,42 @@ def _bare_server(indexer: Optional[WorkspaceIndexer] = None) -> IvyLanguageServe
     return server
 
 
-# -- Entry points -------------------------------------------------------------
+class _CommandHost:
+    """The server surface the extended commands read; it records their handlers."""
+
+    def __init__(self, indexer: WorkspaceIndexer) -> None:
+        self.indexer = indexer
+        self.analysis_pipeline = MagicMock()
+        self.analysis_pipeline.get_pipeline_state.return_value = {}
+        self.bulk_analysis_cancel = threading.Event()
+        self.handlers: Dict[str, object] = {}
+
+    def feature(self, name: str):
+        def _register(handler):
+            self.handlers[name] = handler
+            return handler
+
+        return _register
+
+    def _make_progress_callback(self, *_args, **_kwargs):
+        return None
+
+
+def _record_the_deep_index_start(indexer: WorkspaceIndexer, monkeypatch):
+    """Replace the deep index with a record of the scopes it would start from."""
+    seen: Dict[str, List[str]] = {}
+    started = threading.Event()
+
+    def _record() -> None:
+        seen["scopes"] = sorted(indexer.active_test_scopes())
+        seen["entry_points"] = sorted(indexer.active_entry_points())
+        started.set()
+
+    monkeypatch.setattr(indexer, "_deep_index_from_tests", _record)
+    return seen, started
+
+
+# -- Entry points and test scopes ---------------------------------------------
 
 
 def test_with_a_workspace_set_the_entry_points_are_its_own(layered):
@@ -209,18 +267,58 @@ def test_an_entry_point_is_chosen_by_its_own_layer(layered):
     layered.activate("apt")
     indexer = layered.indexer()
     assert layered.files["quic_shim"] in _scanned(indexer)
-    assert sorted(indexer.active_entry_points()) == layered.paths(
-        "apt_entry", "apt_test"
-    )
+    assert sorted(indexer.active_entry_points()) == layered.paths(*_APT_ENTRY_POINTS)
 
 
-def test_with_no_workspace_set_every_file_with_exports_is_an_entry_point(layered):
+def test_a_harness_of_an_active_layer_is_a_test_scope_not_an_entry_point(layered):
+    layered.activate("apt")
+    indexer = layered.indexer()
+    assert layered.files["apt_entry"] in indexer.active_test_scopes()
+    assert layered.files["apt_entry"] not in indexer.active_entry_points()
+    assert sorted(indexer.active_test_scopes()) == layered.paths(*_APT_SCOPES)
+
+
+def test_a_scope_of_an_inactive_layer_is_neither_active(layered):
+    layered.activate("apt")
+    indexer = layered.indexer()
+    assert indexer.requirement_graph.has_test_scope(layered.files["quic_shim"])
+    assert layered.files["quic_shim"] not in indexer.active_test_scopes()
+    assert layered.files["quic_shim"] not in indexer.active_entry_points()
+
+
+def test_with_no_workspace_set_every_test_scope_is_active_and_every_file_covered(
+    layered,
+):
     indexer = layered.indexer()
     assert sorted(indexer.active_entry_points()) == layered.paths(
-        "apt_entry", "apt_test", "bgp_test", "quic_shim", "quic_test"
+        "apt_probe_test", "apt_test", "bgp_test", "quic_test"
+    )
+    assert sorted(indexer.active_test_scopes()) == layered.paths(
+        "apt_entry",
+        "apt_probe_test",
+        "apt_test",
+        "bgp_test",
+        "quic_probe",
+        "quic_shim",
+        "quic_test",
     )
     assert indexer.covered_files() == layered.paths(*_FILES)
     assert _scanned(indexer) == layered.paths(*_FILES)
+
+
+def test_a_placed_test_whose_exports_all_sit_in_a_dependency_layer_is_an_entry_point(
+    layered,
+):
+    """The scan reaches the dependency before any row says the test has exports."""
+    layered.activate("apt")
+    indexer = WorkspaceIndexer(
+        str(layered.root), FallbackOnlyParser(), layered.resolver
+    )
+
+    indexer.index_workspace()
+
+    assert layered.files["quic_probe"] in _scanned(indexer)
+    assert layered.files["apt_probe_test"] in indexer.active_entry_points()
 
 
 # -- The first scan -----------------------------------------------------------
@@ -231,8 +329,8 @@ def test_the_first_scan_of_a_self_contained_group_is_its_own_files(layered):
     assert _scanned(layered.indexer()) == layered.paths("bgp_fsm", "bgp_test")
 
 
-def test_the_first_scan_reaches_what_the_active_entry_points_include(layered):
-    """Two hops into a dependency layer, and nothing no entry point includes."""
+def test_the_first_scan_reaches_what_the_active_tests_include(layered):
+    """Two hops into a dependency layer, and nothing no active test includes."""
     layered.activate("apt")
     indexer = layered.indexer()
     closure = indexer._include_graph.get_transitive_includes(layered.files["apt_test"])
@@ -249,7 +347,7 @@ def test_the_covered_files_are_the_active_layers_and_the_included_files(layered)
 # -- The deep index -----------------------------------------------------------
 
 
-def test_the_deep_index_parses_the_active_entry_points_only(layered, monkeypatch):
+def test_the_deep_index_parses_the_active_test_scopes_only(layered, monkeypatch):
     monkeypatch.setenv("IVY_LSP_PARSE_WORKERS", "1")
     reset_config()
     layered.activate("bgp")
@@ -277,8 +375,53 @@ def test_the_deep_index_leaves_out_an_included_file_with_exports(layered, monkey
     indexer._deep_index_from_tests_impl()
 
     parsed = sorted(call.args[1] for call in parser.parse.call_args_list)
-    assert parsed == layered.paths("apt_entry", "apt_test")
-    assert indexer._deep_index_progress.total_test_files == 2
+    assert parsed == layered.paths(*_APT_SCOPES)
+    assert indexer._deep_index_progress.total_test_files == 3
+
+
+def test_the_deep_index_starts_after_the_test_scopes_are_computed(layered, monkeypatch):
+    layered.activate("apt")
+    parser = MagicMock()
+    indexer = WorkspaceIndexer(str(layered.root), parser, layered.resolver)
+    seen, started = _record_the_deep_index_start(indexer, monkeypatch)
+
+    indexer.index_workspace()
+
+    assert started.wait(10), "the deep index never started"
+    assert seen["scopes"] == layered.paths(*_APT_SCOPES)
+    assert seen["entry_points"] == layered.paths(*_APT_ENTRY_POINTS)
+
+
+def test_the_offline_loader_computes_test_scopes_before_its_deep_index(
+    layered, monkeypatch
+):
+    layered.activate("apt")
+    indexer = WorkspaceIndexer(str(layered.root), MagicMock(), layered.resolver)
+    seen, started = _record_the_deep_index_start(indexer, monkeypatch)
+    protocol_dir = layered.root / "protocol-testing" / "apt"
+    rows = {
+        "apt_stack/apt_entry.ivy": ["apt_run"],
+        "apt_tests/apt_attack_test.ivy": ["apt_attack"],
+    }
+    stored = SimpleNamespace(
+        index_dir=str(protocol_dir / ".ivy-index"),
+        symbols={},
+        includes=SimpleNamespace(to_edges=dict),
+        exports={
+            rel: ExportImportInfo(file=rel, exports=exports)
+            for rel, exports in rows.items()
+        },
+        requirement_graph=None,
+        semantic_model=None,
+    )
+
+    populate_from_offline_index(
+        SimpleNamespace(protocol_indexes={"apt": stored}), indexer
+    )
+
+    assert started.wait(10), "the deep index never started"
+    assert seen["scopes"] == layered.paths("apt_entry", "apt_test")
+    assert seen["entry_points"] == layered.paths("apt_test")
 
 
 # -- The bulk passes ----------------------------------------------------------
@@ -311,17 +454,32 @@ def test_the_bulk_analysis_is_handed_the_covered_files(layered):
 
 
 def test_the_bulk_compile_takes_the_active_entry_points_only(layered):
+    """A harness of the active layers, like an included scope, is not compiled."""
     layered.activate("apt")
     indexer = layered.indexer()
     graph = indexer.requirement_graph
     assert graph.has_test_scope(layered.files["quic_shim"])  # a scope, not a test
+    assert graph.has_test_scope(layered.files["apt_entry"])  # a harness
     server = _bare_server(indexer)
 
     with patch.object(server, "_make_progress_callback", return_value=None):
         server._start_bulk_compilation_via_pipeline()
 
     handed = server._analysis_pipeline.run_bulk_tier3.call_args.args[0]
-    assert sorted(handed) == layered.paths("apt_entry", "apt_test")
+    assert sorted(handed) == layered.paths(*_APT_ENTRY_POINTS)
+
+
+def test_recompile_all_compiles_the_test_entry_points_only(layered):
+    layered.activate("apt")
+    host = _CommandHost(layered.indexer())
+    assert host.indexer.requirement_graph.has_test_scope(layered.files["apt_entry"])
+    register_extended_commands(host)
+
+    reply = asyncio.run(host.handlers["ivy/recompileAll"]())
+
+    assert reply["testFileCount"] == 2
+    handed = host.analysis_pipeline.run_bulk_tier3.call_args.args[0]
+    assert sorted(handed) == layered.paths(*_APT_ENTRY_POINTS)
 
 
 # -- The selection reaches the resolver ---------------------------------------

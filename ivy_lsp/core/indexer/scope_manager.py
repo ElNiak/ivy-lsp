@@ -23,7 +23,12 @@ from ivy_lsp.core.analysis.requirement_extractor import (
     extract_exports_imports_full,
     extract_requirements,
 )
-from ivy_lsp.core.analysis.test_scope import TestScope, detect_test_role
+from ivy_lsp.core.analysis.test_scope import (
+    TestScope,
+    detect_test_role,
+    is_placed_as_test,
+    scope_kind,
+)
 from ivy_lsp.core.parsing.symbols import IvySymbol
 
 if TYPE_CHECKING:
@@ -420,8 +425,8 @@ class ScopeManagerMixin(_ScopeManagerBase):
     def get_endpoint_mirrors_for_file(self, filepath: str) -> List[str]:
         """Return sorted endpoint mirror test files whose scope includes *filepath*.
 
-        An endpoint mirror test is a test entry point (file with exports)
-        whose transitive include closure contains *filepath*.
+        An endpoint mirror test is a test entry point or a verification
+        harness whose transitive include closure contains *filepath*.
         """
         abs_path = os.path.abspath(filepath)
         return sorted(self._requirement_graph.get_tests_for_file(abs_path))
@@ -567,31 +572,69 @@ class ScopeManagerMixin(_ScopeManagerBase):
         """
         self._requirement_graph.wire_coverage_edges(keys_by_protocol_dir)
 
+    def _path_below_protocol_root(
+        self, filepath: str, real_protocol_dirs: List[str]
+    ) -> str:
+        """Return *filepath* relative to the protocol directory that holds it.
+
+        A file under no protocol directory is read relative to the workspace
+        root, which covers a workspace that is itself one protocol directory.
+
+        Args:
+            filepath: An absolute file path.
+            real_protocol_dirs: The workspace's protocol directories, each
+                symlink-resolved.
+
+        Returns:
+            The relative path test placement is read on.
+        """
+        from ivy_lsp.core.semantic.rfc_annotations import owning_protocol_dir
+
+        root = owning_protocol_dir(filepath, real_protocol_dirs)
+        if root is None:
+            root = os.path.realpath(self._workspace_root)
+        return os.path.relpath(os.path.realpath(filepath), root)
+
     def _compute_test_scopes(self, dirty_files: Optional[set] = None) -> None:
-        """Build a TestScope for each file that has exports and register it.
+        """Build and register a TestScope for each test entry point and harness.
+
+        Every file with an export/import row is judged by ``scope_kind``: a
+        file placed as a test whose include closure has exports is a test
+        entry point, and an unplaced file with export lines of its own is a
+        verification harness. Placement is read on the file's path relative
+        to its protocol directory; a file under no protocol directory is read
+        relative to the workspace root. Each scope also gets a mirror.
 
         Args:
             dirty_files: If provided, only invalidate mirror-scope cache
                 entries for files in the transitive scope of dirty files'
                 test scopes. If None, clear the entire cache (full rebuild).
         """
+        # Lazy: core.workspace.context imports the indexer's analysis modules.
+        from ivy_lsp.core.workspace.context import protocol_directories
+
+        real_protocol_dirs = [
+            os.path.realpath(d) for d in protocol_directories(self._workspace_root)
+        ]
         self._mirror_registry.clear()
         with self._exports_lock:
-            export_items = list(self._file_export_imports.items())
-        for filepath, info in export_items:
-            if not info.has_exports:
-                continue
-
+            export_rows = dict(self._file_export_imports)
+        for filepath, info in export_rows.items():
             closure = {filepath}
             closure |= self._include_graph.get_transitive_includes(filepath)
+            closure_rows = [export_rows[f] for f in closure if f in export_rows]
+            placed = is_placed_as_test(
+                self._path_below_protocol_root(filepath, real_protocol_dirs)
+            )
+            kind = scope_kind(placed, info, closure_rows)
+            if kind is None:
+                continue
 
             all_exports: list = []
             all_imports: list = []
-            for f in closure:
-                f_info = self._file_export_imports.get(f)
-                if f_info is not None:
-                    all_exports.extend(f_info.exports)
-                    all_imports.extend(f_info.imports)
+            for f_info in closure_rows:
+                all_exports.extend(f_info.exports)
+                all_imports.extend(f_info.imports)
 
             frozen_closure = frozenset(closure)
             scope = TestScope(
@@ -600,6 +643,7 @@ class ScopeManagerMixin(_ScopeManagerBase):
                 exported_actions=frozenset(all_exports),
                 imported_actions=frozenset(all_imports),
                 tester_role=detect_test_role(frozen_closure),
+                kind=kind,
             )
             self._requirement_graph.register_test_scope(scope)
             tester_role = scope.tester_role

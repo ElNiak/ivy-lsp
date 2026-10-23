@@ -22,6 +22,8 @@ import os
 import pickle
 from pathlib import Path
 
+from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
+
 IVY_SOURCE = "#lang ivy1.7\ntype t\n"
 
 
@@ -51,7 +53,7 @@ def build_protocol_tree(tmp_path: Path) -> Path:
     (bgp_index / "manifest.json").write_text(
         json.dumps(
             {
-                "version": 2,
+                "version": INDEX_FORMAT_VERSION,
                 "protocol": "bgp",
                 "files": {"bgp_types.ivy": {"mtime": os.path.getmtime(bgp_source)}},
             }

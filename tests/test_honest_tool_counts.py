@@ -382,7 +382,7 @@ def test_health_formatter_without_a_basis_prints_the_bare_count():
 
 
 def _index(root, protocol: str) -> None:
-    from ivy_lsp.lsp.index_builder import IndexBuilder
+    from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, IndexBuilder
 
     proto_dir = root / "protocol-testing" / protocol
     index_dir = proto_dir / ".ivy-index"
@@ -392,7 +392,9 @@ def _index(root, protocol: str) -> None:
         for p in proto_dir.glob("*.ivy")
     }
     (index_dir / "manifest.json").write_text(
-        json.dumps({"version": 2, "protocol": protocol, "files": files})
+        json.dumps(
+            {"version": INDEX_FORMAT_VERSION, "protocol": protocol, "files": files}
+        )
     )
     assert IndexBuilder(str(root), None).check_status(str(proto_dir))["status"] == (
         "fresh"

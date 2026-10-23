@@ -54,6 +54,7 @@ def _make_mock_workspace_context(
         exported_actions=frozenset({"app.send"}),
         imported_actions=frozenset({"app.recv"}),
         tester_role=tester_role,
+        kind="entry_point",
     )
     ws = MagicMock()
     ws.get_test_scope.side_effect = lambda name: scope if name == test_name else None

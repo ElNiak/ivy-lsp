@@ -46,6 +46,7 @@ def _scoped_graph(files: List[str]):
                 exported_actions=frozenset(),
                 imported_actions=frozenset(),
                 tester_role="client",
+                kind="entry_point",
             )
         )
     return graph

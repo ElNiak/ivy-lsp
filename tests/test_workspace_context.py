@@ -19,6 +19,7 @@ from ivy_lsp.core.workspace.context import (
     _load_pickle,
     _load_scopes,
 )
+from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -28,7 +29,13 @@ from ivy_lsp.core.workspace.context import (
 SENTINEL_SOURCE = "_fixture_sentinel.ivy"
 
 
-def _make_manifest(tmp_path, protocol, files_meta=None, with_source=True):
+def _make_manifest(
+    tmp_path,
+    protocol,
+    files_meta=None,
+    with_source=True,
+    version=INDEX_FORMAT_VERSION,
+):
     """Create a minimal .ivy-index directory with manifest.json.
 
     Args:
@@ -38,6 +45,8 @@ def _make_manifest(tmp_path, protocol, files_meta=None, with_source=True):
         with_source: Give the protocol directory one ``.ivy`` source (a sentinel
             unless the test already placed one). Pass False for a source-less
             (``empty``) protocol.
+        version: The stored-index format the manifest claims. The loader
+            refuses any format but the engine's own.
 
     Returns:
         Path to the .ivy-index directory.
@@ -48,7 +57,7 @@ def _make_manifest(tmp_path, protocol, files_meta=None, with_source=True):
 
     manifest = {
         "protocol": protocol,
-        "version": 1,
+        "version": version,
         "created": time.time(),
     }
     if files_meta is not None:
@@ -117,7 +126,13 @@ def _make_pickle_gz(path, obj):
 
 
 def _scope_dict(
-    test_name, entry_file, includes=None, exports=None, imports=None, role="unknown"
+    test_name,
+    entry_file,
+    includes=None,
+    exports=None,
+    imports=None,
+    role="unknown",
+    kind="entry_point",
 ):
     """Create a scope dict matching TestScope.from_dict() format."""
     return {
@@ -128,6 +143,7 @@ def _scope_dict(
         "exported_actions": exports or [],
         "imported_actions": imports or [],
         "file_count": len(includes or []),
+        "kind": kind,
     }
 
 
@@ -242,6 +258,77 @@ class TestLoadWithValidIndex:
         assert "test_a" in idx.scopes
         assert "test_b" in idx.scopes
         assert idx.scopes["test_a"].tester_role == "server"
+
+
+# ---------------------------------------------------------------------------
+# Test: the stored-index format gate
+# ---------------------------------------------------------------------------
+
+
+class TestStoredIndexFormatGate:
+    """An index stored in another format is never loaded."""
+
+    OLD_FORMAT = INDEX_FORMAT_VERSION - 1
+
+    def test_an_index_of_another_format_is_not_loaded(self, ws, caplog):
+        _make_manifest(ws, "quic", version=self.OLD_FORMAT)
+
+        with caplog.at_level("WARNING", logger="ivy_lsp.core.workspace.context"):
+            ctx = WorkspaceContext.load(str(ws))
+
+        assert "quic" not in ctx.protocol_indexes
+        gate_warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.levelname == "WARNING" and "format version" in r.getMessage()
+        ]
+        assert len(gate_warnings) == 1
+        message = gate_warnings[0]
+        assert "quic" in message
+        assert str(self.OLD_FORMAT) in message
+        assert str(INDEX_FORMAT_VERSION) in message
+        assert "not loaded" in message
+        assert "ivy_index" in message
+        assert "live scan" not in message
+
+    def test_a_manifest_without_a_format_is_not_loaded(self, ws):
+        index_dir = _make_manifest(ws, "quic")
+        manifest = json.loads((index_dir / "manifest.json").read_text())
+        del manifest["version"]
+        (index_dir / "manifest.json").write_text(json.dumps(manifest))
+
+        ctx = WorkspaceContext.load(str(ws))
+
+        assert "quic" not in ctx.protocol_indexes
+
+    def test_an_index_of_the_engines_format_loads(self, ws, caplog):
+        _make_manifest(ws, "quic", version=INDEX_FORMAT_VERSION)
+
+        with caplog.at_level("WARNING", logger="ivy_lsp.core.workspace.context"):
+            ctx = WorkspaceContext.load(str(ws))
+
+        assert "quic" in ctx.protocol_indexes
+        assert not [r for r in caplog.records if "format version" in r.getMessage()]
+
+    def test_the_gate_runs_before_any_pickle_is_read(self, ws):
+        index_dir = _make_manifest(ws, "quic", version=self.OLD_FORMAT)
+        pickle_path = index_dir / "requirement_graph.pickle.gz"
+        pickle_path.write_bytes(b"an old format this engine cannot unpickle")
+
+        WorkspaceContext.load(str(ws))
+
+        assert pickle_path.read_bytes() == (
+            b"an old format this engine cannot unpickle"
+        )
+        assert not list(index_dir.glob("*.corrupt-*"))
+
+    def test_another_protocols_index_still_loads(self, ws):
+        _make_manifest(ws, "quic", version=self.OLD_FORMAT)
+        _make_manifest(ws, "apt", version=INDEX_FORMAT_VERSION)
+
+        ctx = WorkspaceContext.load(str(ws))
+
+        assert sorted(ctx.protocol_indexes) == ["apt"]
 
 
 # ---------------------------------------------------------------------------

@@ -27,6 +27,7 @@ import pytest
 from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
 from ivy_lsp.core.workspace import context as context_module
 from ivy_lsp.core.workspace.context import WorkspaceContext, _load_pickle
+from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
 
 pytestmark = pytest.mark.unit
 
@@ -214,7 +215,7 @@ def test_the_loader_quarantines_a_truncated_model_and_keeps_the_protocol(tmp_pat
     (index_dir / "manifest.json").write_text(
         json.dumps(
             {
-                "version": 1,
+                "version": INDEX_FORMAT_VERSION,
                 "created": time.time(),
                 "files": {"types.ivy": {"mtime": os.path.getmtime(source)}},
             }

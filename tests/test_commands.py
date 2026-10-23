@@ -652,6 +652,7 @@ def _make_scoped_server(
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="unknown",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
     if active_test is not None:
@@ -764,6 +765,7 @@ class TestShowModelRedirection:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
@@ -798,6 +800,7 @@ class TestShowModelRedirection:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
@@ -834,6 +837,7 @@ class TestShowModelRedirection:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
@@ -869,6 +873,7 @@ class TestShowModelRedirection:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
@@ -917,6 +922,7 @@ class TestShowModelRedirection:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
@@ -951,6 +957,7 @@ class TestVerifyRedirection:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
@@ -995,6 +1002,7 @@ class TestVerifyRedirection:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
@@ -1031,6 +1039,7 @@ class TestVerifyRedirection:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
@@ -1070,6 +1079,7 @@ class TestCompileRedirection:
             exported_actions=frozenset(),
             imported_actions=frozenset(),
             tester_role="client",
+            kind="entry_point",
         )
         graph.register_test_scope(scope)
         server.indexer.requirement_graph = graph
@@ -1155,6 +1165,7 @@ class TestVerifyPublishesOnlyTheDocumentsDiagnostics:
                 exported_actions=frozenset(),
                 imported_actions=frozenset(),
                 tester_role="client",
+                kind="entry_point",
             )
         )
         server.indexer.requirement_graph = graph

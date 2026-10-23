@@ -15,6 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
+
 # A minimal but syntactically valid Ivy module: one export action with a
 # require statement wrapped across two physical lines (between "require"
 # and the terminating ";"), reusing the shape of WRAPPED_REQUIRE_SOURCE in
@@ -220,7 +222,11 @@ class TestOfflineGraphIsAcceptable:
     def test_matching_manifest_accepted_when_tier1_here(self):
         from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
 
-        manifest = {"version": 2, "default_parse_tier": "ast", "tier1_available": True}
+        manifest = {
+            "version": INDEX_FORMAT_VERSION,
+            "default_parse_tier": "ast",
+            "tier1_available": True,
+        }
         assert (
             _offline_graph_is_acceptable(
                 manifest, tier1_here=True, staleness_status="fresh"
@@ -232,7 +238,7 @@ class TestOfflineGraphIsAcceptable:
         from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
 
         manifest = {
-            "version": 2,
+            "version": INDEX_FORMAT_VERSION,
             "default_parse_tier": "lexer",
             "tier1_available": True,
         }
@@ -247,7 +253,7 @@ class TestOfflineGraphIsAcceptable:
         from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
 
         manifest = {
-            "version": 2,
+            "version": INDEX_FORMAT_VERSION,
             "default_parse_tier": "ast",
             "tier1_available": False,
         }
@@ -273,8 +279,16 @@ class TestOfflineGraphIsAcceptable:
         "manifest",
         [
             {"version": 1, "default_parse_tier": "ast", "tier1_available": True},
-            {"version": 2, "default_parse_tier": "lexer", "tier1_available": True},
-            {"version": 2, "default_parse_tier": "ast", "tier1_available": False},
+            {
+                "version": INDEX_FORMAT_VERSION,
+                "default_parse_tier": "lexer",
+                "tier1_available": True,
+            },
+            {
+                "version": INDEX_FORMAT_VERSION,
+                "default_parse_tier": "ast",
+                "tier1_available": False,
+            },
         ],
     )
     def test_any_manifest_accepted_when_tier1_not_here(self, manifest):
@@ -292,7 +306,11 @@ class TestOfflineGraphIsAcceptable:
     def test_matching_manifest_accepted_at_acceptable_staleness(self, staleness_status):
         from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
 
-        manifest = {"version": 2, "default_parse_tier": "ast", "tier1_available": True}
+        manifest = {
+            "version": INDEX_FORMAT_VERSION,
+            "default_parse_tier": "ast",
+            "tier1_available": True,
+        }
         assert (
             _offline_graph_is_acceptable(
                 manifest, tier1_here=True, staleness_status=staleness_status
@@ -308,7 +326,11 @@ class TestOfflineGraphIsAcceptable:
         """
         from ivy_lsp.mcp.model_builder import _offline_graph_is_acceptable
 
-        manifest = {"version": 2, "default_parse_tier": "ast", "tier1_available": True}
+        manifest = {
+            "version": INDEX_FORMAT_VERSION,
+            "default_parse_tier": "ast",
+            "tier1_available": True,
+        }
         assert (
             _offline_graph_is_acceptable(
                 manifest, tier1_here=True, staleness_status="stale_major"
@@ -378,7 +400,7 @@ class TestOfflineRouteEndToEnd:
         # while still being a legitimate target for the F1 remap call below.
         sentinel = ScopedRequirementModel()
         manifest = {
-            "version": 2,  # INDEX_FORMAT_VERSION at HEAD; see index_builder.py
+            "version": INDEX_FORMAT_VERSION,
             "default_parse_tier": "ast",
             "tier1_available": True,
         }
@@ -433,7 +455,11 @@ class TestOfflineRouteEndToEnd:
             )
         )
 
-        manifest = {"version": 2, "default_parse_tier": "ast", "tier1_available": True}
+        manifest = {
+            "version": INDEX_FORMAT_VERSION,
+            "default_parse_tier": "ast",
+            "tier1_available": True,
+        }
         ctx = self._fake_context(manifest, graph, index_dir=index_dir)
 
         result = model_builder.build_requirement_graph(
@@ -467,7 +493,7 @@ class TestOfflineRouteEndToEnd:
 
         sentinel = object()
         manifest = {
-            "version": 2,
+            "version": INDEX_FORMAT_VERSION,
             "default_parse_tier": "lexer",
             "tier1_available": True,
         }
@@ -501,7 +527,7 @@ class TestOfflineRouteEndToEnd:
 
         sentinel = object()
         manifest = {
-            "version": 2,
+            "version": INDEX_FORMAT_VERSION,
             "default_parse_tier": "ast",
             "tier1_available": True,
         }

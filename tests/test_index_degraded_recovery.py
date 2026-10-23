@@ -16,6 +16,7 @@ import os
 
 import pytest
 
+from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
 from ivy_lsp.lsp.index_cache import CachedIndex, classify_files
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
@@ -28,7 +29,7 @@ def _cached_for(proto_dir: str, rel: str, tier: str, sha: str) -> CachedIndex:
     """A CachedIndex holding one fully-populated entry at *tier*."""
     return CachedIndex(
         manifest={
-            "version": 2,
+            "version": INDEX_FORMAT_VERSION,
             "files": {
                 rel: {
                     "mtime": 1.0,
