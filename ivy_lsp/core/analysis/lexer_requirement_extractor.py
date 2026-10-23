@@ -10,6 +10,7 @@ Bracket tags remain regex-based since comments are stripped by the lexer.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
 
 from ivy_lsp.core.analysis.requirement_graph import RequirementNode
@@ -286,6 +287,73 @@ def _extract_from_block(
         i += 1
 
 
+# Keywords whose ``NAME ... = { ... }`` body the parser instantiates under the
+# prefix NAME (its ``create_object``): a name the body declares reads as
+# ``NAME.<name>``. A ``module`` body is a template, expanded only at an
+# ``instance`` line, so its exports and imports belong to no file's own row.
+_PREFIX_SCOPE_TOKENS = frozenset({"OBJECT", "ISOLATE", "CLASS", "EXTRACT"})
+# Tokens that may stand between a scope keyword and the ``{`` of its body: the
+# name, its parameters, ``of``, ``with`` and ``=``.
+_SCOPE_HEADER_TOKENS = frozenset(
+    {"PRESYMBOL", "LPAREN", "RPAREN", "COLON", "COMMA", "DOT", "LB", "RB"}
+    | {"OF", "WITH", "EQ"}
+)
+
+
+@dataclass
+class _ExportImportRow:
+    """One export or import line, its name relative to the body it is in."""
+
+    order: int
+    kind: str
+    name: str
+    line: int
+    prefixed: bool = False
+
+
+@dataclass
+class _Block:
+    """One ``{ ... }`` block around the token being read."""
+
+    kind: str  # "prefix", "module" or "plain"
+    name: Optional[str] = None
+    declared: Set[str] = field(default_factory=set)
+    held: List[_ExportImportRow] = field(default_factory=list)
+
+
+def _innermost_prefix_block(blocks: List[_Block]) -> Optional[_Block]:
+    for block in reversed(blocks):
+        if block.kind == "prefix":
+            return block
+    return None
+
+
+def _close_block(
+    block: _Block, outer: List[_Block], rows: List[_ExportImportRow]
+) -> None:
+    """Prefix the rows a closing scope holds and hand them to the next scope out.
+
+    A row is prefixed with the scope's name when the scope's body declares the
+    name, or when an inner scope already prefixed it, which is how the parser
+    qualifies a name it instantiates. The scope's declarations reach the next
+    scope out under the same prefix.
+    """
+    if block.kind != "prefix":
+        return
+    if block.name:
+        for row in block.held:
+            if row.prefixed or row.name in block.declared:
+                row.name = f"{block.name}.{row.name}"
+                row.prefixed = True
+    parent = _innermost_prefix_block(outer)
+    if parent is None:
+        rows.extend(block.held)
+        return
+    parent.held.extend(block.held)
+    if block.name:
+        parent.declared.update(f"{block.name}.{name}" for name in block.declared)
+
+
 def extract_exports_imports_lexer(
     source: str,
     filepath: str,
@@ -293,7 +361,20 @@ def extract_exports_imports_lexer(
 ) -> "ExportImportInfo":
     """Token-based export/import extraction.
 
-    Same return type as extract_exports_imports_light.
+    Same return type as extract_exports_imports_light. The rows follow the
+    parser's reading of a single file: nothing inside a ``module`` body, and a
+    name inside an ``object``, ``isolate``, ``class`` or ``extract`` body
+    prefixed with the enclosing names when that body declares it. The regex
+    fallback, ``_extract_exports_imports_regex``, still reads every line flat.
+
+    Args:
+        source: The file's text.
+        filepath: The path recorded on the returned rows.
+        token_stream: The file's tokens, when the caller already has them.
+
+    Returns:
+        The file's exported and imported action names, each with its 0-based
+        line; for a name on several lines, the last one.
     """
     from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 
@@ -304,29 +385,90 @@ def extract_exports_imports_lexer(
         token_stream = tokenize_ivy(source, filepath)
 
     tokens = token_stream.tokens
-    exports: List[str] = []
-    imports: List[str] = []
-    export_lines: Dict[str, int] = {}
-    import_lines: Dict[str, int] = {}
+    rows: List[_ExportImportRow] = []
+    blocks: List[_Block] = []
+    # The scope keyword whose header is being read, with the name after it.
+    pending: Optional[Tuple[str, Optional[str]]] = None
+    order = 0
 
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok.type == "EXPORT":
-            name, next_i = _read_dotted_name(tokens, i + 1)
+        if tok.type == "LCB":
+            if pending is None:
+                blocks.append(_Block("plain"))
+            else:
+                kind = "module" if pending[0] == "MODULE" else "prefix"
+                blocks.append(_Block(kind, pending[1]))
+            pending = None
+            i += 1
+            continue
+        if tok.type == "RCB":
+            pending = None
+            if blocks:
+                _close_block(blocks.pop(), blocks, rows)
+            i += 1
+            continue
+        if (
+            pending is not None
+            and pending[0] == "MODULE"
+            and tok.type in ("OBJECT", "ISOLATE")
+        ):
+            # ``module object NAME`` / ``module isolate NAME``: the category.
+            i += 1
+            continue
+        if tok.type == "MODULE" or tok.type in _PREFIX_SCOPE_TOKENS:
+            nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+            name = nxt.value if nxt is not None and nxt.type == "PRESYMBOL" else None
+            pending = (tok.type, name)
+            i += 1
+            continue
+        if tok.type not in _SCOPE_HEADER_TOKENS:
+            pending = None
+
+        in_module = any(block.kind == "module" for block in blocks)
+        if tok.type in ("EXPORT", "IMPORT"):
+            # `export action NAME` declares and exports NAME: read the name
+            # after `action`, never the keyword itself.
+            start = i + 1
+            declares = start < len(tokens) and tokens[start].type == "ACTION"
+            if declares:
+                start += 1
+            name, next_i = _read_dotted_name(tokens, start)
             if name:
-                exports.append(name)
-                export_lines[name] = tok.lineno - 1
+                if not in_module:
+                    row = _ExportImportRow(order, tok.type, name, tok.lineno - 1)
+                    order += 1
+                    owner = _innermost_prefix_block(blocks)
+                    if owner is None:
+                        rows.append(row)
+                    else:
+                        owner.held.append(row)
+                        if declares:
+                            owner.declared.add(name)
                 i = next_i
                 continue
-        if tok.type == "IMPORT":
-            name, next_i = _read_dotted_name(tokens, i + 1)
-            if name:
-                imports.append(name)
-                import_lines[name] = tok.lineno - 1
-                i = next_i
-                continue
+        if tok.type == "ACTION" and not in_module:
+            name, _ = _read_dotted_name(tokens, i + 1)
+            owner = _innermost_prefix_block(blocks)
+            if name and owner is not None:
+                owner.declared.add(name)
         i += 1
+
+    while blocks:
+        _close_block(blocks.pop(), blocks, rows)
+
+    exports: List[str] = []
+    imports: List[str] = []
+    export_lines: Dict[str, int] = {}
+    import_lines: Dict[str, int] = {}
+    for row in sorted(rows, key=lambda r: r.order):
+        if row.kind == "EXPORT":
+            exports.append(row.name)
+            export_lines[row.name] = row.line
+        else:
+            imports.append(row.name)
+            import_lines[row.name] = row.line
 
     return ExportImportInfo(
         file=filepath,

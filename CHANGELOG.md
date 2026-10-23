@@ -439,6 +439,17 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A file's light export/import row (the cold start's fast pass, the unsaved overlay and a
+  failed parse's fallback) names the action of `export action NAME(...)`, `import action
+  NAME(...)` and `export action NAME = {` lines. Its lexer path read the keyword `action`
+  as the name, once per such line, and kept only the last such line, so a cold start's
+  scopes named `action` instead of the actions. The row now reads the file as the parser
+  does: nothing inside a `module` body, which is a template expanded only at an
+  `instance` line, and a name inside an `object`, `isolate`, `class` or `extract` body
+  prefixed with the enclosing names when that body declares the action
+  (`object o = { import action c(x:t) }` gives `o.c`). The regex fallback, used when the
+  PLY lexer is missing or fails on the file, still reads every line flat.
+
 - `ivy_quality(mode="suggestions")` prints each suggestion's text. The suggestions
   for a state variable, a missing guard, an uncovered action and an unguarded state
   carry their text as `reason`, which the formatter never read (it read `message`,

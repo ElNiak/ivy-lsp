@@ -136,6 +136,21 @@ class TestLightModeExportExtraction:
         assert info.imports == ["tls.handshake", "quic.connection"]
         assert info.file == "/test.ivy"
 
+    def test_keyword_after_export_form(self):
+        source = (
+            "#lang ivy1.7\n"
+            "type t\n"
+            "export action quic.send(x:t)\n"
+            "import action tls.handshake(x:t)\n"
+            "export action _finalize = {\n"
+            "}\n"
+        )
+        info = extract_exports_imports_light(source, "/test.ivy")
+        assert info.exports == ["quic.send", "_finalize"]
+        assert info.export_lines == {"quic.send": 2, "_finalize": 4}
+        assert info.imports == ["tls.handshake"]
+        assert info.import_lines == {"tls.handshake": 3}
+
 
 # ---------------------------------------------------------------------------
 # Fake ivy.ivy_ast types for isinstance dispatch (full-mode tests)
