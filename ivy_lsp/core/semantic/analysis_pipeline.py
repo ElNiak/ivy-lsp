@@ -15,7 +15,17 @@ from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from statistics import fmean
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Set,
+    Tuple,
+)
 
 if TYPE_CHECKING:
     from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
@@ -54,6 +64,26 @@ _BULK_T3_STALL_REASON = "queue stalled"
 
 # Longest wait between two reads of the cancel event while the window is full.
 _BULK_T3_WINDOW_POLL_S = 0.5
+
+
+class _CancelSignal(Protocol):
+    """What a bulk Tier 1/Tier 2 pass reads to know it must stop."""
+
+    def is_set(self) -> bool:
+        """Return True once the pass must stop."""
+        ...
+
+
+class _EitherSet:
+    """Set once any of its events is: a pass's own cancel or the server's."""
+
+    def __init__(self, *events: Optional[threading.Event]) -> None:
+        """Keep the events given, leaving out None."""
+        self._events = [event for event in events if event is not None]
+
+    def is_set(self) -> bool:
+        """Return True once any of the events is set."""
+        return any(event.is_set() for event in self._events)
 
 
 @dataclass
@@ -328,17 +358,23 @@ class AnalysisPipeline:
         compiler_manager: Any = None,
         # (filepath, saved text) -> the file Tier 3 compiles, or None for none.
         test_file_resolver: Optional[Callable[[str, str], Optional[str]]] = None,
-        requirement_graph: Any = None,
+        # () -> the requirement graph the indexer holds now, or None.
+        graph_provider: Optional[Callable[[], Optional[ScopedRequirementModel]]] = None,
         notification_callback: Optional[Callable[..., None]] = None,
     ) -> None:
-        """Initialize pipeline with adapters and empty tier state."""
+        """Initialize pipeline with adapters and empty tier state.
+
+        The pipeline holds no requirement graph: *graph_provider* is asked
+        for the current one at each use, so a graph that replaced an earlier
+        one is the graph a compile enriches and a bulk pass filters by.
+        """
         self._model = model
         self._parser = parser_adapter
         self._enrichment = enrichment_adapter
         self._compiler = compiler_adapter
         self._compiler_manager = compiler_manager
         self._test_file_resolver = test_file_resolver
-        self._requirement_graph = requirement_graph
+        self._graph_provider = graph_provider
         self._notification_callback = notification_callback
         self._tier1_files: set[str] = set()
         self._tier2_files: set[str] = set()
@@ -354,11 +390,17 @@ class AnalysisPipeline:
         # Mean compile_duration of the real compiles of the last bulk T3 run
         # that had any; None until then.  In memory only, never persisted.
         self._compile_mean_s: Optional[float] = None
-        self._scope_provider: Optional[ScopedRequirementModel] = None
+        # The running bulk Tier 1/Tier 2 pass, if any: its own cancel signal
+        # and the event it sets once it has left its loop.
+        self._bulk_pass_lock = threading.Lock()
+        self._bulk_pass: Optional[Tuple[threading.Event, threading.Event]] = None
+        # Set once a re-index has restarted the record: from then on no file
+        # is on record as a stored index's, whatever the server started from.
+        self._record_restarted = False
 
-    def set_scope_provider(self, provider: "ScopedRequirementModel") -> None:
-        """Set the ScopedRequirementModel for scope-aware bulk filtering."""
-        self._scope_provider = provider
+    def _current_graph(self) -> Optional[ScopedRequirementModel]:
+        """Return the requirement graph the indexer holds now, or None."""
+        return self._graph_provider() if self._graph_provider is not None else None
 
     def mark_files_analyzed(self, filepaths: Set[str]) -> None:
         """Mark files as already analyzed (e.g. from offline cache)."""
@@ -378,6 +420,34 @@ class AnalysisPipeline:
             self._tier1_files.clear()
             self._tier2_files.clear()
 
+    def restart_tracking(self) -> None:
+        """Stop the running bulk Tier 1/Tier 2 pass, then clear the record.
+
+        The running pass is cancelled and waited for until it has left its
+        loop, so no file it analyses is marked after the record is cleared,
+        and the next pass analyses every file in a test scope: a semantic
+        model the server started from a stored index no longer lets it skip
+        any (:meth:`record_restarted`).
+        """
+        self._stop_running_bulk_pass()
+        with self._state_lock:
+            self._record_restarted = True
+        self.reset_tracking()
+
+    def record_restarted(self) -> bool:
+        """Return whether a re-index has restarted the record since the start."""
+        with self._state_lock:
+            return self._record_restarted
+
+    def _stop_running_bulk_pass(self) -> None:
+        """Cancel the running bulk pass, if any, and wait for it to leave its loop."""
+        with self._bulk_pass_lock:
+            running = self._bulk_pass
+        if running is not None:
+            cancel, left = running
+            cancel.set()
+            left.wait()
+
     def is_file_analyzed(self, filepath: str) -> bool:
         """Return whether *filepath* is still marked as analysed through Tier 2.
 
@@ -390,11 +460,13 @@ class AnalysisPipeline:
     def _files_in_any_scope(self, filepaths: List[str]) -> List[str]:
         """Filter to files in at least one test scope's include_closure.
 
-        When no scope provider is set, returns all files unchanged.
+        The scopes are those of the graph the indexer holds when this is
+        called. When there is no graph, returns all files unchanged.
         """
-        if self._scope_provider is None:
+        graph = self._current_graph()
+        if graph is None:
             return filepaths
-        return [f for f in filepaths if self._scope_provider.get_tests_for_file(f)]
+        return [f for f in filepaths if graph.get_tests_for_file(f)]
 
     # -- Tier 1 ----------------------------------------------------------------
 
@@ -608,13 +680,14 @@ class AnalysisPipeline:
                 # Give the requirement graph the actions only a compile finds,
                 # from the record this compile delivered: an entry looked up by
                 # path may hold another compile's record.
-                if result.ir is not None and self._requirement_graph is not None:
+                graph = self._current_graph()
+                if result.ir is not None and graph is not None:
                     try:
                         from ivy_lsp.core.compilation.graph_enrichment import (
                             enrich_requirement_graph,
                         )
 
-                        enrich_requirement_graph(self._requirement_graph, result.ir)
+                        enrich_requirement_graph(graph, result.ir)
                     except Exception:
                         logger.warning(
                             "Tier 3 enrichment failed for %s", filepath, exc_info=True
@@ -680,15 +753,54 @@ class AnalysisPipeline:
         in a thread pool for ~2-4x speedup.  T2 remains sequential
         because the Ivy parser may have global state.
 
+        One pass runs at a time: a pass asked for while another runs cancels
+        it, and waits for it to leave its loop before choosing its files.
+
         Args:
             filepaths: Absolute paths to ``.ivy`` files.
             progress_callback: Called after each file with (completed, total, current_file).
-            cancel_event: If set, the batch aborts early.
+            cancel_event: If set, the batch aborts early. A newer pass stops
+                it too.
             include_t2: When *False*, only T1 runs (~5x faster).
 
         Returns:
             A :class:`BulkAnalysisResult` summarising outcomes.
         """
+        own_cancel = threading.Event()
+        left = threading.Event()
+        self._take_over_bulk_pass(own_cancel, left)
+        try:
+            return self._run_bulk_pass(
+                filepaths,
+                progress_callback,
+                _EitherSet(own_cancel, cancel_event),
+                include_t2,
+            )
+        finally:
+            left.set()
+            with self._bulk_pass_lock:
+                if self._bulk_pass is not None and self._bulk_pass[0] is own_cancel:
+                    self._bulk_pass = None
+
+    def _take_over_bulk_pass(
+        self, cancel: threading.Event, left: threading.Event
+    ) -> None:
+        """Make this pass the running one; stop and wait for the one it replaces."""
+        with self._bulk_pass_lock:
+            previous = self._bulk_pass
+            self._bulk_pass = (cancel, left)
+        if previous is not None:
+            previous[0].set()
+            previous[1].wait()
+
+    def _run_bulk_pass(
+        self,
+        filepaths: List[str],
+        progress_callback: Optional[Callable[[int, int, Optional[str]], None]],
+        cancel_event: _CancelSignal,
+        include_t2: bool,
+    ) -> BulkAnalysisResult:
+        """One bulk T1/T2 pass; :meth:`run_bulk_t1_t2` describes it."""
         started = time.monotonic()
         with timed_phase(
             logger,
@@ -780,7 +892,7 @@ class AnalysisPipeline:
         remaining: List[str],
         result: BulkAnalysisResult,
         progress_callback: Optional[Callable[[int, int, Optional[str]], None]],
-        cancel_event: Optional[threading.Event],
+        cancel_event: Optional[_CancelSignal],
         include_t2: bool,
     ) -> None:
         """Sequential bulk T1+T2 with parse-result reuse."""
@@ -871,7 +983,7 @@ class AnalysisPipeline:
         remaining: List[str],
         result: BulkAnalysisResult,
         progress_callback: Optional[Callable[[int, int, Optional[str]], None]],
-        cancel_event: Optional[threading.Event],
+        cancel_event: Optional[_CancelSignal],
         include_t2: bool,
     ) -> None:
         """Parallel T1 + sequential T2.
@@ -922,6 +1034,10 @@ class AnalysisPipeline:
             for future in as_completed(futures):
                 if cancel_event is not None and cancel_event.is_set():
                     result.cancelled = True
+                    # Leaving the pool waits for its tasks: only those already
+                    # running finish, so a stopped pass leaves its loop soon.
+                    for pending in futures:
+                        pending.cancel()
                     break
                 filepath, src, anns, error = future.result()
                 if src is not None:
@@ -1164,13 +1280,14 @@ class AnalysisPipeline:
                     )
                     room.notify_all()
 
-                if cause is None and self._requirement_graph is not None:
+                graph = self._current_graph() if cause is None else None
+                if graph is not None:
                     try:
                         from ivy_lsp.core.compilation.graph_enrichment import (
                             enrich_requirement_graph,
                         )
 
-                        enrich_requirement_graph(self._requirement_graph, ir)
+                        enrich_requirement_graph(graph, ir)
                     except Exception:
                         logger.warning(
                             "Bulk T3 enrichment failed for %s",

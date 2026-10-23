@@ -104,6 +104,14 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
             scoped_actions = _filter_by_protocol(
                 scoped_actions, params.get("protocolFilter")
             )
+            if file_path:
+                # A compile-found action is not a file's own: a file's
+                # suggestions never name one.
+                scoped_actions = {
+                    aid: a
+                    for aid, a in scoped_actions.items()
+                    if aid not in snap.compile_found_ids
+                }
             # Uncovered actions: actions with no CONSTRAINS edges
             for action_id, action_node in scoped_actions.items():
                 incoming = snap.incoming.get(action_id, [])
@@ -155,7 +163,9 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                     )
 
                 file_actions = {
-                    aid for aid, a in snap.actions.items() if _file_matches(a.file)
+                    aid
+                    for aid, a in snap.actions.items()
+                    if _file_matches(a.file) and aid not in snap.compile_found_ids
                 }
                 file_vars = {
                     vid for vid, v in snap.state_vars.items() if _file_matches(v.file)

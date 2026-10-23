@@ -16,6 +16,21 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- The analysis pipeline reads the indexer's current requirement graph each time it
+  enriches it with a compile's actions or filters a bulk pass by test scope, so after the
+  editor's Re-index a compile's actions and a module a test started including reach the
+  graph the re-index built. A Re-index stops the running bulk Tier 1/Tier 2 pass, waits
+  for it to end and clears the record of analysed files, so the pass after it analyses
+  every file in a test scope, a semantic model started from a stored index included; a
+  bulk pass asked for while another runs cancels it, so two never run at once. A test's
+  compile-found actions belong to its latest successful compile: rewriting or removing
+  the test's rows (the fast scan, the deep index, an open, a save, an includer pass, a
+  re-index) keeps them, a newer compile replaces them, and Clear cache or the test
+  leaving the workspace drops them. A parsed action of the same name wins, one that
+  several tests' compiles find is filed under the first of them by path, and a stored
+  graph never holds them. The coverage hints, a file's suggestions and an action list
+  filtered by file leave them out, so no hint is put at line 0 of a compiled test. See
+  `docs/adr/0006-a-compile-found-action-belongs-to-its-tests-latest-compile.md`.
 - A test is identified by its placement and name, not by its own `export` lines. A file
   with `_test` in its name and a folder on its path, below its protocol directory, that
   ends in `_tests`, whose include graph reaches exports, is a test entry point and is

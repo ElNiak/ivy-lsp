@@ -94,8 +94,9 @@ def handle_reindex(
     """Read the workspace from disk again, re-index it, and return the result.
 
     A file found gone from disk leaves the semantic model, the analysis
-    pipeline's record, the compile cache and the diagnostic cache; the removed
-    paths are then handed to *on_removed*, which clears them in the editor.
+    pipeline's record, the compile cache, the diagnostic cache and the
+    requirement graph's compile-found actions; the removed paths are then
+    handed to *on_removed*, which clears them in the editor.
 
     Args:
         server: The language server.
@@ -132,7 +133,9 @@ def handle_clear_cache(
     Everything :func:`handle_reindex` does happens first, so the staging
     folder is re-linked in place, never removed. Then the language server's
     compiler manager forgets every cached result, and its next bulk compile
-    compiles every test again. The MCP process's manager is not reached.
+    compiles every test again; the requirement graph forgets every test's
+    compile-found actions with them. The MCP process's manager is not
+    reached.
 
     Args:
         server: The language server.
@@ -147,6 +150,8 @@ def handle_clear_cache(
     try:
         if server.compiler_manager is not None:
             server.compiler_manager.invalidate_all()
+        if server.indexer is not None:
+            server.indexer.requirement_graph.drop_compile_found()
         return {"success": True, "message": "Cache cleared and re-indexed"}
     except Exception as e:
         return {"success": False, "message": str(e)}
@@ -159,11 +164,14 @@ def _forget_removed_files(server: IvyServerProtocol, removed: List[str]) -> None
     model = server.semantic_model
     manager = server.compiler_manager
     diagnostics = getattr(server, "diagnostic_cache", None)
+    graph = server.indexer.requirement_graph if server.indexer is not None else None
     for path in removed:
         if model is not None:
             model.remove_file(path)
         if manager is not None:
             manager.invalidate(path)
+        if graph is not None:
+            graph.drop_compile_found(path)
         if diagnostics is not None:
             diagnostics.invalidate(Path(path).as_uri())
     if server.analysis_pipeline is not None:

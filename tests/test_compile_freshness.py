@@ -181,9 +181,9 @@ class _CountingGraph(RequirementGraph):
         super().__init__()
         self.offered: List[str] = []
 
-    def add_action_if_absent(self, node) -> None:
-        self.offered.append(node.id)
-        super().add_action_if_absent(node)
+    def record_compile_found(self, test_file, order, actions) -> bool:
+        self.offered.extend(actions)
+        return super().record_compile_found(test_file, order, actions)
 
 
 def _workspace(tmp_path, text: str = OLD) -> str:
@@ -217,7 +217,7 @@ def _pipeline(mgr, graph, notify=None) -> AnalysisPipeline:
         enrichment_adapter=NullAstEnrichmentAdapter(),
         compiler_adapter=CompilerAdapter(mgr),
         compiler_manager=mgr,
-        requirement_graph=graph,
+        graph_provider=lambda: graph,
         notification_callback=notify,
     )
 

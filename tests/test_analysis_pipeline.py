@@ -1249,9 +1249,10 @@ class _FakeRequirementGraph:
         self.actions[action.id] = action
         self.enrich_calls.append(action.id)
 
-    def add_action_if_absent(self, action):
-        if action.id not in self.actions:
+    def record_compile_found(self, test_file, order, actions):
+        for action in actions.values():
             self.add_action(action)
+        return True
 
 
 class TestRequirementGraphEnrichmentInT3:
@@ -1286,7 +1287,7 @@ class TestRequirementGraphEnrichmentInT3:
             enrichment_adapter=NullAstEnrichmentAdapter(),
             compiler_adapter=compiler,
             compiler_manager=fake_mgr,
-            requirement_graph=fake_graph,
+            graph_provider=lambda: fake_graph,
         )
 
         pipeline.run_tier3_background("type cid\n", "test.ivy")
@@ -1306,7 +1307,7 @@ class TestRequirementGraphEnrichmentInT3:
             enrichment_adapter=NullAstEnrichmentAdapter(),
             compiler_adapter=StubCompilerAdapter(success=True),
             compiler_manager=fake_mgr,
-            requirement_graph=fake_graph,
+            graph_provider=lambda: fake_graph,
         )
 
         pipeline.run_tier3_background("type cid\n", "test.ivy")
@@ -1315,7 +1316,7 @@ class TestRequirementGraphEnrichmentInT3:
         assert pipeline.get_pipeline_state()["tier3FileCount"] == 1
 
     def test_t3_does_not_enrich_graph_when_not_provided(self):
-        """When requirement_graph is None, T3 should not attempt graph enrichment."""
+        """When no graph is provided, T3 should not attempt graph enrichment."""
         model = SemanticModel()
         fake_mgr = _FakeCompilerManager()
 
@@ -1326,10 +1327,10 @@ class TestRequirementGraphEnrichmentInT3:
             enrichment_adapter=NullAstEnrichmentAdapter(),
             compiler_adapter=compiler,
             compiler_manager=fake_mgr,
-            requirement_graph=None,
+            graph_provider=None,
         )
 
-        # Should not raise even though requirement_graph is None
+        # Should not raise even though no graph is provided
         pipeline.run_tier3_background("type cid\n", "test.ivy")
         state = pipeline.get_pipeline_state()
         assert state["tier3FileCount"] == 1
@@ -1415,7 +1416,7 @@ def _analysed_pipeline(filepath, requirement_graph=None):
         enrichment_adapter=StubEnrichmentAdapter([send]),
         compiler_adapter=StubCompilerAdapter(success=True, ir=record),
         compiler_manager=manager,
-        requirement_graph=requirement_graph,
+        graph_provider=lambda: requirement_graph,
     )
     pipeline.analyze(_TAGGED_SOURCE, filepath, trigger="change")
     return pipeline, model
@@ -1911,7 +1912,7 @@ class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
             parser_adapter=NullParserAdapter(),
             enrichment_adapter=NullAstEnrichmentAdapter(),
             compiler_adapter=compiler,
-            requirement_graph=graph,
+            graph_provider=lambda: graph,
         )
         return pipeline, graph, callbacks
 

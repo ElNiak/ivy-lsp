@@ -139,7 +139,7 @@ class TestBulkCompilationViaPipeline:
             enrichment_adapter=adapter,
             compiler_adapter=adapter,
             compiler_manager=fake_mgr,
-            requirement_graph=graph,
+            graph_provider=lambda: graph,
             notification_callback=server._send_compilation_progress,
         )
         server._analysis_pipeline = pipeline

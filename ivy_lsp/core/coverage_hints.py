@@ -49,6 +49,9 @@ def compute_coverage_hints(
 ) -> List[IvyDiagnostic]:
     """Compute coverage hint diagnostics for a file.
 
+    A compile-found action is not the file's own: it is listed in the graph
+    but never put on a line, so no hint names it.
+
     Args:
         graph: A RequirementGraph instance (or ``None``).
         filepath: Absolute path of the file to produce hints for.
@@ -62,12 +65,13 @@ def compute_coverage_hints(
     from ivy_lsp.core.analysis.requirement_graph import EdgeType
 
     hints: List[IvyDiagnostic] = []
+    compile_found = graph.compile_found_ids()
 
     # -----------------------------------------------------------------
     # 1. Actions with no monitors (no before/after requirements)
     # -----------------------------------------------------------------
     for action_id, action_node in graph.actions.items():
-        if action_node.file != filepath:
+        if action_node.file != filepath or action_id in compile_found:
             continue
         reqs = graph.get_requirements_for_action(action_id)
         if not reqs:
@@ -120,7 +124,11 @@ def compute_coverage_hints(
     # (action, var) pair.
     # -----------------------------------------------------------------
     file_actions = sorted(
-        (a for a in graph.actions.values() if a.file == filepath),
+        (
+            a
+            for aid, a in graph.actions.items()
+            if a.file == filepath and aid not in compile_found
+        ),
         key=lambda a: a.line,
     )
 

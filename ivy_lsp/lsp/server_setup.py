@@ -29,6 +29,7 @@ from ivy_lsp.lsp.lsp_log_handler import LspLogHandler
 if TYPE_CHECKING:
     from pygls.lsp.server import LanguageServer as _LS
 
+    from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
     from ivy_lsp.core.indexer.include_resolver import IncludeResolver
     from ivy_lsp.lsp._protocols import IvyServerHost
 
@@ -713,7 +714,10 @@ class ServerSetupMixin(_SetupBase):
 
                 return resolve_tester_target(self, filepath, source)
 
-            requirement_graph = getattr(self._indexer, "requirement_graph", None)
+            def _current_graph() -> "Optional[ScopedRequirementModel]":
+                """Return the requirement graph the indexer holds now."""
+                return getattr(self._indexer, "requirement_graph", None)
+
             assert self._parser is not None
             self._analysis_pipeline = AnalysisPipeline(
                 self._semantic_model,
@@ -722,12 +726,9 @@ class ServerSetupMixin(_SetupBase):
                 compiler,
                 compiler_manager=self._compiler_manager,
                 test_file_resolver=_resolve_test_file,
-                requirement_graph=requirement_graph,
+                graph_provider=_current_graph,
                 notification_callback=self._send_compilation_progress,
             )
-            # Wire scope provider for scope-aware bulk T1/T2 filtering
-            if requirement_graph is not None:
-                self._analysis_pipeline.set_scope_provider(requirement_graph)
             if self._indexer is not None:
                 self._indexer.set_analysis_pipeline(self._analysis_pipeline)
             slog.info(

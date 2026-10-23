@@ -307,6 +307,19 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         """Inject the analysis pipeline for inline T1/T2 during deep indexing."""
         self._analysis_pipeline = pipeline
 
+    def replace_requirement_graph(self, graph: ScopedRequirementModel) -> None:
+        """Make *graph* the requirement graph, carrying every test's compile set.
+
+        The graph it replaces hands *graph* each test's compile-found actions
+        and passes on any recorded later, so a compile that took the old graph
+        just before the replacement still reaches this one.
+
+        Args:
+            graph: The graph that replaces the current one.
+        """
+        self._requirement_graph.hand_over_compile_found(graph)
+        self._requirement_graph = graph
+
     def _read_source(self, filepath: str) -> Optional[str]:
         """Read file content with mtime-validated caching.
 
@@ -364,7 +377,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         self._index_errors = []
         self._symbol_table = SymbolTable()
         self._include_graph = IncludeGraph()
-        self._requirement_graph = ScopedRequirementModel()
+        self.replace_requirement_graph(ScopedRequirementModel())
         self._file_export_imports = {}
         self._mirror_scope_cache = {}
         # The rebuilt tables come from the lexer scan, so no file's indexed
@@ -936,13 +949,18 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         The resolver first walks the workspace again and re-links its staging
         folder in place, so the scan covers the files on disk now: an added
         file is indexed, and a removed one leaves every table the scan
-        rebuilds.
+        rebuilds. The analysis pipeline's running bulk pass is stopped and
+        its record of analysed files cleared, so its next pass analyses every
+        file in a test scope. Each test's compile-found actions are carried
+        into the graph the scan builds.
 
         Returns:
             The files the resolver found added and removed.
         """
         refresh = self._resolver.refresh_from_disk()
         self._cache = FileCache()
+        if self._analysis_pipeline is not None:
+            self._analysis_pipeline.restart_tracking()
         self.index_workspace()
         return refresh
 

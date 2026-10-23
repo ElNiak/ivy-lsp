@@ -269,6 +269,13 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
                 or k == action_filter
             }
         if file_filter:
+            # A compile-found action is not a file's own: it is listed, never
+            # answered for one file.
+            actions_to_process = {
+                k: v
+                for k, v in actions_to_process.items()
+                if k not in snap.compile_found_ids
+            }
             # C8: Match by exact, basename, or suffix
             exact = {
                 k: v for k, v in actions_to_process.items() if v.file == file_filter

@@ -105,7 +105,7 @@ def populate_from_offline_index(
 
         if proto_idx.requirement_graph is not None:
             proto_idx.requirement_graph.remap_paths(protocol_dir)
-            indexer._requirement_graph = proto_idx.requirement_graph
+            indexer.replace_requirement_graph(proto_idx.requirement_graph)
 
     semantic_model: Any = None
     loaded_model_protocols = 0

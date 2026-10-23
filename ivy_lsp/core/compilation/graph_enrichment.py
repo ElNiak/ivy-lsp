@@ -21,13 +21,15 @@ def enrich_requirement_graph(
     graph: Any,
     ir: CompiledModuleIR,
 ) -> None:
-    """Apply compiled module data to the RequirementGraph.
+    """Make the compile's actions the compiled test's compile-found actions.
 
-    Creates ActionNode entries for each action in the IR that is not
-    already present in the graph.  Uses the public ``add_action()``
-    API which handles locking internally.
+    Each action becomes an ``ActionNode`` filed under the test at line 0, and
+    the set replaces the test's earlier one unless that came from a later
+    compile. ``record_compile_found`` handles locking, and a parsed action of
+    the same id wins over a compile-found one.
 
-    Gracefully returns without mutation when ``ir.success`` is False.
+    Gracefully returns without mutation when ``ir.success`` is False: a
+    failed compile keeps the test's last set.
     """
     if not ir.success:
         logger.info(
@@ -38,19 +40,21 @@ def enrich_requirement_graph(
 
     from ivy_lsp.core.analysis.requirement_graph import ActionNode
 
-    for action_name in ir.actions:
-        graph.add_action_if_absent(
-            ActionNode(
-                id=action_name,
-                name=get_last_component(action_name),
-                qualified_name=action_name,
-                file=ir.source_file,
-                line=0,
-            )
+    nodes = {
+        action_name: ActionNode(
+            id=action_name,
+            name=get_last_component(action_name),
+            qualified_name=action_name,
+            file=ir.source_file,
+            line=0,
         )
+        for action_name in ir.actions
+    }
+    recorded = graph.record_compile_found(ir.source_file, ir.submission_order, nodes)
 
     logger.debug(
-        "Enriched requirement graph from %s: %d actions",
+        "Enriched requirement graph from %s: %d actions%s",
         ir.source_file,
-        len(ir.actions),
+        len(nodes),
+        "" if recorded else " (not kept: a later compile's set is recorded)",
     )

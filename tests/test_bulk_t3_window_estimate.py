@@ -310,7 +310,7 @@ def _pipeline(
         enrichment_adapter=NullAstEnrichmentAdapter(),
         compiler_adapter=compiler_adapter or NullCompilerAdapter(),
         compiler_manager=manager,
-        requirement_graph=graph,
+        graph_provider=lambda: graph,
         notification_callback=notify,
     )
 

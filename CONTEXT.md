@@ -44,6 +44,13 @@ the compile manager withdrew it (superseded by a submission of the same file ask
 cancelled). Re-analysing a file, or holding unsaved text, never makes a compile result stale.
 _Avoid_: generation (the re-index's event counter), outdated.
 
+**Compile-found action**:
+An action that only a compile of a test finds, never a parse of a file. It belongs to the test's latest successful
+compile result: re-indexing the test keeps it, a newer compile of the test replaces the test's set, and it goes
+when the compile results are forgotten (Clear cache) or the test leaves the workspace. Where a parse finds an action
+of the same name, the parse's wins.
+_Avoid_: enrichment (the act of adding them to the requirement graph), compiled action.
+
 ### Tests
 
 **Test entry point**:
@@ -86,6 +93,17 @@ _Avoid_: session overlay (a session is a Claude Code session in the plugin's glo
 (the plugin's workflow overlay), dirty layer, view.
 
 ### Refreshing the workspace
+
+**Re-index**:
+The editor's request to rebuild the server's view of the workspace from disk, as a fresh start would, without
+restarting it: which files exist, their staged copies, the requirement graph, and the record of which files have
+been analysed. A compile result stays while its include closure is unchanged.
+_Avoid_: live re-index (the pass over one file and its includers after an edit or a save), refresh.
+
+**Clear cache**:
+A Re-index that also forgets every compile result the language server holds, so its next bulk compile compiles
+every test again. The staging folder is rebuilt, never left empty.
+_Avoid_: clearing the staging folder (it is rebuilt in place, never removed).
 
 **Staging folder**:
 The server's folder of links, one set per layer, through which an Ivy file's includes resolve the way the Ivy

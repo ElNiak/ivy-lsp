@@ -1022,6 +1022,19 @@ def test_cache_skip_sends_model_ready_with_null_t1t2(tmp_path, status):
     ]
 
 
+@pytest.mark.parametrize(
+    "status", ["fresh", "stale"], ids=["cached-model-fresh", "all-hash-clean"]
+)
+def test_after_a_reindex_a_cached_model_skips_no_file(tmp_path, status):
+    server = _bulk_server(tmp_path, from_cache=True, status=status)
+    server._analysis_pipeline.restart_tracking()
+
+    server._start_bulk_analysis()
+
+    (payload,) = _sent(server, "ivy/modelReady")
+    assert payload["t1t2"] == {"attempted": 2, "succeeded": 0, "failed": 2}
+
+
 def test_after_bulk_t1t2_model_ready_carries_its_stage_counts(tmp_path):
     server = _bulk_server(tmp_path, from_cache=False)
     server._start_bulk_analysis()

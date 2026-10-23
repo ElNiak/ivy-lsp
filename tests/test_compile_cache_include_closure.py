@@ -251,8 +251,14 @@ class _RecordingGraph:
     def __init__(self) -> None:
         self.actions: dict = {}
 
-    def add_action_if_absent(self, action) -> None:
-        self.actions.setdefault(action.id, action)
+    def record_compile_found(self, test_file, order, actions) -> bool:
+        for action in actions.values():
+            self.actions.setdefault(action.id, action)
+        return True
+
+    def get_tests_for_file(self, filepath):
+        """Every file is a test of its own here, so a bulk pass filters none."""
+        return frozenset({filepath})
 
 
 def test_the_on_save_compile_enriches_the_graph_from_its_own_result(tmp_path):
@@ -271,7 +277,7 @@ def test_the_on_save_compile_enriches_the_graph_from_its_own_result(tmp_path):
             enrichment_adapter=NullAstEnrichmentAdapter(),
             compiler_adapter=CompilerAdapter(mgr),
             compiler_manager=mgr,
-            requirement_graph=graph,
+            graph_provider=lambda: graph,
         )
         h.plan(top, finish_after=0.0, payload=compiled)
         pipeline.run_tier3_background(TOP, top)
@@ -296,7 +302,7 @@ def test_an_on_save_compile_whose_include_changed_records_nothing(tmp_path):
             enrichment_adapter=NullAstEnrichmentAdapter(),
             compiler_adapter=CompilerAdapter(mgr),
             compiler_manager=mgr,
-            requirement_graph=graph,
+            graph_provider=lambda: graph,
         )
         h.plan(top, payload=compiled)
         pipeline.run_tier3_background(TOP, top)
@@ -346,7 +352,7 @@ def test_a_save_served_from_the_cache_supersedes_a_running_compile(
             enrichment_adapter=NullAstEnrichmentAdapter(),
             compiler_adapter=CompilerAdapter(mgr),
             compiler_manager=mgr,
-            requirement_graph=graph,
+            graph_provider=lambda: graph,
         )
         h.plan(top, finish_after=0.0, payload=compiled("new.a"))
         pipeline.analyze(new_text, top, "save")

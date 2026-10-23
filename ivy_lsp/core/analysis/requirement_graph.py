@@ -12,7 +12,18 @@ import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Tuple,
+)
 
 from ivy_lsp.infra.utils.name_utils import get_last_component
 
@@ -68,6 +79,8 @@ class GraphSnapshot:
 
     Created via ``RequirementGraph.snapshot()`` under the graph lock.
     All query methods operate on the frozen data without needing locks.
+    ``compile_found_ids`` names the actions in ``actions`` that only a
+    compile found, which a reader answering for one file leaves out.
     """
 
     actions: Dict[str, "ActionNode"]
@@ -78,6 +91,7 @@ class GraphSnapshot:
     edges: List[Tuple[str, "EdgeType", str]]
     outgoing: Dict[str, List[Tuple["EdgeType", str]]]
     incoming: Dict[str, List[Tuple["EdgeType", str]]]
+    compile_found_ids: FrozenSet[str] = frozenset()
 
     def _query_edges(
         self,
@@ -339,6 +353,13 @@ class RequirementGraph:
 
     All mutations and queries are guarded by an ``RLock`` for thread safety
     (background deep indexer writes while LSP handlers read concurrently).
+
+    Compile-found actions, the actions only a compile of a test entry point
+    finds, are kept in a set per test apart from the parsed actions, and
+    ``actions`` is the union of both: a parsed action of the same id wins, and
+    an id several tests' sets hold names the first of those tests by path. A
+    test's set belongs to its latest compile, so rewriting or removing the
+    test's own rows leaves it. The sets are never pickled.
     """
 
     def __init__(self) -> None:
@@ -367,12 +388,35 @@ class RequirementGraph:
         self._cached_snapshot: Optional[GraphSnapshot] = None
         self._cached_snapshot_version: int = -1
 
+        # Each test's compile-found actions: the compile manager's order of
+        # the result that made the set (None when no manager delivered it),
+        # and the set's nodes by id. The ids whose node in ``actions`` comes
+        # from a set are in ``_compile_ids``.
+        self._compile_found: Dict[str, Tuple[Optional[int], Dict[str, ActionNode]]] = {}
+        self._compile_ids: Set[str] = set()
+        # The graph that replaced this one: later set writes go there.
+        self._successor: Optional[RequirementGraph] = None
+
     # -- Pickle support (shared cache) ------------------------------------
 
     def __getstate__(self) -> dict:
-        """Strip the unpicklable RLock before serialization."""
+        """Strip the unpicklable RLock, and every compile-found action.
+
+        Compile-found actions belong to the compile results of the server
+        that holds the graph, so a stored graph holds the parsed actions only;
+        the cached snapshot, which holds the union, is not stored either.
+        """
         state = self.__dict__.copy()
         del state["_lock"]
+        state["actions"] = {
+            aid: node
+            for aid, node in self.actions.items()
+            if aid not in self._compile_ids
+        }
+        for name in ("_compile_found", "_compile_ids", "_successor"):
+            state.pop(name, None)
+        state["_cached_snapshot"] = None
+        state["_cached_snapshot_version"] = -1
         return state
 
     def __setstate__(self, state: dict) -> None:
@@ -393,6 +437,9 @@ class RequirementGraph:
             )
         self.__dict__.update(state)
         self._lock = threading.RLock()
+        self._compile_found = {}
+        self._compile_ids = set()
+        self._successor = None
 
     # -- Mutation -----------------------------------------------------------
 
@@ -409,16 +456,22 @@ class RequirementGraph:
             self._version += 1
 
     def add_action(self, node: ActionNode) -> None:
-        """Add an action node to the graph."""
+        """Add a parsed action node, replacing a compile-found one of its id."""
         with self._lock:
             self.actions[node.id] = node
+            self._compile_ids.discard(node.id)
             self._version += 1
 
     def add_action_if_absent(self, node: ActionNode) -> None:
-        """Add action only if not already present (atomic check-and-write)."""
+        """Add a parsed action unless a parsed action of its id is present.
+
+        A compile-found action of that id gives way to it (atomic
+        check-and-write).
+        """
         with self._lock:
-            if node.id not in self.actions:
+            if node.id not in self.actions or node.id in self._compile_ids:
                 self.actions[node.id] = node
+                self._compile_ids.discard(node.id)
                 self._version += 1
 
     def add_property(self, node: PropertyNode) -> None:
@@ -457,6 +510,8 @@ class RequirementGraph:
         overlap, so cross-protocol collisions are not expected; where one
         occurs the last merge wins, matching ``add_*`` replace semantics.
         Edges are deduplicated, so merging the same graph twice is safe.
+        Only *other*'s parsed actions are merged: its compile-found actions
+        belong to its own compile results.
 
         Args:
             other: Graph to merge in. Its lock is deliberately NOT acquired --
@@ -466,7 +521,10 @@ class RequirementGraph:
         with self._lock:
             self.requirements.update(other.requirements)
             self.state_vars.update(other.state_vars)
-            self.actions.update(other.actions)
+            for aid, node in other.actions.items():
+                if aid not in other._compile_ids:
+                    self.actions[aid] = node
+                    self._compile_ids.discard(aid)
             self.properties.update(other.properties)
             self.rfc_requirements.update(other.rfc_requirements)
             for edge in other.edges:
@@ -480,9 +538,16 @@ class RequirementGraph:
             self._version += 1
 
     def remove_file(self, target_filepath: str) -> None:
-        """Remove all nodes and edges originating from *target_filepath*."""
+        """Remove all nodes and edges originating from *target_filepath*.
+
+        A compile-found action filed under the file stays: it belongs to the
+        test's latest compile, not to its parse. A parsed action removed here
+        that some test's compile also found is replaced by that compile's
+        node.
+        """
         with self._lock:
             removed_ids: Set[str] = set()
+            removed_actions: Set[str] = set()
             for rid, r in list(self.requirements.items()):
                 if r.file == target_filepath:
                     removed_ids.add(rid)
@@ -492,9 +557,11 @@ class RequirementGraph:
                     removed_ids.add(pid)
                     del self.properties[pid]
             for aid, a in list(self.actions.items()):
-                if a.file == target_filepath:
+                if a.file == target_filepath and aid not in self._compile_ids:
                     removed_ids.add(aid)
+                    removed_actions.add(aid)
                     del self.actions[aid]
+            self._settle_compile_ids(removed_actions)
             for vid, v in list(self.state_vars.items()):
                 if v.file == target_filepath:
                     removed_ids.add(vid)
@@ -519,6 +586,131 @@ class RequirementGraph:
             self._edge_set = set(self.edges)
             self._rebuild_adjacency()
             self._version += 1
+
+    # -- Compile-found actions ----------------------------------------------
+
+    def record_compile_found(
+        self,
+        test_file: str,
+        order: Optional[int],
+        actions: Mapping[str, ActionNode],
+    ) -> bool:
+        """Make *actions* the compile-found actions of *test_file*'s latest compile.
+
+        The set replaces the test's earlier one unless that one came from a
+        later compile: both results carry the compile manager's order, and
+        the recorded order is greater. A result without an order compares
+        with nothing, so it replaces. Once this graph has handed its sets
+        over, the set is recorded on the graph that replaced it.
+
+        Args:
+            test_file: The test entry point the compile was for.
+            order: The compile manager's order of the result's submission,
+                or None when no manager delivered it.
+            actions: The compile's actions by id, filed under the test at
+                line 0.
+
+        Returns:
+            Whether the set was recorded.
+        """
+        with self._lock:
+            if self._successor is not None:
+                return self._successor.record_compile_found(test_file, order, actions)
+            recorded = self._put_compile_set(test_file, order, dict(actions))
+            if recorded:
+                self._version += 1
+            return recorded
+
+    def drop_compile_found(self, test_file: Optional[str] = None) -> None:
+        """Forget *test_file*'s compile-found actions, or every test's.
+
+        Once this graph has handed its sets over, the graph that replaced it
+        forgets them.
+
+        Args:
+            test_file: The test whose set goes; None forgets every set.
+        """
+        with self._lock:
+            if self._successor is not None:
+                self._successor.drop_compile_found(test_file)
+                return
+            if test_file is None:
+                tests = list(self._compile_found)
+            else:
+                tests = [test_file] if test_file in self._compile_found else []
+            ids: Set[str] = set()
+            for test in tests:
+                ids |= set(self._compile_found.pop(test)[1])
+            if ids:
+                self._settle_compile_ids(ids)
+                self._version += 1
+
+    def hand_over_compile_found(self, successor: "RequirementGraph") -> None:
+        """Give *successor*, the graph that replaces this one, every test's set.
+
+        Each set keeps its order, and a parsed action of *successor* still
+        wins. From then on a set recorded or dropped on this graph is recorded
+        or dropped on *successor*, so a compile that took this graph just
+        before it was replaced still reaches the live one.
+
+        Args:
+            successor: The graph that replaces this one.
+        """
+        with self._lock:
+            if successor is self:
+                return
+            if self._successor is not None:
+                self._successor.hand_over_compile_found(successor)
+                return
+            with successor._lock:
+                for test, (order, nodes) in self._compile_found.items():
+                    successor._put_compile_set(test, order, dict(nodes))
+                successor._version += 1
+            self._successor = successor
+
+    def compile_found_ids(self) -> FrozenSet[str]:
+        """Return the ids in ``actions`` whose node only a compile found."""
+        with self._lock:
+            return frozenset(self._compile_ids)
+
+    def _put_compile_set(
+        self, test_file: str, order: Optional[int], nodes: Dict[str, ActionNode]
+    ) -> bool:
+        """Store one test's set unless the stored one is newer; caller holds the lock."""
+        current = self._compile_found.get(test_file)
+        if (
+            current is not None
+            and current[0] is not None
+            and order is not None
+            and current[0] > order
+        ):
+            return False
+        earlier = set(current[1]) if current is not None else set()
+        self._compile_found[test_file] = (order, nodes)
+        self._settle_compile_ids(earlier | set(nodes))
+        return True
+
+    def _settle_compile_ids(self, ids: Iterable[str]) -> None:
+        """Make ``actions`` hold the right node for each id; caller holds the lock.
+
+        A parsed action of the id stays. Otherwise the id gets the node of
+        the first test by path whose set holds it, or leaves ``actions`` when
+        no set does.
+        """
+        for aid in ids:
+            if aid in self.actions and aid not in self._compile_ids:
+                continue
+            holders = sorted(
+                test
+                for test, (_order, nodes) in self._compile_found.items()
+                if aid in nodes
+            )
+            if holders:
+                self.actions[aid] = self._compile_found[holders[0]][1][aid]
+                self._compile_ids.add(aid)
+            elif aid in self._compile_ids:
+                del self.actions[aid]
+                self._compile_ids.discard(aid)
 
     def add_file_requirements(
         self,
@@ -660,14 +852,15 @@ class RequirementGraph:
 
         Also creates nodes from monitor_action references in existing
         requirements to ensure every CONSTRAINS target has a corresponding
-        ActionNode.
+        ActionNode. Both kinds are parsed actions, so each replaces a
+        compile-found action of its id.
         """
         from lsprotocol.types import SymbolKind
 
         with self._lock:
             for sym in symbols:
                 if sym.kind in (SymbolKind.Function, SymbolKind.Method):
-                    if sym.name not in self.actions:
+                    if sym.name not in self.actions or sym.name in self._compile_ids:
                         # IvySymbol.range is (start_line, start_col, end_line, end_col).
                         sym_range = sym.range if sym.range else None
                         self.add_action(
@@ -683,7 +876,10 @@ class RequirementGraph:
                         )
 
             for req in self.requirements.values():
-                if req.monitor_action and req.monitor_action not in self.actions:
+                if req.monitor_action and (
+                    req.monitor_action not in self.actions
+                    or req.monitor_action in self._compile_ids
+                ):
                     self.add_action(
                         ActionNode(
                             id=req.monitor_action,
@@ -822,6 +1018,7 @@ class RequirementGraph:
                 edges=list(self.edges),
                 outgoing={k: list(v) for k, v in self._outgoing.items()},
                 incoming={k: list(v) for k, v in self._incoming.items()},
+                compile_found_ids=frozenset(self._compile_ids),
             )
             self._cached_snapshot = snap
             self._cached_snapshot_version = self._version

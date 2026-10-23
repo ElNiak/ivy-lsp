@@ -297,7 +297,8 @@ class BulkOrchestrationMixin(_BulkBase):
         workspace's own files and what its test scopes include.
         ``bulk_analysis`` turns it off, and a cached semantic model whose
         protocol indexes are fresh, or whose changed files are all
-        hash-clean, lets it skip.
+        hash-clean, lets it skip, until a re-index restarts the pipeline's
+        record: the pass after it analyses every file in a test scope.
         """
         self._start_worker(
             self._start_bulk_compilation_via_pipeline, "ivy-bulk-compile"
@@ -310,6 +311,7 @@ class BulkOrchestrationMixin(_BulkBase):
             return
         if self._analysis_pipeline is None or self._indexer is None:
             return
+        pipeline = self._analysis_pipeline
 
         include_t2 = get_config().bulk_analysis_t2
         all_files = self._indexer.covered_files()
@@ -325,8 +327,12 @@ class BulkOrchestrationMixin(_BulkBase):
         def _run():
             try:
                 # If semantic model was loaded from offline cache AND all
-                # protocol indexes are fresh, skip T1/T2 entirely.
-                if getattr(self, "_semantic_model_from_cache", False):
+                # protocol indexes are fresh, skip T1/T2 entirely -- unless a
+                # re-index has restarted the record since.
+                if (
+                    getattr(self, "_semantic_model_from_cache", False)
+                    and not pipeline.record_restarted()
+                ):
                     ws_ctx = getattr(self, "_workspace_context", None)
                     all_fresh = True
                     if ws_ctx is not None:
