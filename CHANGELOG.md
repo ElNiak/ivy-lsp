@@ -569,6 +569,21 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A client whose handshake declares pull diagnostics (`textDocument.diagnostic`), as
+  vscode-ivy's does, is sent no `publishDiagnostics`: it was given every diagnostic twice,
+  pushed and pulled, into two collections. A client that declares none, Claude Code among
+  them, is pushed to as before, and is no longer sent `workspace/diagnostic/refresh`, which
+  it rejected. A pull now reads what the document's open, change or save stored, and
+  computes only when nothing is stored for the pulled text, from the index's parse when it
+  holds one, else one parse, never running the analysis pipeline. A result id names the
+  stored text and both diagnostic lists, so a pull is no longer answered Unchanged over
+  diagnostics that changed for the same text. When a change, a save, an includer re-index,
+  `ivy/verify` or a switch of the active test changes what a pull client would be given,
+  the client is sent one refresh request, if its handshake says it takes them; `ivy/verify`
+  and the switch now read the semantic model. `AnalysisPipeline.analyze` raises
+  `ValueError` on a trigger it does not know, the shutdown summary drops
+  `diagnostic_gap`, each pull logs at DEBUG how it was served, and one INFO record at start
+  names the client's channel.
 - `ivy_coverage(mode="gaps")` reads `relative_path` once, as `scope_reading` names it,
   and every list keeps the items whose own file was read: `unguardedStateVars` and
   `orphanRequirements` now follow a test's test scope, a directory, one file or the whole

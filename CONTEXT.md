@@ -7,10 +7,11 @@ and a term defined there keeps its meaning there.
 
 It currently covers what a protocol and a system model are, under "Protocols and models"; how the
 engine runs Ivy, under "Running Ivy"; what it counts as a test, under "Tests"; what it answers about a
-document the client has not saved, under "Unsaved documents"; how it refreshes the workspace, under
-"Refreshing the workspace"; where it serves its MCP tools, under "Serving the tools"; how it tells a
-coverage change, under "Measuring coverage"; and how a line names the requirement it checks, under
-"Tagging requirements". Add other areas here as they are settled, never in a docstring.
+document the client has not saved, under "Unsaved documents"; how it delivers a document's
+diagnostics, under "Delivering diagnostics"; how it refreshes the workspace, under "Refreshing the
+workspace"; where it serves its MCP tools, under "Serving the tools"; how it tells a coverage change,
+under "Measuring coverage"; and how a line names the requirement it checks, under "Tagging
+requirements". Add other areas here as they are settled, never in a docstring.
 
 ## Language
 
@@ -130,6 +131,21 @@ it: another program wrote it, and nothing told the server, which watches no file
 counting the text it read until the file is opened or the server restarts, and the coverage and index
 results it serves name the file.
 _Avoid_: stale file (a stale compile result is another thing), out of date, modified.
+
+### Delivering diagnostics
+
+**Pull client**:
+A client whose handshake says it asks for diagnostics. The server sends it no diagnostics unasked. When a document
+event or a command changes what the client would be given, the server asks it to ask again, if its handshake says it
+takes that request. Any other client, Claude Code among them, is sent each document's diagnostics as they change.
+_Avoid_: pull mode (no mode changes: each client gets one channel), vscode-ivy (one pull client; whether a client
+pulls is read from its handshake).
+
+**Document event**:
+An open, a change or a save of a document: what analyses the document and stores its diagnostics. A request for a
+document's diagnostics only reads what was stored, and computes them once when nothing is stored for that text.
+_Avoid_: trigger (the analysis pipeline's argument naming which tiers run; an open passes `change`), refresh (the
+server's request that a pull client ask again; also an _Avoid_ under Re-index).
 
 ### Refreshing the workspace
 
