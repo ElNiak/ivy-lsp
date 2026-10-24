@@ -263,10 +263,12 @@ def build_viz_params(
 
 
 def _names_no_file(root: str, file_path: str, tool: str) -> dict:
-    """Refuse a ``file_path`` that names no file, naming every place tried.
+    """Refuse a ``file_path`` that names no file, naming each place looked at.
 
-    A relative path is looked for under the root, then under the root's
-    ``protocol-testing/``; an absolute path is looked for where it points.
+    The places are the ones path validation looks at, in its order: the path
+    under the root (an absolute path where it points), then, for a relative
+    path with nothing there, the path under the root's ``protocol-testing/``.
+    The detail says what is at each place.
 
     Args:
         root: The workspace root.
@@ -277,16 +279,27 @@ def _names_no_file(root: str, file_path: str, tool: str) -> dict:
         An ``error_response`` typed ERROR ``file_not_found``, its detail the
         message.
     """
-    if os.path.isabs(file_path):
-        detail = f"{file_path} names no file: tried {file_path}, which is not a file."
+    places = [os.path.join(root, file_path)]
+    if not os.path.exists(places[0]) and not os.path.isabs(file_path):
+        places.append(os.path.join(root, "protocol-testing", file_path))
+    found = [_what_is_at(place) for place in places]
+    if found == ["does not exist", "does not exist"]:
+        tried = f"tried {places[0]} and {places[1]}, and neither exists"
     else:
-        first = os.path.join(root, file_path)
-        second = os.path.join(root, "protocol-testing", file_path)
-        detail = (
-            f"{file_path} names no file: tried {first} and {second}, and neither "
-            "is a file."
+        tried = "tried " + ", and ".join(
+            f"{place}, which {what}" for place, what in zip(places, found)
         )
+    detail = f"{file_path} names no file: {tried}."
     return _typed(error_response(detail), tool, _outcome.ERROR, "file_not_found")
+
+
+def _what_is_at(path: str) -> str:
+    """Say what is at *path*, for a refusal: nothing, a directory, or another non-file."""
+    if not os.path.exists(path):
+        return "does not exist"
+    if os.path.isdir(path):
+        return "is a directory"
+    return "is not a regular file"
 
 
 def _typed(payload: dict, tool: str, status: str, reason: str) -> dict:

@@ -285,7 +285,7 @@ async def _requirements_at(root, action_file: str) -> dict:
     return json.loads(_extract_text(result))
 
 
-def _assert_file_not_found(data: dict, given: str, places: list[str]) -> None:
+def _assert_file_not_found(data: dict, detail: str) -> None:
     from ivy_lsp.mcp import outcome as _outcome
 
     assert data["success"] is False
@@ -294,45 +294,53 @@ def _assert_file_not_found(data: dict, given: str, places: list[str]) -> None:
     assert outcome["tool"] == "ivy_visualize"
     assert outcome["status"] == _outcome.ERROR
     assert outcome["reason"] == "file_not_found"
-    for text in (data["message"], outcome["detail"]):
-        assert given in text
-        for place in places:
-            assert place in text
+    assert data["message"] == detail
+    assert outcome["detail"] == detail
 
 
 class TestActionFileNamingNoFile:
     @pytest.mark.asyncio
-    async def test_a_bare_file_name_naming_no_file_is_refused(self, tmp_path):
+    async def test_a_bare_file_name_naming_no_file_names_both_places(self, tmp_path):
         given = "quic_frame.ivy"
         data = await _requirements_at(tmp_path, given)
+        first = os.path.join(str(tmp_path), given)
+        second = os.path.join(str(tmp_path), "protocol-testing", given)
         _assert_file_not_found(
             data,
-            given,
-            [
-                os.path.join(str(tmp_path), given),
-                os.path.join(str(tmp_path), "protocol-testing", given),
-            ],
+            f"{given} names no file: tried {first} and {second}, and neither exists.",
         )
 
     @pytest.mark.asyncio
     async def test_an_absolute_path_naming_no_file_names_one_place(self, tmp_path):
         given = str(tmp_path / "quic" / "quic_frame.ivy")
         data = await _requirements_at(tmp_path, given)
-        _assert_file_not_found(data, given, [given])
-        assert "protocol-testing" not in data["message"]
+        _assert_file_not_found(
+            data, f"{given} names no file: tried {given}, which does not exist."
+        )
 
     @pytest.mark.asyncio
-    async def test_a_directory_is_refused(self, tmp_path):
+    async def test_a_directory_under_protocol_testing_is_refused(self, tmp_path):
         (tmp_path / "protocol-testing" / "quic" / "quic_stack").mkdir(parents=True)
         given = "quic/quic_stack"
         data = await _requirements_at(tmp_path, given)
+        first = os.path.join(str(tmp_path), given)
+        second = os.path.join(str(tmp_path), "protocol-testing", given)
         _assert_file_not_found(
             data,
-            given,
-            [
-                os.path.join(str(tmp_path), given),
-                os.path.join(str(tmp_path), "protocol-testing", given),
-            ],
+            f"{given} names no file: tried {first}, which does not exist, "
+            f"and {second}, which is a directory.",
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_directory_at_the_first_place_names_that_place_alone(
+        self, tmp_path
+    ):
+        (tmp_path / "protocol-testing" / "quic" / "quic_stack").mkdir(parents=True)
+        given = "protocol-testing/quic/quic_stack"
+        data = await _requirements_at(tmp_path, given)
+        first = os.path.join(str(tmp_path), given)
+        _assert_file_not_found(
+            data, f"{given} names no file: tried {first}, which is a directory."
         )
 
     @pytest.mark.asyncio
