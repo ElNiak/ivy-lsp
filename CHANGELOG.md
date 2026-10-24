@@ -569,6 +569,13 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_patterns(mode="validate")` returns its issues in one order, whatever the process's
+  string hash seed: by severity (`error`, `warning`, `info`, then any other, grouped by name),
+  then by the check that raised the issue, in the order the checks run (serdes, monitors, shim,
+  module), then by `related` (a null one last), then by message, then by file and then line (a
+  null one last). Before, the monitor and module checks looped over sets, so the order changed
+  from one process to the next (apt's 60 issues came in a different order under each of three
+  seeds), and the markdown, which shows the first 50 issues, could show a different 50.
 - `ivy_analysis(mode="scope")` gives a test's figures (`tester_role`, `include_closure`,
   `include_closure_size`, `exported_actions`, `imported_actions`) only for a file that has
   its own test scope, taken from that test scope, and names it in a new `test_scope` key:
