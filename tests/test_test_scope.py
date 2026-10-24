@@ -12,24 +12,24 @@ from ivy_lsp.core.analysis.test_scope import (
 
 
 class TestDetectTestRole:
-    def test_server_behavior_means_client_tester(self):
+    def test_server_behavior_means_server_tester(self):
         closure = frozenset(
             {
-                "/quic/quic_tests/quic_server_test.ivy",
+                "/quic/quic_tests/quic_client_test.ivy",
                 "/test/ivy_quic_server_behavior.ivy",
                 "/test/quic_types.ivy",
             }
         )
-        assert detect_test_role(closure) == "client"
+        assert detect_test_role(closure) == "server"
 
-    def test_client_behavior_means_server_tester(self):
+    def test_client_behavior_means_client_tester(self):
         closure = frozenset(
             {
-                "/test/quic_client_test.ivy",
+                "/test/quic_server_test.ivy",
                 "/test/ivy_quic_client_behavior.ivy",
             }
         )
-        assert detect_test_role(closure) == "server"
+        assert detect_test_role(closure) == "client"
 
     def test_mim_behavior(self):
         closure = frozenset(
@@ -57,7 +57,7 @@ class TestDetectTestRole:
                 "/test/quic_types.ivy",
             }
         )
-        assert detect_test_role(closure) == "client"
+        assert detect_test_role(closure) == "server"
 
     def test_mim_behavior_takes_priority(self):
         """When mim_behavior AND server_behavior present, mim wins."""
@@ -85,14 +85,14 @@ class TestDetectTestRole:
         """Both entity and shim mim files should be ignored for role detection."""
         closure = frozenset(
             {
-                "/quic/quic_tests/quic_server_test.ivy",
+                "/quic/quic_tests/quic_client_test.ivy",
                 "/test/ivy_quic_server_behavior.ivy",
                 "/test/ivy_quic_mim.ivy",  # entity
                 "/test/ivy_quic_shim_mim.ivy",  # shim
                 "/test/ivy_quic_victim.ivy",
             }
         )
-        assert detect_test_role(closure) == "client"
+        assert detect_test_role(closure) == "server"
 
     def test_deterministic_across_runs(self):
         """Result must be identical regardless of FrozenSet iteration order."""
@@ -109,7 +109,7 @@ class TestDetectTestRole:
             }
         )
         results = {detect_test_role(closure) for _ in range(100)}
-        assert results == {"client"}
+        assert results == {"server"}
 
     def test_realistic_quic_client_closure(self):
         """Realistic QUIC client test closure with all common entity/shim files."""
@@ -133,7 +133,86 @@ class TestDetectTestRole:
                 "quic_stack/quic_connection.ivy",
             }
         )
+        # A client test's tester plays the server.
+        assert detect_test_role(closure) == "server"
+
+    def test_bgp_speaker_behavior_means_peer_tester(self):
+        closure = frozenset(
+            {
+                "/bgp/bgp_tests/bgp_peer_test.ivy",
+                "/test/ivy_bgp_speaker_behavior.ivy",
+            }
+        )
+        assert detect_test_role(closure) == "peer"
+
+    def test_peer_behavior_means_peer_tester(self):
+        closure = frozenset(
+            {
+                "/test/proto_peer_test.ivy",
+                "/test/ivy_proto_peer_behavior.ivy",
+            }
+        )
+        assert detect_test_role(closure) == "peer"
+
+    def test_two_clients_behavior_means_client_tester(self):
+        closure = frozenset(
+            {
+                "/test/quic_server_test_two_clients.ivy",
+                "/test/ivy_quic_two_clients_behavior.ivy",
+            }
+        )
         assert detect_test_role(closure) == "client"
+
+    def test_n_clients_behavior_means_client_tester(self):
+        closure = frozenset(
+            {
+                "/test/quic_server_test_n_clients.ivy",
+                "/test/ivy_quic_n_clients_behavior.ivy",
+            }
+        )
+        assert detect_test_role(closure) == "client"
+
+    def test_peer_and_client_signals_are_unknown(self):
+        closure = frozenset(
+            {
+                "/test/proto_test.ivy",
+                "/test/ivy_proto_peer_behavior.ivy",
+                "/test/ivy_proto_client_behavior.ivy",
+            }
+        )
+        assert detect_test_role(closure) == "unknown"
+
+    def test_peer_and_server_signals_are_unknown(self):
+        closure = frozenset(
+            {
+                "/test/proto_test.ivy",
+                "/test/ivy_bgp_speaker_behavior.ivy",
+                "/test/ivy_proto_server_behavior.ivy",
+            }
+        )
+        assert detect_test_role(closure) == "unknown"
+
+    def test_mim_takes_priority_over_peer(self):
+        """Guard: mim keeps precedence over a peer signal."""
+        closure = frozenset(
+            {
+                "/test/proto_mim_test.ivy",
+                "/test/ivy_proto_mim_behavior.ivy",
+                "/test/ivy_bgp_speaker_behavior.ivy",
+            }
+        )
+        assert detect_test_role(closure) == "mim"
+
+    def test_client_and_server_signals_are_unknown(self):
+        """Guard: two different parts read unknown."""
+        closure = frozenset(
+            {
+                "/test/quic_test.ivy",
+                "/test/ivy_quic_client_behavior.ivy",
+                "/test/ivy_quic_server_behavior.ivy",
+            }
+        )
+        assert detect_test_role(closure) == "unknown"
 
 
 class TestTestScopeCreation:

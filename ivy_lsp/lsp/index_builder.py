@@ -89,7 +89,10 @@ TIER_UNKNOWN = "unknown"
 # 5: a stored line is its declaration's own line. A row built at 4 by the
 # regex extractors could name the blank line before its declaration, or the
 # line of a block's ``{`` for the block's first statement.
-INDEX_FORMAT_VERSION = 5
+# 6: a stored test scope's role is the tester's own part, and a BGP speaker
+# test's is peer; a scope stored at 5 holds the implementation's part
+# (client and server swapped) and reads a BGP test as unknown.
+INDEX_FORMAT_VERSION = 6
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names

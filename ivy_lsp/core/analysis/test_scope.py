@@ -147,7 +147,7 @@ class TestScope:
         include_closure: The file and every file its includes reach.
         exported_actions: The exports of every file in the closure.
         imported_actions: The imports of every file in the closure.
-        tester_role: The tester's role, from the closure's behavior files.
+        tester_role: The tester's own part, from the closure's behavior files.
         kind: Whether the file is a test entry point or a harness.
     """
 
@@ -155,7 +155,7 @@ class TestScope:
     include_closure: FrozenSet[str]
     exported_actions: FrozenSet[str]
     imported_actions: FrozenSet[str]
-    tester_role: Literal["client", "server", "mim", "unknown"]
+    tester_role: Literal["client", "server", "mim", "peer", "unknown"]
     kind: ScopeKind
 
     def is_action_exported(self, action_name: str) -> bool:
@@ -208,20 +208,38 @@ class TestScope:
 
 def detect_test_role(
     include_closure: FrozenSet[str],
-) -> Literal["client", "server", "mim", "unknown"]:
-    """Derive tester role from included behavior files.
+) -> Literal["client", "server", "mim", "peer", "unknown"]:
+    """Derive the tester's role from the closure's behavior files.
 
-    Uses Ivy role inversion: testing a server means tester is client.
+    The role is the tester's own part in the test, as the behavior file
+    the test includes names it: a server test includes the client
+    behavior, so its tester plays the client. "Role inversion" is the
+    relation between the tester's part and the implementation's part;
+    it is never applied to the behavior file's name.
+
     Only files with ``_behavior`` in the basename are role signals —
     entity files (``ivy_quic_mim.ivy``) and shim files are ignored.
+    Each behavior file gives at most one signal, checked in this order:
+    ``server_behavior`` names the server; else ``client_behavior`` or
+    ``clients_behavior`` the client; else ``peer_behavior`` or
+    ``speaker_behavior`` the peer; else ``mim_behavior`` or
+    ``man_in_the_middle`` the man in the middle.
 
-    When multiple role signals exist, MIM takes precedence over
-    client/server because real MIM tests legitimately include both
-    MIM behavior and a client or server behavior file.
+    When multiple role signals exist, MIM takes precedence over the
+    other parts because real MIM tests legitimately include both MIM
+    behavior and a client or server behavior file. Otherwise the role
+    is the one part the signals name, or unknown when they name two or
+    more different parts, or none.
+
+    Args:
+        include_closure: The test file and every file its includes reach.
+
+    Returns:
+        ``"mim"`` when any signal names the man in the middle; otherwise
+        the one part the signals name; ``"unknown"`` when they name two
+        or more different parts, or none.
     """
-    has_client = False
-    has_server = False
-    has_mim = False
+    signals: Set[str] = set()
 
     for f in include_closure:
         basename = os.path.basename(f).replace(".ivy", "")
@@ -229,18 +247,22 @@ def detect_test_role(
             continue
 
         if "server_behavior" in basename:
-            has_client = True  # role inversion
-        elif "client_behavior" in basename:
-            has_server = True  # role inversion
+            signals.add("server")
+        elif "client_behavior" in basename or "clients_behavior" in basename:
+            signals.add("client")
+        elif "peer_behavior" in basename or "speaker_behavior" in basename:
+            signals.add("peer")
         elif "mim_behavior" in basename or "man_in_the_middle" in basename:
-            has_mim = True
+            signals.add("mim")
 
-    if has_mim:
+    if "mim" in signals:
         return "mim"
-    if has_client and not has_server:
+    if signals == {"client"}:
         return "client"
-    if has_server and not has_client:
+    if signals == {"server"}:
         return "server"
+    if signals == {"peer"}:
+        return "peer"
     return "unknown"
 
 

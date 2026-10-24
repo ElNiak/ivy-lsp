@@ -882,8 +882,8 @@ class TestTesterRoleDetection:
         # test.ivy has exports -> it has a scope
         scope = _stored_graph(ws_root, "quic").get_test_scope("test.ivy")
         assert scope is not None
-        # server_behavior -> tester is "client"
-        assert scope.tester_role == "client"
+        # server_behavior -> tester is "server"
+        assert scope.tester_role == "server"
 
 
 class TestRequirements:

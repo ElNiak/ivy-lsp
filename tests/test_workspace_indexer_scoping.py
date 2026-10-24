@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from ivy_lsp.core.analysis.mirror import MirrorRole
 from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
 from ivy_lsp.core.analysis.test_scope import (
     ExportImportInfo,
@@ -284,7 +285,25 @@ class TestScopeComputation:
 
         indexer._compute_test_scopes()
 
-        assert indexer.requirement_graph.get_test_scope(test_f).tester_role == "client"
+        assert indexer.requirement_graph.get_test_scope(test_f).tester_role == "server"
+
+    def test_role_and_mirror_from_speaker_behavior_file(self):
+        test_f = "/ws/test.ivy"
+        behavior_f = "/ws/ivy_bgp_speaker_behavior.ivy"
+        indexer = self._setup_indexer_with_graph(
+            {
+                test_f: _make_export_import_info(test_f, exports=["bgp.send"]),
+                behavior_f: _make_export_import_info(behavior_f),
+            },
+            [(test_f, behavior_f)],
+        )
+
+        indexer._compute_test_scopes()
+
+        assert indexer.requirement_graph.get_test_scope(test_f).tester_role == "peer"
+        mirror = indexer.mirror_registry.get_by_entry_file(test_f)
+        assert mirror is not None
+        assert mirror.role is MirrorRole.PEER
 
     def test_unknown_role_without_behavior_file(self):
         test_f = "/ws/test.ivy"

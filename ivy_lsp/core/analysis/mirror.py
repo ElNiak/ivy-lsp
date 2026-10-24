@@ -19,11 +19,12 @@ logger = logging.getLogger(__name__)
 
 
 class MirrorRole(str, Enum):
-    """Tester role in an NCT mirror (accounts for role inversion)."""
+    """Tester role in an NCT mirror: the tester's own part in the test."""
 
     CLIENT = "client"
     SERVER = "server"
     MIM = "mim"
+    PEER = "peer"
     UNKNOWN = "unknown"
 
 

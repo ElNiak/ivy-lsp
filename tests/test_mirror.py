@@ -54,6 +54,12 @@ class TestMirrorRole:
     def test_from_string(self):
         assert MirrorRole("client") == MirrorRole.CLIENT
 
+    def test_peer_value(self):
+        assert MirrorRole.PEER.value == "peer"
+
+    def test_peer_from_string(self):
+        assert MirrorRole("peer") == MirrorRole.PEER
+
 
 class TestMirror:
     @pytest.fixture
