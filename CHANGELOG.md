@@ -569,6 +569,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_patterns`' description states the reply each mode builds. Each mode's line names its
+  reply's top-level keys and row fields: validate's names `summary` (the detected patterns
+  counted by kind), `issues` (`severity`, `pattern`, `message`, `file`, `line`, `related`) and
+  `issue_count`, with no `valid`, and says that a completed validate run is PASS and its issues
+  carry the findings, by severity. Before, every line named keys no reply carries (`valid`,
+  `instances`, `files[]`, `shared[]`, `score`, `source`). The pattern markdown formatters render
+  the reply's real keys, one formatter per mode: validate shows its issue count, the counts by
+  severity and the issues as a table, where it showed the count alone; analyze shows the counts
+  by kind and its rows (kind, name, file, line) as a table, where it showed every row as
+  "0 instances"; compare shows each kind's count in the two protocols and their delta, where its
+  formatter raised on every reply and the generic one rendered it; scaffold shows each generated
+  file's target, template and content, where it showed none. The analyze and validate tables
+  show their first 50 rows and say how many there are.
 - A Language Server that ends cleanly, on an `exit` notification or when its stdin closes
   (how almost every client ends it), no longer spends minutes in the interpreter's teardown
   of its heap: on a QUIC or apt workspace that walk took 2–4 minutes, with the server's
