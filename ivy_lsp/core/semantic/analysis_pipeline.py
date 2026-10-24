@@ -2,7 +2,10 @@
 
 Tier 1 (syntactic, target <50ms): structural checks + RFC annotation parsing
 Tier 2 (AST-enriched, target <200ms): parser + type info + requirement extraction
-Tier 3 (compiler, background): full compiler analysis (background thread)
+Tier 3 (compiler): full compiler analysis. Its submission runs on the calling
+thread -- on a save, the save's analysis thread; only the compile (a
+subprocess) and its delivery (the submission's waiter thread) run in the
+background.
 """
 
 from __future__ import annotations
@@ -672,11 +675,22 @@ class AnalysisPipeline:
     # -- Tier 3 ----------------------------------------------------------------
 
     def run_tier3_background(self, source: str, filepath: str) -> None:
-        """Schedule Tier 3 compiler analysis in background thread.
+        """Submit the Tier 3 compile of one file.
 
         The on-save compile of one file: ``_tier3.running`` and
         ``_tier3.current_file`` name it while it runs.  It is a single
         submission outside the bulk run's window.
+
+        The submission -- its order, the disk read, the include-closure walk,
+        the cache lookup, and a served cache hit's callback -- runs on the
+        calling thread, which on a save is the save's analysis thread. Only
+        the compile (a subprocess) and its delivery (the submission's waiter
+        thread) run in the background; a compiler without
+        ``compile_background`` compiles on the calling thread too. An error
+        raised on the calling thread is logged at WARNING with its traceback
+        and does not propagate, so :meth:`analyze` still returns the save's
+        Tier 2 result. A callback that raises on the waiter thread is the
+        compiler manager's to log.
 
         Args:
             source: The Ivy source text to analyze.
@@ -777,7 +791,7 @@ class AnalysisPipeline:
             with self._state_lock:
                 self._tier3.running = False
                 self._tier3.current_file = None
-            raise
+            logger.warning("Tier 3 submission failed for %s", filepath, exc_info=True)
 
     # -- Bulk T1+T2 analysis ---------------------------------------------------
 

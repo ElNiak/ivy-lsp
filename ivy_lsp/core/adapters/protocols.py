@@ -124,9 +124,13 @@ class ICompilerAdapter(Protocol):
         filename: str,
         callback: Optional[Callable[[CompileResult], None]] = None,
     ) -> None:
-        """Submit compilation to the background thread pool.
+        """Submit a compile; call *callback* with its one result.
 
-        Implementations that do not support background compilation
-        may fall back to synchronous compilation in the calling thread.
+        The submission runs on the calling thread. The result may be
+        delivered there (a served cache hit, an adapter that compiles
+        nothing) or on another thread (a compile that ran in the
+        background). Implementations that do not support background
+        compilation may fall back to synchronous compilation in the calling
+        thread.
         """
         ...

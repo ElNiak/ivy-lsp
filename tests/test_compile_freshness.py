@@ -47,6 +47,7 @@ from ivy_lsp.core.adapters.null_adapter import NullAstEnrichmentAdapter
 from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
 from ivy_lsp.core.compilation import compiler_manager as cm
 from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
+from ivy_lsp.core.parsing.parser_session import ParseResult
 from ivy_lsp.core.semantic import analysis_pipeline as ap
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
@@ -685,6 +686,39 @@ def test_an_on_save_cache_hit_whose_file_moved_records_and_enriches_nothing(
         again = mgr.compile_sync(OLD, top)
     assert again.success is True
     assert len(h.procs_for(top)) == 1  # still served from the cache
+
+
+def test_an_on_save_cache_hit_whose_callback_raises_leaves_the_save_its_tier2_result(
+    tmp_path, caplog
+):
+    top = _workspace(tmp_path)
+
+    def no_graph():
+        raise RuntimeError("Simulated graph failure")
+
+    with _queue(timeout=5.0, cache_ttl=600.0) as (mgr, h):
+        _stored(mgr, h, top, payload=_compiled(top, "old.b"))
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=CompilerAdapter(mgr),
+            compiler_manager=mgr,
+            graph_provider=no_graph,
+        )
+        handed = ParseResult(ast=None, errors=[], success=False, filename=top)
+        # The hit is served, and its callback runs, on this thread: the save's.
+        with caplog.at_level(logging.WARNING, logger=ap.logger.name):
+            got = pipeline.analyze(OLD, top, "save", parse_result=handed)
+        state = pipeline.get_pipeline_state()
+
+    assert got is handed
+    assert (state["tier3Running"], state["tier3CurrentFile"]) == (False, None)
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert top in warnings[0].getMessage()
+    assert warnings[0].exc_info is not None
+    assert len(h.procs_for(top)) == 1  # served from the cache
 
 
 def test_a_bulk_cache_hit_whose_file_moved_counts_stale_and_a_cache_hit(

@@ -1139,15 +1139,20 @@ class TestBulkCompilationThreadSafety:
 
 
 # ---------------------------------------------------------------------------
-# Tier 3: a sync-fallback result that raises still clears the running flag
+# Tier 3: a submission that raises on the calling thread is logged, and the
+# save keeps its Tier 2 result
 # ---------------------------------------------------------------------------
 
 
 class TestTier3SyncFallbackError:
     """A result handler that raises on the sync fallback leaves no flag set."""
 
-    def test_sync_fallback_error_clears_the_running_flag(self):
-        """When _on_result raises on the sync fallback, the running flag is cleared."""
+    def test_sync_fallback_error_clears_the_running_flag(self, caplog):
+        """When _on_result raises on the sync fallback, nothing propagates.
+
+        The error is logged once at WARNING, with its traceback, and the
+        running flag is cleared.
+        """
         model = SemanticModel()
 
         class SyncOnlyCompiler:
@@ -1176,13 +1181,62 @@ class TestTier3SyncFallbackError:
 
         pipeline._record_tier3_result = raising_record
 
-        with pytest.raises(RuntimeError, match="Simulated"):
+        with caplog.at_level(logging.WARNING, logger=ap.logger.name):
             pipeline.run_tier3_background("source", "/test.ivy")
 
+        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warnings) == 1
+        assert "/test.ivy" in warnings[0].getMessage()
+        assert warnings[0].exc_info is not None
         # After _on_result's finally, running should be False
         with pipeline._state_lock:
             assert pipeline._tier3.running is False
             assert pipeline._tier3.current_file is None
+
+
+class TestAFailedSubmissionKeepsTheSavesTier2Result:
+    """A save whose Tier 3 submission raises still returns its Tier 2 result.
+
+    The submission runs on the calling thread -- on a save, the save's
+    analysis thread -- so an error there would otherwise reach ``analyze``'s
+    caller and cost the save its Tier 2 parse.
+    """
+
+    FILE = "/w/quic_server_test_stream.ivy"
+    # A test (it exports), so a save compiles it.
+    SOURCE = "#lang ivy1.7\nexport action a\n"
+
+    def test_a_raising_compile_background_leaves_the_save_its_tier2_result(
+        self, caplog
+    ):
+        class SubmissionFails:
+            """A compiler whose submission raises before any result."""
+
+            def compile(self, source, filepath):
+                raise AssertionError("a save submits through compile_background")
+
+            def compile_background(self, source, filepath, callback=None):
+                raise RuntimeError("Simulated submission failure")
+
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=SubmissionFails(),
+        )
+        handed = ParseResult(ast=None, errors=[], success=False, filename=self.FILE)
+
+        with caplog.at_level(logging.WARNING, logger=ap.logger.name):
+            got = pipeline.analyze(self.SOURCE, self.FILE, "save", parse_result=handed)
+
+        assert got is handed
+        state = pipeline.get_pipeline_state()
+        assert state["tier3Running"] is False
+        assert state["tier3CurrentFile"] is None
+        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warnings) == 1
+        assert self.FILE in warnings[0].getMessage()
+        assert warnings[0].exc_info is not None
 
 
 # ---------------------------------------------------------------------------
