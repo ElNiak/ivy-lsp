@@ -85,6 +85,11 @@ A file with its own export lines outside the test placement; it is verified, nev
 tester.
 _Avoid_: verification test, test (it is never compiled as a tester).
 
+**Scope reading**:
+Which of three things a coverage call's `relative_path` was read as: a test's test scope, a
+directory, or one file; or the whole model when no path is given.
+_Avoid_: scope (alone), mirror (the endpoint view built from a scope).
+
 ### Unsaved documents
 
 **Unsaved text**:

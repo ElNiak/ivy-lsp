@@ -16,6 +16,22 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- Every `ivy_coverage` reply names how it read `relative_path`: `scope_reading`
+  `{path, read_as, files}` in `matrix`, `stats` and `gaps`, where `read_as` is
+  `test_scope` (a file the requirement graph holds a test scope for; `files` is that
+  test scope's file count, as `ivy_analysis(mode="scope")` reports it), `directory`
+  (the discovered `.ivy` files beneath it), `file` (1), or `whole_model` when no path
+  is given. Counts and outcome are unchanged. `diff` reports `baseline_scope_reading`
+  and `current_scope_reading` side by side and warns when they differ. A path placed
+  and named as a test that holds no test scope is refused in every mode, ERROR
+  `no_test_scope` (a new reason), naming the cause: no requirement graph, a graph that
+  holds no test scopes at all, or a graph that does not hold this test. It used to be
+  read silently as that one file, and against the MCP process's fallback graph, which
+  holds no test scopes, it raised `AttributeError`. The context banner's Mirror part
+  gives way to a Scope part read from `scope_reading`; `_context` no longer carries
+  `mirror` or `closure_size`, and the empty-scope `stats` reply drops its `scope` key.
+  The scope manager's placement read is a module function,
+  `placed_as_test_in_workspace`, which the coverage tool calls too.
 - Every MCP tool result shows a source line counted from 1, as an editor and `Read` count
   it, in its structured fields and its text alike: `ivy_coverage`'s matrix assertions and
   their Location column, its trivial-assertion witness (also inside the outcome's
