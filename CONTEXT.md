@@ -5,13 +5,28 @@ when a term here conflicts with wording in a docstring, a comment, the README or
 wins and the other should be corrected. The plugin that drives the engine keeps its own glossary,
 and a term defined there keeps its meaning there.
 
-It currently covers how the engine runs Ivy, under "Running Ivy"; what it counts as a test, under
-"Tests"; what it answers about a document the client has not saved, under "Unsaved documents"; how it
-refreshes the workspace, under "Refreshing the workspace"; where it serves its MCP tools, under
-"Serving the tools"; and how it tells a coverage change, under "Measuring coverage". Add other areas
-here as they are settled, never in a docstring.
+It currently covers what a protocol and a system model are, under "Protocols and models"; how the
+engine runs Ivy, under "Running Ivy"; what it counts as a test, under "Tests"; what it answers about a
+document the client has not saved, under "Unsaved documents"; how it refreshes the workspace, under
+"Refreshing the workspace"; where it serves its MCP tools, under "Serving the tools"; and how it tells a
+coverage change, under "Measuring coverage". Add other areas here as they are settled, never in a
+docstring.
 
 ## Language
+
+### Protocols and models
+
+**Protocol**:
+A directory directly under `protocol-testing/`, the unit a stored index covers; an action or a state
+variable is named within its protocol. apt is a protocol, and its system models belong to it.
+_Avoid_: workspace group (a selection of layers a session works in), layer (a set of include folders
+in the workspace marker).
+
+**System model**:
+A model kept under `apt/apt_protocols/<name>/` for the APT tests, most often repeating another
+protocol's files under the same names (quic's, minip's); it belongs to the apt protocol.
+_Avoid_: mirror (the endpoint view built from a scope), copy (a staged copy is the staging folder's),
+apt's copy.
 
 ### Running Ivy
 
