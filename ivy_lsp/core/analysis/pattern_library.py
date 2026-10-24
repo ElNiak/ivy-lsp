@@ -322,13 +322,20 @@ def detect_monitors(source: str, filepath: str) -> List[PatternInstance]:
             )
         )
 
-    # Check for _finalize pattern
+    # Check for _finalize pattern. Any mention gives the row; its line is the
+    # declaration's. Comments and calls often name `_finalize` before it is
+    # declared, so the first mention is not the line, and a file that only calls
+    # it or names it in a comment has no line.
     if FINALIZE_RE.search(source):
+        declaration = next(
+            (m for m in ACTION_RE.finditer(source) if m.group(1) == "_finalize"),
+            None,
+        )
         instances.append(
             PatternInstance(
                 kind=PatternKind.MONITORS,
                 file=filepath,
-                line=None,
+                line=_line_of(source, declaration) if declaration else None,
                 name="_finalize",
                 details={"type": "finalize"},
             )

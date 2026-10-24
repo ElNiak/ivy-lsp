@@ -156,7 +156,7 @@ def test_detect_monitors_covers_mixins_finalize_export_and_weight():
         ("before.handle_open", 36),  # after the blank line 35
         ("after.handle_open", 40),  # after the blank line 39
         ("around.send_raw", 44),  # after the blank line 43
-        ("_finalize", None),
+        ("_finalize", None),  # only called here, never declared: no line
         ("export.handle_open", 16),  # after the blank line 15
         ("export.handle_notify", 17),
         ("weight.handle_open", 23),  # after the blank line 22
@@ -221,3 +221,59 @@ def test_implement_is_no_longer_classified_as_a_monitor():
         len(MONITOR_BLOCK_RE.findall(SOURCE)) + len(IMPLEMENT_BLOCK_RE.findall(SOURCE))
         == 4
     )
+
+
+# ---------------------------------------------------------------------------
+# The `_finalize` row's line is its declaration's line. It was always None
+# (shown as 0, "no location"), though a test declares `_finalize` on a real line.
+# ---------------------------------------------------------------------------
+
+# A test file as the corpus writes one: the boilerplate comment names `_finalize`
+# first, a monitor calls it, and the declaration comes last, after a blank line.
+# Only the declaration is the pattern's line.
+_FINALIZE_LINES = [
+    "#lang ivy1.7",
+    "",
+    "# When the test is complete, the tester calls the special action `_finalize`.",
+    "",
+    "after handle_open {",
+    "    call _finalize;",
+    "}",
+    "",
+    "export action _finalize = {",
+    "    require true;",
+    "}",
+]
+_FINALIZE_SOURCE = "\n".join(_FINALIZE_LINES) + "\n"
+
+
+def _finalize_lines(source):
+    """The lines of the `_finalize` rows `detect_monitors` returns for *source*."""
+    return [
+        i.line for i in pl.detect_monitors(source, "f.ivy") if i.name == "_finalize"
+    ]
+
+
+def test_a_declared_finalize_shows_its_declarations_line():
+    """The line is the declaration's, not the first mention's.
+
+    The comment and the call both mention `_finalize` before it is declared, so a
+    line taken from the first mention would point at either of them.
+    """
+    declaration = _FINALIZE_LINES.index("export action _finalize = {")
+    found = pl.detect_monitors(_FINALIZE_SOURCE, "f.ivy")
+
+    assert _finalize_lines(_FINALIZE_SOURCE) == [declaration]
+    export = next(i for i in found if i.name == "export._finalize")
+    assert export.line == declaration
+
+
+def test_a_finalize_only_mentioned_in_a_comment_has_no_line():
+    """A comment that names `_finalize` still yields the row, with no line.
+
+    Unchanged behaviour, pinned: only a declaration gives the row a line, and a
+    file that only calls `_finalize` (``SOURCE`` above) keeps None the same way.
+    """
+    source = "\n".join(_FINALIZE_LINES[:4] + ["object pkt = {", "}", ""])
+
+    assert _finalize_lines(source) == [None]

@@ -182,7 +182,8 @@ class TestPatternLinesAreOneBased:
 
         assert by_name[("serdes", "ser")]["line"] == 7
         assert by_name[("variants", "pkt")]["line"] == 3
-        # Placeholders: the library has no single line for these.
+        # Placeholders: the library has no single line for these. The fixture only
+        # calls `_finalize` and never declares it, so its row has no line.
         assert by_name[("monitors", "_finalize")]["line"] == 0
         chain = by_name[("include_chain", "includes")]
         assert chain["line"] == 0
@@ -256,3 +257,44 @@ class TestPatternLinesAfterBlankLines:
 
         assert serdes_issues, data["issues"]
         assert {i["line"] for i in serdes_issues} == {10}
+
+
+# ---------------------------------------------------------------------------
+# Tests: a declared `_finalize` shows its declaration's line
+# ---------------------------------------------------------------------------
+
+# 1-based: the boilerplate comment@3 and the call@6 mention `_finalize` before its
+# declaration@9, after a blank line.
+_FINALIZE_SOURCE = "\n".join(
+    [
+        "#lang ivy1.7",
+        "",
+        "# When the test is complete, the tester calls the special action `_finalize`.",
+        "",
+        "after handle_open {",
+        "    call _finalize;",
+        "}",
+        "",
+        "export action _finalize = {",
+        "    require true;",
+        "}",
+        "",
+    ]
+)
+
+
+class TestFinalizeLine:
+    @pytest.mark.asyncio
+    async def test_analyze_shows_the_declarations_line(self, tmp_path):
+        tests_dir = tmp_path / "protocol-testing" / "linep" / "linep_tests"
+        tests_dir.mkdir(parents=True)
+        (tests_dir / "linep_test_end.ivy").write_text(_FINALIZE_SOURCE)
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+        result = await mcp.call_tool(
+            "ivy_patterns", {"protocol": "linep", "mode": "analyze"}
+        )
+        data = json.loads(extract_text(result))
+        by_name = {(p["kind"], p["name"]): p for p in data["patterns"]}
+
+        assert by_name[("monitors", "_finalize")]["line"] == 9
+        assert by_name[("monitors", "export._finalize")]["line"] == 9
