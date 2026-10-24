@@ -535,7 +535,13 @@ class TestEveryParameterIsDescribed:
     ):
         tool = await _tool(app, "ivy_coverage")
         text = tool.inputSchema["properties"]["relative_path"]["description"]
-        for fragment in ("directory", "test entry point", "transitive include"):
+        for fragment in (
+            "directory",
+            "test scope",
+            "itself",
+            "no_test_scope",
+            "scope_reading",
+        ):
             assert fragment in text
 
     @pytest.mark.asyncio

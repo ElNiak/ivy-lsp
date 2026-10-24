@@ -783,7 +783,7 @@ async def _try_sidecar_delegation(
                 "may still complete on the engine."
             ),
         }
-        lost["_context"] = {**_context_for(ctx, lost), **record.route_fields()}
+        lost["_context"] = {**_context_for(ctx), **record.route_fields()}
         return _error_result(
             lost,
             status=_outcome.INCOMPLETE,
@@ -930,28 +930,20 @@ def _shape_delegated_verify(data: dict, call: dict) -> str | None:
     return full_output.unmarked_from_host(data, compact=compact)
 
 
-def _context_for(ctx: Any, result: dict) -> dict:
-    """The ``_context`` block this process gives *result*.
+def _context_for(ctx: Any) -> dict:
+    """The ``_context`` block this process gives a result: its workspace metadata.
 
-    The workspace metadata of *ctx*, enriched from the result itself: the
-    ``scope`` it names (``ivy_coverage``'s path) as ``mirror``, and the
-    include closure size a handler reported.
+    Nothing is read from the result itself. What a coverage call read its path
+    as is the result's own ``scope_reading``, said once there; the banner reads
+    it from the result.
 
     Args:
         ctx: This process's tool context, or ``None`` for no metadata.
-        result: The result the block is for; read, never changed.
 
     Returns:
         The block; empty when there is nothing to say.
     """
-    meta = ctx.build_context_metadata() if ctx is not None else {}
-    scope_name = result.get("scope")
-    if scope_name:
-        meta["mirror"] = scope_name
-    closure_size = result.get("include_closure_size")
-    if closure_size is not None:
-        meta["closure_size"] = closure_size
-    return meta
+    return ctx.build_context_metadata() if ctx is not None else {}
 
 
 def _stamp_delegated(
@@ -998,7 +990,7 @@ def _stamp_delegated(
     # The host preserves; this side only passes its field on, or says none came.
     if tool_name in preserved.PRESERVING_TOOLS and preserved.FIELD not in data:
         data[preserved.FIELD] = preserved.REASON_NO_FIELD
-    data["_context"] = {**_context_for(ctx, data), **route}
+    data["_context"] = {**_context_for(ctx), **route}
     rendered = _format_result(tool_name, data)
     text = rendered if isinstance(rendered, str) else json.dumps(data, default=str)
     return CallToolResult(
@@ -1748,7 +1740,7 @@ def safe_tool(_fn=None, *, ctx=None):
                 # Inject workspace context metadata into dict results
                 raw_dict = None
                 if ctx is not None and isinstance(result, dict):
-                    _ctx_meta = _context_for(ctx, result)
+                    _ctx_meta = _context_for(ctx)
                     if _ctx_meta:
                         result["_context"] = _ctx_meta
                     raw_dict = result  # Capture before formatting

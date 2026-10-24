@@ -270,6 +270,7 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
                 "lock_contended",
                 "ivy_install_mismatch",
                 "no_files_matched",
+                "no_test_scope",
                 "unknown_action",
                 "model_unavailable",
                 "internal_error",

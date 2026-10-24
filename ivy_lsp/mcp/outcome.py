@@ -42,7 +42,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "a365e61fdb39eef886c8aa74de9eddacdc49c51cece4c354d19865945dca4aa2"
+    "dfe6ba8484853286dcacc0a0ef497f3a429aaf00220e63b5661c7a78be4919ee"
 )
 
 PASS = "PASS"
@@ -98,6 +98,9 @@ REASONS_BY_STATUS: dict[str, frozenset[str]] = {
             # A protocol filter matched zero discovered files; checking zero
             # files would pass every check vacuously (Engine Landing 20).
             "no_files_matched",
+            # A path placed and named as a test holds no test scope, so a
+            # coverage call would read it as one file; it is refused instead.
+            "no_test_scope",
             # ``action=X`` named no public action: the run ended with Ivy's own
             # "X is not an exported action of any isolate" (ivy_check.py:949-950).
             # compute_verify_outcome derives this reason from that message, so

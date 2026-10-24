@@ -52,6 +52,7 @@ class _CoverageBaseline:
     uncovered_ids: frozenset[str]
     coverage_percent: float
     extraction_tiers: tuple[str, ...] | None
+    scope_reading: dict[str, Any]
 
 
 def _baseline_key(effective_protocol: str | None, relative_path: str | None) -> str:
@@ -61,6 +62,12 @@ def _baseline_key(effective_protocol: str | None, relative_path: str | None) -> 
     a stale baseline from a different protocol silently succeeds.
     """
     return f"{effective_protocol or '__any__'}::{relative_path or '__global__'}"
+
+
+def _reading_words(reading: dict[str, Any]) -> str:
+    """A scope reading in words: what it was read as, and over how many files."""
+    files = reading["files"]
+    return f"{reading['read_as']} with {files} {'file' if files == 1 else 'files'}"
 
 
 def _extraction_tiers(graph: Any) -> list[str] | None:
@@ -380,10 +387,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             annotations,
             relative_path=relative_path,
             ctx=ctx,
+            tool="ivy_coverage",
         )
         if isinstance(filtered, dict):
-            return filtered  # error_response
-        annotations = filtered
+            return filtered  # error_response, or the no_test_scope refusal
+        annotations, scope_reading = filtered
 
         req_ids = {r.id for r in requirements}
         # rfc_id -> assertion records. A record's "exact" flag distinguishes
@@ -470,6 +478,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "covered_raw": covered_raw,
             "uncovered": sum(1 for m in matrix if not m["covered"]),
             "matrix": matrix,
+            "scope_reading": scope_reading,
             "extraction_tiers": extraction_tiers,
             "trivial_assertions": trivial_sites,
             "vacuous_requirements": vacuous_ids,
@@ -544,10 +553,14 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             annotations,
             relative_path=relative_path,
             ctx=ctx,
+            tool="ivy_coverage",
         )
         if isinstance(filtered, dict):
-            return filtered  # error_response
-        annotations = filtered
+            # An error_response, or the no_test_scope refusal: either way it
+            # comes before the empty-scope branch, so a placed test with no
+            # test scope is never reported as a vacuous one-file scope.
+            return filtered
+        annotations, scope_reading = filtered
 
         # FX2 fix: when relative_path scoping yields no annotations,
         # return zero coverage instead of counting global requirements.
@@ -568,7 +581,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "judged": 0,
                 "unjudged": 0,
                 "counting_method": "manifest_annotations",
-                "scope": relative_path,
+                "scope_reading": scope_reading,
                 "extraction_tiers": extraction_tiers,
                 "empty_scope": True,
                 "index_freshness": _index_freshness(ctx, effective_protocol),
@@ -694,6 +707,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "_covered_ids": covered_ids,
             **judged,
             "counting_method": "manifest_annotations",
+            "scope_reading": scope_reading,
             "extraction_tiers": extraction_tiers,
             "covered_raw": covered_raw,
             "trivial_assertions": trivial_sites,
@@ -728,6 +742,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                     extraction_tiers=(
                         None if extraction_tiers is None else tuple(extraction_tiers)
                     ),
+                    scope_reading=dict(scope_reading),
                 )
             )
 
@@ -750,7 +765,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         * ``uncoveredRfcRequirements`` is overridden below from
           ``_ivy_requirement_coverage`` (the C4 fix, so gaps and stats agree),
           which scopes through ``apply_scope_filter`` and therefore honours all
-          three of directory, include closure and exact file.
+          three of directory, test scope and exact file.
 
         The viz layer does offer a ``filePath`` route that derives a test from an
         arbitrary file, which would even out the split -- but it picks with
@@ -772,6 +787,17 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             protocol, relative_path, ctx.workspace_context
         )
 
+        # C4 fix: the RFC uncovered requirements below come from the same
+        # logic as _ivy_requirement_coverage() so stats and gaps agree. It runs
+        # first: a refusal -- a path that fails validation, or a placed test
+        # with no test scope -- is this mode's reply whole, never a dict to read
+        # empty keys off.
+        stats = await _ivy_requirement_coverage(
+            relative_path=relative_path, protocol=effective_protocol
+        )
+        if stats.get("success") is False:
+            return stats
+
         params, err = build_viz_params(
             ctx, test_file=relative_path, protocol=effective_protocol
         )
@@ -784,12 +810,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             for entry in result.get(key, []):
                 show_entry_line_one_based(entry)
         result["extraction_tiers"] = _extraction_tiers(await ctx.get_req_graph())
+        result["scope_reading"] = stats["scope_reading"]
 
-        # C4 fix: override RFC uncovered requirements using the same
-        # logic as _ivy_requirement_coverage() so stats and gaps agree.
-        stats = await _ivy_requirement_coverage(
-            relative_path=relative_path, protocol=effective_protocol
-        )
         model = None
         try:
             uncovered_ids = set(stats.get("_uncovered_ids_full", []))
@@ -887,6 +909,19 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         effective_protocol = resolve_effective_protocol(
             protocol, relative_path, ctx.workspace_context
         )
+
+        # Computed, not stored: only stats sets the baseline, so successive
+        # diffs all compare against the last stats. Pass the same protocol
+        # through so "current" is computed under the same effective_protocol
+        # used to look up the baseline below.
+        current = await _ivy_requirement_coverage(relative_path, protocol=protocol)
+
+        # A placed test with no test scope is refused ahead of the baseline
+        # lookup: stats refused the same path, so no baseline exists for it,
+        # and "no baseline cached" would hide why.
+        if (current.get("outcome") or {}).get("reason") == "no_test_scope":
+            return current
+
         baseline = _coverage_baselines.get(
             _baseline_key(effective_protocol, relative_path)
         )
@@ -896,12 +931,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 + (f" for scope '{relative_path}'" if relative_path else "")
                 + ". Run ivy_coverage(mode='stats') first."
             )
-
-        # Computed, not stored: only stats sets the baseline, so successive
-        # diffs all compare against the last stats. Pass the same protocol
-        # through so "current" is computed under the same effective_protocol
-        # used to look up the baseline above.
-        current = await _ivy_requirement_coverage(relative_path, protocol=protocol)
 
         if not current.get("total"):
             return error_response("No requirements found")
@@ -934,7 +963,20 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             parts.append("no changes")
         summary = f"Coverage {direction} by {abs(delta)}% ({', '.join(parts)})"
 
-        return {
+        # Each side's scope reading under its own key, as the tiers below; a
+        # baseline read another way (a harness whose test scope the graph has
+        # since dropped) compares two different sets of files.
+        baseline_reading = baseline.scope_reading
+        current_reading = current["scope_reading"]
+        warnings: list[str] = []
+        if baseline_reading != current_reading:
+            warnings.append(
+                f"The baseline's scope reading ({_reading_words(baseline_reading)}) "
+                f"differs from this run's ({_reading_words(current_reading)}): the "
+                "delta compares two different sets of files."
+            )
+
+        diff: dict[str, Any] = {
             "baseline_coverage_percent": baseline_pct,
             "current_coverage_percent": current_pct,
             "delta_percent": delta,
@@ -953,7 +995,12 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 else list(baseline.extraction_tiers)
             ),
             "current_extraction_tiers": current["extraction_tiers"],
+            "baseline_scope_reading": dict(baseline_reading),
+            "current_scope_reading": current_reading,
         }
+        if warnings:
+            diff["warnings"] = warnings
+        return diff
 
     # ------------------------------------------------------------------
     # Public MCP tools
@@ -972,13 +1019,16 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         relative_path: Annotated[
             str | None,
             Field(
-                description="Optional scope for the analysis, resolved in "
-                "three ways: a directory covers everything beneath it; a test "
-                "entry point the requirement graph knows covers its "
-                "transitive include closure (endpoint-mirror scoping, "
-                "NCT-aligned); anything else covers that one file. Used by "
-                'every mode, though "gaps" scopes through the visualization '
-                "layer and narrows only for an exact test entry point."
+                description="Optional scope for the analysis, read one of "
+                "three ways: a directory covers the files beneath it; a file "
+                "the requirement graph holds a test scope for (a test entry "
+                "point or a verification harness) covers its test scope, "
+                "NCT-aligned; any other file covers itself. A path placed and "
+                "named as a test that holds no test scope is refused (ERROR "
+                "no_test_scope). Every reply names its reading in "
+                'scope_reading. Used by every mode, though "gaps" scopes '
+                "through the visualization layer and narrows only for an exact "
+                "test entry point."
             ),
         ] = None,
         protocol: Annotated[
@@ -1015,14 +1065,14 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         """Analyzes RFC requirement coverage across Ivy protocol models.
 
         Modes:
-        - matrix: requirement-to-annotation traceability map -> {total_requirements, covered, uncovered, matrix}
-        - stats: coverage by priority (MUST/SHOULD/MAY) and layer -> {total, covered, uncovered, coverage_percent, by_level, by_layer, uncovered_ids}
-        - gaps: unguarded state vars, uncovered requirements, orphan annotations -> {unguardedStateVars, uncoveredRfcRequirements, orphanRequirements}
-        - diff: delta against last stats baseline -> {delta_percent, delta_direction, new_gaps, recovered}
+        - matrix: requirement-to-annotation traceability map -> {total_requirements, covered, uncovered, matrix, scope_reading}
+        - stats: coverage by priority (MUST/SHOULD/MAY) and layer -> {total, covered, uncovered, coverage_percent, by_level, by_layer, uncovered_ids, scope_reading}
+        - gaps: unguarded state vars, uncovered requirements, orphan annotations -> {unguardedStateVars, uncoveredRfcRequirements, orphanRequirements, scope_reading}
+        - diff: delta against last stats baseline -> {delta_percent, delta_direction, new_gaps, recovered, baseline_scope_reading, current_scope_reading}
 
         Run ivy_index first to populate the semantic model. Use ivy_extract_requirements to load manifests before first matrix/stats run.
 
-        IMPORTANT: point relative_path at a test entry point for NCT-aligned results -- a test resolves to its transitive include closure, which is the scope the methodology is defined over. A directory scopes to everything beneath it, and any other file scopes to itself.
+        IMPORTANT: point relative_path at a test entry point for NCT-aligned results -- a test is read as its test scope, the scope the methodology is defined over. A directory reads as the files beneath it and any other file as itself; a placed test with no test scope is refused, ERROR no_test_scope. scope_reading {path, read_as, files} names the reading: read_as test_scope, directory, file, or whole_model when no path is given; diff warns when its two readings differ.
 
         Every result also carries preserved_output: the uncut result, before max_items and compact, kept never rotated in the named protocol's preserved-output store ({digest, size, sub_kind, protocol}), or why none was kept. A protocol inferred from relative_path names no home.
 

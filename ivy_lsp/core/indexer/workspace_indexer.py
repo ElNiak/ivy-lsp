@@ -22,7 +22,11 @@ from ivy_lsp.core.analysis.test_scope import ExportImportInfo, ScopedRequirement
 from ivy_lsp.core.indexer.deep_indexer import DeepIndexMixin
 from ivy_lsp.core.indexer.file_cache import FileCache
 from ivy_lsp.core.indexer.include_resolver import DiskRefresh, IncludeResolver
-from ivy_lsp.core.indexer.scope_manager import ScopeManagerMixin, content_hash
+from ivy_lsp.core.indexer.scope_manager import (
+    ScopeManagerMixin,
+    content_hash,
+    real_protocol_directories,
+)
 from ivy_lsp.core.parsing.symbols import IncludeGraph, IvySymbol, SymbolTable
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
@@ -479,7 +483,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
             with_exports = {
                 f for f, info in self._file_export_imports.items() if info.has_exports
             }
-        real_protocol_dirs = self._real_protocol_dirs()
+        real_protocol_dirs = real_protocol_directories(self._workspace_root)
         seeds = sorted(
             f
             for f in scanned

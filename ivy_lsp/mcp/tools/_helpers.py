@@ -493,17 +493,25 @@ async def apply_scope_filter(
     *,
     relative_path: str | None = None,
     ctx: Any,
+    tool: str,
     file_attr: str = "file",
-) -> list | dict:
-    """Filter items to one scope: a directory, a test's include closure, or a file.
+) -> tuple[list, dict] | dict:
+    """Keep the items in one scope, and say how ``relative_path`` was read.
 
-    One parameter, three behaviours, tried in that order:
+    One parameter, read one of three ways, tried in that order, or as the whole
+    model when it is omitted:
 
     * a **directory** -- everything beneath it;
-    * a **file with a test scope the requirement graph knows** (a test entry
-      point or a verification harness) -- its transitive include closure,
-      which is the NCT-aligned scoping;
-    * anything else -- that exact file.
+    * a **file the requirement graph holds a test scope for** (a test entry
+      point or a verification harness) -- the files of its test scope;
+    * any other file -- that file alone.
+
+    A path placed and named as a test that holds no test scope is refused
+    rather than read as one file: one file of a test answers a narrower
+    question than the test does, and nothing in the counts would say so. The
+    refusal is ERROR ``no_test_scope`` and names its cause -- no requirement
+    graph, a graph that holds no test scopes at all (the MCP process's fallback
+    graph has no ``get_test_scope``), or a graph that does not hold this test.
 
     This used to be two parameters, ``test_file`` and ``relative_path``, with the
     former documented as winning when both were set. That precedence was real for
@@ -513,11 +521,28 @@ async def apply_scope_filter(
     it, and loses no behaviour -- each of the three cases above was reachable
     before, just under two different names.
 
-    Returns the filtered list on success, or an ``error_response`` dict if path
-    validation fails.
+    Args:
+        items: The items to keep or drop, each naming its file.
+        relative_path: The path to read, relative to the workspace root, or
+            None for the whole model.
+        ctx: A tool context with ``root``, ``validate_path``, ``get_req_graph``
+            and ``find_ivy_files``.
+        tool: The calling tool's bare name, for the refusal's outcome.
+        file_attr: The item attribute holding its absolute file path.
+
+    Returns:
+        ``(kept, scope_reading)``, where ``scope_reading`` is ``{path, read_as,
+        files}``: ``path`` as given (None for the whole model), ``read_as`` one
+        of ``test_scope``, ``directory``, ``file`` and ``whole_model``, and
+        ``files`` the count of what was read -- the test scope's files, 1 for
+        one file, the discovered ``.ivy`` files beneath a directory or in the
+        whole model. Or an ``error_response`` dict: a path that fails
+        validation, or the refusal, which carries its outcome.
     """
     if not relative_path:
-        return items
+        return items, _scope_reading(
+            None, "whole_model", len(files_honouring_exclude_paths(ctx))
+        )
 
     try:
         abs_path = ctx.validate_path(relative_path)
@@ -526,12 +551,90 @@ async def apply_scope_filter(
 
     if os.path.isdir(abs_path):
         prefix = abs_path.rstrip(os.sep) + os.sep
-        return [a for a in items if getattr(a, file_attr).startswith(prefix)]
+        kept = [a for a in items if getattr(a, file_attr).startswith(prefix)]
+        return kept, _scope_reading(
+            relative_path, "directory", _discovered_beneath(ctx, abs_path)
+        )
 
     graph = await ctx.get_req_graph()
-    if graph is not None:
-        scope = graph.get_test_scope(abs_path)
-        if scope is not None:
-            return [a for a in items if getattr(a, file_attr) in scope.include_closure]
+    get_test_scope = getattr(graph, "get_test_scope", None)
+    scope = get_test_scope(abs_path) if get_test_scope is not None else None
+    if scope is not None:
+        closure = scope.include_closure
+        kept = [a for a in items if getattr(a, file_attr) in closure]
+        return kept, _scope_reading(relative_path, "test_scope", len(closure))
 
-    return [a for a in items if getattr(a, file_attr) == abs_path]
+    from ivy_lsp.core.indexer.scope_manager import placed_as_test_in_workspace
+
+    if placed_as_test_in_workspace(ctx.root, abs_path):
+        return _no_test_scope(tool, relative_path, _missing_test_scope_cause(graph))
+
+    kept = [a for a in items if getattr(a, file_attr) == abs_path]
+    return kept, _scope_reading(relative_path, "file", 1)
+
+
+def _scope_reading(path: str | None, read_as: str, files: int) -> dict:
+    """The ``scope_reading`` a coverage reply names: what was read, as what, how many files."""
+    return {"path": path, "read_as": read_as, "files": files}
+
+
+def _discovered_beneath(ctx: Any, abs_dir: str) -> int:
+    """Count the discovered ``.ivy`` files beneath *abs_dir*.
+
+    Args:
+        ctx: A tool context, as :func:`files_honouring_exclude_paths` takes.
+        abs_dir: An absolute directory under the workspace root.
+
+    Returns:
+        How many of the files :func:`files_honouring_exclude_paths` lists lie
+        beneath it.
+    """
+    rel = os.path.relpath(abs_dir, os.path.realpath(ctx.root))
+    prefix = rel.rstrip(os.sep) + os.sep
+    return sum(1 for f in files_honouring_exclude_paths(ctx) if f.startswith(prefix))
+
+
+def _missing_test_scope_cause(graph: Any) -> str:
+    """Name why a requirement graph holds no test scope for a placed test.
+
+    Args:
+        graph: What the context's ``get_req_graph`` returned.
+
+    Returns:
+        One of the three causes, in words.
+    """
+    if graph is None:
+        return "this process has no requirement graph"
+    list_test_files = getattr(graph, "list_test_files", None)
+    if not hasattr(graph, "get_test_scope") or not (
+        callable(list_test_files) and list_test_files()
+    ):
+        return "the requirement graph holds no test scopes at all"
+    return (
+        "the requirement graph does not hold this test (it is not indexed, or no "
+        "such file exists, or no file its includes reach has exports)"
+    )
+
+
+def _no_test_scope(tool: str, relative_path: str, cause: str) -> dict:
+    """Refuse a path placed and named as a test that holds no test scope.
+
+    Args:
+        tool: The calling tool's bare name.
+        relative_path: The path as the caller gave it.
+        cause: Why the graph holds no test scope for it.
+
+    Returns:
+        An ``error_response`` carrying an explicit ERROR ``no_test_scope``
+        outcome whose detail is the message.
+    """
+    detail = (
+        f"{relative_path} is placed and named as a test, but has no test scope: "
+        f"{cause}. It is refused rather than read as one file."
+    )
+    response = error_response(detail)
+    response["outcome"] = _outcome.make(
+        tool, _outcome.ERROR, reason="no_test_scope", detail=detail
+    )
+    _outcome.validate(response["outcome"])
+    return response

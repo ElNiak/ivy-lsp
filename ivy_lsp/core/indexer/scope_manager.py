@@ -53,6 +53,79 @@ def content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def real_protocol_directories(workspace_root: str) -> List[str]:
+    """Return a workspace's protocol directories, each symlink-resolved.
+
+    Args:
+        workspace_root: The workspace root.
+
+    Returns:
+        One real path per directory under ``protocol-testing/``.
+    """
+    # Lazy: core.workspace.context imports the indexer's analysis modules.
+    from ivy_lsp.core.workspace.context import protocol_directories
+
+    return [os.path.realpath(d) for d in protocol_directories(workspace_root)]
+
+
+def path_below_protocol_root(
+    workspace_root: str, filepath: str, real_protocol_dirs: List[str]
+) -> str:
+    """Return *filepath* relative to the protocol directory that holds it.
+
+    A file under no protocol directory is read relative to the workspace
+    root, which covers a workspace that is itself one protocol directory.
+
+    Args:
+        workspace_root: The workspace root.
+        filepath: An absolute file path.
+        real_protocol_dirs: The workspace's protocol directories, each
+            symlink-resolved.
+
+    Returns:
+        The relative path test placement is read on.
+    """
+    from ivy_lsp.core.semantic.rfc_annotations import owning_protocol_dir
+
+    root = owning_protocol_dir(filepath, real_protocol_dirs)
+    if root is None:
+        root = os.path.realpath(workspace_root)
+    return os.path.relpath(os.path.realpath(filepath), root)
+
+
+def placed_as_test_in_workspace(
+    workspace_root: str,
+    filepath: str,
+    *,
+    real_protocol_dirs: Optional[List[str]] = None,
+) -> bool:
+    """Return whether *filepath* is placed and named as a test in a workspace.
+
+    Placement (:func:`is_placed_as_test`) is read on the path below the
+    protocol directory that holds the file, or below the workspace root for a
+    file under no protocol directory. The file need not exist or be indexed.
+    This is the one placement read: the scope manager asks it, and so does a
+    process that has no indexer.
+
+    Args:
+        workspace_root: The workspace root.
+        filepath: The file to ask about.
+        real_protocol_dirs: What :func:`real_protocol_directories` returned,
+            for a caller asking about many files in one pass; listed afresh
+            when omitted.
+
+    Returns:
+        True when the file's path is placed as a test.
+    """
+    if real_protocol_dirs is None:
+        real_protocol_dirs = real_protocol_directories(workspace_root)
+    return is_placed_as_test(
+        path_below_protocol_root(
+            workspace_root, os.path.abspath(filepath), real_protocol_dirs
+        )
+    )
+
+
 @dataclass(frozen=True)
 class ReindexPass:
     """What one re-index pass did.
@@ -593,61 +666,21 @@ class ScopeManagerMixin(_ScopeManagerBase):
     ) -> bool:
         """Return whether *filepath* is placed and named as a test.
 
-        Placement (:func:`is_placed_as_test`) is read on the path below the
-        protocol directory that holds the file, or below the workspace root
-        for a file under no protocol directory. The file need not exist or be
-        indexed.
+        Read by :func:`placed_as_test_in_workspace` in this indexer's
+        workspace.
 
         Args:
             filepath: The file to ask about.
-            real_protocol_dirs: What :meth:`_real_protocol_dirs` returned, for
-                a caller asking about many files in one pass; listed afresh
+            real_protocol_dirs: What :func:`real_protocol_directories` returned,
+                for a caller asking about many files in one pass; listed afresh
                 when omitted.
 
         Returns:
             True when the file's path is placed as a test.
         """
-        if real_protocol_dirs is None:
-            real_protocol_dirs = self._real_protocol_dirs()
-        return is_placed_as_test(
-            self._path_below_protocol_root(
-                os.path.abspath(filepath), real_protocol_dirs
-            )
+        return placed_as_test_in_workspace(
+            self._workspace_root, filepath, real_protocol_dirs=real_protocol_dirs
         )
-
-    def _real_protocol_dirs(self) -> List[str]:
-        """Return the workspace's protocol directories, each symlink-resolved.
-
-        Returns:
-            One real path per directory under ``protocol-testing/``.
-        """
-        # Lazy: core.workspace.context imports the indexer's analysis modules.
-        from ivy_lsp.core.workspace.context import protocol_directories
-
-        return [os.path.realpath(d) for d in protocol_directories(self._workspace_root)]
-
-    def _path_below_protocol_root(
-        self, filepath: str, real_protocol_dirs: List[str]
-    ) -> str:
-        """Return *filepath* relative to the protocol directory that holds it.
-
-        A file under no protocol directory is read relative to the workspace
-        root, which covers a workspace that is itself one protocol directory.
-
-        Args:
-            filepath: An absolute file path.
-            real_protocol_dirs: The workspace's protocol directories, each
-                symlink-resolved.
-
-        Returns:
-            The relative path test placement is read on.
-        """
-        from ivy_lsp.core.semantic.rfc_annotations import owning_protocol_dir
-
-        root = owning_protocol_dir(filepath, real_protocol_dirs)
-        if root is None:
-            root = os.path.realpath(self._workspace_root)
-        return os.path.relpath(os.path.realpath(filepath), root)
 
     def _compute_test_scopes(self, dirty_files: Optional[set] = None) -> None:
         """Build and register a TestScope for each test entry point and harness.
@@ -664,7 +697,7 @@ class ScopeManagerMixin(_ScopeManagerBase):
                 entries for files in the transitive scope of dirty files'
                 test scopes. If None, clear the entire cache (full rebuild).
         """
-        real_protocol_dirs = self._real_protocol_dirs()
+        real_protocol_dirs = real_protocol_directories(self._workspace_root)
         self._mirror_registry.clear()
         with self._exports_lock:
             export_rows = dict(self._file_export_imports)
@@ -672,8 +705,8 @@ class ScopeManagerMixin(_ScopeManagerBase):
             closure = {filepath}
             closure |= self._include_graph.get_transitive_includes(filepath)
             closure_rows = [export_rows[f] for f in closure if f in export_rows]
-            placed = is_placed_as_test(
-                self._path_below_protocol_root(filepath, real_protocol_dirs)
+            placed = placed_as_test_in_workspace(
+                self._workspace_root, filepath, real_protocol_dirs=real_protocol_dirs
             )
             kind = scope_kind(placed, info, closure_rows)
             if kind is None:

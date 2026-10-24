@@ -236,27 +236,38 @@ async def test_the_end_row_says_when_the_host_sent_no_context(delegator):
 
 
 @pytest.mark.asyncio
-async def test_the_mirror_and_closure_size_come_from_the_stamped_result():
-    # No tool names a test scope any more, so no role is read from a result:
-    # a scope_role a host still sends is not stamped.
+async def test_the_stamp_reads_nothing_from_the_result_and_the_banner_names_its_scope():
+    # What a coverage call read its path as is the result's own scope_reading,
+    # said once there: the stamp is the caller's metadata and the route alone,
+    # whatever older keys a host still sends, and the banner reads the reading.
     _hold_host()
+    reading = {"path": "quic/quic_tests/x.ivy", "read_as": "test_scope", "files": 3}
 
     result = await _delegate(
         _host_reply(
             _passing(
+                "ivy_coverage",
                 scope_role="client",
                 scope="quic/quic_tests/x.ivy",
                 include_closure_size=3,
+                scope_reading=reading,
             )
         ),
+        tool="ivy_coverage",
         ctx=_Caller(),
+        kwargs={"mode": "stats", "relative_path": "quic/quic_tests/x.ivy"},
     )
 
-    stamp = result.structuredContent["_context"]
-    assert stamp["mirror"] == "quic/quic_tests/x.ivy"
-    assert stamp["closure_size"] == 3
-    assert "ivy_role" not in stamp
-    assert "tests_role" not in stamp
+    assert result.structuredContent["_context"] == {
+        **_CALLER_META,
+        "route": "own",
+        "host_session_id": _HOST,
+    }
+    assert _text(result).startswith(
+        f"{_CALLER_BANNER} | **Scope**: quic/quic_tests/x.ivy (test scope, 3 files)"
+        f" | {_OWN_PART}\n"
+    )
+    assert "Mirror" not in _text(result)
 
 
 @pytest.mark.asyncio

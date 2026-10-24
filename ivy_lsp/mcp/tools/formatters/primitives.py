@@ -75,22 +75,24 @@ def _bullet_list(items: list[str], max_items: int = 30) -> str:
 def _format_context_banner(data: dict) -> str:
     """Render a one-line workspace/scope context banner as a blockquote.
 
-    Reads ``_context`` from the result dict (injected by safe_tool).
+    Reads ``_context`` from the result dict (injected by safe_tool), and the
+    result's own ``scope_reading`` (a coverage call's) for its Scope part.
     A delegated result's ``_context`` carries the route, rendered as a
     ``Sidecar host`` part, alone when the caller had no workspace.
-    Returns empty string when no context is available or when
+    Returns empty string when there is neither, or when
     the ``no_context_banner`` setting (``IVY_LSP_NO_CONTEXT_BANNER``) is on.
     """
-    ctx = data.get("_context")
-    if not ctx or get_config().no_context_banner:
+    ctx = data.get("_context") or {}
+    reading = data.get("scope_reading")
+    if not (ctx or reading) or get_config().no_context_banner:
         return ""
     parts: list[str] = []
     ws = ctx.get("workspace")
     if ws:
         layers = ", ".join(ctx.get("layers", []))
         parts.append(f"**Workspace**: {ws} ({layers})")
-    elif ctx.get("mirror"):
-        # Scope set without workspace
+    elif reading:
+        # Scope read without workspace
         parts.append("**Workspace**: (not set)")
     in_scope = ctx.get("files_in_scope")
     total = ctx.get("files_total")
@@ -100,20 +102,39 @@ def _format_context_banner(data: dict) -> str:
     col_total = ctx.get("collisions_total")
     if col_total and col_total > 0:
         parts.append(f"**Collisions**: {col_scope or 0}/{col_total}")
-    # Phase 2: mirror context
-    mirror = ctx.get("mirror")
-    if mirror:
-        ivy_role = ctx.get("ivy_role", "unknown")
-        tests_role = ctx.get("tests_role", "unknown")
-        closure = ctx.get("closure_size", "?")
-        parts.append(
-            f"**Mirror**: {mirror} (Ivy={ivy_role}, tests {tests_role}, {closure} files)"
-        )
+    if reading:
+        parts.append(_scope_part(reading))
     if "route" in ctx:
         parts.append(_sidecar_host_part(ctx))
     if not parts:
         return ""
     return "> " + " | ".join(parts) + "\n"
+
+
+_READ_AS_WORDS = {
+    "test_scope": "test scope",
+    "directory": "directory",
+    "file": "file",
+}
+
+
+def _scope_part(reading: dict) -> str:
+    """The banner part naming what a coverage call read its path as.
+
+    Args:
+        reading: A result's ``scope_reading``: ``{path, read_as, files}``.
+
+    Returns:
+        ``**Scope**: <path> (<reading>, <n> files)``, or
+        ``**Scope**: whole model (<n> files)`` when no path was given.
+    """
+    files = reading["files"]
+    count = f"{files} {'file' if files == 1 else 'files'}"
+    read_as = reading["read_as"]
+    if read_as == "whole_model":
+        return f"**Scope**: whole model ({count})"
+    words = _READ_AS_WORDS.get(read_as, read_as)
+    return f"**Scope**: {reading['path']} ({words}, {count})"
 
 
 _RULE_WORDS = {ROUTE_OWN: "own", ROUTE_SLOT: "workspace slot"}
