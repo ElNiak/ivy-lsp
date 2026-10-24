@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 # `invariant|property|axiom|conjecture` are statements, not declarations, and
 # stay local by charter (ticket 02 D12) rather than by exemption.
 _PROPERTY_LINE_RE = re.compile(
-    r"^\s*(invariant|property|axiom|conjecture)\s+", re.MULTILINE
+    r"^[^\S\n]*(invariant|property|axiom|conjecture)\s+", re.MULTILINE
 )
 _STATE_DECL_PATTERNS = (RELATION_RE, FUNCTION_RE, INDIVIDUAL_RE)
 

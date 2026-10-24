@@ -182,3 +182,65 @@ class TestPropagationLinesAreOneBased:
         (correlation,) = result["correlations"]
         assert correlation["instance"]["name"] == "ser"
         assert correlation["instance"]["line"] == 6
+
+
+# 1-based: object pkt@3 after a blank line, its serdes instance@8 after an
+# indented blank line, the frame variant@16 after a blank line inside its object.
+# The indented blank line is spelled in the list so no whitespace trim can drop it.
+_PROPAGATION_BLANK_LINES_SOURCE = "\n".join(
+    [
+        "#lang ivy1.7",
+        "",
+        "object pkt = {",
+        "    type this = struct {",
+        "        len : u16",
+        "    }",
+        "    ",
+        "    instance ser : serdes(pkt, bytes, pkt_ser, pkt_deser)",
+        "}",
+        "",
+        "",
+        "object frame = {",
+        "    type this",
+        "    object ping = {",
+        "",
+        "        variant this of frame = struct {",
+        "            data : u16",
+        "        }",
+        "    }",
+        "}",
+        "",
+    ]
+)
+
+
+def _write_propagation_blank_lines_fixture(tmp_path) -> str:
+    protocol_dir = tmp_path / "linep"
+    (protocol_dir / "linep_stack").mkdir(parents=True)
+    (protocol_dir / "linep_stack" / "linep_frame.ivy").write_text(
+        _PROPAGATION_BLANK_LINES_SOURCE
+    )
+    return str(protocol_dir)
+
+
+class TestPropagationLinesAfterBlankLines:
+    def test_a_struct_opens_on_its_declaration(self, tmp_path):
+        result = find_variants_impl(
+            "pkt", _write_propagation_blank_lines_fixture(tmp_path)
+        )
+        assert result["kind"] == "struct"
+        assert result["line"] == 3
+
+    def test_a_variant_opens_on_its_declaration(self, tmp_path):
+        result = find_variants_impl(
+            "frame", _write_propagation_blank_lines_fixture(tmp_path)
+        )
+        assert result["kind"] == "variant"
+        assert result["line"] == 16
+
+    def test_a_serdes_instance_opens_on_its_declaration(self, tmp_path):
+        result = serdes_correlation_impl(
+            "pkt", _write_propagation_blank_lines_fixture(tmp_path)
+        )
+        (correlation,) = result["correlations"]
+        assert correlation["instance"]["line"] == 8

@@ -86,7 +86,10 @@ TIER_UNKNOWN = "unknown"
 # resolves an include, so they can name another protocol's file or a
 # standard-library file, by a path relative to the protocol directory; the
 # manifest vouches for those files under ``foreign_files``.
-INDEX_FORMAT_VERSION = 4
+# 5: a stored line is its declaration's own line. A row built at 4 by the
+# regex extractors could name the blank line before its declaration, or the
+# line of a block's ``{`` for the block's first statement.
+INDEX_FORMAT_VERSION = 5
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names

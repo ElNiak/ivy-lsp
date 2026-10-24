@@ -196,3 +196,63 @@ class TestPatternLinesAreOneBased:
         assert serdes_issues, data["issues"]
         assert {i["line"] for i in serdes_issues} == {7}
         assert all(isinstance(i["line"], int) for i in data["issues"])
+
+
+# ---------------------------------------------------------------------------
+# Tests: a declaration after blank lines opens on its own line
+# ---------------------------------------------------------------------------
+
+# 1-based: include@3 after a blank line, object pkt@5 after a blank line, instance
+# ser@10 after an indented blank line, implement@14 after two blank lines. The
+# indented blank line is spelled in the list so no whitespace trim can drop it.
+_BLANK_LINES_SOURCE = "\n".join(
+    [
+        "#lang ivy1.7",
+        "",
+        "include linep_types",
+        "",
+        "object pkt = {",
+        "    type this = struct {",
+        "        len : u16",
+        "    }",
+        "    ",
+        "    instance ser : serdes(this, bytes, pkt_ser, pkt_deser)",
+        "}",
+        "",
+        "",
+        "implement net.recv(s : sock) {",
+        "    call handle;",
+        "}",
+        "",
+    ]
+)
+
+
+async def _call_patterns_on_blank_lines(tmp_path, mode: str) -> dict:
+    stack = tmp_path / "protocol-testing" / "linep" / "linep_stack"
+    stack.mkdir(parents=True)
+    (stack / "linep_frame.ivy").write_text(_BLANK_LINES_SOURCE)
+    mcp = get_mcp_app(workspace_root=str(tmp_path))
+    result = await mcp.call_tool("ivy_patterns", {"protocol": "linep", "mode": mode})
+    return json.loads(extract_text(result))
+
+
+class TestPatternLinesAfterBlankLines:
+    @pytest.mark.asyncio
+    async def test_analyze_opens_each_line_on_its_declaration(self, tmp_path):
+        data = await _call_patterns_on_blank_lines(tmp_path, "analyze")
+        by_name = {(p["kind"], p["name"]): p for p in data["patterns"]}
+
+        assert by_name[("variants", "pkt")]["line"] == 5
+        assert by_name[("serdes", "ser")]["line"] == 10
+        assert by_name[("shim", "net.recv")]["line"] == 14
+        chain = by_name[("include_chain", "includes")]
+        assert chain["details"]["includes"] == [{"name": "linep_types", "line": 3}]
+
+    @pytest.mark.asyncio
+    async def test_validate_issue_lines_open_on_the_declaration(self, tmp_path):
+        data = await _call_patterns_on_blank_lines(tmp_path, "validate")
+        serdes_issues = [i for i in data["issues"] if i["pattern"] == "serdes"]
+
+        assert serdes_issues, data["issues"]
+        assert {i["line"] for i in serdes_issues} == {10}

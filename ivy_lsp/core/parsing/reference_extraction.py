@@ -114,7 +114,7 @@ def extract_references_regex(
     for m in MONITOR_RE.finditer(source):
         # Canonical MONITOR_RE leaves the keyword non-capturing, so group(1) is
         # the action name. The keyword is still recoverable exactly: the pattern
-        # is `^\s*(?:before|after|around)\s+name`, so the first whitespace-
+        # is `^[^\S\n]*(?:before|after|around)\s+name`, so the first whitespace-
         # delimited token of the match IS the mixin keyword.
         mixin_kind = m.group(0).split()[0]  # "before", "after", "around"
         action_name = m.group(1)

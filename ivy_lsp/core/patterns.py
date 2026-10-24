@@ -25,7 +25,14 @@ eviction order.
 Anchors
 -------
 
-Declaration patterns anchor with `^\s*` (start of line, any indentation).
+Declaration patterns anchor with `^[^\S\n]*`: the start of a line, then any
+indentation that stays on that line. Not `^\s*`: under `re.MULTILINE`, `\s` also
+matches a newline, so the match for a declaration that follows a blank line
+would start on the blank line, and every line or position taken from
+`m.start()` would name the blank line instead of the declaration. A scan of a
+block body has the same shape, since `^` also matches where the body starts,
+right after `{`. `tests/test_ivy_regex_indentation.py` refuses a multiline
+pattern that opens with `^\s*` anywhere in the package.
 Two deliberate exceptions carry `TOPLEVEL` in their name and anchor at column
 zero, because for those consumers the column *is* the test -- allowing leading
 whitespace changes what the check means, not merely how many hits it returns.
@@ -94,21 +101,23 @@ BRACKET_BLOCK_RE = re.compile(r"#\s*\[([^\]]+)\]")
 # Includes
 # ---------------------------------------------------------------------------
 
-INCLUDE_RE = re.compile(r"^\s*include\s+(\w+)", re.MULTILINE)
+INCLUDE_RE = re.compile(r"^[^\S\n]*include\s+(\w+)", re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------
 # Containers
 # ---------------------------------------------------------------------------
 
-OBJECT_RE = re.compile(r"^\s*object\s+([\w.]+)", re.MULTILINE)
+OBJECT_RE = re.compile(r"^[^\S\n]*object\s+([\w.]+)", re.MULTILINE)
 
-MODULE_DECL_RE = re.compile(r"^\s*module\s+([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE)
+MODULE_DECL_RE = re.compile(
+    r"^[^\S\n]*module\s+([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE
+)
 
 # Union variant: group 1 is the keyword, group 2 the name. For consumers that
 # treat the three container kinds as one family in a single pass.
 CONTAINER_DECL_RE = re.compile(
-    rf"^\s*({_CONTAINER_KW})\s+([\w.]+)\s*(?:=\s*\{{)?", re.MULTILINE
+    rf"^[^\S\n]*({_CONTAINER_KW})\s+([\w.]+)\s*(?:=\s*\{{)?", re.MULTILINE
 )
 
 
@@ -118,15 +127,15 @@ CONTAINER_DECL_RE = re.compile(
 
 # The optional `export` prefix matters: `export action foo` is a single
 # declaration, and a pattern without the prefix silently misses it.
-ACTION_RE = re.compile(r"^\s*(?:export\s+)?action\s+([\w.]+)", re.MULTILINE)
+ACTION_RE = re.compile(r"^[^\S\n]*(?:export\s+)?action\s+([\w.]+)", re.MULTILINE)
 
 ACTION_SIG_RE = re.compile(
-    r"^\s*action\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*returns\s*\(([^)]*)\))?",
+    r"^[^\S\n]*action\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*returns\s*\(([^)]*)\))?",
     re.MULTILINE,
 )
 
 ACTION_BLOCK_RE = re.compile(
-    r"^\s*(?:export\s+)?action\s+([\w.]+)\s*(?:\([^)]*\))?"
+    r"^[^\S\n]*(?:export\s+)?action\s+([\w.]+)\s*(?:\([^)]*\))?"
     r"\s*(?:returns\s*\([^)]*\))?\s*=\s*\{",
     re.MULTILINE,
 )
@@ -136,22 +145,22 @@ ACTION_BLOCK_RE = re.compile(
 # literal `action` keyword misses most of the corpus -- which is precisely how
 # the LSP and MCP sides of the no-monitor check came to disagree by an order of
 # magnitude.
-EXPORT_RE = re.compile(r"^\s*export\s+(?:action\s+)?([\w.]+)", re.MULTILINE)
+EXPORT_RE = re.compile(r"^[^\S\n]*export\s+(?:action\s+)?([\w.]+)", re.MULTILINE)
 
-IMPORT_RE = re.compile(r"^\s*import\s+(?:action\s+)?([\w.]+)", re.MULTILINE)
+IMPORT_RE = re.compile(r"^[^\S\n]*import\s+(?:action\s+)?([\w.]+)", re.MULTILINE)
 
 # ---------------------------------------------------------------------------
 # Monitors and implementations
 # ---------------------------------------------------------------------------
 
-MONITOR_RE = re.compile(rf"^\s*(?:{_MONITOR_KW})\s+([\w.]+)", re.MULTILINE)
+MONITOR_RE = re.compile(rf"^[^\S\n]*(?:{_MONITOR_KW})\s+([\w.]+)", re.MULTILINE)
 
 MONITOR_BLOCK_RE = re.compile(
-    rf"^\s*({_MONITOR_KW})\s+([\w.]+)\s*(?:\([^)]*\))?\s*\{{", re.MULTILINE
+    rf"^[^\S\n]*({_MONITOR_KW})\s+([\w.]+)\s*(?:\([^)]*\))?\s*\{{", re.MULTILINE
 )
 
 IMPLEMENT_BLOCK_RE = re.compile(
-    r"^\s*(implement)\s+([\w.]+)\s*(?:\([^)]*\))?\s*\{", re.MULTILINE
+    r"^[^\S\n]*(implement)\s+([\w.]+)\s*(?:\([^)]*\))?\s*\{", re.MULTILINE
 )
 
 
@@ -159,14 +168,16 @@ IMPLEMENT_BLOCK_RE = re.compile(
 # State declarations
 # ---------------------------------------------------------------------------
 
-RELATION_RE = re.compile(r"^\s*relation\s+([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE)
+RELATION_RE = re.compile(
+    r"^[^\S\n]*relation\s+([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE
+)
 
 FUNCTION_RE = re.compile(
-    r"^\s*function\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*:\s*(\w+))?",
+    r"^[^\S\n]*function\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*:\s*(\w+))?",
     re.MULTILINE,
 )
 
-TYPE_RE = re.compile(r"^\s*type\s+([\w.]+)(?:\s*=\s*\{([^}]+)\})?", re.MULTILINE)
+TYPE_RE = re.compile(r"^[^\S\n]*type\s+([\w.]+)(?:\s*=\s*\{([^}]+)\})?", re.MULTILINE)
 
 # Same declaration shape as FUNCTION_RE, and for the same reason: `individual`
 # takes an optional parameter list and an optional sort, so groups are
@@ -176,12 +187,12 @@ TYPE_RE = re.compile(r"^\s*type\s+([\w.]+)(?:\s*=\s*\{([^}]+)\})?", re.MULTILINE
 # declarations. Both consumers already guarded on a falsy sort, so they were
 # written for this shape before the pattern produced it.
 INDIVIDUAL_RE = re.compile(
-    r"^\s*individual\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*:\s*(\w+))?",
+    r"^[^\S\n]*individual\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*:\s*(\w+))?",
     re.MULTILINE,
 )
 
 # Union variant over the state-carrying declarations.
-STATE_VAR_RE = re.compile(rf"^\s*(?:{_STATE_KW})\s+([\w.]+)", re.MULTILINE)
+STATE_VAR_RE = re.compile(rf"^[^\S\n]*(?:{_STATE_KW})\s+([\w.]+)", re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------
@@ -189,10 +200,10 @@ STATE_VAR_RE = re.compile(rf"^\s*(?:{_STATE_KW})\s+([\w.]+)", re.MULTILINE)
 # ---------------------------------------------------------------------------
 
 INSTANCE_RE = re.compile(
-    r"^\s*instance\s+([\w.]+)\s*:\s*([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE
+    r"^[^\S\n]*instance\s+([\w.]+)\s*:\s*([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE
 )
 
 # General declaration form. The `variant this of X = struct {...}` spelling is a
 # design idiom rather than a declaration shape, and stays with the idiom
 # detector that cares about the struct body.
-VARIANT_RE = re.compile(r"^\s*variant\s+([\w.]+)\s+of\s+([\w.]+)", re.MULTILINE)
+VARIANT_RE = re.compile(r"^[^\S\n]*variant\s+([\w.]+)\s+of\s+([\w.]+)", re.MULTILINE)

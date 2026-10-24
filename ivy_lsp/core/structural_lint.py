@@ -491,7 +491,7 @@ def check_duplicate_tags(
 # list optional and drop the keyword, so either would report parameterless
 # declarations as having lowercase parameters.
 _DECL_PARAM_RE = re.compile(
-    r"^\s*(relation|function)\s+([\w.]+)\s*\(([^)]+)\)", re.MULTILINE
+    r"^[^\S\n]*(relation|function)\s+([\w.]+)\s*\(([^)]+)\)", re.MULTILINE
 )
 
 
@@ -641,7 +641,7 @@ def check_commented_out_requires(
 # RELATION_RE captures the parameter list as one opaque string, which would make
 # the arity and sort test impossible without re-parsing it here.
 _BINARY_RELATION_DECL_RE = re.compile(
-    r"^\s*relation\s+(\w+)\s*\(\s*\w+\s*:\s*(\w+)\s*,\s*\w+\s*:\s*(\w+)\s*\)",
+    r"^[^\S\n]*relation\s+(\w+)\s*\(\s*\w+\s*:\s*(\w+)\s*,\s*\w+\s*:\s*(\w+)\s*\)",
     re.MULTILINE,
 )
 # `type T` with nothing after it -- an uninterpreted sort unless a later
@@ -649,8 +649,8 @@ _BINARY_RELATION_DECL_RE = re.compile(
 # ivy-pattern-exempt: the trailing `\s*$` is the check. Canonical TYPE_RE
 # deliberately allows an `= {...}` enum body, and matching those here would
 # report every enumerated type as an uninterpreted sort.
-_BARE_TYPE_DECL_RE = re.compile(r"^\s*type\s+(\w+)\s*$", re.MULTILINE)
-_INTERPRET_RE = re.compile(r"^\s*interpret\s+(\w+)\s*->", re.MULTILINE)
+_BARE_TYPE_DECL_RE = re.compile(r"^[^\S\n]*type\s+(\w+)\s*$", re.MULTILINE)
+_INTERPRET_RE = re.compile(r"^[^\S\n]*interpret\s+(\w+)\s*->", re.MULTILINE)
 _APPLICATION_RE = re.compile(r"\b(\w+)\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)")
 
 

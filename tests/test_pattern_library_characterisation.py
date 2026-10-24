@@ -30,6 +30,11 @@ pytestmark = pytest.mark.unit
 # One fixture exercising every declaration form the detectors look for. Keep it
 # byte-stable: the assertions below carry observed line numbers, so an edit here
 # shifts them all.
+#
+# Each line is the 0-based line its declaration is written on. Until the
+# declaration patterns spelled their indentation `^[^\S\n]*`, a declaration
+# after a blank line was reported on that blank line, one short; the pins marked
+# "after the blank line" below moved from that line to the declaration's.
 SOURCE = """#lang ivy1.7
 
 include bgp_types
@@ -101,9 +106,9 @@ def test_detect_serdes_finds_the_instance_and_unpacks_its_args():
 def test_detect_variants_covers_struct_object_variant_and_enum():
     found = pl.detect_variants(SOURCE, "f.ivy")
     assert _named(found) == [
-        ("bgp_msg", 4),
-        ("variant_of_bgp_msg", 29),
-        ("type_enum", 33),
+        ("bgp_msg", 5),  # after the blank line 4
+        ("variant_of_bgp_msg", 30),  # after the blank line 29
+        ("type_enum", 34),  # after the blank line 33
     ]
     assert [i.details["type"] for i in found] == ["struct_object", "variant", "enum"]
     assert found[0].details["fields"] == [
@@ -115,14 +120,15 @@ def test_detect_variants_covers_struct_object_variant_and_enum():
 
 def test_detect_modules_finds_definition_and_instance():
     found = pl.detect_modules(SOURCE, "f.ivy")
-    assert _named(found) == [("bgp_timer", 25), ("idx", 10)]
+    # Both after a blank line: bgp_timer after 25, idx after 10.
+    assert _named(found) == [("bgp_timer", 26), ("idx", 11)]
     assert found[0].details == {"type": "definition", "params": ["t"]}
     assert found[1].details["module"] == "unbounded_sequence"
 
 
 def test_detect_entities_classifies_the_object():
     found = pl.detect_entities(SOURCE, "f.ivy")
-    assert _named(found) == [("bgp_msg", 4)]
+    assert _named(found) == [("bgp_msg", 5)]  # after the blank line 4
     assert found[0].details["role_type"] == "symmetric"
     assert found[0].details["modules"] == ["bgp_timer"]
 
@@ -147,13 +153,13 @@ def test_detect_monitors_covers_mixins_finalize_export_and_weight():
     """
     found = pl.detect_monitors(SOURCE, "f.ivy")
     assert _named(found) == [
-        ("before.handle_open", 35),
-        ("after.handle_open", 39),
-        ("around.send_raw", 43),
+        ("before.handle_open", 36),  # after the blank line 35
+        ("after.handle_open", 40),  # after the blank line 39
+        ("around.send_raw", 44),  # after the blank line 43
         ("_finalize", None),
-        ("export.handle_open", 15),
+        ("export.handle_open", 16),  # after the blank line 15
         ("export.handle_notify", 17),
-        ("weight.handle_open", 22),
+        ("weight.handle_open", 23),  # after the blank line 22
     ]
     assert [i.details.get("mixin_kind") for i in found[:3]] == [
         "before",

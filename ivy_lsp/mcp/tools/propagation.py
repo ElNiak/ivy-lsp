@@ -133,14 +133,14 @@ def find_variants_impl(
 # ivy-pattern-exempt: captures the struct BODY (group 2), which canonical
 # VARIANT_RE does not -- this is a propagation-specific shape, not a duplicate.
 _VARIANT_STRUCT_RE = re.compile(
-    r"^\s*variant\s+this\s+of\s+(\w+)\s*=\s*struct\s*\{([^}]+)\}",
+    r"^[^\S\n]*variant\s+this\s+of\s+(\w+)\s*=\s*struct\s*\{([^}]+)\}",
     re.DOTALL | re.MULTILINE,
 )
 
 # Nearest enclosing ``object <name> = {`` before a given position.
 # ivy-pattern-exempt: requires the opening brace so the match locates a block to
 # scan backwards from; canonical OBJECT_RE matches the declaration alone.
-_ENCLOSING_OBJECT_RE = re.compile(r"^\s*object\s+(\w+)\s*=\s*\{", re.MULTILINE)
+_ENCLOSING_OBJECT_RE = re.compile(r"^[^\S\n]*object\s+(\w+)\s*=\s*\{", re.MULTILINE)
 
 # Tag dispatch inside C++ open_tag(): ``if (tag == N) { ... frame_type = 0xNN``
 _OPEN_TAG_ENTRY_RE = re.compile(

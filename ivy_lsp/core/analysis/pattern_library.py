@@ -19,6 +19,7 @@ from ivy_lsp.core.patterns import (
     ACTION_RE,
     EXPORT_RE,
     FUNCTION_RE,
+    IMPLEMENT_BLOCK_RE,
     IMPORT_RE,
     INCLUDE_RE,
     INSTANCE_RE,
@@ -51,21 +52,21 @@ def _line_of(source: str, match: re.Match) -> int:  # type: ignore[type-arg]
 # ivy-pattern-exempt: the `this ... = struct {` spelling is the serdes-variant
 # idiom, narrower than the canonical variant declaration on purpose.
 VARIANT_RE = re.compile(
-    r"^\s*variant\s+this\s+of\s+([\w.]+)\s*=\s*struct\s*\{", re.MULTILINE
+    r"^[^\S\n]*variant\s+this\s+of\s+([\w.]+)\s*=\s*struct\s*\{", re.MULTILINE
 )
 
 # Type struct: type this = struct { field: type, ... }
 # ivy-pattern-exempt: captures the struct BODY (group 1), which canonical TYPE_RE
 # does not.
 TYPE_STRUCT_RE = re.compile(
-    r"^\s*type\s+this\s*=\s*struct\s*\{([^}]+)\}", re.MULTILINE | re.DOTALL
+    r"^[^\S\n]*type\s+this\s*=\s*struct\s*\{([^}]+)\}", re.MULTILINE | re.DOTALL
 )
 
 # Serdes instance: instance X : serdes(msg_type, data_type, ser, deser)
 # ivy-pattern-exempt: matches only instances of the `serdes` module, an idiom;
 # canonical INSTANCE_RE matches any instance.
 SERDES_INSTANCE_RE = re.compile(
-    r"^\s*instance\s+([\w.]+)\s*:\s*serdes\s*\(([^)]+)\)", re.MULTILINE
+    r"^[^\S\n]*instance\s+([\w.]+)\s*:\s*serdes\s*\(([^)]+)\)", re.MULTILINE
 )
 
 # _finalize pattern
@@ -73,13 +74,13 @@ FINALIZE_RE = re.compile(r"\b_finalize\b")
 
 # Weight attribute: attribute X.weight = "N"
 WEIGHT_ATTR_RE = re.compile(
-    r'^\s*attribute\s+([\w.]+)\.weight\s*=\s*"(\d+)"', re.MULTILINE
+    r'^[^\S\n]*attribute\s+([\w.]+)\.weight\s*=\s*"(\d+)"', re.MULTILINE
 )
 
 # Type enum: type this = { val1, val2, ... }
 # ivy-pattern-exempt: captures the enum's VALUES (group 1) and matches only the
 # `this` spelling; canonical TYPE_RE matches any type declaration.
-TYPE_ENUM_RE = re.compile(r"^\s*type\s+this\s*=\s*\{([^}]+)\}", re.MULTILINE)
+TYPE_ENUM_RE = re.compile(r"^[^\S\n]*type\s+this\s*=\s*\{([^}]+)\}", re.MULTILINE)
 
 
 # ---------------------------------------------------------------------------
@@ -371,9 +372,11 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
     instances = []
     impl = analyze_impl_blocks(source)
 
-    # Check for implement net.recv or similar patterns
-    for m in MONITOR_BLOCK_RE.finditer(source):
-        if m.group(1) == "implement" and ".recv" in m.group(2):
+    # A network handler (`implement net.recv` and the like) is an implement
+    # block. MONITOR_BLOCK_RE matches before/after/around only, so it never
+    # sees one.
+    for m in IMPLEMENT_BLOCK_RE.finditer(source):
+        if ".recv" in m.group(2):
             line = _line_of(source, m)
             instances.append(
                 PatternInstance(
@@ -387,7 +390,7 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
                     },
                 )
             )
-        elif m.group(1) == "implement" and ".connected" in m.group(2):
+        elif ".connected" in m.group(2):
             line = _line_of(source, m)
             instances.append(
                 PatternInstance(
@@ -401,7 +404,7 @@ def detect_shims(source: str, filepath: str) -> List[PatternInstance]:
                     },
                 )
             )
-        elif m.group(1) == "implement" and ".accept" in m.group(2):
+        elif ".accept" in m.group(2):
             line = _line_of(source, m)
             instances.append(
                 PatternInstance(
@@ -562,7 +565,7 @@ def detect_entities(source: str, filepath: str) -> List[PatternInstance]:
             role_type = "symmetric" if len(obj_modules) <= 1 else "asymmetric"
             module_names = [m.group(1) for m in obj_modules]
 
-            line = source[: obj_m.start()].count("\n")
+            line = _line_of(source, obj_m)
             instances.append(
                 PatternInstance(
                     kind=PatternKind.ENTITY,

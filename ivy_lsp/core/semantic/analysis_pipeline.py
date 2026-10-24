@@ -1699,7 +1699,7 @@ class AnalysisPipeline:
                         filepath,
                         test_file,
                     )
-            elif not re.search(r"^\s*export\s", source, re.MULTILINE):
+            elif not re.search(r"^[^\S\n]*export\s", source, re.MULTILINE):
                 # Without a resolver, a file with no export line cannot compile
                 # standalone.
                 logger.debug("T3 skipped for module %s: no export line", filepath)

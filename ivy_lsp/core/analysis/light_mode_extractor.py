@@ -68,10 +68,10 @@ _check_lexer()
 # "action" instead of the action name. Canonical EXPORT_RE / IMPORT_RE put the
 # optional part after the keyword, where it belongs.
 REQUIRE_RE = re.compile(
-    r"^\s*(require|ensure|assume|assert)\s+(.+?);\s*(?:#\s*\[([\w:.,\s]+)\])?\s*$",
+    r"^[^\S\n]*(require|ensure|assume|assert)\s+(.+?);\s*(?:#\s*\[([\w:.,\s]+)\])?\s*$",
     re.MULTILINE,
 )
-ASSIGN_RE = re.compile(r"^\s*([\w.]+(?:\([^)]*\))?)\s*:=", re.MULTILINE)
+ASSIGN_RE = re.compile(r"^[^\S\n]*([\w.]+(?:\([^)]*\))?)\s*:=", re.MULTILINE)
 
 # ---------------------------------------------------------------------------
 # Public API (dispatch)
