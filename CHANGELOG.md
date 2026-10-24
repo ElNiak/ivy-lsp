@@ -569,6 +569,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A Language Server that ends cleanly, on an `exit` notification or when its stdin closes
+  (how almost every client ends it), no longer spends minutes in the interpreter's teardown
+  of its heap: on a QUIC or apt workspace that walk took 2–4 minutes, with the server's
+  memory and a core held throughout. Once pygls returns, the server runs one cleanup (the
+  registered subprocesses, the pool workers, the PID file, the sidecar's port file and
+  session slot, then every flat staging directory), writes one last `[MIL:shutdown]` line
+  naming how it ended, its exit code and the cleanup's time, flushes and closes every
+  logging handler with at most 1 s for each handler's lock, and ends with `os._exit(0)`, as
+  the signal path already did. Running work is not waited on. The staging directories are
+  kept in one registry, `staging_dirs` in `ivy_lsp.core.staging.flat`, which this end
+  drains and `atexit` drains for every process that still leaves through the interpreter.
+  The stdio MCP process (`--mcp`) is unchanged.
+
 - `ivy_visualize(mode="requirements", action_file=…)` and
   `ivy_quality(mode="suggestions", relative_path=…)` keep only the items whose own file is
   the file named, the two compared as real paths. Both fell back to any file of the same
