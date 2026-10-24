@@ -536,6 +536,12 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_patterns` shows a `_finalize` row on the line where the file declares
+  `export action _finalize`. The row came from a whole-file search for the name and
+  carried no line, so every one showed 0, though a test declares `_finalize` on a real
+  line; and the first mention is often a comment or a `call _finalize` above the
+  declaration, so it is not the line either. A file that only calls `_finalize`, or names
+  it only in a comment, still gets the row, with no line (0). No row is added or removed.
 - A declaration's line is the line it is written on. The `.ivy`-source patterns opened
   with `^\s*` under `re.MULTILINE`, and `\s` also matches a newline, so the match for a
   declaration that follows blank lines started on the first of them, and every line taken
