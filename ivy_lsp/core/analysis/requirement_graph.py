@@ -73,6 +73,32 @@ def _covered_exact_ids(requirements: Any, rfc_keys: Set[str]) -> Set[str]:
 # ---------------------------------------------------------------------------
 
 
+def write_site_file(source_id: str) -> Optional[str]:
+    """Read the file out of a WRITES edge's source id.
+
+    The id is ``"<file>:<line>:write:<var>"``, as
+    ``RequirementGraph.add_file_requirements`` builds it.
+
+    Args:
+        source_id: A WRITES edge's source id.
+
+    Returns:
+        The file part of the id, or None for an id with no ``:write:`` marker.
+    """
+    # Source format: "filepath:line:write:var_name"
+    write_marker = ":write:"
+    marker_idx = source_id.find(write_marker)
+    if marker_idx < 0:
+        return None
+    # Everything before ":line:write:" is the filepath
+    prefix = source_id[:marker_idx]
+    # Remove the trailing ":line" to get the filepath
+    last_colon = prefix.rfind(":")
+    if last_colon > 0:
+        return prefix[:last_colon]
+    return prefix
+
+
 @dataclass
 class GraphSnapshot:
     """Immutable snapshot of a RequirementGraph for thread-safe reads.
@@ -185,19 +211,9 @@ class GraphSnapshot:
         for src, etype, dst in self.edges:
             if etype != EdgeType.WRITES:
                 continue
-            # Source format: "filepath:line:write:var_name"
-            write_marker = ":write:"
-            marker_idx = src.find(write_marker)
-            if marker_idx < 0:
+            filepath = write_site_file(src)
+            if filepath is None:
                 continue
-            # Everything before ":line:write:" is the filepath
-            prefix = src[:marker_idx]
-            # Remove the trailing ":line" to get the filepath
-            last_colon = prefix.rfind(":")
-            if last_colon > 0:
-                filepath = prefix[:last_colon]
-            else:
-                filepath = prefix
             if filepath in action_files:
                 written_vars.add(dst)
 

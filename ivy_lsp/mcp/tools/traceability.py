@@ -25,12 +25,14 @@ from ivy_lsp.infra.utils.source_masking import mask_non_code
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, inject_counted_text, preserved, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
+    ScopeRead,
     apply_scope_filter,
     build_viz_params,
     get_model_if_ready,
     get_model_or_error,
     load_requirements_from_manifests,
     one_based_line,
+    read_scope,
     resolve_effective_protocol,
     show_entry_line_one_based,
     validated_identifier_or_error,
@@ -500,6 +502,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         protocol: str | None = None,
         *,
         store_baseline: bool = False,
+        read: ScopeRead | None = None,
     ) -> dict:
         """RFC requirement coverage statistics by level and layer.
 
@@ -510,6 +513,10 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             store_baseline: Keep this result's sets as the scope's coverage
                 baseline. Only the ``stats`` mode passes it, so ``gaps`` and
                 ``diff`` compute coverage without moving the baseline.
+            read: ``relative_path`` as the caller already read it, so the
+                annotations kept and the ``scope_reading`` named are that
+                reading's, and the path is not read again. Only the ``gaps``
+                mode passes it, to count over the files its lists keep.
 
         Returns:
             The coverage result, an empty-scope result, or an error response.
@@ -549,18 +556,18 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 )
                 requirements.extend(load_requirements_from_manifests(ctx.root))
 
-        filtered = await apply_scope_filter(
-            annotations,
-            relative_path=relative_path,
-            ctx=ctx,
-            tool="ivy_coverage",
-        )
-        if isinstance(filtered, dict):
-            # An error_response, or the no_test_scope refusal: either way it
-            # comes before the empty-scope branch, so a placed test with no
-            # test scope is never reported as a vacuous one-file scope.
-            return filtered
-        annotations, scope_reading = filtered
+        if read is None:
+            read_or_error = await read_scope(
+                relative_path, ctx=ctx, tool="ivy_coverage"
+            )
+            if isinstance(read_or_error, dict):
+                # An error_response, or the no_test_scope refusal: either way it
+                # comes before the empty-scope branch, so a placed test with no
+                # test scope is never reported as a vacuous one-file scope.
+                return read_or_error
+            read = read_or_error
+        annotations = read.keep(annotations)
+        scope_reading = read.reading
 
         # FX2 fix: when relative_path scoping yields no annotations,
         # return zero coverage instead of counting global requirements.
@@ -754,29 +761,36 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict:
         """Identify coverage gaps: unguarded state vars, uncovered RFC requirements.
 
-        This is the one mode whose outputs do not all scope the same way, so
-        read the split before trusting a narrowed number:
+        ``relative_path`` is read once, as ``scope_reading`` names it -- a
+        test's test scope, the files beneath a directory, one file, or the
+        whole model -- and ``unguardedStateVars`` and ``orphanRequirements``
+        keep the items whose own file was read.
 
-        * ``unguardedStateVars`` and ``orphanRequirements`` come from the LSP
-          visualization layer, which scopes via ``_resolve_scope``. It receives
-          ``relative_path`` as ``testFile``, so **only an exact test entry point
-          narrows them**; a directory or an ordinary stack file leaves them on
-          whatever scope is already active.
-        * ``uncoveredRfcRequirements`` is overridden below from
-          ``_ivy_requirement_coverage`` (the C4 fix, so gaps and stats agree),
-          which scopes through ``apply_scope_filter`` and therefore honours all
-          three of directory, test scope and exact file.
+        At a test scope, a state variable is guarded and written only by the
+        requirements, properties and write sites inside it; at any other
+        reading, the whole graph supplies that evidence.
 
-        The viz layer does offer a ``filePath`` route that derives a test from an
-        arbitrary file, which would even out the split -- but it picks with
-        ``next(iter(...))`` over a frozen set, so a stack file included by twenty
-        tests would scope to an arbitrary one of them. An exact match that
-        sometimes declines to narrow beats a guess that is silently wrong, so the
-        split stays and is documented rather than papered over.
+        ``uncoveredRfcRequirements``, whose entries carry no file, is
+        recomputed the way ``stats`` computes it, from the same reading, so the
+        two modes agree.
+
+        The pattern checks (serdes, monitor and shim coverage) are
+        ``ivy_patterns(mode="validate")``'s, not this mode's.
 
         Before the scope parameters were merged this argument was named
         ``test_file`` and ``relative_path`` was accepted by the tool and then
         dropped on the floor for this mode alone.
+
+        Args:
+            relative_path: The scope, relative to the workspace root, or None
+                for the whole model.
+            protocol: Protocol whose manifests to count against; inferred from
+                ``relative_path`` when omitted.
+
+        Returns:
+            The gap lists, their summary and ``scope_reading``, or an error
+            response: no model to read, a path that fails validation, or the
+            ``no_test_scope`` refusal.
         """
         model, err = await get_model_or_error(ctx, "ivy_coverage")
         if err:
@@ -787,24 +801,26 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             protocol, relative_path, ctx.workspace_context
         )
 
-        # C4 fix: the RFC uncovered requirements below come from the same
-        # logic as _ivy_requirement_coverage() so stats and gaps agree. It runs
-        # first: a refusal -- a path that fails validation, or a placed test
-        # with no test scope -- is this mode's reply whole, never a dict to read
-        # empty keys off.
+        # The one read every list below keeps to. A refusal -- a path that
+        # fails validation, or a placed test with no test scope -- is this
+        # mode's reply whole, never a dict to read empty keys off.
+        read = await read_scope(relative_path, ctx=ctx, tool="ivy_coverage")
+        if isinstance(read, dict):
+            return read
+
+        # The RFC uncovered requirements below come from the same logic as
+        # _ivy_requirement_coverage() so stats and gaps agree.
         stats = await _ivy_requirement_coverage(
-            relative_path=relative_path, protocol=effective_protocol
+            relative_path=relative_path, protocol=effective_protocol, read=read
         )
         if stats.get("success") is False:
             return stats
 
-        params, err = build_viz_params(
-            ctx, test_file=relative_path, protocol=effective_protocol
-        )
+        params, err = build_viz_params(ctx, protocol=effective_protocol)
         if err:
             return err
         server_proxy = await ctx.make_viz_server_proxy()
-        result = handle_coverage_gaps(server_proxy, params)
+        result = handle_coverage_gaps(server_proxy, params, read=read)
         # The handler also answers the Language Server's own 0-based request.
         for key in ("unguardedStateVars", "orphanRequirements"):
             for entry in result.get(key, []):
@@ -812,7 +828,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         result["extraction_tiers"] = _extraction_tiers(await ctx.get_req_graph())
         result["scope_reading"] = stats["scope_reading"]
 
-        model = None
         try:
             uncovered_ids = set(stats.get("_uncovered_ids_full", []))
             model = await get_model_if_ready(ctx)
@@ -883,14 +898,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 )
 
         result["counting_method"] = "requirement_graph_with_stats_overlay"
-
-        # FX5: When the semantic model has no wired edges, impact analysis
-        # cannot trace cross-references.  Surface this as a note so callers
-        # know why symbol-level impact data is absent.
-        if model is None or not getattr(model, "has_edges", lambda: False)():
-            result.setdefault("notes", []).append(
-                "No cross-reference edges found for this symbol."
-            )
 
         return result
 
@@ -1026,9 +1033,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "NCT-aligned; any other file covers itself. A path placed and "
                 "named as a test that holds no test scope is refused (ERROR "
                 "no_test_scope). Every reply names its reading in "
-                'scope_reading. Used by every mode, though "gaps" scopes '
-                "through the visualization layer and narrows only for an exact "
-                "test entry point."
+                "scope_reading. Used by every mode."
             ),
         ] = None,
         protocol: Annotated[
@@ -1054,8 +1059,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             Field(
                 description="Maximum number of list items to return (default "
                 "50); 0 disables this cut. matrix: cuts the matrix rows. "
-                "gaps: cuts uncoveredRfcRequirements, unguardedStateVars, "
-                "orphanRequirements and the pattern-coverage gap lists. "
+                "gaps: cuts uncoveredRfcRequirements, unguardedStateVars and "
+                "orphanRequirements. "
                 "diff: cuts new_gaps and recovered. stats: cuts uncovered_ids "
                 "only when compact is True, and uncovered_ids is capped at 50 "
                 "whatever max_items is."
@@ -1158,14 +1163,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                         result_dict[key] = items[:max_items]
                         result_dict[trunc_key] = True
                         result_dict[total_key] = len(items)
-                # Truncate pattern coverage sub-lists
-                pc = result_dict.get("patternCoverage", {})
-                for sub_key in ("serdesGaps", "monitorGaps", "shimGaps"):
-                    sub_items = pc.get(sub_key, [])
-                    if len(sub_items) > max_items:
-                        pc[sub_key] = sub_items[:max_items]
-                        pc[f"{sub_key}_truncated"] = True
-                        pc[f"{sub_key}_total"] = len(sub_items)
             return _tc.finish(result_dict)
         elif mode == "diff":
             result_dict = await _ivy_coverage_diff(relative_path, protocol)

@@ -460,17 +460,41 @@ class TestSummaryCountAlignment:
 
 
 # ---------------------------------------------------------------------------
-# FX5: Impact analysis edge availability
+# A gaps reply carries no impact-analysis note
 # ---------------------------------------------------------------------------
 
 
-class TestImpactAnalysisNote:
-    def test_impact_analysis_no_edges_message(self):
-        """The impact analysis fallback note should reflect edge availability."""
-        from ivy_lsp.mcp.tools import traceability
+class TestGapsCarriesNoEdgesNote:
+    @pytest.mark.asyncio
+    async def test_a_gaps_reply_carries_no_edges_note(self):
+        """A gaps reply names no symbol, so a symbol's impact note is not its own."""
+        mcp = get_mcp_app()
+        data = json.loads(
+            extract_text(await mcp.call_tool("ivy_coverage", {"mode": "gaps"}))
+        )
 
-        source = Path(traceability.__file__).read_text()
-        assert "No cross-reference edges found for this symbol" in source
+        assert data.get("success") is not False, data
+        assert not any(
+            "No cross-reference edges found for this symbol." in note
+            for note in data.get("notes", [])
+        )
+
+
+# ---------------------------------------------------------------------------
+# ivy_coverage's parameter texts state one reading for every mode
+# ---------------------------------------------------------------------------
+
+
+class TestCoverageDescriptionsStateOneReading:
+    @pytest.mark.asyncio
+    async def test_the_parameter_texts_name_no_split_and_no_pattern_lists(self):
+        mcp = get_mcp_app()
+        tools = {t.name: t for t in await mcp.list_tools()}
+        properties = tools["ivy_coverage"].inputSchema["properties"]
+
+        relative_path = properties["relative_path"]["description"]
+        assert "narrows only for an exact test entry point" not in relative_path
+        assert "pattern" not in properties["max_items"]["description"]
 
 
 # ---------------------------------------------------------------------------

@@ -18,7 +18,10 @@ from ivy_lsp.core.analysis.requirement_graph import (  # noqa: E402
     RequirementNode,
     StateVarNode,
 )
-from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel  # noqa: E402
+from ivy_lsp.core.analysis.test_scope import (  # noqa: E402
+    ScopedRequirementModel,
+    TestScope,
+)
 from ivy_lsp.core.semantic.nodes import RfcRequirement  # noqa: E402
 from ivy_lsp.lsp.visualization import (  # noqa: E402
     _get_requirement_graph,
@@ -35,6 +38,7 @@ from ivy_lsp.lsp.viz_graphs import (  # noqa: E402
     handle_state_machine_view,
 )
 from ivy_lsp.lsp.viz_suggestions import handle_smart_suggestions  # noqa: E402
+from ivy_lsp.mcp.tools._helpers import ScopeRead  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -631,6 +635,121 @@ def _build_graph_with_rfc_coverage() -> ScopedRequirementModel:
 
 
 # ---------------------------------------------------------------------------
+# handle_coverage_gaps: which files a reply reads, and what counts as evidence
+# ---------------------------------------------------------------------------
+
+GAPS_TEST = "/ws/gaps_test.ivy"
+GAPS_INSIDE = "/ws/gaps_inside.ivy"
+GAPS_OUTSIDE = "/ws/gaps_outside.ivy"
+
+
+def _state_var(name: str, file: str, line: int) -> StateVarNode:
+    return StateVarNode(
+        id=name,
+        name=name,
+        qualified_name=f"m.{name}",
+        file=file,
+        line=line,
+        is_relation=False,
+    )
+
+
+def _build_scoped_gaps_graph() -> ScopedRequirementModel:
+    """A test whose scope holds one file beside the test, and one file it does not.
+
+    The test's scope is the test and ``gaps_inside.ivy``; ``gaps_outside.ivy``
+    is in the graph but not in the scope. Each of the two files holds an orphan
+    requirement and an action, and the state variables are:
+
+    * ``read_out`` (inside), read only by the outside requirement;
+    * ``read_in`` (inside), read by the inside requirement;
+    * ``written_out`` (inside), read by nothing, written only at a write site
+      in the outside file;
+    * ``var_out`` (outside), read and written by nothing.
+    """
+    graph = ScopedRequirementModel()
+    # Requirements FIRST (add_file_requirements calls remove_file internally),
+    # and the outside file before the inside one, whose call adds a write site
+    # filed under the outside file.
+    r_out = RequirementNode(
+        id=f"{GAPS_OUTSIDE}:5",
+        kind="require",
+        formula_text="read_out = 0",
+        line=5,
+        col=0,
+        file=GAPS_OUTSIDE,
+        monitor_action="missing_out",
+        mixin_kind="before",
+    )
+    graph.add_file_requirements(GAPS_OUTSIDE, [r_out])
+    r_in = RequirementNode(
+        id=f"{GAPS_INSIDE}:7",
+        kind="require",
+        formula_text="read_in = 0",
+        line=7,
+        col=0,
+        file=GAPS_INSIDE,
+        monitor_action="missing_in",
+        mixin_kind="before",
+    )
+    graph.add_file_requirements(
+        GAPS_INSIDE, [r_in], writes=[("written_out", GAPS_OUTSIDE, 30)]
+    )
+    graph.add_action(
+        ActionNode(
+            id="act_in",
+            name="act_in",
+            qualified_name="m.act_in",
+            file=GAPS_INSIDE,
+            line=2,
+        )
+    )
+    graph.add_action(
+        ActionNode(
+            id="act_out",
+            name="act_out",
+            qualified_name="m.act_out",
+            file=GAPS_OUTSIDE,
+            line=2,
+        )
+    )
+    graph.add_state_var(_state_var("read_out", GAPS_INSIDE, 3))
+    graph.add_state_var(_state_var("read_in", GAPS_INSIDE, 4))
+    graph.add_state_var(_state_var("written_out", GAPS_INSIDE, 5))
+    graph.add_state_var(_state_var("var_out", GAPS_OUTSIDE, 3))
+    graph.add_edge(r_out.id, EdgeType.READS, "read_out")
+    graph.add_edge(r_in.id, EdgeType.READS, "read_in")
+    graph.register_test_scope(
+        TestScope(
+            test_file=GAPS_TEST,
+            include_closure=frozenset({GAPS_TEST, GAPS_INSIDE}),
+            exported_actions=frozenset(),
+            imported_actions=frozenset(),
+            tester_role="client",
+            kind="entry_point",
+        )
+    )
+    return graph
+
+
+def _read_holding(*files: str, read_as: str = "directory") -> ScopeRead:
+    """A reading that holds *files*, read as something other than a test scope."""
+    held = frozenset(files)
+    return ScopeRead(
+        reading={"path": "ws", "read_as": read_as, "files": len(held)},
+        holds=held.__contains__,
+    )
+
+
+def _unguarded(result: dict) -> dict:
+    return {v["name"]: v for v in result["unguardedStateVars"]}
+
+
+def _orphan_ids(result: dict) -> set:
+    return {o["id"] for o in result["orphanRequirements"]}
+
+
+# ---------------------------------------------------------------------------
 # handle_coverage_gaps
 # ---------------------------------------------------------------------------
 
@@ -770,6 +889,219 @@ class TestHandleCoverageGaps:
         assert "scopeInfo" in result
         assert "testFile" in result["scopeInfo"]
         assert "scoped" in result["scopeInfo"]
+
+    def test_a_registered_test_is_answered_with_its_scope_info(self):
+        result = handle_coverage_gaps(
+            _FakeServer(_build_scoped_gaps_graph()), {"testFile": GAPS_TEST}
+        )
+
+        assert "error" not in result
+        assert result["scopeInfo"] == {"testFile": GAPS_TEST, "scoped": True}
+        for key in (
+            "unguardedStateVars",
+            "uncoveredRfcRequirements",
+            "orphanRequirements",
+        ):
+            assert key in result
+
+    def test_the_editor_route_narrows_every_list_to_the_test_scope(self):
+        server = _FakeServer(_build_scoped_gaps_graph())
+
+        at_test = handle_coverage_gaps(server, {"testFile": GAPS_TEST})
+        whole = handle_coverage_gaps(server, {})
+
+        assert {v["file"] for v in at_test["unguardedStateVars"]} == {GAPS_INSIDE}
+        assert {o["file"] for o in at_test["orphanRequirements"]} == {GAPS_INSIDE}
+        assert "var_out" not in _unguarded(at_test)
+        assert _orphan_ids(at_test) == {f"{GAPS_INSIDE}:7"}
+        assert "var_out" in _unguarded(whole)
+        assert _orphan_ids(whole) == {f"{GAPS_INSIDE}:7", f"{GAPS_OUTSIDE}:5"}
+        summary = at_test["summary"]
+        assert (
+            summary["totalActions"],
+            summary["totalRequirements"],
+            summary["totalStateVars"],
+        ) == (1, 1, 3)
+        summary = whole["summary"]
+        assert (
+            summary["totalActions"],
+            summary["totalRequirements"],
+            summary["totalStateVars"],
+        ) == (2, 2, 4)
+
+    def test_a_requirement_outside_the_test_scope_guards_nothing_in_it(self):
+        server = _FakeServer(_build_scoped_gaps_graph())
+
+        at_test = handle_coverage_gaps(server, {"testFile": GAPS_TEST})
+        whole = handle_coverage_gaps(server, {})
+
+        assert "read_out" in _unguarded(at_test)
+        assert "read_out" not in _unguarded(whole)
+        assert "read_in" not in _unguarded(at_test)
+
+    def test_a_write_site_outside_the_test_scope_writes_nothing_in_it(self):
+        server = _FakeServer(_build_scoped_gaps_graph())
+
+        at_test = _unguarded(handle_coverage_gaps(server, {"testFile": GAPS_TEST}))
+        whole = _unguarded(handle_coverage_gaps(server, {}))
+
+        assert at_test["written_out"]["isWritten"] is False
+        assert at_test["written_out"]["severity"] == "low"
+        assert whole["written_out"]["isWritten"] is True
+        assert whole["written_out"]["severity"] == "high"
+
+    def test_a_reading_that_is_no_test_scope_narrows_the_lists_not_the_evidence(
+        self,
+    ):
+        read = _read_holding(GAPS_TEST, GAPS_INSIDE)
+
+        result = handle_coverage_gaps(
+            _FakeServer(_build_scoped_gaps_graph()), {}, read=read
+        )
+
+        unguarded = _unguarded(result)
+        assert set(unguarded) == {"written_out"}
+        assert unguarded["written_out"]["isWritten"] is True
+        assert _orphan_ids(result) == {f"{GAPS_INSIDE}:7"}
+
+    def test_a_reading_ignores_the_active_test_and_names_no_scope_info(self):
+        graph = _build_scoped_gaps_graph()
+        graph.set_active_test(GAPS_TEST)
+        assert graph.get_active_scope() is not None
+
+        result = handle_coverage_gaps(
+            _FakeServer(graph), {}, read=_read_holding(GAPS_OUTSIDE, read_as="file")
+        )
+
+        assert set(_unguarded(result)) == {"var_out"}
+        assert _orphan_ids(result) == {f"{GAPS_OUTSIDE}:5"}
+        assert "scopeInfo" not in result
+
+    def test_a_reading_names_no_scope_info_when_no_graph_is_ready(self):
+        result = handle_coverage_gaps(
+            _FakeServer(None), {}, read=_read_holding(GAPS_INSIDE)
+        )
+
+        assert result["unguardedStateVars"] == []
+        assert "scopeInfo" not in result
+
+    def test_no_pattern_coverage_on_either_route(self):
+        server = _FakeServer(_build_scoped_gaps_graph())
+
+        assert "patternCoverage" not in handle_coverage_gaps(server, {})
+        assert "patternCoverage" not in handle_coverage_gaps(
+            server, {"testFile": GAPS_TEST}
+        )
+        assert "patternCoverage" not in handle_coverage_gaps(
+            server, {}, read=_read_holding(GAPS_INSIDE)
+        )
+
+    def test_a_graph_with_no_state_variable_says_why_none_is_unguarded(self):
+        result = handle_coverage_gaps(_FakeServer(_build_graph_with_orphan()), {})
+
+        assert result["unguardedStateVars"] == []
+        (warning,) = result["warnings"]
+        assert "no state variables" in warning
+        assert "unguardedStateVars" in warning
+
+    def test_a_graph_with_state_variables_carries_no_such_warning(self):
+        result = handle_coverage_gaps(_FakeServer(_build_graph_with_gaps()), {})
+
+        assert not any("no state variables" in w for w in result.get("warnings", []))
+
+    def test_an_item_with_no_file_is_kept_only_by_the_whole_model(self):
+        graph = _build_scoped_gaps_graph()
+        graph.add_state_var(_state_var("nowhere", "", 0))
+        server = _FakeServer(graph)
+
+        whole = handle_coverage_gaps(server, {})
+        narrowed = handle_coverage_gaps(
+            server, {}, read=_read_holding(GAPS_TEST, GAPS_INSIDE)
+        )
+
+        assert "nowhere" in _unguarded(whole)
+        assert "nowhere" not in _unguarded(narrowed)
+
+    def test_the_counts_are_the_narrowed_lists_lengths(self):
+        server = _FakeServer(_build_scoped_gaps_graph())
+
+        for result in (
+            handle_coverage_gaps(server, {"testFile": GAPS_TEST}),
+            handle_coverage_gaps(server, {}, read=_read_holding(GAPS_OUTSIDE)),
+        ):
+            summary = result["summary"]
+            assert summary["unguardedCount"] == len(result["unguardedStateVars"])
+            assert summary["orphanReqCount"] == len(result["orphanRequirements"])
+
+    def test_a_property_outside_the_test_scope_guards_nothing_in_it(self):
+        graph = _build_scoped_gaps_graph()
+        graph.add_state_var(_state_var("prop_read", GAPS_INSIDE, 6))
+        prop = PropertyNode(
+            id=f"{GAPS_OUTSIDE}:40",
+            kind="invariant",
+            name="p_out",
+            formula_text="prop_read = 0",
+            file=GAPS_OUTSIDE,
+            line=40,
+        )
+        graph.add_property(prop)
+        graph.add_edge(prop.id, EdgeType.READS, "prop_read")
+        server = _FakeServer(graph)
+
+        at_test = handle_coverage_gaps(server, {"testFile": GAPS_TEST})
+        whole = handle_coverage_gaps(server, {})
+
+        assert "prop_read" in _unguarded(at_test)
+        assert "prop_read" not in _unguarded(whole)
+
+    def test_a_write_with_no_site_file_writes_nothing_at_a_test_scope(self):
+        """A WRITES source id with no ``:write:`` marker names no file to hold."""
+        graph = _build_scoped_gaps_graph()
+        graph.add_state_var(_state_var("unsited", GAPS_INSIDE, 7))
+        graph.add_edge("unsited_writer", EdgeType.WRITES, "unsited")
+        server = _FakeServer(graph)
+
+        at_test = _unguarded(handle_coverage_gaps(server, {"testFile": GAPS_TEST}))
+        whole = _unguarded(handle_coverage_gaps(server, {}))
+
+        assert at_test["unsited"]["isWritten"] is False
+        assert whole["unsited"]["isWritten"] is True
+
+    def test_an_orphan_is_judged_against_every_action_in_the_graph(self):
+        """A held requirement on an action declared outside the scope is no orphan."""
+        graph = _build_scoped_gaps_graph()
+        # add_requirement, not add_file_requirements, which would first remove
+        # the inside file's nodes.
+        graph.add_requirement(
+            RequirementNode(
+                id=f"{GAPS_INSIDE}:9",
+                kind="require",
+                formula_text="act_out_ok",
+                line=9,
+                col=0,
+                file=GAPS_INSIDE,
+                monitor_action="act_out",
+                mixin_kind="before",
+            )
+        )
+
+        result = handle_coverage_gaps(_FakeServer(graph), {"testFile": GAPS_TEST})
+
+        # act_out is declared only in gaps_outside.ivy; missing_in nowhere.
+        assert _orphan_ids(result) == {f"{GAPS_INSIDE}:7"}
+
+    def test_a_reading_holding_no_state_variable_carries_no_such_warning(self):
+        """The warning is about the graph, not about what one reading holds."""
+        # The test file itself declares nothing, while the graph holds
+        # requirements and state variables.
+        result = handle_coverage_gaps(
+            _FakeServer(_build_scoped_gaps_graph()),
+            {},
+            read=_read_holding(GAPS_TEST, read_as="file"),
+        )
+
+        assert result["summary"]["totalStateVars"] == 0
+        assert not any("no state variables" in w for w in result.get("warnings", []))
 
 
 # ---------------------------------------------------------------------------

@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Callable
 
 from ivy_lsp.core.indexer.include_resolver import is_excluded_path
 from ivy_lsp.core.patterns import INCLUDE_RE
@@ -588,15 +589,45 @@ def load_requirements_from_manifests(root: str, protocol: str | None = None) -> 
     return reqs
 
 
-async def apply_scope_filter(
-    items: list,
-    *,
-    relative_path: str | None = None,
-    ctx: Any,
-    tool: str,
-    file_attr: str = "file",
-) -> tuple[list, dict] | dict:
-    """Keep the items in one scope, and say how ``relative_path`` was read.
+@dataclass(frozen=True)
+class ScopeRead:
+    """How ``relative_path`` was read, and which files the reading holds.
+
+    Attributes:
+        reading: The reply's ``scope_reading``, ``{path, read_as, files}``.
+        holds: Whether an item's own absolute file is among the files read, or
+            None for the whole model, which keeps every item -- including one
+            whose file is empty -- rather than the discovered files only.
+    """
+
+    reading: dict
+    holds: Callable[[str], bool] | None
+
+    @property
+    def is_test_scope(self) -> bool:
+        """Whether the path was read as a test's test scope."""
+        return self.reading["read_as"] == "test_scope"
+
+    def keep(self, items: list, file_attr: str = "file") -> list:
+        """Keep the items whose file the reading holds.
+
+        Args:
+            items: The items to keep or drop, each naming its file.
+            file_attr: The item attribute holding its absolute file path.
+
+        Returns:
+            A new list of the kept items, in their order; every item when
+            ``holds`` is None.
+        """
+        if self.holds is None:
+            return list(items)
+        return [a for a in items if self.holds(getattr(a, file_attr))]
+
+
+async def read_scope(
+    relative_path: str | None, *, ctx: Any, tool: str
+) -> ScopeRead | dict:
+    """Read ``relative_path`` as the scope a coverage reply answers for.
 
     One parameter, read one of three ways, tried in that order, or as the whole
     model when it is omitted:
@@ -622,26 +653,27 @@ async def apply_scope_filter(
     before, just under two different names.
 
     Args:
-        items: The items to keep or drop, each naming its file.
         relative_path: The path to read, relative to the workspace root, or
             None for the whole model.
         ctx: A tool context with ``root``, ``validate_path``, ``get_req_graph``
             and ``find_ivy_files``.
         tool: The calling tool's bare name, for the refusal's outcome.
-        file_attr: The item attribute holding its absolute file path.
 
     Returns:
-        ``(kept, scope_reading)``, where ``scope_reading`` is ``{path, read_as,
-        files}``: ``path`` as given (None for the whole model), ``read_as`` one
-        of ``test_scope``, ``directory``, ``file`` and ``whole_model``, and
+        A :class:`ScopeRead`, whose ``reading`` is ``{path, read_as, files}``:
+        ``path`` as given (None for the whole model), ``read_as`` one of
+        ``test_scope``, ``directory``, ``file`` and ``whole_model``, and
         ``files`` the count of what was read -- the test scope's files, 1 for
         one file, the discovered ``.ivy`` files beneath a directory or in the
         whole model. Or an ``error_response`` dict: a path that fails
         validation, or the refusal, which carries its outcome.
     """
     if not relative_path:
-        return items, _scope_reading(
-            None, "whole_model", len(files_honouring_exclude_paths(ctx))
+        return ScopeRead(
+            _scope_reading(
+                None, "whole_model", len(files_honouring_exclude_paths(ctx))
+            ),
+            None,
         )
 
     try:
@@ -651,9 +683,11 @@ async def apply_scope_filter(
 
     if os.path.isdir(abs_path):
         prefix = abs_path.rstrip(os.sep) + os.sep
-        kept = [a for a in items if getattr(a, file_attr).startswith(prefix)]
-        return kept, _scope_reading(
-            relative_path, "directory", _discovered_beneath(ctx, abs_path)
+        return ScopeRead(
+            _scope_reading(
+                relative_path, "directory", _discovered_beneath(ctx, abs_path)
+            ),
+            lambda f: f.startswith(prefix),
         )
 
     graph = await ctx.get_req_graph()
@@ -661,16 +695,49 @@ async def apply_scope_filter(
     scope = get_test_scope(abs_path) if get_test_scope is not None else None
     if scope is not None:
         closure = scope.include_closure
-        kept = [a for a in items if getattr(a, file_attr) in closure]
-        return kept, _scope_reading(relative_path, "test_scope", len(closure))
+        return ScopeRead(
+            _scope_reading(relative_path, "test_scope", len(closure)),
+            closure.__contains__,
+        )
 
     from ivy_lsp.core.indexer.scope_manager import placed_as_test_in_workspace
 
     if placed_as_test_in_workspace(ctx.root, abs_path):
         return _no_test_scope(tool, relative_path, _missing_test_scope_cause(graph))
 
-    kept = [a for a in items if getattr(a, file_attr) == abs_path]
-    return kept, _scope_reading(relative_path, "file", 1)
+    return ScopeRead(_scope_reading(relative_path, "file", 1), lambda f: f == abs_path)
+
+
+async def apply_scope_filter(
+    items: list,
+    *,
+    relative_path: str | None = None,
+    ctx: Any,
+    tool: str,
+    file_attr: str = "file",
+) -> tuple[list, dict] | dict:
+    """Keep the items in one scope, and say how ``relative_path`` was read.
+
+    The path is read with :func:`read_scope`, and the items its reading holds
+    are kept.
+
+    Args:
+        items: The items to keep or drop, each naming its file.
+        relative_path: The path to read, relative to the workspace root, or
+            None for the whole model.
+        ctx: A tool context, as :func:`read_scope` takes.
+        tool: The calling tool's bare name, for the refusal's outcome.
+        file_attr: The item attribute holding its absolute file path.
+
+    Returns:
+        ``(kept, scope_reading)``, where ``scope_reading`` is the reading
+        :func:`read_scope` names. Or the ``error_response`` dict it returns: a
+        path that fails validation, or the refusal, which carries its outcome.
+    """
+    read = await read_scope(relative_path, ctx=ctx, tool=tool)
+    if isinstance(read, dict):
+        return read
+    return read.keep(items, file_attr), read.reading
 
 
 def _scope_reading(path: str | None, read_as: str, files: int) -> dict:

@@ -327,6 +327,20 @@ class TestIvyCoverageGapsTool:
             ("/test/orphan.ivy:40", 41)
         ]
 
+    @pytest.mark.asyncio
+    async def test_reply_names_its_reading_in_scope_reading_alone(self):
+        """No scopeInfo, no patternCoverage and no edges note beside scope_reading."""
+        mcp = _get_mcp_app(requirement_graph=_build_graph_with_rfc_gaps())
+        result = await mcp.call_tool("ivy_coverage", {"mode": "gaps"})
+        parsed = json.loads(_extract_text(result))
+
+        assert "scope_reading" in parsed
+        assert "scopeInfo" not in parsed
+        assert "patternCoverage" not in parsed
+        assert not any(
+            "No cross-reference edges" in note for note in parsed.get("notes", [])
+        )
+
 
 def _build_graph_for_one_based_gap_lines() -> ScopedRequirementModel:
     """``_build_test_graph`` plus gap rows on known 0-based engine lines.

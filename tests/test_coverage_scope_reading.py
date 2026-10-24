@@ -12,6 +12,7 @@ Scope line is read from ``scope_reading``.
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -20,7 +21,13 @@ IVY_ROOT = Path(__file__).resolve().parent.parent
 if str(IVY_ROOT) not in sys.path:
     sys.path.insert(0, str(IVY_ROOT))
 
-from ivy_lsp.core.analysis.requirement_graph import RequirementGraph  # noqa: E402
+from ivy_lsp.core.analysis.requirement_graph import (  # noqa: E402
+    ActionNode,
+    EdgeType,
+    RequirementGraph,
+    RequirementNode,
+    StateVarNode,
+)
 from ivy_lsp.core.analysis.test_scope import (  # noqa: E402
     ScopedRequirementModel,
     TestScope,
@@ -34,6 +41,8 @@ UNHELD = f"{QUIC}/quic_tests/client_tests/quic_client_test_unheld.ivy"
 FRAME = f"{QUIC}/quic_stack/quic_frame.ivy"
 TYPES = f"{QUIC}/quic_stack/quic_types.ivy"
 STACK = f"{QUIC}/quic_stack"
+# Beneath the stack directory, outside the held test's scope; not on disk.
+OTHER = f"{QUIC}/quic_stack/quic_other.ivy"
 COVERAGE_MODES = ["matrix", "stats", "gaps", "diff"]
 
 
@@ -291,6 +300,294 @@ class TestTheReadingByMode:
         (warning,) = [w for w in data["warnings"] if "scope reading" in w]
         assert "test_scope" in warning
         assert "file" in warning
+
+
+# ---------------------------------------------------------------------------
+# The reading on its own, as ``read_scope`` returns it
+# ---------------------------------------------------------------------------
+
+
+async def _read(ctx, path):
+    from ivy_lsp.mcp.tools._helpers import read_scope
+
+    return await read_scope(path, ctx=ctx, tool="ivy_coverage")
+
+
+def _item(file):
+    return SimpleNamespace(file=file)
+
+
+class TestReadScope:
+    @pytest.mark.asyncio
+    async def test_no_path_keeps_every_item_even_one_with_no_file(self, quic_workspace):
+        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        items = [_item(str(quic_workspace / FRAME)), _item("")]
+
+        read = await _read(ctx, None)
+
+        assert read.holds is None
+        assert read.reading["read_as"] == "whole_model"
+        assert read.is_test_scope is False
+        assert read.keep(items) == items
+        assert read.keep(items) is not items
+
+    @pytest.mark.asyncio
+    async def test_a_directory_holds_the_files_beneath_it_only(self, quic_workspace):
+        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+
+        read = await _read(ctx, STACK)
+
+        assert read.holds(str(quic_workspace / FRAME))
+        assert not read.holds(str(quic_workspace / HELD))
+        assert read.is_test_scope is False
+
+    @pytest.mark.asyncio
+    async def test_a_held_test_holds_its_closure_only(self, quic_workspace):
+        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+
+        read = await _read(ctx, HELD)
+
+        assert read.is_test_scope is True
+        for rel in (HELD, FRAME, TYPES):
+            assert read.holds(str(quic_workspace / rel))
+        assert not read.holds(str(quic_workspace / UNHELD))
+
+    @pytest.mark.asyncio
+    async def test_a_stack_file_holds_itself_only(self, quic_workspace):
+        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+
+        read = await _read(ctx, FRAME)
+
+        assert read.holds(str(quic_workspace / FRAME))
+        assert not read.holds(str(quic_workspace / TYPES))
+        assert not read.holds(str(quic_workspace / HELD))
+        assert read.is_test_scope is False
+
+    @pytest.mark.asyncio
+    async def test_a_placed_test_with_no_test_scope_is_refused(self, quic_workspace):
+        _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+
+        read = await _read(ctx, UNHELD)
+
+        assert isinstance(read, dict)
+        assert read["success"] is False
+        assert read["outcome"]["reason"] == "no_test_scope"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", [None, STACK, HELD, FRAME])
+    async def test_the_reading_is_the_one_stats_names(self, quic_workspace, path):
+        app, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+
+        read = await _read(ctx, path)
+
+        assert read.reading == (await _mode(app, "stats", path))["scope_reading"]
+
+
+# ---------------------------------------------------------------------------
+# Every list of a gaps reply reads the reply's reading
+# ---------------------------------------------------------------------------
+
+# (relative path, requirement's line, state variable's line) of each file the
+# gaps graph puts nodes in; every file also declares an action on line 1, and
+# quic_types.ivy holds no requirement.
+_GAPS_NODES = {
+    "held": (HELD, 7, 3),
+    "frame": (FRAME, 8, 4),
+    "types": (TYPES, None, 3),
+    "other": (OTHER, 6, 2),
+}
+
+
+def _gaps_graph(root, *, state_vars=True):
+    """The held test's graph, with gap items in its files and in one beside them.
+
+    Every file in ``_GAPS_NODES`` declares an action and a state variable, and
+    all but ``quic_types.ivy`` an orphan requirement. Each requirement monitors
+    an action the graph does not hold, and its ``formulaText`` is its file's
+    key. The state variable ``v_<key>`` is read by nothing, except ``v_types``,
+    read only by the requirement in ``quic_other.ivy``, outside the held test's
+    scope.
+    """
+    graph = _held_graph(root)
+    for key, (rel, req_line, _) in _GAPS_NODES.items():
+        if req_line is None:
+            continue
+        path = str(root / rel)
+        graph.add_file_requirements(
+            path,
+            [
+                RequirementNode(
+                    id=f"{path}:{req_line}",
+                    kind="require",
+                    formula_text=key,
+                    line=req_line,
+                    col=0,
+                    file=path,
+                    monitor_action=f"absent_{key}",
+                    mixin_kind="before",
+                )
+            ],
+        )
+    # Actions and state variables after the requirements: add_file_requirements
+    # removes a file's nodes first.
+    for key, (rel, _, _) in _GAPS_NODES.items():
+        graph.add_action(
+            ActionNode(
+                id=f"a_{key}",
+                name=f"a_{key}",
+                qualified_name=f"quic.a_{key}",
+                file=str(root / rel),
+                line=1,
+            )
+        )
+    if state_vars:
+        for key, (rel, _, var_line) in _GAPS_NODES.items():
+            graph.add_state_var(
+                StateVarNode(
+                    id=f"v_{key}",
+                    name=f"v_{key}",
+                    qualified_name=f"quic.v_{key}",
+                    file=str(root / rel),
+                    line=var_line,
+                    is_relation=False,
+                )
+            )
+        other = str(root / OTHER)
+        graph.add_edge(f"{other}:{_GAPS_NODES['other'][1]}", EdgeType.READS, "v_types")
+    return graph
+
+
+def _gaps_app(root, graph):
+    """``_app_with_graph``, its handler reading *graph* as the overlay does.
+
+    ``ctx.make_viz_server_proxy`` is the server's own method and reads the
+    server's graph, not the patched ``ctx.get_req_graph``. The handler reads
+    only ``server.indexer.requirement_graph`` (and ``initializing`` when there
+    is no indexer), so a plain object stands in for the server.
+    """
+    app, ctx = _app_with_graph(root, graph)
+
+    async def make_viz_server_proxy():
+        return SimpleNamespace(
+            indexer=SimpleNamespace(requirement_graph=graph),
+            initializing=False,
+            workspace_root=str(root),
+        )
+
+    ctx.make_viz_server_proxy = make_viz_server_proxy
+    return app, ctx
+
+
+def _gap_lists(data):
+    return (
+        {v["name"] for v in data["unguardedStateVars"]},
+        {o["formulaText"] for o in data["orphanRequirements"]},
+    )
+
+
+def _held_totals(data):
+    summary = data["summary"]
+    return (
+        summary["totalActions"],
+        summary["totalRequirements"],
+        summary["totalStateVars"],
+    )
+
+
+# Each reading's read_as, its unguarded variables, its orphans' keys, and its
+# summary's (totalActions, totalRequirements, totalStateVars).
+_READINGS = {
+    HELD: (
+        "test_scope",
+        {"v_held", "v_frame", "v_types"},
+        {"held", "frame"},
+        (3, 2, 3),
+    ),
+    STACK: ("directory", {"v_frame", "v_other"}, {"frame", "other"}, (3, 2, 3)),
+    FRAME: ("file", {"v_frame"}, {"frame"}, (1, 1, 1)),
+    None: (
+        "whole_model",
+        {"v_held", "v_frame", "v_other"},
+        {"held", "frame", "other"},
+        (4, 3, 4),
+    ),
+}
+
+
+class TestGapsReadsTheRepliesReading:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", list(_READINGS), ids=list(map(str, _READINGS)))
+    async def test_every_list_holds_the_items_of_the_files_read(
+        self, quic_workspace, path
+    ):
+        read_as, unguarded, orphans, totals = _READINGS[path]
+        app, _ = _gaps_app(quic_workspace, _gaps_graph(quic_workspace))
+
+        data = await _mode(app, "gaps", path)
+
+        assert data["scope_reading"]["read_as"] == read_as
+        assert _gap_lists(data) == (unguarded, orphans)
+        assert _held_totals(data) == totals
+
+    @pytest.mark.asyncio
+    async def test_a_test_scope_counts_only_its_own_requirements_as_guards(
+        self, quic_workspace
+    ):
+        app, _ = _gaps_app(quic_workspace, _gaps_graph(quic_workspace))
+
+        at_test, _ = _gap_lists(await _mode(app, "gaps", HELD))
+        in_stack, _ = _gap_lists(await _mode(app, "gaps", STACK))
+        whole, _ = _gap_lists(await _mode(app, "gaps"))
+
+        assert "v_types" in at_test
+        assert "v_types" not in in_stack
+        assert "v_types" not in whole
+        assert at_test != whole
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", list(_READINGS), ids=list(map(str, _READINGS)))
+    async def test_no_reply_carries_scope_info_pattern_coverage_or_the_edges_note(
+        self, quic_workspace, path
+    ):
+        app, _ = _gaps_app(quic_workspace, _gaps_graph(quic_workspace))
+
+        data = await _mode(app, "gaps", path)
+
+        assert "scopeInfo" not in data
+        assert "patternCoverage" not in data
+        assert not any(
+            "No cross-reference edges" in note for note in data.get("notes", [])
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_directory_is_read_as_one_whatever_the_active_test(
+        self, quic_workspace
+    ):
+        graph = _gaps_graph(quic_workspace)
+        graph.set_active_test(str(quic_workspace / HELD))
+        assert graph.get_active_scope() is not None
+        app, _ = _gaps_app(quic_workspace, graph)
+
+        data = await _mode(app, "gaps", STACK)
+
+        assert _gap_lists(data) == _READINGS[STACK][1:3]
+
+    @pytest.mark.asyncio
+    async def test_a_graph_with_no_state_variable_says_so_and_still_passes(
+        self, quic_workspace
+    ):
+        graph = _gaps_graph(quic_workspace, state_vars=False)
+        app, _ = _gaps_app(quic_workspace, graph)
+
+        data = await _mode(app, "gaps")
+
+        assert data["unguardedStateVars"] == []
+        (warning,) = data["warnings"]
+        assert "no state variables" in warning
+        # A reply with no outcome of its own gets the default one on the
+        # formatted path, which the suite's raw replies leave out.
+        outcome = data.get("outcome") or _outcome.default_outcome("ivy_coverage", data)
+        assert outcome["status"] == _outcome.PASS
 
 
 # ---------------------------------------------------------------------------

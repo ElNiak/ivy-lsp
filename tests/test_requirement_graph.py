@@ -21,6 +21,7 @@ from ivy_lsp.core.analysis.requirement_graph import (
     RequirementGraph,
     RequirementNode,
     StateVarNode,
+    write_site_file,
 )
 
 # ---------------------------------------------------------------------------
@@ -506,6 +507,19 @@ def test_add_file_requirements_with_writes(graph):
     write_edges = [(s, t) for s, et, t in graph.edges if et == EdgeType.WRITES]
     assert len(write_edges) == 1
     assert write_edges[0] == ("/test/bulk.ivy:3:write:my_var", "my_var")
+
+
+class TestWriteSiteFile:
+    """``write_site_file`` reads the file out of a WRITES edge's source id."""
+
+    def test_the_file_before_the_line_is_returned(self):
+        assert write_site_file("/a/b/quic.ivy:12:write:conn_state") == "/a/b/quic.ivy"
+
+    def test_an_id_with_no_write_marker_has_no_file(self):
+        assert write_site_file("/a/b/quic.ivy:12") is None
+
+    def test_a_prefix_with_no_colon_is_returned_whole(self):
+        assert write_site_file("quic.ivy:write:x") == "quic.ivy"
 
 
 def test_add_file_requirements_empty_list(graph):
