@@ -2070,7 +2070,9 @@ class TestASavesDeepCheck:
         assert interpreter.calls == []
         assert self._published(server) == [["fast"], ["fast"]]
         assert server.diagnostic_cache.get(URI).deep_diagnostics == []
-        server.workspace_diagnostic_refresh.assert_called_with(None)
+        # The save's store, the deep store (an empty list over none), and the
+        # ask that follows every deep check.
+        assert server.ask_for_new_pull.call_count == 3
 
     @pytest.mark.asyncio
     async def test_a_timed_out_check_clears_the_last_saves_deep_diagnostics(
@@ -2087,7 +2089,7 @@ class TestASavesDeepCheck:
             duration=30.0,
             timed_out=True,
         )
-        server.workspace_diagnostic_refresh.reset_mock()
+        server.ask_for_new_pull.reset_mock()
 
         with caplog.at_level(logging.WARNING, logger="ivy_lsp.lsp.diagnostics"):
             await self._save_and_check(server, handlers)
@@ -2095,7 +2097,9 @@ class TestASavesDeepCheck:
         # The same text again: the cache held the first save's deep list.
         assert self._published(server)[-1] == ["fast"]
         assert server.diagnostic_cache.get(URI).deep_diagnostics == []
-        server.workspace_diagnostic_refresh.assert_called_with(None)
+        # The save's store kept the entry and asked none; the cleared deep
+        # list asks, and so does the ask that follows every deep check.
+        assert server.ask_for_new_pull.call_count == 2
         assert [
             r.levelno
             for r in caplog.records
@@ -2132,7 +2136,10 @@ class TestTheDeepCheckRunsOnTheCheckTarget:
         server, handlers = self._saved(monkeypatch, case, interpreter)
 
         await _save(handlers, uri=f"file://{case.filepath}")
-        await _until(lambda: server.workspace_diagnostic_refresh.called)
+        # The save's store asks, then the deep task: its store, when there is a
+        # check target, and the ask that ends it either way.
+        asks = 2 if case.check is None else 3
+        await _until(lambda: server.ask_for_new_pull.call_count == asks)
 
         if case.check is None:
             assert interpreter.calls == []
@@ -2140,6 +2147,135 @@ class TestTheDeepCheckRunsOnTheCheckTarget:
         else:
             [call] = interpreter.calls
             assert call.argv[-1] == os.path.basename(case.check)
+
+
+class TestEveryEventStoreAsksForANewPull:
+    """Each store an event makes asks a pull client to pull again when it changed.
+
+    A journal records, in order, each ask (``"ask"``) and each publish (its
+    messages): every event stores right before it publishes, so the entry just
+    before a publish tells whether that store asked.
+    """
+
+    @staticmethod
+    def _journal(server) -> list:
+        journal: list = []
+        server.ask_for_new_pull.side_effect = lambda: journal.append("ask")
+        server.text_document_publish_diagnostics.side_effect = lambda p: (
+            journal.append([d.message for d in p.diagnostics])
+        )
+        return journal
+
+    @pytest.mark.asyncio
+    async def test_an_unchanged_open_asks_when_it_stores_a_new_entry(self, monkeypatch):
+        monkeypatch.setattr(
+            pub_module, "compute_diagnostics", lambda *a: [_make_diag("cached")]
+        )
+        indexer, _script = _make_indexer()
+        indexer.check_unchanged_open.return_value = OpenCheck(MagicMock(success=True))
+        server, handlers = _server_with(indexer)
+        journal = self._journal(server)
+
+        await _open(handlers)
+
+        assert journal == ["ask", ["cached"]]
+
+    @staticmethod
+    def _opened_with_an_includer(monkeypatch, *lists: str):
+        """Open a document whose includer pass republishes it and its includer.
+
+        The diagnostics computed read each of *lists* in turn, then the last.
+        """
+        left = list(lists)
+
+        def compute(*_args):
+            return [_make_diag(left.pop(0) if len(left) > 1 else left[0])]
+
+        monkeypatch.setattr(pub_module, "compute_diagnostics", compute)
+        indexer, _script = _make_indexer(includers=("/ws/includer.ivy",))
+        indexer.indexed_parse.return_value = MagicMock(success=True)
+        server, handlers = _server_with(indexer)
+        doc = server.workspace.get_text_document.return_value
+        server.workspace.text_documents = {URI: doc, "file:///ws/includer.ivy": doc}
+        return server, handlers
+
+    @pytest.mark.asyncio
+    async def test_a_republish_that_changes_the_entry_asks(self, monkeypatch):
+        server, handlers = self._opened_with_an_includer(monkeypatch, "first", "fresh")
+        journal = self._journal(server)
+
+        await _open(handlers)
+        await _until(lambda: len(journal) == 6)
+
+        # The open, the document's republish, then its includer's first store.
+        assert journal == ["ask", ["first"], "ask", ["fresh"], "ask", ["fresh"]]
+
+    @pytest.mark.asyncio
+    async def test_a_republish_that_keeps_the_entry_asks_none(self, monkeypatch):
+        server, handlers = self._opened_with_an_includer(monkeypatch, "same")
+        journal = self._journal(server)
+
+        await _open(handlers)
+        await _until(lambda: len(journal) == 5)
+
+        assert journal == ["ask", ["same"], ["same"], "ask", ["same"]]
+
+    @staticmethod
+    def _saved(monkeypatch, check_target, interpreter):
+        monkeypatch.setattr(
+            commands_helpers, "resolve_check_target", lambda *a: check_target
+        )
+        monkeypatch.setattr(
+            pub_module, "compute_diagnostics", lambda *a: [_make_diag("fast")]
+        )
+        indexer, _script = _make_indexer()
+        server, handlers = _server_with(indexer)
+        _give_runner(server, interpreter)
+        return server, handlers
+
+    @pytest.mark.asyncio
+    async def test_the_deep_store_asks_and_the_deep_task_asks_again(self, monkeypatch):
+        server, handlers = self._saved(
+            monkeypatch,
+            "/ws/test.ivy",
+            ScriptedInterpreter("saved.ivy:5: error: here", ok=False),
+        )
+        journal = self._journal(server)
+
+        await _save(handlers)
+        await _until(lambda: len(journal) == 5)
+
+        assert journal == ["ask", ["fast"], "ask", ["fast", "here"], "ask"]
+
+    @pytest.mark.asyncio
+    async def test_a_deep_store_that_keeps_the_entry_still_ends_with_an_ask(
+        self, monkeypatch
+    ):
+        server, handlers = self._saved(
+            monkeypatch,
+            "/ws/test.ivy",
+            ScriptedInterpreter("saved.ivy:5: error: here", ok=False),
+        )
+        journal = self._journal(server)
+        await _save(handlers)
+        await _until(lambda: len(journal) == 5)
+
+        await _save(handlers)
+        await _until(lambda: len(journal) == 8)
+
+        assert journal[5:] == [["fast"], ["fast", "here"], "ask"]
+
+    @pytest.mark.asyncio
+    async def test_a_save_with_no_check_target_ends_with_an_ask(self, monkeypatch):
+        interpreter = ScriptedInterpreter()
+        server, handlers = self._saved(monkeypatch, None, interpreter)
+        journal = self._journal(server)
+
+        await _save(handlers)
+        await _until(lambda: len(journal) == 3)
+
+        assert interpreter.calls == []
+        assert journal == ["ask", ["fast"], "ask"]
 
 
 # ===========================================================================

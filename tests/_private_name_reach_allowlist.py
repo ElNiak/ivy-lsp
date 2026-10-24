@@ -309,7 +309,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.lsp.diagnostics.publisher", "_REINDEX_RETRY_DELAYS_S"),
             ("ivy_lsp.lsp.diagnostics.publisher", "_hash"),
             ("ivy_lsp.lsp.diagnostics.publisher", "_lock"),
-            ("ivy_lsp.lsp.diagnostics.publisher", "_result_id"),
             ("ivy_lsp.lsp.document_symbols", "_filter_zero_range"),
             ("ivy_lsp.lsp.document_symbols", "_status_document_symbol"),
             ("ivy_lsp.lsp.lsp_log_handler", "_lock"),

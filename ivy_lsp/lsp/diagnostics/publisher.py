@@ -15,6 +15,7 @@ import contextvars
 import enum
 import functools
 import hashlib
+import json
 import logging
 import os
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ from threading import Lock
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from lsprotocol import types as lsp
+from lsprotocol.converters import get_converter
 
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
 from ivy_lsp.core.ivy_run import document_diagnostics
@@ -40,6 +42,9 @@ from ivy_lsp.lsp.diagnostics.compute import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Gives diagnostics their wire form, from which an entry's result id is made.
+_CONVERTER = get_converter()
 
 #: Delays before each background retry of a save's re-index that lost the parser lock. Each
 #: attempt waits ``lock_timeout`` for the lock again. Measured 2026-10-05: a burst of opens queued
@@ -95,7 +100,7 @@ def _disk_text(filepath: str) -> Optional[str]:
 
 @dataclass
 class _CachedDiagnosticEntry:
-    """Per-URI cached diagnostic result for pull diagnostics."""
+    """Per-URI cached diagnostic result."""
 
     result_id: str
     source_hash: str
@@ -104,12 +109,17 @@ class _CachedDiagnosticEntry:
 
 
 class DiagnosticCache:
-    """Thread-safe per-URI diagnostic cache for LSP 3.17 pull diagnostics.
+    """Thread-safe per-URI cache of the diagnostics last made for each document.
 
-    Stores fast diagnostics and deep diagnostics (ivy_check) separately.
-    ``result_id`` is derived from the source hash + a suffix indicating
-    whether deep diagnostics are present, so pull clients will re-request
-    when deep results arrive.
+    Stores fast diagnostics and deep diagnostics (ivy_check) separately. LSP
+    3.17 pull requests and pushes both read it. An entry's ``result_id`` is a
+    key over the text's hash, the fast list and the deep list: it changes
+    whenever any of them changes, and the same text with the same diagnostics
+    gets the same id on every store and in every server. An id names what is
+    stored, so a pull client is answered "unchanged" when nothing stored for
+    the document changed since its last pull; a file that changed on disk
+    with nothing stored anew still reads as unchanged. No deep check stored
+    and a deep check that found nothing give different ids.
     """
 
     def __init__(self) -> None:
@@ -121,9 +131,38 @@ class DiagnosticCache:
     def _hash(source: str) -> str:
         return hashlib.sha256(source.encode()).hexdigest()[:16]
 
-    @staticmethod
-    def _result_id(source_hash: str, has_deep: bool) -> str:
-        return source_hash + ("-deep" if has_deep else "-fast")
+    @classmethod
+    def _content_key(
+        cls,
+        source_hash: str,
+        diags: List[lsp.Diagnostic],
+        deep: Optional[List[lsp.Diagnostic]],
+    ) -> str:
+        # The wire form, with sorted keys, so equal diagnostics give equal text
+        # whatever order a ``data`` dict was built in. A ``data`` value JSON
+        # cannot write is keyed by its repr: every push stores first, and a
+        # store that raised would cost the push.
+        content = {
+            "source": source_hash,
+            "fast": _CONVERTER.unstructure(diags),
+            "deep": None if deep is None else _CONVERTER.unstructure(deep),
+        }
+        return cls._hash(json.dumps(content, sort_keys=True, default=repr))
+
+    def result_id_for(self, source: str, diags: List[lsp.Diagnostic]) -> str:
+        """Return the id an entry for *source* holding only *diags* would have.
+
+        Lets a caller answer with diagnostics it does not store, under the id
+        the cache would give them.
+
+        Args:
+            source: The text the diagnostics were made from.
+            diags: The fast diagnostics, with no deep check stored.
+
+        Returns:
+            The result id.
+        """
+        return self._content_key(self._hash(source), diags, None)
 
     def update_fast(self, uri: str, source: str, diags: List[lsp.Diagnostic]) -> str:
         """Update fast diagnostics for *uri*.  Returns the new ``result_id``."""
@@ -136,7 +175,7 @@ class DiagnosticCache:
                 if existing and existing.source_hash == h
                 else None
             )
-            rid = self._result_id(h, deep is not None)
+            rid = self._content_key(h, diags, deep)
             self._entries[uri] = _CachedDiagnosticEntry(rid, h, diags, deep)
             return rid
 
@@ -147,7 +186,7 @@ class DiagnosticCache:
             if e is None:
                 return None
             e.deep_diagnostics = deep
-            e.result_id = self._result_id(e.source_hash, True)
+            e.result_id = self._content_key(e.source_hash, e.diagnostics, deep)
             return e.result_id
 
     def get(self, uri: str) -> Optional[_CachedDiagnosticEntry]:
@@ -155,41 +194,86 @@ class DiagnosticCache:
         with self._lock:
             return self._entries.get(uri)
 
+    @staticmethod
+    def _merged(e: _CachedDiagnosticEntry) -> Tuple[str, List[lsp.Diagnostic]]:
+        merged = list(e.diagnostics)
+        if e.deep_diagnostics:
+            merged.extend(e.deep_diagnostics)
+        return (e.result_id, merged)
+
     def get_merged(self, uri: str) -> Optional[Tuple[str, List[lsp.Diagnostic]]]:
         """Return ``(result_id, fast + deep diagnostics)`` or ``None``."""
         with self._lock:
             e = self._entries.get(uri)
-            if e is None:
+            return None if e is None else self._merged(e)
+
+    def get_merged_for_text(
+        self, uri: str, source: str
+    ) -> Optional[Tuple[str, List[lsp.Diagnostic]]]:
+        """Return what is stored for *uri* when it was made from *source*.
+
+        Args:
+            uri: The document's URI.
+            source: The text the caller holds for it.
+
+        Returns:
+            ``(result_id, fast + deep diagnostics)`` when the entry's text is
+            *source*; None when there is no entry or it holds another text.
+        """
+        h = self._hash(source)
+        with self._lock:
+            e = self._entries.get(uri)
+            if e is None or e.source_hash != h:
                 return None
-            merged = list(e.diagnostics)
-            if e.deep_diagnostics:
-                merged.extend(e.deep_diagnostics)
-            return (e.result_id, merged)
+            return self._merged(e)
 
     def invalidate(self, uri: str) -> None:
         """Remove cached entry for *uri*."""
         with self._lock:
             self._entries.pop(uri, None)
 
-    def bump_result_id(self, uri: str) -> Optional[str]:
-        """Bump the result_id for *uri* without changing diagnostics.
-
-        Used to signal pull-mode clients that they should re-request,
-        e.g., after background semantic analysis completes.
-        """
-        import time as _t
-
-        with self._lock:
-            e = self._entries.get(uri)
-            if e is None:
-                return None
-            e.result_id = f"{e.source_hash}-{int(_t.time() * 1000)}"
-            return e.result_id
-
     def all_uris(self) -> List[str]:
         """Return all cached URIs."""
         with self._lock:
             return list(self._entries.keys())
+
+
+def store_and_ask_for_pull(
+    server: Any,
+    uri: str,
+    source: str,
+    fast: Optional[List[lsp.Diagnostic]] = None,
+    deep: Optional[List[lsp.Diagnostic]] = None,
+) -> bool:
+    """Store a document's diagnostics, and ask for a new pull when they changed.
+
+    A client that pulls diagnostics reads what is stored, but asks for a
+    document again only on its own events: when a store changes the entry's
+    result id, the server is asked once to have the client pull again.
+
+    Args:
+        server: The language server.
+        uri: The document's URI.
+        source: The text the fast diagnostics were made from.
+        fast: The fast diagnostics to store, or None to keep the stored ones.
+        deep: The deep diagnostics to store over the entry, or None to keep
+            the stored ones. With no entry for *uri* nothing is stored.
+
+    Returns:
+        Whether the entry's result id changed.
+    """
+    cache = server.diagnostic_cache
+    entry = cache.get(uri)
+    before = None if entry is None else entry.result_id
+    after = before
+    if fast is not None:
+        after = cache.update_fast(uri, source, fast)
+    if deep is not None:
+        after = cache.update_deep(uri, deep)
+    if after == before:
+        return False
+    server.ask_for_new_pull()
+    return True
 
 
 def _convert_error_to_diagnostic(
@@ -452,7 +536,7 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                 )
                 if doc.version != version:
                     continue
-                server.diagnostic_cache.update_fast(uri, source, diags)
+                store_and_ask_for_pull(server, uri, source, fast=diags)
                 _publish_cached(uri, version, diags)
             except Exception:
                 logger.warning(
@@ -687,7 +771,7 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         )
         if server.workspace.get_text_document(uri).version != version:
             return True
-        server.diagnostic_cache.update_fast(uri, source, diags)
+        store_and_ask_for_pull(server, uri, source, fast=diags)
         server.text_document_publish_diagnostics(
             lsp.PublishDiagnosticsParams(uri=uri, version=version, diagnostics=diags)
         )
@@ -781,7 +865,7 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
             if _overtaken():
                 _record_superseded(filepath, generation, "publish")
                 return None
-            server.diagnostic_cache.update_fast(uri, source, diags)
+            store_and_ask_for_pull(server, uri, source, fast=diags)
             server.text_document_publish_diagnostics(
                 lsp.PublishDiagnosticsParams(
                     uri=uri, version=version, diagnostics=diags
@@ -996,6 +1080,8 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                 except Exception:
                     logger.debug("Overlay notification failed", exc_info=True)
             fast_diags = check_structural_issues(source, filepath, server.indexer)
+            # Stored without asking for a new pull: a client that pulls asks
+            # for the document right after it sends the change.
             server.diagnostic_cache.update_fast(uri, source, fast_diags)
             server.text_document_publish_diagnostics(
                 lsp.PublishDiagnosticsParams(
@@ -1032,7 +1118,7 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                     _get_semantic_model(),
                     pipeline_result,
                 )
-                server.diagnostic_cache.update_fast(uri, source, diags)
+                store_and_ask_for_pull(server, uri, source, fast=diags)
                 server.text_document_publish_diagnostics(
                     lsp.PublishDiagnosticsParams(
                         uri=uri, version=doc.version, diagnostics=diags
@@ -1078,17 +1164,10 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
 
                 deep_filepath = resolve_check_target(server, filepath, source)
                 if deep_filepath is None:
-                    # No check target: nothing to check.
-                    # Still trigger a diagnostic refresh so pull clients re-request
-                    # (previous fast diagnostics may have cached a stale result_id).
-                    try:
-                        server.workspace_diagnostic_refresh(None)
-                    except Exception:
-                        logger.warning(
-                            "workspace/diagnostic/refresh failed for %s",
-                            uri,
-                            exc_info=True,
-                        )
+                    # No check target: nothing to check. The save's own store
+                    # already asked when it changed the entry; this ask stays
+                    # because every deep check, run or not, ends with one.
+                    server.ask_for_new_pull()
                     return
                 result = await server.ivy.check(deep_filepath, timeout=30.0)
                 if result["timed_out"]:
@@ -1115,13 +1194,11 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                             document_diagnostics(result, filepath)
                         )
                     ]
-                server.diagnostic_cache.update_deep(uri, deep)
+                store_and_ask_for_pull(server, uri, source, deep=deep)
                 _publish_cached(uri, doc_version, diags + deep)
-                # Notify pull-mode clients to re-request diagnostics
-                try:
-                    server.workspace_diagnostic_refresh(None)
-                except Exception:
-                    logger.debug("workspace/diagnostic/refresh not supported by client")
+                # Every deep check ends by asking a client that pulls to pull
+                # again, whether or not its store changed the entry.
+                server.ask_for_new_pull()
             except asyncio.CancelledError:
                 logger.debug("Deep diagnostics task cancelled for %s", uri)
             except Exception:
@@ -1155,6 +1232,113 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
             _register_task(_disk_rereads, uri, _reread_disk(filepath, change_analyses))
 
     # -- LSP 3.17 Pull Diagnostics -----------------------------------------
+    #
+    # A pull is a query: it answers with what open, change and save stored in
+    # the diagnostic cache, and computes only for a text nothing stored. It
+    # never runs the analysis pipeline.
+
+    async def _compute_for_pull(
+        source: str, filepath: str
+    ) -> Tuple[List[lsp.Diagnostic], str]:
+        """Compute the diagnostics of a text the cache holds nothing for.
+
+        The index's cached parse of *source* serves when it holds one, as for
+        a republish; otherwise *source* is parsed once. The semantic model's
+        diagnostics are read, never brought up to date.
+
+        Args:
+            source: The text pulled.
+            filepath: The file it belongs to.
+
+        Returns:
+            The diagnostics, and the way they were made: ``"index parse"``,
+            ``"own parse"``, or ``"no parser"`` when there is no parser and
+            only the structural checks ran.
+        """
+        parse_result = None
+        if server.indexer is not None:
+            parse_result = server.indexer.indexed_parse(filepath, source)
+        if parse_result is not None:
+            parser, way = None, "index parse"
+        else:
+            parser = server.parser
+            way = "no parser" if parser is None else "own parse"
+        diags = await _run_in_worker(
+            asyncio.get_running_loop(),
+            compute_diagnostics,
+            parser,
+            source,
+            filepath,
+            server.indexer,
+            _get_semantic_model(),
+            parse_result,
+        )
+        return diags, way
+
+    def _entry_id(uri: str) -> Optional[str]:
+        """The result id of the entry the cache holds for *uri*, or None."""
+        entry = server.diagnostic_cache.get(uri)
+        return None if entry is None else entry.result_id
+
+    def _store_pull_result(
+        uri: str,
+        source: str,
+        diags: List[lsp.Diagnostic],
+        seen_id: Optional[str],
+    ) -> Tuple[str, List[lsp.Diagnostic], str]:
+        """Store what a pull computed, unless a document event stored meanwhile.
+
+        A document event's result replaces a pull's, never the reverse. The
+        pull stores only when the cache entry is still the one it saw before
+        computing. When an open, change or save stored a result for *source*
+        meanwhile, the pull answers with that one; when it stored another
+        text, the pull answers with its own diagnostics for the text the
+        client asked about and stores nothing. The checks and the store run on
+        the event loop, with no wait between them, so no event store lands in
+        between.
+
+        Args:
+            uri: The document's URI.
+            source: The text pulled.
+            diags: The diagnostics the pull computed for it.
+            seen_id: The entry's result id before the pull computed, or None
+                when there was no entry.
+
+        Returns:
+            The result id and diagnostics to answer with, and what became of
+            the store: ``"stored"``, ``"superseded"`` (an event's result for
+            *source* answers) or ``"overtaken"`` (an event stored another
+            text; nothing is stored).
+        """
+        cache = server.diagnostic_cache
+        stored = cache.get_merged_for_text(uri, source)
+        if stored is not None:
+            return stored[0], stored[1], "superseded"
+        if _entry_id(uri) == seen_id:
+            return cache.update_fast(uri, source, diags), diags, "stored"
+        return cache.result_id_for(source, diags), diags, "overtaken"
+
+    def _record_pull(
+        filepath: str, way: str, report: str, store: Optional[str] = None
+    ) -> None:
+        """Record how one per-document pull was answered.
+
+        *store* is what became of the store of a result the pull computed by
+        *way* (see ``_store_pull_result``); None when it computed nothing.
+        """
+        log_phase(
+            logger,
+            category=LogCategory.DIAGNOSTIC,
+            phase="pull",
+            message="Pull answered",
+            data={
+                "filepath": filepath,
+                "way": way,
+                "report": report,
+                "store": store,
+            },
+            level=logging.DEBUG,
+        )
 
     @server.feature(
         lsp.TEXT_DOCUMENT_DIAGNOSTIC,
@@ -1171,12 +1355,14 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         | lsp.RelatedUnchangedDocumentDiagnosticReport
     ):
         uri = params.text_document.uri
+        filepath = uri_to_path(uri)
         cache = server.diagnostic_cache
 
         # Fast path: unchanged
         if params.previous_result_id is not None:
             entry = cache.get(uri)
             if entry is not None and entry.result_id == params.previous_result_id:
+                _record_pull(filepath, "cache", "unchanged")
                 return lsp.RelatedUnchangedDocumentDiagnosticReport(
                     result_id=entry.result_id,
                 )
@@ -1186,45 +1372,30 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
             doc = server.workspace.get_text_document(uri)
             source = doc.source or ""
         except KeyError:
-            filepath = uri_to_path(uri)
             try:
                 with open(filepath, "r") as f:
                     source = f.read()
             except OSError:
+                _record_pull(filepath, "unreadable", "full")
                 return lsp.RelatedFullDocumentDiagnosticReport(
                     items=[],
                     result_id="empty",
                 )
 
-        filepath = uri_to_path(uri)
-        loop = asyncio.get_running_loop()
-        pipeline_result = await loop.run_in_executor(
-            None,
-            _run_pipeline,
-            source,
-            filepath,
-            "pull",
-        )
-        diags = await loop.run_in_executor(
-            None,
-            compute_diagnostics,
-            server.parser,
-            source,
-            filepath,
-            server.indexer,
-            _get_semantic_model(),
-            pipeline_result,
-        )
+        stored = cache.get_merged_for_text(uri, source)
+        if stored is not None:
+            _record_pull(filepath, "cache", "full")
+            return lsp.RelatedFullDocumentDiagnosticReport(
+                items=stored[1],
+                result_id=stored[0],
+            )
 
-        result_id = cache.update_fast(uri, source, diags)
-        # Merge cached deep diagnostics if available
-        entry = cache.get(uri)
-        if entry and entry.deep_diagnostics:
-            diags = diags + entry.deep_diagnostics
-            result_id = entry.result_id
-
+        seen_id = _entry_id(uri)
+        diags, way = await _compute_for_pull(source, filepath)
+        result_id, items, store = _store_pull_result(uri, source, diags, seen_id)
+        _record_pull(filepath, way, "full", store)
         return lsp.RelatedFullDocumentDiagnosticReport(
-            items=diags,
+            items=items,
             result_id=result_id,
         )
 
@@ -1234,6 +1405,18 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
     ) -> lsp.WorkspaceDiagnosticReport:
         cache = server.diagnostic_cache
         items: list = []
+        # How many files each way answered; one record per workspace pull.
+        ways: Dict[str, int] = dict.fromkeys(
+            (
+                "unchanged",
+                "cache",
+                "index parse",
+                "own parse",
+                "no parser",
+                "unreadable",
+            ),
+            0,
+        )
 
         # Build lookup of previous result IDs
         prev_ids: Dict[str, str] = {}
@@ -1259,6 +1442,7 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
             if prev_rid is not None:
                 entry = cache.get(uri)
                 if entry is not None and entry.result_id == prev_rid:
+                    ways["unchanged"] += 1
                     items.append(
                         lsp.WorkspaceUnchangedDocumentDiagnosticReport(
                             uri=uri,
@@ -1271,6 +1455,7 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
             # Return cached if available
             cached = cache.get_merged(uri)
             if cached is not None:
+                ways["cache"] += 1
                 rid, merged = cached
                 items.append(
                     lsp.WorkspaceFullDocumentDiagnosticReport(
@@ -1282,7 +1467,10 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                 )
                 continue
 
-            # Compute fresh (fallback for uncached files)
+            # Compute fresh (fallback for uncached files). A file no document
+            # event analysed keeps the entry its first poll stores here until
+            # the server restarts: later polls answer Unchanged over it, even
+            # when the file changes on disk.
             filepath = uri_to_path(uri)
             try:
                 doc = server.workspace.get_text_document(uri)
@@ -1292,29 +1480,33 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                     with open(filepath, "r") as f:
                         source = f.read()
                 except OSError:
+                    ways["unreadable"] += 1
                     continue
 
-            loop = asyncio.get_running_loop()
-            diags = await loop.run_in_executor(
-                None,
-                compute_diagnostics,
-                server.parser,
-                source,
-                filepath,
-                server.indexer,
-                _get_semantic_model(),
-                None,
-            )
-            rid = cache.update_fast(uri, source, diags)
+            # The cached branch above answers any entry, so there is none yet.
+            seen_id = _entry_id(uri)
+            diags, way = await _compute_for_pull(source, filepath)
+            # Counted by the way it computed: a pull whose store an event
+            # superseded or overtook still paid for it.
+            ways[way] += 1
+            rid, answered, _store = _store_pull_result(uri, source, diags, seen_id)
             items.append(
                 lsp.WorkspaceFullDocumentDiagnosticReport(
                     uri=uri,
-                    items=diags,
+                    items=answered,
                     version=None,
                     result_id=rid,
                 )
             )
 
+        log_phase(
+            logger,
+            category=LogCategory.DIAGNOSTIC,
+            phase="workspace_pull",
+            message="Workspace pull answered",
+            data=ways,
+            level=logging.DEBUG,
+        )
         return lsp.WorkspaceDiagnosticReport(items=items)
 
     return replay_opens_from_set_up

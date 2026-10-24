@@ -475,6 +475,16 @@ class TestAnalyzeOrchestration:
         # tier3 is noop, tier1/tier2 were NOT run
         assert model.node_count() == 0
 
+    def test_an_unknown_trigger_is_refused_before_any_tier_runs(self):
+        model = SemanticModel()
+        pipeline = self._make_pipeline(model)
+
+        source = "require x; # [rfc9000:4.1]\n"
+        with pytest.raises(ValueError, match="pull"):
+            pipeline.analyze(source, "test.ivy", trigger="pull")
+
+        assert model.node_count() == 0
+
     def test_default_trigger_is_change(self):
         model = SemanticModel()
         pipeline = self._make_pipeline(model)

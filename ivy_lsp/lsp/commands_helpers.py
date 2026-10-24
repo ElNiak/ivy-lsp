@@ -471,6 +471,7 @@ async def _refresh_open_diagnostics_async(srv: Any) -> None:
     document concurrently via the thread-pool executor.
     """
     from ivy_lsp.lsp.diagnostics.compute import compute_diagnostics
+    from ivy_lsp.lsp.diagnostics.publisher import store_and_ask_for_pull
 
     try:
         items = list(srv.workspace.text_documents.items())
@@ -484,17 +485,29 @@ async def _refresh_open_diagnostics_async(srv: Any) -> None:
             return
         filepath = uri_to_path(uri)
         try:
+            source = doc.source or ""
+            version = doc.version
+            # The semantic model is read, never brought up to date, so the
+            # list holds what the model finds, as an event's list does.
             diags = await loop.run_in_executor(
                 None,
                 compute_diagnostics,
                 srv.parser,
-                doc.source or "",
+                source,
                 filepath,
                 srv.indexer,
+                getattr(srv, "semantic_model", None),
             )
+            # An edit made meanwhile has its own event: this older text's list
+            # must not replace what that event stored, nor reach the client.
+            if doc.version != version:
+                return
+            # The fast list is stored, and a deep list stored for this text
+            # stays: a pull is answered with both, this push sends the fast one.
+            store_and_ask_for_pull(srv, uri, source, fast=diags)
             srv.text_document_publish_diagnostics(
                 lsp.PublishDiagnosticsParams(
-                    uri=uri, version=doc.version, diagnostics=diags
+                    uri=uri, version=version, diagnostics=diags
                 )
             )
         except Exception:

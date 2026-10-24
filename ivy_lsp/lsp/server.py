@@ -1,5 +1,7 @@
 """Ivy Language Server implementation."""
 
+import asyncio
+import concurrent.futures
 import logging
 import os
 import threading
@@ -8,6 +10,7 @@ import uuid
 from typing import TYPE_CHECKING, Any, Optional
 
 from lsprotocol import types as lsp
+from pygls.capabilities import get_capability
 from pygls.lsp.server import LanguageServer
 
 # Apply pygls patches at import time (side-effect import).
@@ -38,6 +41,21 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 slog = StructuredLogAdapter(logger, {})
+
+_PULL_REFRESH = "workspace/diagnostic/refresh"
+
+
+def _log_refused_refresh(future: "concurrent.futures.Future[None]") -> None:
+    """Log at WARNING a refresh request the client failed or rejected.
+
+    A client's error answer lands on the request's future, never as an
+    exception at the send; a cancelled request is not a failure.
+    """
+    if future.cancelled():
+        return
+    error = future.exception()
+    if error is not None:
+        logger.warning("%s refused by the client: %s", _PULL_REFRESH, error)
 
 
 class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer):
@@ -72,6 +90,8 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         from ivy_lsp.lsp.diagnostics.publisher import DiagnosticCache
 
         self._diagnostic_cache: DiagnosticCache = DiagnosticCache()
+        # Set while a refresh request is scheduled and not yet sent.
+        self._pull_refresh_pending: bool = False
         self._mcp_sidecar_thread: Optional[Any] = None
         self._mcp_sidecar_port: int = 0
         self._mcp_sidecar_port_file: Optional[str] = None
@@ -81,9 +101,11 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
     def _install_audit_logging(self) -> None:
         """Wrap pygls dispatch to log every incoming LSP request/notification.
 
-        Also wraps ``text_document_publish_diagnostics`` to track diagnostic
-        pushes that Claude Code cannot consume (it only supports
-        request/response LSP operations, not push notifications).
+        Also wraps ``text_document_publish_diagnostics``, through which every
+        diagnostic push goes: a client whose handshake declares pull support
+        reads its diagnostics by request, so every push to it is withheld;
+        any other client (Claude Code declares no pull support and takes
+        pushes) is sent the push, which is counted and logged.
         """
         self._request_counts: dict = {}
         self._diagnostics_published_count: int = 0
@@ -190,10 +212,17 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         protocol._handle_request = _audited_handle_request  # type: ignore[assignment]
         protocol._handle_notification = _audited_handle_notification  # type: ignore[assignment]
 
-        # Wrap diagnostic publishing to track drops
+        # Wrap diagnostic publishing: withhold pushes from a client that pulls,
+        # count and log the pushes delivered to any other
         _original_publish = self.text_document_publish_diagnostics
 
         def _tracked_publish(params):
+            if server_ref.pull_client:
+                logger.debug(
+                    "publishDiagnostics withheld -> uri=%s (the client pulls)",
+                    params.uri,
+                )
+                return None
             server_ref._diagnostics_published_count += 1
             diag_count = len(params.diagnostics) if params.diagnostics else 0
             logger.debug(
@@ -235,7 +264,104 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
 
         self.text_document_publish_diagnostics = _tracked_publish  # type: ignore[assignment]
 
+    def audit_summary(self) -> dict:
+        """Return the session's request counts, delivered pushes and pulls.
+
+        Returns:
+            A dict with ``request_counts`` (calls per LSP method),
+            ``diagnostics_published`` (pushes delivered to the client) and
+            ``diagnostic_pull_requests`` (``textDocument/diagnostic`` requests
+            received).
+        """
+        return {
+            "request_counts": dict(self._request_counts),
+            "diagnostics_published": self._diagnostics_published_count,
+            "diagnostic_pull_requests": self._diagnostic_pull_count,
+        }
+
+    def _declared_capability(self, field: str) -> Any:
+        """Return the handshake's value at dotted *field*, None when undeclared."""
+        try:
+            capabilities = self.client_capabilities
+        except AttributeError:
+            # The protocol holds no capabilities until the initialize request
+            # sets them: a server never initialised has declared nothing.
+            return None
+        # get_capability reads a None hop anywhere on the path as undeclared.
+        return get_capability(capabilities, field)
+
     # -- Public property accessors ---
+
+    @property
+    def pull_client(self) -> bool:
+        """Whether the client's handshake declares pull diagnostics support."""
+        return self._declared_capability("text_document.diagnostic") is not None
+
+    @property
+    def refresh_client(self) -> bool:
+        """Whether the client accepts ``workspace/diagnostic/refresh`` requests."""
+        return (
+            self._declared_capability("workspace.diagnostics.refresh_support") is True
+        )
+
+    def log_diagnostics_channel(self) -> None:
+        """Log, at INFO, the channel the client's handshake chose for diagnostics.
+
+        A client that declares pull support is pushed nothing, so one that
+        declared it and never pulls gets no diagnostic at all. Each withheld
+        push is logged at DEBUG only; this one record names the channel, and
+        whether the client takes refresh requests, at the default log level.
+        """
+        pull = self.pull_client
+        refresh = self.refresh_client
+        slog.info(
+            "Diagnostics go to this client by %s; %s",
+            "pull" if pull else "push",
+            (
+                "it takes refresh requests"
+                if refresh
+                else "it does not take refresh requests"
+            ),
+            extra={
+                "event": LogEvent(
+                    LogCategory.MILESTONE,
+                    "startup",
+                    {"pull_client": pull, "refresh_client": refresh},
+                )
+            },
+        )
+
+    def ask_for_new_pull(self) -> None:
+        """Ask a client that pulls diagnostics to pull them again.
+
+        A client that pulls asks for a document's diagnostics on its own events
+        only, so a store it did not cause reaches it only through a
+        ``workspace/diagnostic/refresh`` request. Only a client that declares
+        refresh support is sent one. The request goes out on the next turn of
+        the event loop, and every ask made before then shares it. A client's
+        rejection, or a send that raises, is logged at WARNING. An ask made
+        off the event loop sends nothing and is logged at WARNING: the
+        protocol's stream is written from the loop only.
+        """
+        if not self.refresh_client or self._pull_refresh_pending:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            logger.warning("%s not sent: asked off the event loop", _PULL_REFRESH)
+            return
+        self._pull_refresh_pending = True
+        loop.call_soon(self._send_pull_refresh)
+
+    def _send_pull_refresh(self) -> None:
+        """Send the refresh request the asks of one loop turn share."""
+        self._pull_refresh_pending = False
+        try:
+            future = self.workspace_diagnostic_refresh(None)
+        except Exception:
+            logger.warning("%s could not be sent", _PULL_REFRESH, exc_info=True)
+            return
+        future.add_done_callback(_log_refused_refresh)
 
     @property
     def indexer(self) -> "Optional[WorkspaceIndexer]":
@@ -486,6 +612,8 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
                 # milestones (file count, symbol count, deep-index stats)
                 # are forwarded as window/logMessage to the client.
                 self._install_lsp_log_handler()
+                # After the bridge, so the client's own log shows it too.
+                self.log_diagnostics_channel()
                 self._setup_indexer()
                 mode = "full" if self._full_mode else "light"
                 self.window_log_message(
@@ -530,15 +658,7 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
                     "event": LogEvent(
                         LogCategory.DIAGNOSTIC,
                         "summary",
-                        {
-                            "request_counts": dict(self._request_counts),
-                            "diagnostics_published": self._diagnostics_published_count,
-                            "diagnostic_pull_requests": self._diagnostic_pull_count,
-                            "diagnostic_gap": (
-                                self._diagnostics_published_count
-                                - self._diagnostic_pull_count
-                            ),
-                        },
+                        self.audit_summary(),
                     )
                 },
             )

@@ -101,10 +101,23 @@ def register(server: Any) -> None:
 
             # Publish merged diagnostics
             from ivy_lsp.lsp.diagnostics.compute import compute_diagnostics
+            from ivy_lsp.lsp.diagnostics.publisher import store_and_ask_for_pull
 
             doc = server.workspace.get_text_document(uri)
+            source = doc.source or ""
+            # The document's own fast list, whatever test the check ran on. The
+            # semantic model is read, never brought up to date, so the list
+            # holds what the model finds, as an event's list does.
             base_diags = compute_diagnostics(
-                server.parser, doc.source or "", filepath, server.indexer
+                server.parser,
+                source,
+                document,
+                server.indexer,
+                getattr(server, "semantic_model", None),
+            )
+            # Both halves stored as published, so a pull is answered the same.
+            store_and_ask_for_pull(
+                server, uri, source, fast=base_diags, deep=deep_diags
             )
             server.text_document_publish_diagnostics(
                 lsp.PublishDiagnosticsParams(

@@ -22,8 +22,10 @@ from ivy_lsp.lsp.commands_helpers import (
     resolve_tester_target,
 )
 from ivy_lsp.lsp.diagnostics.compute import diagnostics_from_run
+from ivy_lsp.lsp.diagnostics.publisher import DiagnosticCache
 from ivy_lsp.lsp.ui.status import ServerStateTracker
 from tests.helpers import save_targets
+from tests.helpers.lsp_helpers import model_with_an_orphaned_tag
 from tests.helpers.scripted_interpreter import ScriptedInterpreter
 
 
@@ -396,6 +398,68 @@ class TestVerifyHandlerParams:
 
         assert result["success"] is True
         assert "diagnosticCount" in result
+
+    @pytest.mark.asyncio
+    async def test_verify_stores_what_it_publishes_and_asks_for_a_new_pull(self):
+        server, registered, _ = _make_registered_handlers(
+            ScriptedInterpreter("test.ivy:2: error: deep", ok=False)
+        )
+        server.diagnostic_cache = DiagnosticCache()
+        doc = MagicMock()
+        doc.source = "#lang ivy1.7\n"
+        doc.version = 1
+        server.workspace.get_text_document.return_value = doc
+        server.indexer = MagicMock()
+        server.indexer.resolver = _plain_resolver()
+        params = _make_namedtuple_params(
+            {"textDocument": {"uri": "file:///test.ivy"}, "workDoneToken": None}
+        )
+        fast = lsp.Diagnostic(
+            range=lsp.Range(
+                start=lsp.Position(line=0, character=0),
+                end=lsp.Position(line=0, character=1),
+            ),
+            message="fast",
+        )
+
+        with patch(
+            "ivy_lsp.lsp.diagnostics.compute.compute_diagnostics",
+            return_value=[fast],
+        ):
+            await registered["ivy/verify"](params)
+
+        entry = server.diagnostic_cache.get("file:///test.ivy")
+        assert [d.message for d in entry.diagnostics] == ["fast"]
+        assert [d.message for d in entry.deep_diagnostics] == ["deep"]
+        _rid, merged = server.diagnostic_cache.get_merged("file:///test.ivy")
+        published = server.text_document_publish_diagnostics.call_args.args[0]
+        assert published.diagnostics == merged
+        server.ask_for_new_pull.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_verify_stores_and_pushes_the_semantic_diagnostics(self):
+        """The base list holds what the semantic model finds, as an event's does."""
+        server, registered, _ = _make_registered_handlers(ScriptedInterpreter("ok"))
+        server.diagnostic_cache = DiagnosticCache()
+        server.semantic_model = model_with_an_orphaned_tag("/test.ivy")
+        server.parser = MagicMock()
+        server.parser.parse.return_value = MagicMock(success=True, errors=[])
+        doc = MagicMock()
+        doc.source = "#lang ivy1.7\nrequire x > 0;  # [rfc9000:99.99]\n"
+        doc.version = 1
+        server.workspace.get_text_document.return_value = doc
+        server.indexer = MagicMock()
+        server.indexer.resolver = _plain_resolver()
+        params = _make_namedtuple_params(
+            {"textDocument": {"uri": "file:///test.ivy"}, "workDoneToken": None}
+        )
+
+        await registered["ivy/verify"](params)
+
+        stored = server.diagnostic_cache.get("file:///test.ivy").diagnostics
+        published = server.text_document_publish_diagnostics.call_args.args[0]
+        assert "ivy.rfc.orphanedTag" in [d.code for d in stored]
+        assert "ivy.rfc.orphanedTag" in [d.code for d in published.diagnostics]
 
 
 def _layered(tmp_path, name="test.ivy"):
@@ -1010,6 +1074,45 @@ class TestVerifyRedirection:
         await registered["ivy/verify"](params)
 
         assert "coi=false" not in interpreter.calls[0].argv
+
+    @pytest.mark.asyncio
+    async def test_a_redirected_verify_computes_the_base_list_for_the_document(self):
+        """The check runs on the test; the fast list is the module's own."""
+        server, registered, interpreter = _make_registered_handlers()
+        graph = ScopedRequirementModel()
+        graph.register_test_scope(
+            TestScope(
+                test_file="/tests/test_quic.ivy",
+                include_closure=frozenset(
+                    {"/tests/test_quic.ivy", "/modules/quic_packet.ivy"}
+                ),
+                exported_actions=frozenset(),
+                imported_actions=frozenset(),
+                tester_role="client",
+                kind="entry_point",
+            )
+        )
+        server.indexer.requirement_graph = graph
+        server.indexer.resolver = _plain_resolver()
+        server.indexer.include_graph.get_transitive_includes.return_value = []
+        doc = MagicMock()
+        doc.source = "#lang ivy1.7\n"
+        doc.version = 1
+        server.workspace.get_text_document.return_value = doc
+        params = _make_namedtuple_params(
+            {
+                "textDocument": {"uri": "file:///modules/quic_packet.ivy"},
+                "workDoneToken": None,
+            }
+        )
+
+        with patch(
+            "ivy_lsp.lsp.diagnostics.compute.compute_diagnostics", return_value=[]
+        ) as compute:
+            await registered["ivy/verify"](params)
+
+        assert "test_quic.ivy" in interpreter.calls[0].argv
+        assert compute.call_args.args[2] == "/modules/quic_packet.ivy"
 
 
 class TestCompileRedirection:

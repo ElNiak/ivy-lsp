@@ -13,7 +13,6 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("ivy_lsp/core/analysis/test_scope.py", "method", "get_compilation_result"),
         ("ivy_lsp/core/analysis/test_scope.py", "method", "set_compilation_result"),
         ("ivy_lsp/infra/utils/async_subprocess.py", "function", "get_active_pids"),
-        ("ivy_lsp/lsp/diagnostics/publisher.py", "method", "bump_result_id"),
     ),
     "Built and not yet wired in: the landing that calls it deletes the entry": (
         ("ivy_lsp/infra/config.py", "variable", "cancel_grace"),

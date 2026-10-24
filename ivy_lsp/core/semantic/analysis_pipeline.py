@@ -1649,7 +1649,8 @@ class AnalysisPipeline:
     ) -> Any:
         """Run appropriate tiers based on trigger.
 
-        trigger: "change" -> T1+T2, "save" -> T1+T2+T3, "command" -> T3 only
+        trigger: "change" -> T1+T2, "save" -> T1+T2+T3, "command" -> T3 only;
+        any other trigger is refused before anything runs.
 
         Args:
             source: The text to analyse.
@@ -1660,7 +1661,12 @@ class AnalysisPipeline:
 
         Returns the ParseResult from Tier 2 (or None if Tier 2 was not run)
         so that callers can reuse it and avoid a redundant parse.
+
+        Raises:
+            ValueError: *trigger* is not "change", "save" or "command".
         """
+        if trigger not in ("change", "save", "command"):
+            raise ValueError(f"unknown analysis trigger {trigger!r}")
         tier2_result = None
         if trigger in ("change", "save"):
             t1_annotations = self.run_tier1(source, filepath)

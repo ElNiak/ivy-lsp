@@ -6,10 +6,13 @@ from collections import namedtuple
 from unittest.mock import MagicMock, patch
 
 import pytest
+from lsprotocol import types as lsp
 
 from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
 from ivy_lsp.lsp.commands import register
+from ivy_lsp.lsp.diagnostics.publisher import DiagnosticCache
+from tests.helpers.lsp_helpers import model_with_an_orphaned_tag
 
 # ---------------------------------------------------------------------------
 # Helpers (duplicated from test_commands.py -- small, self-contained)
@@ -39,6 +42,16 @@ def _call(fn, *args, **kwargs):
     if asyncio.iscoroutine(result):
         return asyncio.run(result)
     return result
+
+
+def _diagnostic(message: str) -> lsp.Diagnostic:
+    return lsp.Diagnostic(
+        range=lsp.Range(
+            start=lsp.Position(line=0, character=0),
+            end=lsp.Position(line=0, character=1),
+        ),
+        message=message,
+    )
 
 
 def _make_namedtuple_params(fields: dict):
@@ -409,6 +422,89 @@ class TestSetActiveTestDiagnosticRefresh:
             _call(registered["ivy/setActiveTest"], params)
 
         assert server.text_document_publish_diagnostics.call_count == 3
+
+    def test_each_open_documents_list_is_stored_and_asks_for_a_new_pull(
+        self, scoped_server
+    ):
+        """The switch stores what it publishes, so a pull is answered the same."""
+        server, registered, _model = scoped_server
+        server.diagnostic_cache = DiagnosticCache()
+        docs = {}
+        for name in ("quic_stack.ivy", "quic_types.ivy"):
+            doc = MagicMock()
+            doc.source = f"# {name}\n"
+            doc.version = 1
+            docs[f"file:///workspace/{name}"] = doc
+        server.workspace.text_documents = docs
+
+        def compute(_parser, source, _filepath, _indexer, _model):
+            return [_diagnostic(source.strip())]
+
+        with patch("ivy_lsp.lsp.diagnostics.compute.compute_diagnostics", compute):
+            params = _make_namedtuple_params(
+                {"testFile": "/workspace/quic_client_test.ivy"}
+            )
+            _call(registered["ivy/setActiveTest"], params)
+
+        for uri, doc in docs.items():
+            entry = server.diagnostic_cache.get(uri)
+            assert [d.message for d in entry.diagnostics] == [doc.source.strip()]
+        assert server.ask_for_new_pull.call_count == 2
+
+    def test_the_stored_and_pushed_list_carries_the_semantic_diagnostics(
+        self, scoped_server
+    ):
+        """The switch's list holds what the semantic model finds, as an event's does."""
+        server, registered, _model = scoped_server
+        server.diagnostic_cache = DiagnosticCache()
+        server.semantic_model = model_with_an_orphaned_tag("/workspace/quic_stack.ivy")
+        server.parser = MagicMock()
+        server.parser.parse.return_value = MagicMock(success=True, errors=[])
+        doc = MagicMock()
+        doc.source = "#lang ivy1.7\nrequire x > 0;  # [rfc9000:99.99]\n"
+        doc.version = 1
+        uri = "file:///workspace/quic_stack.ivy"
+        server.workspace.text_documents = {uri: doc}
+
+        params = _make_namedtuple_params(
+            {"testFile": "/workspace/quic_client_test.ivy"}
+        )
+        _call(registered["ivy/setActiveTest"], params)
+
+        stored = server.diagnostic_cache.get(uri).diagnostics
+        published = server.text_document_publish_diagnostics.call_args.args[0]
+        assert "ivy.rfc.orphanedTag" in [d.code for d in stored]
+        assert published.diagnostics == stored
+
+    def test_an_edit_during_the_refresh_leaves_the_entry_and_sends_no_push(
+        self, scoped_server
+    ):
+        """A list made from text the client has since edited is neither stored nor pushed."""
+        server, registered, _model = scoped_server
+        server.diagnostic_cache = DiagnosticCache()
+        uri = "file:///workspace/quic_stack.ivy"
+        doc = MagicMock()
+        doc.source = "# older\n"
+        doc.version = 1
+        server.workspace.text_documents = {uri: doc}
+        newer = "# newer\n"
+
+        def compute(_parser, source, _filepath, _indexer, _model):
+            # The client edits while the list is made, and the edit's event stores.
+            doc.source, doc.version = newer, 2
+            server.diagnostic_cache.update_fast(uri, newer, [_diagnostic("newer")])
+            return [_diagnostic(source.strip())]
+
+        with patch("ivy_lsp.lsp.diagnostics.compute.compute_diagnostics", compute):
+            params = _make_namedtuple_params(
+                {"testFile": "/workspace/quic_client_test.ivy"}
+            )
+            _call(registered["ivy/setActiveTest"], params)
+
+        kept = server.diagnostic_cache.get_merged_for_text(uri, newer)
+        assert kept is not None
+        assert [d.message for d in kept[1]] == ["newer"]
+        server.text_document_publish_diagnostics.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
