@@ -569,6 +569,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_visualize(mode="requirements", action_file=…)` and
+  `ivy_quality(mode="suggestions", relative_path=…)` keep only the items whose own file is
+  the file named, the two compared as real paths. Both fell back to any file of the same
+  basename or path suffix, so in a graph holding quic and the apt protocol's system model
+  of quic, a bare `quic_frame.ivy` answered with the system model's actions, status PASS;
+  and the suggestions also kept any item named like one of the file's actions or state
+  variables, items with no file among them. A suggestion with no file now belongs to no
+  file. A path that names no file, nothing under the workspace root or its
+  `protocol-testing/`, or a directory, is refused, ERROR `file_not_found`, naming each
+  place tried; it used to come back as a PASS.
 - `ivy_patterns` shows a `_finalize` row on the line where the file declares
   `export action _finalize`. The row came from a whole-file search for the name and
   carried no line, so every one showed 0, though a test declares `_finalize` on a real
