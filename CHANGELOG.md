@@ -569,6 +569,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A test scope's tester role is the tester's own part in the test, as the behavior files the
+  test includes name it: a server test includes the client behavior, so its tester reads
+  `client`. Before, the role was inverted from the behavior file, so every stored `client` or
+  `server` value named the implementation's part (each server test read `server`), while the
+  scope reply, the test list's `testerRole` and the mirrors all call it the tester's. A BGP
+  speaker test reads the new value `peer` (a `speaker_behavior` or `peer_behavior` file) where it
+  read `unknown`, and a test whose behavior file holds `clients_behavior` (quic's and apt's
+  multi-client server tests) reads `client`. Mim keeps precedence, and two different parts, or
+  none, read `unknown`. `MirrorRole` gains `PEER`. The stored-index format is 6, so an index
+  stored at 5, which holds the old values, is rebuilt.
 - An action or a state variable is named within its protocol: a requirement graph's node is
   identified by (protocol, qualified name), its id is `<protocol>/<qualified name>`
   (`node_id`), and two protocols that declare one qualified name hold two nodes. A node was
