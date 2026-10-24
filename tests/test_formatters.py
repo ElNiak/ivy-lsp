@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from ivy_lsp.mcp.tools.formatters import (
     _format_generic,
     format_error,
     format_tool_result,
+)
+from tests.helpers.mcp_helpers import get_mcp_app
+from tests.helpers.pattern_fixtures import (
+    pattern_call,
+    rendered_text,
+    write_protocol_file,
 )
 
 # ---------------------------------------------------------------------------
@@ -923,8 +931,234 @@ class TestManifestFormatter:
 # ivy_patterns
 # ---------------------------------------------------------------------------
 
+_FORMATTERS_LOGGER = "ivy_lsp.mcp.tools.formatters"
+
+_SHOWING_FIFTY_OF_SIXTY_ROWS = (
+    "*(showing 50 of 60 rows; `pattern=<kind>` keeps one kind)*"
+)
+
+
+def _assert_set_apart_from_the_table(md: str, line: str) -> None:
+    # GFM ends a table only at a blank line: an unseparated line becomes a row.
+    assert f" |\n\n{line}" in md, md
+
+
+def _assert_no_fallback(caplog) -> None:
+    messages = [record.getMessage() for record in caplog.records]
+    assert [m for m in messages if "falling back" in m] == []
+
+
+async def _render_patterns(tmp_path, caplog, args: dict) -> tuple[str, dict]:
+    """Call the registered tool: the markdown a client gets, and the reply."""
+    mcp = get_mcp_app(workspace_root=str(tmp_path))
+    with caplog.at_level(logging.WARNING, logger=_FORMATTERS_LOGGER):
+        result = await mcp.call_tool("ivy_patterns", args)
+    _assert_no_fallback(caplog)
+    return rendered_text(result), result.structuredContent
+
+
+def _render_reply(caplog, reply: dict) -> str:
+    """Render a reply built in the tool's shape, as the wrapper does."""
+    with caplog.at_level(logging.WARNING, logger=_FORMATTERS_LOGGER):
+        md = format_tool_result("ivy_patterns", reply)
+    _assert_no_fallback(caplog)
+    return md
+
+
+def _analyze_reply(rows: int, **cut) -> dict:
+    """An analyze reply of *rows* rows, ``mode`` stamped as the tool stamps it."""
+    return {
+        "success": True,
+        "protocol": "bigp",
+        "mode": "analyze",
+        "summary": {"monitors": cut.get("totalCount", rows)},
+        "patterns": [
+            {
+                "kind": "monitors",
+                "name": f"row{i:02d}",
+                "file": "protocol-testing/bigp/bigp_stack/bigp_behavior.ivy",
+                "line": i + 1,
+                "details": {},
+            }
+            for i in range(rows)
+        ],
+        **cut,
+    }
+
+
+def _validate_reply(issues: int) -> dict:
+    """A validate reply: one issue in three is info, the rest warnings."""
+    return {
+        "success": True,
+        "protocol": "bigp",
+        "mode": "validate",
+        "summary": {"monitors": issues},
+        "issues": [
+            {
+                "severity": "info" if i % 3 == 0 else "warning",
+                "pattern": "monitors",
+                "message": f"issue{i:02d} | detail",
+                "file": None,
+                "line": 0,
+                "related": f"act{i:02d}",
+            }
+            for i in range(issues)
+        ],
+        "issue_count": issues,
+    }
+
+
+def _validate_reply_with(*severities: str) -> dict:
+    """A validate reply with one issue of each severity given, in that order."""
+    reply = _validate_reply(len(severities))
+    for issue, severity in zip(reply["issues"], severities):
+        issue["severity"] = severity
+    return reply
+
 
 class TestPatternsFormatter:
+    """Each mode's markdown, from the reply the registered tool returns."""
+
+    @pytest.mark.asyncio
+    async def test_validate_shows_every_issue(self, tmp_path, caplog):
+        md, reply = await _render_patterns(
+            tmp_path, caplog, pattern_call(tmp_path, "validate")
+        )
+
+        assert reply["issue_count"] == 3
+        assert "## Pattern Validation: `linep`" in md
+        assert "**Issues**: 3 (1 warning, 2 info)" in md
+        assert "| Severity | Pattern | Message | File | Line | Related |" in md
+        frame = "`protocol-testing/linep/linep_stack/linep_frame.ivy`"
+        assert (
+            "| info | serdes | Serdes instance 'ser' references serializer 'pkt_ser' "
+            f"not found in analyzed files | {frame} | 7 | `pkt_ser` |"
+        ) in md
+        assert (
+            "| info | serdes | Serdes instance 'ser' references deserializer "
+            f"'pkt_deser' not found in analyzed files | {frame} | 7 | `pkt_deser` |"
+        ) in md
+        # The monitor check names no file: its cell is a dash.
+        assert (
+            "| warning | monitors | Exported action 'send' has no before/after "
+            "monitor | — | 0 | `send` |"
+        ) in md
+        assert "showing" not in md
+
+    @pytest.mark.asyncio
+    async def test_analyze_shows_every_row_and_the_counts(self, tmp_path, caplog):
+        md, reply = await _render_patterns(
+            tmp_path, caplog, pattern_call(tmp_path, "analyze")
+        )
+
+        assert len(reply["patterns"]) == 6
+        assert "## Pattern Analysis: `linep`" in md
+        assert "| Kind | Count |" in md
+        for kind, count in reply["summary"].items():
+            assert f"| {kind} | {count} |" in md
+        assert "| Kind | Name | File | Line |" in md
+        for row in reply["patterns"]:
+            assert (
+                f"| {row['kind']} | `{row['name']}` | `{row['file']}` | {row['line']} |"
+            ) in md
+        assert "instances" not in md
+        assert "showing" not in md
+
+    @pytest.mark.asyncio
+    async def test_compare_renders_each_kinds_two_counts(self, tmp_path, caplog):
+        md, reply = await _render_patterns(
+            tmp_path, caplog, pattern_call(tmp_path, "compare")
+        )
+
+        assert len(reply["patterns"]) == 7
+        assert "## Pattern Comparison: `linep` vs `otherp`" in md
+        assert "| Kind | linep | otherp | Delta |" in md
+        for kind, counts in reply["patterns"].items():
+            assert (
+                f"| {kind} | {counts['count_a']} | {counts['count_b']} "
+                f"| {counts['delta']} |"
+            ) in md
+        assert "```json" not in md
+
+    @pytest.mark.asyncio
+    async def test_a_protocol_with_no_patterns(self, tmp_path, caplog):
+        write_protocol_file(tmp_path, "emptyp", "emptyp_types.ivy", "#lang ivy1.7\n")
+        analyze, _ = await _render_patterns(
+            tmp_path, caplog, {"protocol": "emptyp", "mode": "analyze"}
+        )
+        validate, _ = await _render_patterns(
+            tmp_path, caplog, {"protocol": "emptyp", "mode": "validate"}
+        )
+
+        assert "No pattern rows in this reply." in analyze
+        assert "**Issues**: 0" in validate
+        assert "No issues found." in validate
+
+    @pytest.mark.asyncio
+    async def test_a_filter_that_keeps_no_row(self, tmp_path, caplog):
+        """``pattern=`` filters the rows, not ``summary``: other counts stay."""
+        args = {**pattern_call(tmp_path, "analyze"), "pattern": "shim"}
+        md, reply = await _render_patterns(tmp_path, caplog, args)
+
+        assert reply["patterns"] == []
+        assert reply["summary"]["serdes"] == 1
+        assert "| serdes | 1 |" in md
+        _assert_set_apart_from_the_table(md, "No pattern rows in this reply.")
+        assert "detected" not in md
+
+    def test_analyze_shows_fifty_rows_and_the_count_line(self, caplog):
+        md = _render_reply(caplog, _analyze_reply(60))
+
+        assert md.count("| monitors | `row") == 50
+        assert "`row49`" in md
+        assert "`row50`" not in md
+        _assert_set_apart_from_the_table(md, _SHOWING_FIFTY_OF_SIXTY_ROWS)
+
+    def test_analyze_cut_by_the_size_cap_counts_every_row(self, caplog):
+        md = _render_reply(caplog, _analyze_reply(10, truncated=True, totalCount=3000))
+
+        assert md.count("| monitors | `row") == 10
+        _assert_set_apart_from_the_table(
+            md, "*(showing 10 of 3000 rows; `pattern=<kind>` keeps one kind)*"
+        )
+        none_kept = _render_reply(
+            caplog, _analyze_reply(0, truncated=True, totalCount=7)
+        )
+        _assert_set_apart_from_the_table(
+            none_kept, "*(showing 0 of 7 rows; `pattern=<kind>` keeps one kind)*"
+        )
+        assert "No pattern rows in this reply." not in none_kept
+
+    def test_validate_shows_fifty_issues_and_the_count_line(self, caplog):
+        md = _render_reply(caplog, _validate_reply(60))
+
+        assert "**Issues**: 60 (40 warning, 20 info)" in md
+        assert md.count("| monitors | issue") == 50
+        # A `|` inside a cell is escaped, so it cannot end the cell.
+        assert "| issue00 \\| detail | — | 0 | `act00` |" in md
+        assert "issue49" in md
+        assert "issue50" not in md
+        _assert_set_apart_from_the_table(md, "*(showing 50 of 60 issues)*")
+        assert "pattern=" not in md
+
+    def test_validate_counts_each_severity_in_order(self, caplog):
+        known = _render_reply(caplog, _validate_reply_with("info", "warning", "error"))
+        assert "**Issues**: 3 (1 error, 1 warning, 1 info)" in known
+
+        # Any other severity follows, as first seen, so the parts sum to the total.
+        every = _render_reply(
+            caplog,
+            _validate_reply_with("notice", "info", "hint", "warning", "error"),
+        )
+        assert "**Issues**: 5 (1 error, 1 warning, 1 info, 1 notice, 1 hint)" in every
+
+    def test_each_mode_resolves_to_a_distinct_formatter(self):
+        from ivy_lsp.mcp.tools.formatters import _FORMATTERS
+
+        entry = _FORMATTERS["ivy_patterns"]
+        assert set(entry) == {"analyze", "validate", "compare", "check", "scaffold"}
+        assert len(set(entry.values())) == 5
+
     def test_check_mode(self):
         md = format_tool_result(
             "ivy_patterns",
@@ -1349,17 +1583,37 @@ class TestVisualizeFormatterRegistry:
 
 
 class TestPatternScaffoldFormatter:
-    def test_generated_code(self):
-        md = format_tool_result(
-            "ivy_patterns",
-            {
-                "mode": "scaffold",
-                "protocol": "minip",
-                "pattern": "serdes",
-                "code": "#lang ivy1.8\nmodule minip_serdes = { }",
-                "suggested_path": "protocol-testing/minip/minip_serdes.ivy",
-            },
+    @pytest.mark.asyncio
+    async def test_generated_code(self, tmp_path, caplog):
+        """Each file the reply's ``files`` holds: its target, template and content."""
+        md, _ = await _render_patterns(
+            tmp_path, caplog, pattern_call(tmp_path, "scaffold")
         )
-        assert "Pattern Scaffold" in md
-        assert "```ivy" in md
-        assert "minip_serdes" in md
+
+        assert "## Pattern Scaffold" in md
+        assert "**Protocol**: linep" in md
+        assert "**Pattern**: serdes" in md
+        assert "**Layer**: 13" in md
+        assert "**Dependencies**: `variants`" in md
+        assert "### `linep/linep_stack/linep_ser.ivy`" in md
+        assert "**Template**: `serdes/binary_ser.ivy`" in md
+        assert (
+            "```ivy\n#lang ivy1.7\nobject linep_ser = {\n    action write\n}\n```"
+        ) in md
+        assert "### `linep/linep_stack/linep_deser.ivy`" in md
+        assert "**Template**: `serdes/binary_deser.ivy`" in md
+        assert (
+            "```ivy\n#lang ivy1.7\nobject linep_deser = {\n    action read\n}\n```"
+        ) in md
+
+    @pytest.mark.asyncio
+    async def test_a_pattern_with_no_layer_and_no_dependencies(self, tmp_path, caplog):
+        args = {**pattern_call(tmp_path, "scaffold"), "pattern": "variants"}
+        md, reply = await _render_patterns(tmp_path, caplog, args)
+
+        assert reply["layer"] is None
+        assert reply["dependencies"] == []
+        assert "**Layer**: —" in md
+        assert "**Dependencies**: none" in md
+        assert "### `linep/linep_stack/linep_message.ivy`" in md
+        assert "**Template**: `variants/frame.ivy`" in md

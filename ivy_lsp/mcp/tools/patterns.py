@@ -237,12 +237,14 @@ def register_pattern_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict:
         """Detects, validates, compares, and scaffolds Ivy protocol patterns.
 
-        Modes:
-        - analyze: detect recurring patterns (serdes, variants, monitors, shims) -> {patterns: [{name, files[], instances}]}
-        - validate: check cross-references between patterns -> {valid: bool, issues[]}
-        - compare: diff two protocols (requires reference_protocol) -> {shared[], only_source[], only_reference[]}
-        - check: completeness against 14-layer decomposition -> {present[], missing[], score: float 0-100}
-        - scaffold: generate Ivy source from a pattern template -> {source: str, pattern, protocol}
+        Modes (every reply also carries mode and outcome):
+        - analyze: detect recurring patterns -> {success, protocol, summary, patterns: [{kind, name, file, line, details}], truncated?, totalCount?}
+        - validate: four checks on the detected patterns -> {success, protocol, summary, issues: [{severity, pattern, message, file, line, related}], issue_count}
+        - compare: two protocols' counts (needs reference_protocol) -> {success, protocol_a, protocol_b, patterns: {<kind>: {count_a, count_b, delta, present_in_a, present_in_b}}}
+        - check: 14-layer completeness -> {protocol, completeness_score (0-100), total_layers, present, missing, total_ivy_files, has_manifest, layers_present: [{layer, files}], layers_missing, suggestions: [{layer, priority, suggestion}]}
+        - scaffold: Ivy source from a pattern template -> {success, protocol, pattern, files: [{template, target, content}], dependencies, layer}
+
+        summary counts the detected patterns by kind. A completed validate run is PASS; its issues carry the findings, by severity.
 
         Use check first to identify missing layers, then scaffold to generate stubs.
 

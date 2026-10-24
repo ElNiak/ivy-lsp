@@ -1,12 +1,12 @@
 """Formatters for visualization, analysis, pattern, and quality MCP tools.
 
 Covers: ivy_include_graph, ivy_capabilities, ivy_scope, ivy_health_check,
-ivy_visualize, ivy_model_summary, ivy_patterns, ivy_pattern_scaffold,
-ivy_quality.
+ivy_visualize, ivy_model_summary, ivy_patterns, ivy_quality.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
 from ivy_lsp.mcp.tools.formatters.primitives import (
@@ -580,15 +580,28 @@ def _format_model_summary_requirements(data: dict) -> str:
 
 # ---------------------------------------------------------------------------
 # Pattern formatters
+#
+# One per ivy_patterns mode, each reading only keys its reply carries:
+# core/analysis/patterns.py builds the analyze, validate and scaffold replies and
+# wraps compare's, whose patterns dict pattern_library.compare_protocols builds;
+# the check is in mcp/tools/patterns.py.
 # ---------------------------------------------------------------------------
 
+# The most rows an analyze or validate table shows.
+_PATTERN_ROWS_SHOWN = 50
 
-def _format_ivy_patterns(data: dict) -> str:
-    # check mode (scaffold check)
-    if "completeness_score" in data:
-        return _format_patterns_check(data)
-    # analyze/validate/compare mode
-    return _format_patterns_analysis(data)
+# The severities validate builds, whose counts come first, in this order.
+_SEVERITIES = ("error", "warning", "info")
+
+
+def _cell(value: Any) -> str:
+    """Return a table cell's text, its ``|`` escaped so it cannot end the cell."""
+    return str(value).replace("|", "\\|")
+
+
+def _code_cell(value: Any) -> str:
+    """Return a name or path as an inline-code cell, or ``—`` when it is null."""
+    return f"`{_cell(value)}`" if value else "—"
 
 
 def _format_patterns_check(data: dict) -> str:
@@ -629,45 +642,122 @@ def _format_patterns_check(data: dict) -> str:
 
 
 def _format_patterns_analysis(data: dict) -> str:
-    parts = ["## Pattern Analysis"]
+    rows = data.get("patterns") or []
+    parts = [f"## Pattern Analysis: `{data.get('protocol', '?')}`"]
 
-    patterns = data.get("patterns", [])
-    if patterns:
-        for p in patterns:
-            name = p.get("name", p.get("pattern", "?"))
-            count = p.get("count", p.get("instances", 0))
-            parts.append(f"- **{name}**: {count} instances")
-    elif data.get("protocol"):
-        parts.append(_kv("Protocol", data["protocol"]))
+    summary = data.get("summary") or {}
+    if summary:
+        counts = [[_cell(kind), count] for kind, count in summary.items()]
+        parts.append("")
+        parts.append(_table(["Kind", "Count"], counts))
 
-    # Pass through any other top-level keys as key-value
-    skip = {"patterns", "protocol", "success"}
-    for k, v in data.items():
-        if k not in skip and not k.startswith("_"):
-            if isinstance(v, (str, int, float, bool)):
-                parts.append(_kv(k, v))
+    # A reply the 2 MB cap cut counts every detected row in totalCount.
+    total = data.get("totalCount", len(rows))
+    if not total:
+        # Not "none detected": pattern= may have filtered out rows summary counts.
+        parts.append("")
+        parts.append("No pattern rows in this reply.")
+        return "\n".join(parts)
+
+    shown = rows[:_PATTERN_ROWS_SHOWN]
+    table_rows = [
+        [
+            _cell(row.get("kind", "?")),
+            _code_cell(row.get("name")),
+            _code_cell(row.get("file")),
+            row.get("line", 0),
+        ]
+        for row in shown
+    ]
+    parts.append("")
+    parts.append(_table(["Kind", "Name", "File", "Line"], table_rows))
+    if total > len(shown):
+        # A blank line ends the table; GFM reads an unseparated line as a row.
+        parts.append("")
+        parts.append(
+            f"*(showing {len(shown)} of {total} rows; "
+            "`pattern=<kind>` keeps one kind)*"
+        )
 
     return "\n".join(parts)
 
 
-def _format_ivy_pattern_scaffold(data: dict) -> str:
-    parts = ["## Pattern Scaffold"]
+def _format_patterns_validation(data: dict) -> str:
+    issues = data.get("issues") or []
+    parts = [f"## Pattern Validation: `{data.get('protocol', '?')}`"]
 
-    protocol = data.get("protocol")
-    pattern = data.get("pattern")
-    if protocol:
-        parts.append(_kv("Protocol", protocol))
-    if pattern:
-        parts.append(_kv("Pattern", pattern))
+    # Any other severity follows the known ones, as first seen, so the parts always
+    # sum to the total.
+    severities = Counter(issue.get("severity", "?") for issue in issues)
+    known = [s for s in _SEVERITIES if s in severities]
+    others = [s for s in severities if s not in _SEVERITIES]
+    by_severity = ", ".join(f"{severities[s]} {s}" for s in known + others)
+    total = data.get("issue_count", len(issues))
+    parts.append(_kv("Issues", f"{total} ({by_severity})" if by_severity else total))
 
-    code = data.get("code", data.get("source", data.get("content", "")))
-    if code:
+    if not issues:
         parts.append("")
-        parts.append(_code_block(code, "ivy"))
+        parts.append("No issues found.")
+        return "\n".join(parts)
 
-    suggested_path = data.get("suggested_path")
-    if suggested_path:
-        parts.append(_kv("Suggested path", f"`{suggested_path}`"))
+    shown = issues[:_PATTERN_ROWS_SHOWN]
+    table_rows = [
+        [
+            _cell(issue.get("severity", "?")),
+            _cell(issue.get("pattern", "?")),
+            _cell(issue.get("message", "")),
+            _code_cell(issue.get("file")),
+            issue.get("line", 0),
+            _code_cell(issue.get("related")),
+        ]
+        for issue in shown
+    ]
+    headers = ["Severity", "Pattern", "Message", "File", "Line", "Related"]
+    parts.append("")
+    parts.append(_table(headers, table_rows))
+    if total > len(shown):
+        parts.append("")
+        parts.append(f"*(showing {len(shown)} of {total} issues)*")
+
+    return "\n".join(parts)
+
+
+def _format_patterns_comparison(data: dict) -> str:
+    protocol_a = data.get("protocol_a", "?")
+    protocol_b = data.get("protocol_b", "?")
+    parts = [f"## Pattern Comparison: `{protocol_a}` vs `{protocol_b}`"]
+
+    # present_in_a and present_in_b follow from the counts, so they are not shown.
+    rows = [
+        [
+            _cell(kind),
+            counts.get("count_a", 0),
+            counts.get("count_b", 0),
+            counts.get("delta", 0),
+        ]
+        for kind, counts in (data.get("patterns") or {}).items()
+    ]
+    parts.append("")
+    parts.append(_table(["Kind", _cell(protocol_a), _cell(protocol_b), "Delta"], rows))
+
+    return "\n".join(parts)
+
+
+def _format_patterns_scaffold(data: dict) -> str:
+    parts = ["## Pattern Scaffold"]
+    parts.append(_kv("Protocol", data.get("protocol", "?")))
+    parts.append(_kv("Pattern", data.get("pattern", "?")))
+    layer = data.get("layer")
+    parts.append(_kv("Layer", "—" if layer is None else layer))
+    dependencies = ", ".join(f"`{d}`" for d in data.get("dependencies") or [])
+    parts.append(_kv("Dependencies", dependencies or "none"))
+
+    for generated in data.get("files") or []:
+        content = generated.get("content") or ""
+        parts.append("")
+        parts.append(_section(f"`{generated.get('target', '?')}`"))
+        parts.append(_kv("Template", f"`{generated.get('template', '?')}`"))
+        parts.append(_code_block(content.rstrip("\n"), "ivy"))
 
     return "\n".join(parts)
 

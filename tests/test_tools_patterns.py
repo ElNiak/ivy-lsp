@@ -6,13 +6,16 @@ Covers:
 - Mode validation (unknown mode -> error)
 - Mode aliasing ("analyze" -> "detect")
 - Mode "check" routes to scaffold
+- Each mode's reply keys, and the description naming them
 """
 
 import json
+import re
 
 import pytest
 
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
+from tests.helpers.pattern_fixtures import pattern_call, write_linep
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -147,26 +150,10 @@ class TestModeValidation:
 # Tests: lines are 1-based; a pattern with no location shows 0
 # ---------------------------------------------------------------------------
 
-# 0-based: include@1, object pkt@2, instance ser@6, implement@8. No blank line
-# precedes a declaration, so every detector's match starts on its own line.
-_PATTERN_LINES_SOURCE = """#lang ivy1.7
-include linep_types
-object pkt = {
-    type this = struct {
-        len : u16
-    }
-    instance ser : serdes(this, bytes, pkt_ser, pkt_deser)
-}
-implement send_raw {
-    call _finalize;
-}
-"""
-
 
 async def _call_patterns_on_line_fixture(tmp_path, mode: str) -> dict:
-    stack = tmp_path / "protocol-testing" / "linep" / "linep_stack"
-    stack.mkdir(parents=True)
-    (stack / "linep_frame.ivy").write_text(_PATTERN_LINES_SOURCE)
+    # tests.helpers.pattern_fixtures.PATTERN_LINES_SOURCE gives each line.
+    write_linep(tmp_path)
     mcp = get_mcp_app(workspace_root=str(tmp_path))
     result = await mcp.call_tool("ivy_patterns", {"protocol": "linep", "mode": mode})
     return json.loads(extract_text(result))
@@ -298,3 +285,132 @@ class TestFinalizeLine:
 
         assert by_name[("monitors", "_finalize")]["line"] == 9
         assert by_name[("monitors", "export._finalize")]["line"] == 9
+
+
+# ---------------------------------------------------------------------------
+# Tests: each mode's reply, and the description that names it
+# ---------------------------------------------------------------------------
+
+# Per mode: the reply's top-level keys (less ``_context``), and the fields of each
+# row of every list, or of compare's dict of kinds, that holds rows.
+_REPLY_SHAPES = {
+    "analyze": (
+        {"success", "protocol", "mode", "summary", "patterns"},
+        {"patterns": {"kind", "name", "file", "line", "details"}},
+    ),
+    "validate": (
+        {"success", "protocol", "mode", "summary", "issues", "issue_count"},
+        {"issues": {"severity", "pattern", "message", "file", "line", "related"}},
+    ),
+    "compare": (
+        {"success", "mode", "protocol_a", "protocol_b", "patterns"},
+        {"patterns": {"count_a", "count_b", "delta", "present_in_a", "present_in_b"}},
+    ),
+    "check": (
+        {
+            "protocol",
+            "mode",
+            "completeness_score",
+            "total_layers",
+            "present",
+            "missing",
+            "total_ivy_files",
+            "has_manifest",
+            "layers_present",
+            "layers_missing",
+            "suggestions",
+        },
+        {
+            "layers_present": {"layer", "files"},
+            "suggestions": {"layer", "priority", "suggestion"},
+        },
+    ),
+    "scaffold": (
+        {"success", "protocol", "mode", "pattern", "files", "dependencies", "layer"},
+        {"files": {"template", "target", "content"}},
+    ),
+}
+
+# Keys a reply carries only sometimes: analyze's, when the 2 MB cap cut its rows.
+_OPTIONAL_KEYS = {"analyze": {"truncated", "totalCount"}}
+
+_VALIDATE_PASS_SENTENCE = (
+    "A completed validate run is PASS; its issues carry the findings, by severity."
+)
+
+
+async def _call_mode_on_its_fixture(tmp_path, mode: str) -> dict:
+    if mode == "check":
+        _create_layered_workspace(tmp_path)
+        args = {"protocol": "minip", "mode": "check"}
+    else:
+        args = pattern_call(tmp_path, mode)
+    mcp = get_mcp_app(workspace_root=str(tmp_path))
+    result = await mcp.call_tool("ivy_patterns", args)
+    return json.loads(extract_text(result))
+
+
+async def _description(tmp_path) -> str:
+    mcp = get_mcp_app(workspace_root=str(tmp_path))
+    tools = {tool.name: tool for tool in await mcp.list_tools()}
+    return tools["ivy_patterns"].description
+
+
+def _mode_line(description: str, mode: str) -> str:
+    lines = [ln for ln in description.splitlines() if ln.startswith(f"- {mode}:")]
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+def _mode_arrow(description: str, mode: str) -> str:
+    # The reply shape alone: the prose before `->` names words such as "patterns".
+    line = _mode_line(description, mode)
+    assert line.count("->") == 1, line
+    return line.split("->", 1)[1]
+
+
+class TestReplyShapes:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", sorted(_REPLY_SHAPES))
+    async def test_reply_carries_exactly_the_tables_keys(self, tmp_path, mode):
+        data = await _call_mode_on_its_fixture(tmp_path, mode)
+        keys, row_fields = _REPLY_SHAPES[mode]
+
+        assert set(data) - {"_context"} == keys
+        for list_key, fields in row_fields.items():
+            rows = data[list_key]
+            rows = list(rows.values()) if isinstance(rows, dict) else rows
+            assert rows, list_key
+            for row in rows:
+                assert set(row) == fields, row
+
+
+class TestDescriptionNamesTheReply:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", sorted(_REPLY_SHAPES))
+    async def test_mode_line_names_every_key_and_row_field(self, tmp_path, mode):
+        arrow = _mode_arrow(await _description(tmp_path), mode)
+        keys, row_fields = _REPLY_SHAPES[mode]
+        names = (keys - {"mode"}) | _OPTIONAL_KEYS.get(mode, set())
+        for fields in row_fields.values():
+            names |= fields
+
+        missing = sorted(n for n in names if not re.search(rf"\b{n}\b", arrow))
+        assert missing == [], arrow
+
+    @pytest.mark.asyncio
+    async def test_validate_line_names_no_valid_key(self, tmp_path):
+        line = _mode_line(await _description(tmp_path), "validate")
+        assert not re.search(r"\bvalid\b", line), line
+
+    @pytest.mark.asyncio
+    async def test_five_mode_lines_and_a_completed_validate_is_pass(self, tmp_path):
+        description = await _description(tmp_path)
+        mode_lines = re.findall(
+            r"^- (?:analyze|validate|compare|check|scaffold):",
+            description,
+            re.MULTILINE,
+        )
+
+        assert len(mode_lines) == 5, mode_lines
+        assert _VALIDATE_PASS_SENTENCE in description
