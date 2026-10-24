@@ -55,30 +55,33 @@ def _build_test_graph():
     graph.add_file_requirements("/test/q.ivy", [r1, r2])
     graph.add_action(
         ActionNode(
-            id="send",
+            id="/send",
             name="send",
             qualified_name="quic.send",
             file="/test/q.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="recv",
+            id="/recv",
             name="recv",
             qualified_name="quic.recv",
             file="/test/q.ivy",
             line=20,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="conn_open",
+            id="/conn_open",
             name="conn_open",
             qualified_name="quic.conn_open",
             file="/test/q.ivy",
             line=5,
             is_relation=False,
+            protocol="",
         )
     )
     graph.add_edge(r1.id, EdgeType.READS, "conn_open")
@@ -143,40 +146,44 @@ def _build_dependency_graph():
     graph.add_file_requirements("/test/q.ivy", [r1, r2, r3])
     graph.add_action(
         ActionNode(
-            id="send",
+            id="/send",
             name="send",
             qualified_name="quic.send",
             file="/test/q.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="recv",
+            id="/recv",
             name="recv",
             qualified_name="quic.recv",
             file="/test/q.ivy",
             line=20,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="conn_open",
+            id="/conn_open",
             name="conn_open",
             qualified_name="quic.conn_open",
             file="/test/q.ivy",
             line=5,
             is_relation=False,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="pkt_sent",
+            id="/pkt_sent",
             name="pkt_sent",
             qualified_name="quic.pkt_sent",
             file="/test/q.ivy",
             line=6,
             is_relation=False,
+            protocol="",
         )
     )
     graph.add_edge(r1.id, EdgeType.READS, "conn_open")
@@ -196,6 +203,7 @@ def _build_large_graph(n_actions=10):
                 qualified_name=f"q.act_{i}",
                 file="/test/q.ivy",
                 line=i * 10,
+                protocol="",
             )
         )
     return graph

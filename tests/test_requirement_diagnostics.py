@@ -370,7 +370,7 @@ class TestUnmonitoredAction:
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "send")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/send")
 
         indexer = _make_indexer(graph=graph)
         source = "#lang ivy1.7\n    action send(src:cid, dst:cid)\n"
@@ -408,12 +408,13 @@ class TestHighImpactStateVariable:
         graph = RequirementGraph()
 
         sv = StateVarNode(
-            id="connected",
+            id="/connected",
             name="connected",
             qualified_name="connected",
             file=filepath,
             line=1,
             is_relation=True,
+            protocol="",
         )
         graph.add_state_var(sv)
 
@@ -432,7 +433,7 @@ class TestHighImpactStateVariable:
                 mixin_kind="before",
             )
             graph.add_requirement(req)
-            graph.add_edge(req.id, EdgeType.READS, "connected")
+            graph.add_edge(req.id, EdgeType.READS, "/connected")
 
         indexer = _make_indexer(graph=graph)
         source = "#lang ivy1.7\n    relation connected(X:cid, Y:cid)\n"
@@ -452,12 +453,13 @@ class TestHighImpactStateVariable:
         graph = RequirementGraph()
 
         sv = StateVarNode(
-            id="connected",
+            id="/connected",
             name="connected",
             qualified_name="connected",
             file=filepath,
             line=1,
             is_relation=True,
+            protocol="",
         )
         graph.add_state_var(sv)
 
@@ -473,7 +475,7 @@ class TestHighImpactStateVariable:
                 mixin_kind="before",
             )
             graph.add_requirement(req)
-            graph.add_edge(req.id, EdgeType.READS, "connected")
+            graph.add_edge(req.id, EdgeType.READS, "/connected")
 
         indexer = _make_indexer(graph=graph)
         source = "#lang ivy1.7\n    relation connected(X:cid, Y:cid)\n"
@@ -499,7 +501,7 @@ class TestHighImpactStateVariable:
                 mixin_kind="before",
             )
             graph.add_requirement(req)
-            graph.add_edge(req.id, EdgeType.READS, "status")
+            graph.add_edge(req.id, EdgeType.READS, "/status")
 
         indexer = _make_indexer(graph=graph)
         source = "#lang ivy1.7\n    relation status(X:node)\n"
@@ -526,7 +528,7 @@ class TestHighImpactStateVariable:
                 mixin_kind="before",
             )
             graph.add_requirement(req)
-            graph.add_edge(req.id, EdgeType.READS, "data")
+            graph.add_edge(req.id, EdgeType.READS, "/data")
 
         indexer = _make_indexer(graph=graph)
         source = "#lang ivy1.7\n    relation data(X:t)\n"

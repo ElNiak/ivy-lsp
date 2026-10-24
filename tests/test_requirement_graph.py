@@ -21,6 +21,7 @@ from ivy_lsp.core.analysis.requirement_graph import (
     RequirementGraph,
     RequirementNode,
     StateVarNode,
+    node_id,
     write_site_file,
 )
 
@@ -56,12 +57,13 @@ def _make_state_var(
     is_relation: bool = False,
 ) -> StateVarNode:
     return StateVarNode(
-        id=name,
+        id=node_id("", name),
         name=name.split(".")[-1],
         qualified_name=name,
         file=file,
         line=line,
         is_relation=is_relation,
+        protocol="",
     )
 
 
@@ -71,11 +73,12 @@ def _make_action(
     line: int = 0,
 ) -> ActionNode:
     return ActionNode(
-        id=name,
+        id=node_id("", name),
         name=name.split(".")[-1],
         qualified_name=name,
         file=file,
         line=line,
+        protocol="",
     )
 
 
@@ -151,14 +154,14 @@ def populated_graph():
     g.add_property(inv1)
 
     # Edges
-    g.add_edge(req_a1.id, EdgeType.CONSTRAINS, "quic.send")
-    g.add_edge(req_a2.id, EdgeType.CONSTRAINS, "quic.send")
-    g.add_edge(req_b1.id, EdgeType.CONSTRAINS, "quic.recv")
-    g.add_edge(req_a1.id, EdgeType.READS, "sent_pkt")
-    g.add_edge(req_a2.id, EdgeType.READS, "sent_pkt")
-    g.add_edge(req_b1.id, EdgeType.READS, "recv_pkt")
-    g.add_edge(inv1.id, EdgeType.READS, "sent_pkt")
-    g.add_edge(inv1.id, EdgeType.READS, "recv_pkt")
+    g.add_edge(req_a1.id, EdgeType.CONSTRAINS, "/quic.send")
+    g.add_edge(req_a2.id, EdgeType.CONSTRAINS, "/quic.send")
+    g.add_edge(req_b1.id, EdgeType.CONSTRAINS, "/quic.recv")
+    g.add_edge(req_a1.id, EdgeType.READS, "/sent_pkt")
+    g.add_edge(req_a2.id, EdgeType.READS, "/sent_pkt")
+    g.add_edge(req_b1.id, EdgeType.READS, "/recv_pkt")
+    g.add_edge(inv1.id, EdgeType.READS, "/sent_pkt")
+    g.add_edge(inv1.id, EdgeType.READS, "/recv_pkt")
 
     return g
 
@@ -202,7 +205,7 @@ def test_create_requirement_node_with_optional_fields():
 
 def test_create_state_var_node():
     node = _make_state_var("frame.ack.sent_pkt", "/test/vars.ivy", 5, True)
-    assert node.id == "frame.ack.sent_pkt"
+    assert node.id == "/frame.ack.sent_pkt"
     assert node.name == "sent_pkt"
     assert node.qualified_name == "frame.ack.sent_pkt"
     assert node.file == "/test/vars.ivy"
@@ -213,7 +216,7 @@ def test_create_state_var_node():
 
 def test_create_action_node():
     node = _make_action("quic.send", "/test/actions.ivy", 12)
-    assert node.id == "quic.send"
+    assert node.id == "/quic.send"
     assert node.name == "send"
     assert node.qualified_name == "quic.send"
     assert node.file == "/test/actions.ivy"
@@ -247,15 +250,15 @@ def test_add_requirement_node(graph):
 def test_add_state_var_node(graph):
     sv = _make_state_var("my_var")
     graph.add_state_var(sv)
-    assert "my_var" in graph.state_vars
-    assert graph.state_vars["my_var"] is sv
+    assert "/my_var" in graph.state_vars
+    assert graph.state_vars["/my_var"] is sv
 
 
 def test_add_action_node(graph):
     act = _make_action("quic.send")
     graph.add_action(act)
-    assert "quic.send" in graph.actions
-    assert graph.actions["quic.send"] is act
+    assert "/quic.send" in graph.actions
+    assert graph.actions["/quic.send"] is act
 
 
 def test_add_property_node(graph):
@@ -329,14 +332,14 @@ def test_edge_types_enum():
 
 
 def test_get_requirements_for_action_returns_constraining_reqs(populated_graph):
-    reqs = populated_graph.get_requirements_for_action("quic.send")
+    reqs = populated_graph.get_requirements_for_action("/quic.send")
     assert len(reqs) == 2
     ids = {r.id for r in reqs}
     assert ids == {"/test/file_a.ivy:10", "/test/file_a.ivy:20"}
 
 
 def test_get_requirements_for_action_single_req(populated_graph):
-    reqs = populated_graph.get_requirements_for_action("quic.recv")
+    reqs = populated_graph.get_requirements_for_action("/quic.recv")
     assert len(reqs) == 1
     assert reqs[0].id == "/test/file_b.ivy:15"
 
@@ -360,14 +363,14 @@ def test_get_requirements_for_action_ignores_non_constrains_edges(graph):
 
 
 def test_get_requirements_sharing_state_var(populated_graph):
-    reqs = populated_graph.get_requirements_sharing_state_var("sent_pkt")
+    reqs = populated_graph.get_requirements_sharing_state_var("/sent_pkt")
     assert len(reqs) == 2
     ids = {r.id for r in reqs}
     assert ids == {"/test/file_a.ivy:10", "/test/file_a.ivy:20"}
 
 
 def test_get_requirements_sharing_state_var_single(populated_graph):
-    reqs = populated_graph.get_requirements_sharing_state_var("recv_pkt")
+    reqs = populated_graph.get_requirements_sharing_state_var("/recv_pkt")
     assert len(reqs) == 1
     assert reqs[0].id == "/test/file_b.ivy:15"
 
@@ -379,7 +382,7 @@ def test_get_requirements_sharing_state_var_unknown(populated_graph):
 
 def test_get_requirements_sharing_state_var_excludes_properties(populated_graph):
     """Properties that READS a var should not appear in requirement queries."""
-    reqs = populated_graph.get_requirements_sharing_state_var("sent_pkt")
+    reqs = populated_graph.get_requirements_sharing_state_var("/sent_pkt")
     for r in reqs:
         assert r.id in populated_graph.requirements
 
@@ -433,15 +436,15 @@ def test_remove_file_removes_nodes(populated_graph):
     populated_graph.remove_file("/test/file_a.ivy")
     assert "/test/file_a.ivy:10" not in populated_graph.requirements
     assert "/test/file_a.ivy:20" not in populated_graph.requirements
-    assert "sent_pkt" not in populated_graph.state_vars
-    assert "quic.send" not in populated_graph.actions
+    assert "/sent_pkt" not in populated_graph.state_vars
+    assert "/quic.send" not in populated_graph.actions
 
 
 def test_remove_file_preserves_other_file(populated_graph):
     populated_graph.remove_file("/test/file_a.ivy")
     assert "/test/file_b.ivy:15" in populated_graph.requirements
-    assert "recv_pkt" in populated_graph.state_vars
-    assert "quic.recv" in populated_graph.actions
+    assert "/recv_pkt" in populated_graph.state_vars
+    assert "/quic.recv" in populated_graph.actions
     assert "/test/file_b.ivy:30" in populated_graph.properties
 
 
@@ -460,7 +463,7 @@ def test_remove_file_rebuilds_adjacency(populated_graph):
     # quic.send was from file_a, so no more CONSTRAINS incoming to it
     assert "quic.send" not in populated_graph.incoming
     # quic.recv should still have its CONSTRAINS edge
-    reqs = populated_graph.get_requirements_for_action("quic.recv")
+    reqs = populated_graph.get_requirements_for_action("/quic.recv")
     assert len(reqs) == 1
 
 
@@ -487,8 +490,8 @@ def test_add_file_requirements_adds_reqs_and_constrains(graph):
 
     # Should have auto-wired CONSTRAINS edges
     constrains_edges = [(s, t) for s, et, t in graph.edges if et == EdgeType.CONSTRAINS]
-    assert ("/test/bulk.ivy:1", "act1") in constrains_edges
-    assert ("/test/bulk.ivy:5", "act2") in constrains_edges
+    assert ("/test/bulk.ivy:1", "/act1") in constrains_edges
+    assert ("/test/bulk.ivy:5", "/act2") in constrains_edges
 
 
 def test_add_file_requirements_no_constrains_when_no_action(graph):
@@ -506,7 +509,7 @@ def test_add_file_requirements_with_writes(graph):
 
     write_edges = [(s, t) for s, et, t in graph.edges if et == EdgeType.WRITES]
     assert len(write_edges) == 1
-    assert write_edges[0] == ("/test/bulk.ivy:3:write:my_var", "my_var")
+    assert write_edges[0] == ("/test/bulk.ivy:3:write:my_var", "/my_var")
 
 
 class TestWriteSiteFile:
@@ -543,14 +546,14 @@ def test_wire_state_var_edges_links_formula_refs(graph):
     graph.add_state_var(sv1)
     graph.add_state_var(sv2)
 
-    known_vars = {"sent_pkt", "recv_pkt"}
+    known_vars = {"": {"sent_pkt", "recv_pkt"}}
     graph.wire_state_var_edges(known_vars)
 
     reads_targets = {
         t for et, t in graph.outgoing.get(req.id, []) if et == EdgeType.READS
     }
-    assert "sent_pkt" in reads_targets
-    assert "recv_pkt" in reads_targets
+    assert "/sent_pkt" in reads_targets
+    assert "/recv_pkt" in reads_targets
 
 
 def test_wire_state_var_edges_with_properties(graph):
@@ -559,18 +562,18 @@ def test_wire_state_var_edges_with_properties(graph):
     graph.add_property(prop)
     graph.add_state_var(sv)
 
-    graph.wire_state_var_edges({"my_var"})
+    graph.wire_state_var_edges({"": {"my_var"}})
 
     reads_targets = {
         t for et, t in graph.outgoing.get(prop.id, []) if et == EdgeType.READS
     }
-    assert "my_var" in reads_targets
+    assert "/my_var" in reads_targets
 
 
 def test_wire_state_var_edges_no_match(graph):
     req = _make_req("/test/file.ivy", 1, "require", "true")
     graph.add_requirement(req)
-    graph.wire_state_var_edges({"unknown_var"})
+    graph.wire_state_var_edges({"": {"unknown_var"}})
     assert len(graph.edges) == 0
 
 
@@ -580,12 +583,12 @@ def test_wire_state_var_edges_dotted_name(graph):
     graph.add_requirement(req)
     graph.add_state_var(sv)
 
-    graph.wire_state_var_edges({"sent_pkt"})
+    graph.wire_state_var_edges({"": {"sent_pkt"}})
 
     reads_targets = {
         t for et, t in graph.outgoing.get(req.id, []) if et == EdgeType.READS
     }
-    assert "sent_pkt" in reads_targets
+    assert "/sent_pkt" in reads_targets
 
 
 # ---------------------------------------------------------------------------
@@ -673,7 +676,7 @@ def test_wire_dependency_edges_multiple_axioms_and_properties(graph):
 
 
 def test_get_impact_of_state_var_change_groups_by_file(populated_graph):
-    impact = populated_graph.get_impact_of_state_var_change("sent_pkt")
+    impact = populated_graph.get_impact_of_state_var_change("/sent_pkt")
     assert "/test/file_a.ivy" in impact
     assert len(impact["/test/file_a.ivy"]) == 2
     ids = {r.id for r in impact["/test/file_a.ivy"]}
@@ -707,14 +710,14 @@ def test_get_impact_of_state_var_change_no_readers(populated_graph):
 
 
 def test_get_requirement_counts_for_action(populated_graph):
-    counts = populated_graph.get_requirement_counts_for_action("quic.send")
+    counts = populated_graph.get_requirement_counts_for_action("/quic.send")
     assert counts["require"] == 1
     assert counts["ensure"] == 1
     assert len(counts) == 2
 
 
 def test_get_requirement_counts_for_action_single_kind(populated_graph):
-    counts = populated_graph.get_requirement_counts_for_action("quic.recv")
+    counts = populated_graph.get_requirement_counts_for_action("/quic.recv")
     assert counts == {"require": 1}
 
 
@@ -740,7 +743,7 @@ def test_get_requirement_counts_for_action_many_of_one_kind(graph):
 def test_get_state_vars_read_by(populated_graph):
     vars_read = populated_graph.get_state_vars_read_by("/test/file_a.ivy:10")
     assert len(vars_read) == 1
-    assert vars_read[0].id == "sent_pkt"
+    assert vars_read[0].id == "/sent_pkt"
 
 
 def test_get_state_vars_read_by_unknown_req(populated_graph):
@@ -760,13 +763,13 @@ def test_get_all_requirements_in_file_empty(populated_graph):
     assert reqs == []
 
 
-def test_get_all_state_var_names(populated_graph):
-    names = populated_graph.get_all_state_var_names()
-    assert names == {"sent_pkt", "recv_pkt"}
+def test_state_var_names_by_protocol(populated_graph):
+    names = populated_graph.state_var_names_by_protocol()
+    assert names == {"": {"sent_pkt", "recv_pkt"}}
 
 
-def test_get_all_state_var_names_empty(graph):
-    assert graph.get_all_state_var_names() == set()
+def test_state_var_names_by_protocol_empty(graph):
+    assert graph.state_var_names_by_protocol() == {}
 
 
 def test_get_properties_depending_on_axiom(graph):
@@ -800,7 +803,7 @@ def test_empty_graph_queries(graph):
     assert graph.get_impact_of_state_var_change("any") == {}
     assert graph.get_requirement_counts_for_action("any") == {}
     assert graph.get_all_requirements_in_file("/any") == []
-    assert graph.get_all_state_var_names() == set()
+    assert graph.state_var_names_by_protocol() == {}
     assert graph.get_state_vars_read_by("any") == []
     assert graph.get_properties_depending_on_axiom("any") == []
 
@@ -811,11 +814,11 @@ def test_remove_file_then_query(graph):
     act = _make_action("act", "/test/temp.ivy", 0)
     graph.add_requirement(req)
     graph.add_action(act)
-    graph.add_edge(req.id, EdgeType.CONSTRAINS, "act")
+    graph.add_edge(req.id, EdgeType.CONSTRAINS, "/act")
 
-    assert len(graph.get_requirements_for_action("act")) == 1
+    assert len(graph.get_requirements_for_action("/act")) == 1
     graph.remove_file("/test/temp.ivy")
-    assert graph.get_requirements_for_action("act") == []
+    assert graph.get_requirements_for_action("/act") == []
 
 
 def test_remove_file_edges_involving_removed_targets(graph):
@@ -824,7 +827,7 @@ def test_remove_file_edges_involving_removed_targets(graph):
     req = _make_req("/test/kept.ivy", 1, "require", "my_var > 0")
     graph.add_state_var(sv)
     graph.add_requirement(req)
-    graph.add_edge(req.id, EdgeType.READS, "my_var")
+    graph.add_edge(req.id, EdgeType.READS, "/my_var")
 
     assert len(graph.edges) == 1
     graph.remove_file("/test/removed.ivy")
@@ -859,12 +862,12 @@ def test_populate_actions_from_symbols(graph):
     ]
     graph.populate_actions_from_symbols(symbols)
 
-    assert "quic.send" in graph.actions
-    assert "quic.recv" in graph.actions
-    assert "my_var" not in graph.actions  # Variable, not Function
-    assert graph.actions["quic.send"].file == "/test/actions.ivy"
-    assert graph.actions["quic.send"].line == 10
-    assert graph.actions["quic.send"].name == "send"
+    assert "/quic.send" in graph.actions
+    assert "/quic.recv" in graph.actions
+    assert "/my_var" not in graph.actions  # Variable, not Function
+    assert graph.actions["/quic.send"].file == "/test/actions.ivy"
+    assert graph.actions["/quic.send"].line == 10
+    assert graph.actions["/quic.send"].name == "send"
 
 
 def test_populate_actions_includes_monitor_action_refs(graph):
@@ -881,15 +884,19 @@ def test_populate_actions_includes_monitor_action_refs(graph):
     graph.populate_actions_from_symbols(symbols)
 
     # Both the symbol-based and reference-based actions should exist
-    assert "other.action" in graph.actions
-    assert "unresolved.action" in graph.actions
+    assert "/other.action" in graph.actions
+    assert "/unresolved.action" in graph.actions
     assert (
-        graph.actions["unresolved.action"].file == "/test/file.ivy"
+        graph.actions["/unresolved.action"].file == "/test/file.ivy"
     )  # fallback uses req's file
 
 
-def test_populate_actions_does_not_overwrite_existing(graph):
-    """Existing ActionNodes should not be overwritten by populate."""
+def test_populate_actions_replaces_a_node_showing_another_declaration(graph):
+    """A node of the id that shows another declaration gives way to the symbols' lowest.
+
+    Whichever node was there first, the node shows the first declaration by real
+    path, then the lowest line, so the build order never decides (183's R2).
+    """
     from lsprotocol.types import SymbolKind
 
     act = _make_action("quic.send", "/test/original.ivy", 42)
@@ -900,8 +907,22 @@ def test_populate_actions_does_not_overwrite_existing(graph):
     ]
     graph.populate_actions_from_symbols(symbols)
 
-    assert graph.actions["quic.send"].file == "/test/original.ivy"
-    assert graph.actions["quic.send"].line == 42
+    assert graph.actions["/quic.send"].file == "/test/new.ivy"
+    assert graph.actions["/quic.send"].line == 99
+
+
+def test_populate_actions_keeps_a_node_showing_the_lowest_declaration(graph):
+    """A node that already shows the lowest declaration is left as it is."""
+    from lsprotocol.types import SymbolKind
+
+    symbols = [
+        _make_ivy_symbol("quic.send", SymbolKind.Function, "/test/new.ivy", 99),
+    ]
+    graph.populate_actions_from_symbols(symbols)
+    node = graph.actions["/quic.send"]
+    graph.populate_actions_from_symbols(symbols)
+
+    assert graph.actions["/quic.send"] is node
 
 
 # ---------------------------------------------------------------------------
@@ -917,19 +938,23 @@ def test_populate_state_vars(graph):
         _make_ivy_symbol("sent_pkt", SymbolKind.Variable, "/test/vars.ivy", 5),
         _make_ivy_symbol("other_fn", SymbolKind.Function, "/test/fns.ivy", 10),
     ]
-    known_vars = {"sent_pkt", "unknown_var"}
+    known_vars = {"": {"sent_pkt", "unknown_var"}}
     graph.populate_state_vars(known_vars, symbols)
 
-    assert "sent_pkt" in graph.state_vars
-    assert graph.state_vars["sent_pkt"].file == "/test/vars.ivy"
-    assert graph.state_vars["sent_pkt"].line == 5
+    assert "/sent_pkt" in graph.state_vars
+    assert graph.state_vars["/sent_pkt"].file == "/test/vars.ivy"
+    assert graph.state_vars["/sent_pkt"].line == 5
 
-    assert "unknown_var" in graph.state_vars
-    assert graph.state_vars["unknown_var"].file == ""  # no matching symbol
+    assert "/unknown_var" in graph.state_vars
+    assert graph.state_vars["/unknown_var"].file == ""  # no matching symbol
 
 
-def test_populate_state_vars_does_not_overwrite_existing(graph):
-    """Existing StateVarNodes should not be overwritten."""
+def test_populate_state_vars_replaces_a_node_showing_another_declaration(graph):
+    """A node of the id that shows another declaration gives way to the symbols' lowest.
+
+    As for actions (183's R2): the build order never decides which declaration
+    a state variable's node shows.
+    """
     sv = _make_state_var("sent_pkt", "/test/original.ivy", 42, True)
     graph.add_state_var(sv)
 
@@ -938,10 +963,20 @@ def test_populate_state_vars_does_not_overwrite_existing(graph):
     symbols = [
         _make_ivy_symbol("sent_pkt", SymbolKind.Variable, "/test/new.ivy", 99),
     ]
-    graph.populate_state_vars({"sent_pkt"}, symbols)
+    graph.populate_state_vars({"": {"sent_pkt"}}, symbols)
 
-    assert graph.state_vars["sent_pkt"].file == "/test/original.ivy"
-    assert graph.state_vars["sent_pkt"].is_relation is True
+    assert graph.state_vars["/sent_pkt"].file == "/test/new.ivy"
+    assert graph.state_vars["/sent_pkt"].line == 99
+
+
+def test_populate_state_vars_keeps_a_node_with_no_declaration(graph):
+    """A known name no symbol declares keeps the node it has."""
+    sv = _make_state_var("sent_pkt", "/test/original.ivy", 42, True)
+    graph.add_state_var(sv)
+
+    graph.populate_state_vars({"": {"sent_pkt"}}, [])
+
+    assert graph.state_vars["/sent_pkt"] is sv
 
 
 # ---------------------------------------------------------------------------
@@ -976,7 +1011,7 @@ def test_wire_then_rewire_no_duplicates(graph):
     graph.add_requirement(req)
     graph.add_state_var(sv)
 
-    known_vars = {"sent_pkt"}
+    known_vars = {"": {"sent_pkt"}}
     graph.wire_state_var_edges(known_vars)
 
     reads_count_1 = sum(1 for _, t, _ in graph.edges if t == EdgeType.READS)
@@ -1067,7 +1102,7 @@ class TestEdgeAccumulationOnReindex:
         g.add_file_requirements("/a.ivy", [r2])
         constrains_after = [e for e in g.edges if e[1] == EdgeType.CONSTRAINS]
         assert len(constrains_after) == 1
-        assert constrains_after[0][2] == "new_action"
+        assert constrains_after[0][2] == "/new_action"
 
     def test_reindex_clears_stale_write_edges(self):
         g = RequirementGraph()
@@ -1107,11 +1142,12 @@ class TestRequirementGraphCaching:
         graph = RequirementGraph()
         graph.add_action(
             ActionNode(
-                id="act1",
+                id="/act1",
                 name="act1",
                 qualified_name="act1",
                 file="/test.ivy",
                 line=1,
+                protocol="",
             )
         )
         graph.add_requirement(
@@ -1173,11 +1209,12 @@ class TestRequirementGraphCaching:
 
         graph.add_action(
             ActionNode(
-                id="act1",
+                id="/act1",
                 name="act1",
                 qualified_name="act1",
                 file="/test.ivy",
                 line=1,
+                protocol="",
             )
         )
 
@@ -1194,11 +1231,12 @@ class TestRequirementGraphCaching:
 
         graph.add_state_var(
             StateVarNode(
-                id="var1",
+                id="/var1",
                 name="var1",
                 qualified_name="var1",
                 file="/test.ivy",
                 line=1,
+                protocol="",
             )
         )
 

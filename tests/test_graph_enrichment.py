@@ -19,7 +19,7 @@ class TestEnrichRequirementGraph:
             source_file="test.ivy",
         )
         enrich_requirement_graph(graph, ir)
-        assert "ext:send" in graph.actions
+        assert "/ext:send" in graph.actions
 
     def test_action_node_fields(self):
         from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
@@ -37,8 +37,8 @@ class TestEnrichRequirementGraph:
             source_file="test.ivy",
         )
         enrich_requirement_graph(graph, ir)
-        node = graph.actions["quic_server.send_packet"]
-        assert node.id == "quic_server.send_packet"
+        node = graph.actions["/quic_server.send_packet"]
+        assert node.id == "/quic_server.send_packet"
         assert node.name == "send_packet"
         assert node.qualified_name == "quic_server.send_packet"
         assert node.file == "test.ivy"
@@ -62,11 +62,12 @@ class TestEnrichRequirementGraph:
         # Pre-populate with an existing action at line 42
         graph.add_action(
             ActionNode(
-                id="ext:send",
+                id="/ext:send",
                 name="send",
                 qualified_name="ext:send",
                 file="original.ivy",
                 line=42,
+                protocol="",
             )
         )
         ir = CompiledModuleIR(
@@ -78,8 +79,8 @@ class TestEnrichRequirementGraph:
         )
         enrich_requirement_graph(graph, ir)
         # Should keep the original, not overwrite
-        assert graph.actions["ext:send"].file == "original.ivy"
-        assert graph.actions["ext:send"].line == 42
+        assert graph.actions["/ext:send"].file == "original.ivy"
+        assert graph.actions["/ext:send"].line == 42
 
     def test_multiple_actions(self):
         from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
@@ -97,6 +98,6 @@ class TestEnrichRequirementGraph:
         )
         enrich_requirement_graph(graph, ir)
         assert len(graph.actions) == 3
-        assert "ext:send" in graph.actions
-        assert "ext:recv" in graph.actions
-        assert "internal.init" in graph.actions
+        assert "/ext:send" in graph.actions
+        assert "/ext:recv" in graph.actions
+        assert "/internal.init" in graph.actions

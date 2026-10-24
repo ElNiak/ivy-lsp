@@ -12,6 +12,7 @@ from ivy_lsp.core.adapters.null_adapter import (
     NullCompilerAdapter,
 )
 from ivy_lsp.core.adapters.protocols import TypeAnnotation
+from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.parsing.parser_session import ParseResult
 from ivy_lsp.core.semantic import analysis_pipeline as ap
@@ -1102,6 +1103,7 @@ class TestBulkCompilationThreadSafety:
                         qualified_name=f"mod.action_{prefix}_{i}",
                         file=f"/test/{prefix}.ivy",
                         line=i,
+                        protocol="",
                     )
                     graph.add_action(node)
             except Exception as e:
@@ -1302,11 +1304,11 @@ class _FakeCompilerManager:
         }
 
 
-class _FakeRequirementGraph:
+class _FakeRequirementGraph(RequirementGraph):
     """Minimal requirement graph to verify enrichment calls."""
 
     def __init__(self):
-        self.actions = {}
+        super().__init__()
         self.enrich_calls = []
 
     def add_action(self, action):
@@ -1356,7 +1358,7 @@ class TestRequirementGraphEnrichmentInT3:
 
         pipeline.run_tier3_background("type cid\n", "test.ivy")
 
-        assert "quic.send" in fake_graph.actions
+        assert "/quic.send" in fake_graph.actions
 
     def test_t3_does_not_enrich_from_a_cache_entry_it_did_not_deliver(self):
         """A record held for the path is not this compile's: it is not used."""
@@ -1508,7 +1510,7 @@ class TestCompileWritesNothingIntoTheSemanticModel:
         assert pipeline.get_pipeline_state()["tier3FileCount"] == 1
         assert _file_rows_and_edges(model, "test.ivy") == before
         assert model.version == version
-        assert "send" in graph.actions
+        assert "/send" in graph.actions
 
     def test_bulk_compile_leaves_rows_labels_and_edges(self, tmp_path):
         test_file = tmp_path / "test.ivy"
@@ -1525,7 +1527,7 @@ class TestCompileWritesNothingIntoTheSemanticModel:
         assert pipeline.get_pipeline_state()["bulkCompileCompleted"] == 1
         assert _file_rows_and_edges(model, filepath) == before
         assert model.version == version
-        assert "send" in graph.actions
+        assert "/send" in graph.actions
 
 
 _FIRST_TEXT = (
@@ -2032,7 +2034,7 @@ class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
 
         (row,) = pipeline.get_tier3_file_results()
         assert (row["file"], row["success"], row["marker"]) == (self.FILE, True, None)
-        assert set(graph.actions) == {"a"}
+        assert set(graph.actions) == {"/a"}
 
     def test_a_close_re_reading_the_disk_keeps_the_result(self):
         pipeline, graph, callbacks = self._pipeline()
@@ -2045,7 +2047,7 @@ class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
 
         (row,) = pipeline.get_tier3_file_results()
         assert (row["success"], row["marker"]) == (True, None)
-        assert set(graph.actions) == {"a"}
+        assert set(graph.actions) == {"/a"}
 
     def test_a_second_save_shows_the_first_superseded_until_its_own_result(self):
         pipeline, graph, callbacks = self._pipeline()
@@ -2061,7 +2063,7 @@ class TestOnSaveResultStaleOnlyWhenItsClosureChanged:
         second(self._result())
         (row,) = pipeline.get_tier3_file_results()
         assert (row["success"], row["marker"]) == (True, None)
-        assert set(graph.actions) == {"a"}
+        assert set(graph.actions) == {"/a"}
 
     def test_the_first_saves_late_superseded_result_leaves_the_second_row(
         self, monkeypatch, caplog

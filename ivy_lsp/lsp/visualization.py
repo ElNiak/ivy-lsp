@@ -218,6 +218,7 @@ def _serialize_state_var(sv: StateVarNode) -> dict:
     return {
         "name": sv.name,
         "qualifiedName": sv.qualified_name,
+        "protocol": sv.protocol,
         "file": sv.file,
         "line": sv.line,
         "isRelation": sv.is_relation,
@@ -334,7 +335,8 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
                 counts[r.kind] += 1
                 all_tags.update(r.bracket_tags)
 
-            direction = _classify_direction(action_id, scope_info)
+            # A test scope names its actions bare.
+            direction = _classify_direction(action_node.qualified_name, scope_info)
 
             seen_read_ids: Set[str] = set()
             state_vars_read: List[StateVarNode] = []
@@ -349,6 +351,7 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
                 {
                     "actionName": action_node.name,
                     "qualifiedName": action_node.qualified_name,
+                    "protocol": action_node.protocol,
                     "file": action_node.file,
                     "line": action_node.line,
                     "direction": direction,
@@ -568,13 +571,15 @@ def handle_model_summary_table(server: IvyServerProtocol, params: dict) -> dict:
             scoped_var_ids |= vars_read_ids
             scoped_var_ids.update(sv.id for sv in vars_written)
 
-            direction = _classify_direction(action_id, scope_info)
+            # A test scope names its actions bare.
+            direction = _classify_direction(action_node.qualified_name, scope_info)
 
             total_reqs += len(reqs)
             rows.append(
                 {
                     "actionName": action_node.name,
                     "qualifiedName": action_node.qualified_name,
+                    "protocol": action_node.protocol,
                     "file": action_node.file,
                     "line": action_node.line,
                     "direction": direction,

@@ -17,6 +17,7 @@ from ivy_lsp.core.analysis.requirement_graph import (  # noqa: E402
     PropertyNode,
     RequirementNode,
     StateVarNode,
+    node_id,
 )
 from ivy_lsp.core.analysis.test_scope import (  # noqa: E402
     ScopedRequirementModel,
@@ -75,33 +76,36 @@ def _build_graph() -> ScopedRequirementModel:
     graph.add_file_requirements("/test/quic.ivy", [r1, r2])
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="recv_pkt",
+            id="/recv_pkt",
             name="recv_pkt",
             qualified_name="quic.recv_pkt",
             file="/test/quic.ivy",
             line=20,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="sent",
+            id="/sent",
             name="sent",
             qualified_name="quic.sent",
             file="/test/quic.ivy",
             line=5,
             is_relation=True,
+            protocol="",
         )
     )
-    graph.add_edge(r1.id, EdgeType.READS, "sent")
+    graph.add_edge(r1.id, EdgeType.READS, "/sent")
     return graph
 
 
@@ -121,11 +125,12 @@ def _same_named_files_graph() -> ScopedRequirementModel:
     graph = ScopedRequirementModel()
     graph.add_action(
         ActionNode(
-            id="frame_ack",
+            id="/frame_ack",
             name="frame_ack",
             qualified_name="frame.ack",
             file=SYSTEM_MODEL_FRAME,
             line=4,
+            protocol="",
         )
     )
     return graph
@@ -146,11 +151,12 @@ def _graph_reached_through_a_link(tmp_path: Path) -> tuple[ScopedRequirementMode
     graph = ScopedRequirementModel()
     graph.add_action(
         ActionNode(
-            id="frame_ack",
+            id="/frame_ack",
             name="frame_ack",
             qualified_name="frame.ack",
             file=str(link / "quic_stack" / "quic_frame.ivy"),
             line=4,
+            protocol="",
         )
     )
     return graph, os.path.realpath(real_dir / "quic_frame.ivy")
@@ -419,46 +425,49 @@ class TestStateVarsWrittenPerAction:
 
         graph.add_action_if_absent(
             ActionNode(
-                id="action_a",
+                id="/action_a",
                 name="action_a",
                 qualified_name="action_a",
                 file="/test/file_a.ivy",
                 line=5,
+                protocol="",
             )
         )
         graph.add_action_if_absent(
             ActionNode(
-                id="action_b",
+                id="/action_b",
                 name="action_b",
                 qualified_name="action_b",
                 file="/test/file_b.ivy",
                 line=15,
+                protocol="",
             )
         )
 
         for var_name, fp, line in writes_a + writes_b:
-            if var_name not in graph.state_vars:
+            if node_id("", var_name) not in graph.state_vars:
                 graph.add_state_var(
                     StateVarNode(
-                        id=var_name,
+                        id=node_id("", var_name),
                         name=var_name,
                         qualified_name=var_name,
                         file=fp,
                         line=line,
+                        protocol="",
                     )
                 )
 
         snap = graph.snapshot()
 
-        writes_for_a = snap.get_state_vars_written_by_action("action_a")
-        writes_for_b = snap.get_state_vars_written_by_action("action_b")
+        writes_for_a = snap.get_state_vars_written_by_action("/action_a")
+        writes_for_b = snap.get_state_vars_written_by_action("/action_b")
 
         # action_a has 1 write (var_x), action_b has 2 writes (var_y, var_z)
         assert len(writes_for_a) == 1
-        assert writes_for_a[0].id == "var_x"
+        assert writes_for_a[0].id == "/var_x"
         assert len(writes_for_b) == 2
         written_ids = {sv.id for sv in writes_for_b}
-        assert written_ids == {"var_y", "var_z"}
+        assert written_ids == {"/var_y", "/var_z"}
 
         # This should NOT be the global count (3)
         all_written = snap.get_all_state_vars_written()
@@ -493,42 +502,45 @@ def _build_graph_with_gaps() -> ScopedRequirementModel:
     # Action with requirements
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
 
     # State var that IS guarded (read by a require-kind requirement)
     graph.add_state_var(
         StateVarNode(
-            id="conn_state",
+            id="/conn_state",
             name="conn_state",
             qualified_name="quic.conn_state",
             file="/test/quic.ivy",
             line=3,
             is_relation=False,
+            protocol="",
         )
     )
 
     # State var that is UNGUARDED (written but not read by any requirement)
     graph.add_state_var(
         StateVarNode(
-            id="pkt_count",
+            id="/pkt_count",
             name="pkt_count",
             qualified_name="quic.pkt_count",
             file="/test/quic.ivy",
             line=4,
             is_relation=False,
+            protocol="",
         )
     )
 
-    graph.add_edge(r1.id, EdgeType.READS, "conn_state")
+    graph.add_edge(r1.id, EdgeType.READS, "/conn_state")
 
     # pkt_count is written but never read by any requirement
-    graph.add_edge("/test/quic.ivy:20:write:pkt_count", EdgeType.WRITES, "pkt_count")
+    graph.add_edge("/test/quic.ivy:20:write:pkt_count", EdgeType.WRITES, "/pkt_count")
 
     return graph
 
@@ -562,11 +574,12 @@ def _build_graph_with_orphan() -> ScopedRequirementModel:
 
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
 
@@ -622,11 +635,12 @@ def _build_graph_with_rfc_coverage() -> ScopedRequirementModel:
 
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
     # rfc9000:8.1 and rfc9000:17.2 are NOT covered by any requirement
@@ -645,12 +659,13 @@ GAPS_OUTSIDE = "/ws/gaps_outside.ivy"
 
 def _state_var(name: str, file: str, line: int) -> StateVarNode:
     return StateVarNode(
-        id=name,
+        id=node_id("", name),
         name=name,
         qualified_name=f"m.{name}",
         file=file,
         line=line,
         is_relation=False,
+        protocol="",
     )
 
 
@@ -697,28 +712,30 @@ def _build_scoped_gaps_graph() -> ScopedRequirementModel:
     )
     graph.add_action(
         ActionNode(
-            id="act_in",
+            id="/act_in",
             name="act_in",
             qualified_name="m.act_in",
             file=GAPS_INSIDE,
             line=2,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="act_out",
+            id="/act_out",
             name="act_out",
             qualified_name="m.act_out",
             file=GAPS_OUTSIDE,
             line=2,
+            protocol="",
         )
     )
     graph.add_state_var(_state_var("read_out", GAPS_INSIDE, 3))
     graph.add_state_var(_state_var("read_in", GAPS_INSIDE, 4))
     graph.add_state_var(_state_var("written_out", GAPS_INSIDE, 5))
     graph.add_state_var(_state_var("var_out", GAPS_OUTSIDE, 3))
-    graph.add_edge(r_out.id, EdgeType.READS, "read_out")
-    graph.add_edge(r_in.id, EdgeType.READS, "read_in")
+    graph.add_edge(r_out.id, EdgeType.READS, "/read_out")
+    graph.add_edge(r_in.id, EdgeType.READS, "/read_in")
     graph.register_test_scope(
         TestScope(
             test_file=GAPS_TEST,
@@ -796,12 +813,13 @@ class TestHandleCoverageGaps:
         # Add a third state var that is not written and not read
         graph.add_state_var(
             StateVarNode(
-                id="idle_flag",
+                id="/idle_flag",
                 name="idle_flag",
                 qualified_name="quic.idle_flag",
                 file="/test/quic.ivy",
                 line=6,
                 is_relation=False,
+                protocol="",
             )
         )
         server = _FakeServer(graph)
@@ -1045,7 +1063,7 @@ class TestHandleCoverageGaps:
             line=40,
         )
         graph.add_property(prop)
-        graph.add_edge(prop.id, EdgeType.READS, "prop_read")
+        graph.add_edge(prop.id, EdgeType.READS, "/prop_read")
         server = _FakeServer(graph)
 
         at_test = handle_coverage_gaps(server, {"testFile": GAPS_TEST})
@@ -1058,7 +1076,7 @@ class TestHandleCoverageGaps:
         """A WRITES source id with no ``:write:`` marker names no file to hold."""
         graph = _build_scoped_gaps_graph()
         graph.add_state_var(_state_var("unsited", GAPS_INSIDE, 7))
-        graph.add_edge("unsited_writer", EdgeType.WRITES, "unsited")
+        graph.add_edge("unsited_writer", EdgeType.WRITES, "/unsited")
         server = _FakeServer(graph)
 
         at_test = _unguarded(handle_coverage_gaps(server, {"testFile": GAPS_TEST}))
@@ -1136,34 +1154,37 @@ def _build_graph_with_shared_state() -> ScopedRequirementModel:
     graph.add_file_requirements("/test/quic.ivy", [r1, r2])
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="recv_pkt",
+            id="/recv_pkt",
             name="recv_pkt",
             qualified_name="quic.recv_pkt",
             file="/test/quic.ivy",
             line=20,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="conn_state",
+            id="/conn_state",
             name="conn_state",
             qualified_name="quic.conn_state",
             file="/test/quic.ivy",
             line=3,
             is_relation=False,
+            protocol="",
         )
     )
-    graph.add_edge(r1.id, EdgeType.WRITES, "conn_state")
-    graph.add_edge(r2.id, EdgeType.READS, "conn_state")
+    graph.add_edge(r1.id, EdgeType.WRITES, "/conn_state")
+    graph.add_edge(r2.id, EdgeType.READS, "/conn_state")
     return graph
 
 
@@ -1184,8 +1205,8 @@ class TestHandleActionDependencyGraph:
         server = _FakeServer(graph)
         result = handle_action_dependency_graph(server, {})
         node_ids = {n["id"] for n in result["nodes"]}
-        assert "send_pkt" in node_ids
-        assert "recv_pkt" in node_ids
+        assert "/send_pkt" in node_ids
+        assert "/recv_pkt" in node_ids
 
     def test_action_node_has_expected_fields(self):
         """Each action node should have id, label, type, file, line, requirementCount."""
@@ -1212,7 +1233,7 @@ class TestHandleActionDependencyGraph:
         assert len(edges) >= 1
         edge_pairs = {(e["source"], e["target"]) for e in edges}
         # Writer -> Reader direction
-        assert ("send_pkt", "recv_pkt") in edge_pairs
+        assert ("/send_pkt", "/recv_pkt") in edge_pairs
 
     def test_edge_has_label_and_type(self):
         """Edges via shared state should carry label (var name) and type."""
@@ -1253,25 +1274,27 @@ class TestHandleActionDependencyGraph:
         graph.add_file_requirements("/test/quic.ivy", [r1, r2])
         graph.add_action(
             ActionNode(
-                id="act_a",
+                id="/act_a",
                 name="act_a",
                 qualified_name="quic.act_a",
                 file="/test/quic.ivy",
                 line=10,
+                protocol="",
             )
         )
         graph.add_state_var(
             StateVarNode(
-                id="var_x",
+                id="/var_x",
                 name="var_x",
                 qualified_name="quic.var_x",
                 file="/test/quic.ivy",
                 line=3,
                 is_relation=False,
+                protocol="",
             )
         )
-        graph.add_edge(r1.id, EdgeType.WRITES, "var_x")
-        graph.add_edge(r2.id, EdgeType.READS, "var_x")
+        graph.add_edge(r1.id, EdgeType.WRITES, "/var_x")
+        graph.add_edge(r2.id, EdgeType.READS, "/var_x")
         server = _FakeServer(graph)
         result = handle_action_dependency_graph(server, {})
         for edge in result["edges"]:
@@ -1327,8 +1350,8 @@ class TestHandleActionDependencyGraph:
         graph = _build_graph_with_shared_state()
         server = _FakeServer(graph)
         result = handle_action_dependency_graph(server, {})
-        send_node = next(n for n in result["nodes"] if n["id"] == "send_pkt")
-        recv_node = next(n for n in result["nodes"] if n["id"] == "recv_pkt")
+        send_node = next(n for n in result["nodes"] if n["id"] == "/send_pkt")
+        recv_node = next(n for n in result["nodes"] if n["id"] == "/recv_pkt")
         # send_pkt has r1 (ensure, after), recv_pkt has r2 (require, before)
         assert send_node["requirementCount"] == 1
         assert recv_node["requirementCount"] == 1
@@ -1386,35 +1409,38 @@ def _build_graph_for_state_machine() -> ScopedRequirementModel:
 
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="recv_pkt",
+            id="/recv_pkt",
             name="recv_pkt",
             qualified_name="quic.recv_pkt",
             file="/test/quic.ivy",
             line=20,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="conn_state",
+            id="/conn_state",
             name="conn_state",
             qualified_name="quic.conn_state",
             file="/test/quic.ivy",
             line=3,
             is_relation=False,
+            protocol="",
         )
     )
-    graph.add_edge(r1.id, EdgeType.WRITES, "conn_state")
-    graph.add_edge(r2.id, EdgeType.READS, "conn_state")
-    graph.add_edge(r3.id, EdgeType.READS, "conn_state")
+    graph.add_edge(r1.id, EdgeType.WRITES, "/conn_state")
+    graph.add_edge(r2.id, EdgeType.READS, "/conn_state")
+    graph.add_edge(r3.id, EdgeType.READS, "/conn_state")
 
     # Property (invariant) that reads conn_state
     prop = PropertyNode(
@@ -1426,7 +1452,7 @@ def _build_graph_for_state_machine() -> ScopedRequirementModel:
         line=50,
     )
     graph.add_property(prop)
-    graph.add_edge(prop.id, EdgeType.READS, "conn_state")
+    graph.add_edge(prop.id, EdgeType.READS, "/conn_state")
 
     return graph
 
@@ -1450,7 +1476,7 @@ class TestHandleStateMachineView:
         result = handle_state_machine_view(server, {})
         state_nodes = [n for n in result["nodes"] if n["type"] == "state"]
         node_ids = {n["id"] for n in state_nodes}
-        assert "conn_state" in node_ids
+        assert "/conn_state" in node_ids
 
     def test_state_node_has_expected_fields(self):
         graph = _build_graph_for_state_machine()
@@ -1531,12 +1557,13 @@ class TestHandleStateMachineView:
         # Add a second state var that is also active
         graph.add_state_var(
             StateVarNode(
-                id="pkt_num",
+                id="/pkt_num",
                 name="pkt_num",
                 qualified_name="quic.pkt_num",
                 file="/test/quic.ivy",
                 line=4,
                 is_relation=False,
+                protocol="",
             )
         )
         r_extra = RequirementNode(
@@ -1552,8 +1579,10 @@ class TestHandleStateMachineView:
         # Use add_requirement (not add_file_requirements) to avoid wiping
         # existing nodes via remove_file.
         graph.add_requirement(r_extra)
-        graph.add_edge(r_extra.id, EdgeType.CONSTRAINS, r_extra.monitor_action)
-        graph.add_edge(r_extra.id, EdgeType.WRITES, "pkt_num")
+        graph.add_edge(
+            r_extra.id, EdgeType.CONSTRAINS, node_id("", r_extra.monitor_action)
+        )
+        graph.add_edge(r_extra.id, EdgeType.WRITES, "/pkt_num")
 
         server = _FakeServer(graph)
         result = handle_state_machine_view(server, {"stateVarFilter": "conn_state"})
@@ -1568,18 +1597,19 @@ class TestHandleStateMachineView:
         # Add a state var with no edges
         graph.add_state_var(
             StateVarNode(
-                id="orphan_var",
+                id="/orphan_var",
                 name="orphan_var",
                 qualified_name="quic.orphan_var",
                 file="/test/quic.ivy",
                 line=99,
                 is_relation=False,
+                protocol="",
             )
         )
         server = _FakeServer(graph)
         result = handle_state_machine_view(server, {})
         node_ids = {n["id"] for n in result["nodes"]}
-        assert "orphan_var" not in node_ids
+        assert "/orphan_var" not in node_ids
 
     def test_scope_info_present(self):
         graph = _build_graph_for_state_machine()
@@ -1665,21 +1695,23 @@ class TestHandleSmartSuggestions:
         # Add a state var that is written but never read
         graph.add_state_var(
             StateVarNode(
-                id="orphan_var",
+                id="/orphan_var",
                 name="orphan_var",
                 qualified_name="q.orphan_var",
                 file="/test/q.ivy",
                 line=1,
                 is_relation=True,
+                protocol="",
             )
         )
         graph.add_action(
             ActionNode(
-                id="act1",
+                id="/act1",
                 name="act1",
                 qualified_name="q.act1",
                 file="/test/q.ivy",
                 line=5,
+                protocol="",
             )
         )
         server = _FakeServer(graph)
@@ -1707,17 +1739,20 @@ class TestHandleSmartSuggestions:
         conn = "/ws/protocol-testing/p/p_stack/p_conn.ivy"
         graph = ScopedRequirementModel()
         graph.add_action(
-            ActionNode(id="x", name="x", qualified_name="p.x", file=conn, line=3)
+            ActionNode(
+                id="/x", name="x", qualified_name="p.x", file=conn, line=3, protocol=""
+            )
         )
         # A state variable no symbol matched has no file; nothing reads it.
         graph.add_state_var(
             StateVarNode(
-                id="p.x",
+                id="/p.x",
                 name="x",
                 qualified_name="p.x",
                 file="",
                 line=0,
                 is_relation=True,
+                protocol="",
             )
         )
         result = handle_smart_suggestions(_FakeServer(graph), {"filePath": conn})
@@ -1852,7 +1887,7 @@ class TestNumericParamValidation:
             server, {"includeStateVars": True, "maxItems": "1"}
         )
         assert len(result["nodes"]) == 1
-        assert result["nodes"][0]["id"] == "conn_state"
+        assert result["nodes"][0]["id"] == "/conn_state"
         assert len(result["edges"]) == 0
         assert result["total_nodes"] == len(baseline["nodes"])
         assert result["total_edges"] == len(baseline["edges"])

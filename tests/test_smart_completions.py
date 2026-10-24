@@ -26,34 +26,37 @@ def _build_completion_graph():
     graph.add_file_requirements("/test/quic.ivy", [r1])
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="conn_state",
+            id="/conn_state",
             name="conn_state",
             qualified_name="quic.conn_state",
             file="/test/quic.ivy",
             line=3,
             is_relation=False,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="pkt_num",
+            id="/pkt_num",
             name="pkt_num",
             qualified_name="quic.pkt_num",
             file="/test/quic.ivy",
             line=4,
             is_relation=False,
+            protocol="",
         )
     )
-    graph.add_edge(r1.id, EdgeType.READS, "conn_state")
+    graph.add_edge(r1.id, EdgeType.READS, "/conn_state")
     return graph
 
 
@@ -93,7 +96,7 @@ class TestComputeSemanticCompletions:
     def test_after_block_suggests_written_vars(self):
         graph = _build_completion_graph()
         # Add a WRITES edge so the after-block path has data
-        graph.add_edge("write:pkt_num", EdgeType.WRITES, "pkt_num")
+        graph.add_edge("write:pkt_num", EdgeType.WRITES, "/pkt_num")
         result = compute_semantic_completions(graph, "/test/quic.ivy", 12, "after")
         names = [c["label"] for c in result]
         assert "pkt_num" in names

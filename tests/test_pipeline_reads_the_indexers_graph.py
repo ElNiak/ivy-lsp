@@ -222,7 +222,7 @@ class TestThePipelineFollowsTheIndexersGraph:
 
         ws.deliver_compile(["ext:only_compiled"])
 
-        assert "ext:only_compiled" in ws.graph.actions
+        assert ws.graph.node_id_for(ws.test, "ext:only_compiled") in ws.graph.actions
 
     def test_a_bulk_compile_after_a_reindex_lands_in_the_new_graph(self, tmp_path):
         manager = _InstantManager(lambda _test: ["ext:bulk_only"])
@@ -232,7 +232,7 @@ class TestThePipelineFollowsTheIndexersGraph:
 
             ws.pipeline.run_bulk_tier3([ws.test])
 
-            assert "ext:bulk_only" in ws.graph.actions
+            assert ws.graph.node_id_for(ws.test, "ext:bulk_only") in ws.graph.actions
         finally:
             ws.resolver.cleanup_staging()
 
@@ -333,7 +333,7 @@ class TestEveryRebuildKeepsATestsCompileFoundActions:
         ws.indexer.reindex()
 
         assert ws.graph is not old
-        assert "ext:kept" in ws.graph.compile_found_ids()
+        assert ws.graph.node_id_for(ws.test, "ext:kept") in ws.graph.compile_found_ids()
 
     def test_a_compile_delivered_while_the_new_graph_is_built_reaches_it(self, ws):
         old = ws.graph
@@ -346,21 +346,24 @@ class TestEveryRebuildKeepsATestsCompileFoundActions:
         old.hand_over_compile_found = _deliver_right_after_the_hand_over
         ws.indexer.reindex()
 
-        assert "ext:mid_rebuild" in ws.graph.compile_found_ids()
+        assert (
+            ws.graph.node_id_for(ws.test, "ext:mid_rebuild")
+            in ws.graph.compile_found_ids()
+        )
 
     def test_a_first_open_of_the_test_keeps_them(self, ws):
         ws.deliver_compile(["ext:kept"])
 
         ws.reindex_with_dependents(ws.test)
 
-        assert "ext:kept" in ws.graph.compile_found_ids()
+        assert ws.graph.node_id_for(ws.test, "ext:kept") in ws.graph.compile_found_ids()
 
     def test_a_modules_save_and_its_includer_pass_keep_them(self, ws):
         ws.deliver_compile(["ext:kept"])
 
         ws.reindex_with_dependents(ws.mod_a)
 
-        assert "ext:kept" in ws.graph.compile_found_ids()
+        assert ws.graph.node_id_for(ws.test, "ext:kept") in ws.graph.compile_found_ids()
 
     def test_the_offline_loaders_graph_takes_them_over(self, ws):
         ws.deliver_compile(["ext:kept"])
@@ -378,7 +381,7 @@ class TestEveryRebuildKeepsATestsCompileFoundActions:
         )
 
         assert ws.graph is stored.requirement_graph
-        assert "ext:kept" in ws.graph.compile_found_ids()
+        assert ws.graph.node_id_for(ws.test, "ext:kept") in ws.graph.compile_found_ids()
 
 
 class _DeepIndexed:
@@ -449,7 +452,8 @@ class TestTheDeepIndexKeepsThem:
 
         ws.index(ws.indexer.reindex)
 
-        assert "ext:kept" in ws.indexer.requirement_graph.compile_found_ids()
+        graph = ws.indexer.requirement_graph
+        assert graph.node_id_for(ws.tests[0], "ext:kept") in graph.compile_found_ids()
 
     def test_the_parallel_deep_index_keeps_them(
         self, tmp_path, parse_workers, monkeypatch
@@ -472,7 +476,8 @@ class TestTheDeepIndexKeepsThem:
 
         ws.index(ws.indexer.reindex)
 
-        assert "ext:kept" in ws.indexer.requirement_graph.compile_found_ids()
+        graph = ws.indexer.requirement_graph
+        assert graph.node_id_for(ws.tests[0], "ext:kept") in graph.compile_found_ids()
 
 
 class _Server:
@@ -510,4 +515,4 @@ class TestTheEditorsRequests:
 
         handle_reindex(_Server(ws.indexer))
 
-        assert "ext:gone" not in ws.graph.actions
+        assert ws.graph.node_id_for(ws.test, "ext:gone") not in ws.graph.actions

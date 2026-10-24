@@ -438,6 +438,7 @@ def _gaps_graph(root, *, state_vars=True):
                 qualified_name=f"quic.a_{key}",
                 file=str(root / rel),
                 line=1,
+                protocol="",
             )
         )
     if state_vars:
@@ -450,6 +451,7 @@ def _gaps_graph(root, *, state_vars=True):
                     file=str(root / rel),
                     line=var_line,
                     is_relation=False,
+                    protocol="",
                 )
             )
         other = str(root / OTHER)

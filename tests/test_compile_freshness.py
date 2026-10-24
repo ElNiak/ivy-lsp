@@ -266,7 +266,7 @@ def test_an_older_on_save_compile_delivered_during_a_newer_save_gives_nothing(
         first_walk.release()
         newer.join()
         _join_waiters()
-    assert set(graph.actions) == {"new.a"}
+    assert set(graph.actions) == {"/new.a"}
     assert _rows(pipeline) == [(top, True, None)]
 
 
@@ -298,7 +298,7 @@ def test_an_older_bulk_compile_delivered_during_a_newer_save_counts_stale(
 
     (rec,) = _finished(records)
     assert (rec["data"]["succeeded"], rec["data"]["by_cause"]) == (0, {"stale": 1})
-    assert set(graph.actions) == {"new.a"}
+    assert set(graph.actions) == {"/new.a"}
 
 
 # -- an older compile already finished when a newer save registers -----------
@@ -366,12 +366,12 @@ def test_an_older_compile_finished_before_a_newer_save_is_judged_by_its_content(
     assert [row["duration"] for row in pipeline.get_tier3_file_results()] == [0.0]
     if content == "changed":
         # Stale: nothing taken from it, nothing recorded.
-        assert set(graph.actions) == {"new.a"}
-        assert graph.offered == ["new.a"]
+        assert set(graph.actions) == {"/new.a"}
+        assert graph.offered == ["/new.a"]
     else:
         # Kept: both enrichments ran, and they agree.
-        assert set(graph.actions) == {"old.b"}
-        assert Counter(graph.offered) == {"old.b": 2}
+        assert set(graph.actions) == {"/old.b"}
+        assert Counter(graph.offered) == {"/old.b": 2}
 
 
 # -- the submission asked for first registers last ---------------------------
@@ -429,7 +429,7 @@ def test_the_row_keeps_the_later_asked_save_when_the_earlier_registers_last(
         h.procs_for(top)[0].channel.finish()
         _join_waiters()
     assert _rows(pipeline) == [(top, True, None)]
-    assert set(graph.actions) == {"new.a"}
+    assert set(graph.actions) == {"/new.a"}
 
 
 # -- the wall clock steps back between two saves -----------------------------
@@ -455,7 +455,7 @@ def test_the_row_follows_the_later_asked_save_when_the_wall_clock_steps_back(
     # Whichever result arrives last, the earlier save's superseded record
     # never replaces the later save's success.
     assert _rows(pipeline) == [(top, True, None)]
-    assert set(graph.actions) == {"new.a"}
+    assert set(graph.actions) == {"/new.a"}
 
 
 # -- a compile of text the disk did not hold ---------------------------------

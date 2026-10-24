@@ -199,7 +199,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         self._symbol_table = SymbolTable()
         self._table_lock = threading.Lock()  # guards _symbol_table swaps
         self._include_graph = IncludeGraph()
-        self._requirement_graph = ScopedRequirementModel()
+        self._requirement_graph = ScopedRequirementModel(self._workspace_root)
         self._file_export_imports: Dict[str, ExportImportInfo] = {}
         self._exports_lock = threading.Lock()
         self._index_errors: List[Dict[str, str]] = []
@@ -314,13 +314,16 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
     def replace_requirement_graph(self, graph: ScopedRequirementModel) -> None:
         """Make *graph* the requirement graph, carrying every test's compile set.
 
-        The graph it replaces hands *graph* each test's compile-found actions
-        and passes on any recorded later, so a compile that took the old graph
-        just before the replacement still reaches this one.
+        *graph* names its nodes by this workspace's protocols, a graph loaded
+        from a stored index included. The graph it replaces hands *graph* each
+        test's compile-found actions and passes on any recorded later, so a
+        compile that took the old graph just before the replacement still
+        reaches this one.
 
         Args:
             graph: The graph that replaces the current one.
         """
+        graph.set_workspace_root(self._workspace_root)
         self._requirement_graph.hand_over_compile_found(graph)
         self._requirement_graph = graph
 

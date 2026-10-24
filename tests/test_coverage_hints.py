@@ -20,25 +20,27 @@ def _make_graph_with_unguarded_action():
     g = RequirementGraph()
     g.add_action(
         ActionNode(
-            id="send",
+            id="/send",
             name="send",
             qualified_name="send",
             file=FILEPATH,
             line=10,
+            protocol="",
         )
     )
     g.add_state_var(
         StateVarNode(
-            id="sent_pkt",
+            id="/sent_pkt",
             name="sent_pkt",
             qualified_name="sent_pkt",
             file=FILEPATH,
             line=5,
             is_relation=True,
+            protocol="",
         )
     )
     # Write edge: line 12 inside action send's body
-    g.add_edge(f"{FILEPATH}:12:write:sent_pkt", EdgeType.WRITES, "sent_pkt")
+    g.add_edge(f"{FILEPATH}:12:write:sent_pkt", EdgeType.WRITES, "/sent_pkt")
     return g
 
 
@@ -56,8 +58,8 @@ def _make_graph_with_guarded_action():
         mixin_kind="before",
     )
     g.add_requirement(req)
-    g.add_edge(req.id, EdgeType.CONSTRAINS, "send")
-    g.add_edge(req.id, EdgeType.READS, "sent_pkt")
+    g.add_edge(req.id, EdgeType.CONSTRAINS, "/send")
+    g.add_edge(req.id, EdgeType.READS, "/sent_pkt")
     return g
 
 
@@ -84,7 +86,7 @@ def test_duplicate_writes_deduplicated():
     """A var written twice in one action appears once in the action-centric message."""
     g = _make_graph_with_unguarded_action()
     # Add a second write of 'sent_pkt' at a different line in the same action
-    g.add_edge(f"{FILEPATH}:14:write:sent_pkt", EdgeType.WRITES, "sent_pkt")
+    g.add_edge(f"{FILEPATH}:14:write:sent_pkt", EdgeType.WRITES, "/sent_pkt")
     hints = compute_coverage_hints(g, FILEPATH)
     # Section 2b emits action-centric hints; filter by action name in message.
     action_hints = [
@@ -110,45 +112,49 @@ def test_multiple_actions_line_bucketing():
     g = RequirementGraph()
     g.add_action(
         ActionNode(
-            id="alpha",
+            id="/alpha",
             name="alpha",
             qualified_name="alpha",
             file=FILEPATH,
             line=5,
+            protocol="",
         )
     )
     g.add_action(
         ActionNode(
-            id="beta",
+            id="/beta",
             name="beta",
             qualified_name="beta",
             file=FILEPATH,
             line=20,
+            protocol="",
         )
     )
     g.add_state_var(
         StateVarNode(
-            id="var_a",
+            id="/var_a",
             name="var_a",
             qualified_name="var_a",
             file=FILEPATH,
             line=2,
             is_relation=True,
+            protocol="",
         )
     )
     g.add_state_var(
         StateVarNode(
-            id="var_b",
+            id="/var_b",
             name="var_b",
             qualified_name="var_b",
             file=FILEPATH,
             line=3,
             is_relation=True,
+            protocol="",
         )
     )
     # var_a written at line 10 (inside alpha), var_b at line 25 (inside beta)
-    g.add_edge(f"{FILEPATH}:10:write:var_a", EdgeType.WRITES, "var_a")
-    g.add_edge(f"{FILEPATH}:25:write:var_b", EdgeType.WRITES, "var_b")
+    g.add_edge(f"{FILEPATH}:10:write:var_a", EdgeType.WRITES, "/var_a")
+    g.add_edge(f"{FILEPATH}:25:write:var_b", EdgeType.WRITES, "/var_b")
 
     hints = compute_coverage_hints(g, FILEPATH)
     # Section 2b emits action-centric hints; filter by action name in message.
@@ -238,12 +244,13 @@ def test_var_centric_fires_for_writes_outside_in_file_actions():
     g = RequirementGraph()
     g.add_state_var(
         StateVarNode(
-            id="shared_state",
+            id="/shared_state",
             name="shared_state",
             qualified_name="shared_state",
             file=FILEPATH,
             line=4,
             is_relation=True,
+            protocol="",
         )
     )
     # Action declared in a DIFFERENT file. The action-centric loop only
@@ -251,17 +258,18 @@ def test_var_centric_fires_for_writes_outside_in_file_actions():
     OTHER_FILE = "/fake/other.ivy"
     g.add_action(
         ActionNode(
-            id="cross_file_writer",
+            id="/cross_file_writer",
             name="cross_file_writer",
             qualified_name="cross_file_writer",
             file=OTHER_FILE,
             line=20,
+            protocol="",
         )
     )
     # Write edge attributed to the OTHER file at line 22. Even if the
     # action-centric loop ran on FILEPATH, the source prefix wouldn't
     # match `FILEPATH:` so the write wouldn't be bucketed.
-    g.add_edge(f"{OTHER_FILE}:22:write:shared_state", EdgeType.WRITES, "shared_state")
+    g.add_edge(f"{OTHER_FILE}:22:write:shared_state", EdgeType.WRITES, "/shared_state")
 
     hints = compute_coverage_hints(g, FILEPATH)
     unguarded = [h for h in hints if h.code == "ivy.action.unguardedWrite"]
@@ -287,13 +295,14 @@ def test_range_precision_no_monitor_with_columns():
     g = RequirementGraph()
     g.add_action(
         ActionNode(
-            id="send",
+            id="/send",
             name="send",
             qualified_name="send",
             file=FILEPATH,
             line=10,
             start_col=4,
             end_col=8,
+            protocol="",
         )
     )
     hints = compute_coverage_hints(g, FILEPATH)
@@ -309,11 +318,12 @@ def test_range_precision_no_monitor_falls_back_when_columns_zero():
     g = RequirementGraph()
     g.add_action(
         ActionNode(
-            id="send",
+            id="/send",
             name="send",
             qualified_name="send",
             file=FILEPATH,
             line=10,
+            protocol="",
             # start_col=0, end_col=0 (defaults)
         )
     )
@@ -330,13 +340,14 @@ def test_range_precision_unused_state_var_with_columns():
     g = RequirementGraph()
     g.add_state_var(
         StateVarNode(
-            id="orphan",
+            id="/orphan",
             name="orphan",
             qualified_name="orphan",
             file=FILEPATH,
             line=5,
             start_col=9,
             end_col=15,
+            protocol="",
         )
     )
     hints = compute_coverage_hints(g, FILEPATH)
@@ -358,13 +369,14 @@ def test_lsp_boundary_preserves_coverage_hint_precise_range():
     g = RequirementGraph()
     g.add_action(
         ActionNode(
-            id="send",
+            id="/send",
             name="send",
             qualified_name="send",
             file=FILEPATH,
             line=1,
             start_col=4,
             end_col=8,
+            protocol="",
         )
     )
 
@@ -409,11 +421,12 @@ def test_range_precision_dead_guard_uses_req_col():
     g = RequirementGraph()
     g.add_action(
         ActionNode(
-            id="dead",
+            id="/dead",
             name="dead",
             qualified_name="dead",
             file=FILEPATH,
             line=5,
+            protocol="",
         )
     )
     req = RequirementNode(
@@ -428,7 +441,7 @@ def test_range_precision_dead_guard_uses_req_col():
         end_col=20,
     )
     g.add_requirement(req)
-    g.add_edge(req.id, EdgeType.CONSTRAINS, "dead")
+    g.add_edge(req.id, EdgeType.CONSTRAINS, "/dead")
     hints = compute_coverage_hints(g, FILEPATH)
     h = next(d for d in hints if d.code == "ivy.require.deadGuard")
     assert h.line == 7

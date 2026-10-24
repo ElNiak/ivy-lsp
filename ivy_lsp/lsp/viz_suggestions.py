@@ -41,7 +41,9 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
 
         if action_name:
             # --- Action-specific suggestions ---
-            reqs = snap.get_requirements_for_action(action_name)
+            # The name is looked up in the open document's protocol.
+            action_id = graph.node_id_for(file_path, action_name)
+            reqs = snap.get_requirements_for_action(action_id)
             seen_vars: Set[str] = set()
             for req in reqs:
                 for etype, target_id in snap.outgoing.get(req.id, []):
@@ -65,6 +67,7 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                             "type": "state_var",
                             "name": var_node.name,
                             "qualifiedName": var_node.qualified_name,
+                            "protocol": var_node.protocol,
                             "file": var_node.file,
                             "reason": (
                                 f"Used by related requirements but not yet "
@@ -74,7 +77,7 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                         }
                     )
 
-            written_vars = snap.get_state_vars_written_by_action(action_name)
+            written_vars = snap.get_state_vars_written_by_action(action_id)
             for sv in written_vars:
                 guarded = any(
                     etype == EdgeType.READS and target == sv.id
@@ -86,6 +89,7 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                         {
                             "type": "missing_guard",
                             "name": sv.name,
+                            "protocol": sv.protocol,
                             "file": sv.file,
                             "reason": (
                                 f"State var '{sv.name}' is written by "
@@ -122,6 +126,7 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                         {
                             "type": "uncovered_action",
                             "name": action_node.name,
+                            "protocol": action_node.protocol,
                             "file": action_node.file,
                             "reason": (
                                 f"Action '{action_node.name}' has no monitor "
@@ -143,6 +148,7 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                         {
                             "type": "unguarded_state",
                             "name": sv_node.name,
+                            "protocol": sv_node.protocol,
                             "file": sv_node.file,
                             "reason": (
                                 f"State var '{sv_node.name}' is never read "

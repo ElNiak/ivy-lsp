@@ -40,6 +40,7 @@ from ivy_lsp.core.analysis.requirement_graph import (
     PropertyNode,
     RequirementNode,
     StateVarNode,
+    node_id,
 )
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.lsp.viz_graphs import (
@@ -81,11 +82,12 @@ def _build_graph_with_many_transitions(n_read: int = 23, n_write: int = 23):
     graph.add_file_requirements("/test/big.ivy", [req])
     graph.add_action(
         ActionNode(
-            id="big_act",
+            id="/big_act",
             name="big_act",
             qualified_name="big.big_act",
             file="/test/big.ivy",
             line=1,
+            protocol="",
         )
     )
     for prefix, count, etype in (
@@ -96,15 +98,16 @@ def _build_graph_with_many_transitions(n_read: int = 23, n_write: int = 23):
             var = f"{prefix}{i}"
             graph.add_state_var(
                 StateVarNode(
-                    id=var,
+                    id=node_id("", var),
                     name=var,
                     qualified_name=f"big.{var}",
                     file="/test/big.ivy",
                     line=10 + i,
                     is_relation=False,
+                    protocol="",
                 )
             )
-            graph.add_edge(req.id, etype, var)
+            graph.add_edge(req.id, etype, node_id("", var))
     return graph
 
 
@@ -137,26 +140,28 @@ def _build_graph_with_many_edges(n_writers: int = 23, n_readers: int = 23):
     for req in reqs:
         graph.add_action(
             ActionNode(
-                id=req.monitor_action,
+                id=node_id("", req.monitor_action),
                 name=req.monitor_action,
                 qualified_name=f"many.{req.monitor_action}",
                 file="/test/many.ivy",
                 line=req.line,
+                protocol="",
             )
         )
     graph.add_state_var(
         StateVarNode(
-            id="shared",
+            id="/shared",
             name="shared",
             qualified_name="many.shared",
             file="/test/many.ivy",
             line=1,
             is_relation=False,
+            protocol="",
         )
     )
     for req in reqs:
         etype = EdgeType.WRITES if req.kind == "ensure" else EdgeType.READS
-        graph.add_edge(req.id, etype, "shared")
+        graph.add_edge(req.id, etype, "/shared")
     return graph
 
 
@@ -176,25 +181,27 @@ def _build_graph_with_three_read_vars():
     graph.add_file_requirements("/test/three.ivy", [req])
     graph.add_action(
         ActionNode(
-            id="check_abc",
+            id="/check_abc",
             name="check_abc",
             qualified_name="three.check_abc",
             file="/test/three.ivy",
             line=1,
+            protocol="",
         )
     )
     for i, var in enumerate(("a", "b", "c")):
         graph.add_state_var(
             StateVarNode(
-                id=var,
+                id=node_id("", var),
                 name=var,
                 qualified_name=f"three.{var}",
                 file="/test/three.ivy",
                 line=10 + i,
                 is_relation=False,
+                protocol="",
             )
         )
-        graph.add_edge(req.id, EdgeType.READS, var)
+        graph.add_edge(req.id, EdgeType.READS, node_id("", var))
     return graph
 
 
@@ -232,30 +239,37 @@ def _build_graph_with_out_of_scope_writer():
     graph.add_file_requirements(out_file, [r_out])
     graph.add_action(
         ActionNode(
-            id="in_act", name="in_act", qualified_name="p.in_act", file=in_file, line=4
+            id="/in_act",
+            name="in_act",
+            qualified_name="p.in_act",
+            file=in_file,
+            line=4,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="out_act",
+            id="/out_act",
             name="out_act",
             qualified_name="q.out_act",
             file=out_file,
             line=8,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="shared",
+            id="/shared",
             name="shared",
             qualified_name="p.shared",
             file=in_file,
             line=1,
             is_relation=False,
+            protocol="",
         )
     )
-    graph.add_edge(r_in.id, EdgeType.READS, "shared")
-    graph.add_edge(r_out.id, EdgeType.WRITES, "shared")
+    graph.add_edge(r_in.id, EdgeType.READS, "/shared")
+    graph.add_edge(r_out.id, EdgeType.WRITES, "/shared")
     return graph
 
 
@@ -301,29 +315,31 @@ def _build_rw_graph(filepath, actions, state_vars, invariants=()):
     for i, (action_id, _, _) in enumerate(actions):
         graph.add_action(
             ActionNode(
-                id=action_id,
+                id=node_id("", action_id),
                 name=action_id,
                 qualified_name=f"m.{action_id}",
                 file=filepath,
                 line=100 + i,
+                protocol="",
             )
         )
     for i, var in enumerate(state_vars):
         graph.add_state_var(
             StateVarNode(
-                id=var,
+                id=node_id("", var),
                 name=var,
                 qualified_name=f"m.{var}",
                 file=filepath,
                 line=200 + i,
                 is_relation=False,
+                protocol="",
             )
         )
     for req, (_, reads, writes) in zip(reqs, actions):
         for var in reads:
-            graph.add_edge(req.id, EdgeType.READS, var)
+            graph.add_edge(req.id, EdgeType.READS, node_id("", var))
         for var in writes:
-            graph.add_edge(req.id, EdgeType.WRITES, var)
+            graph.add_edge(req.id, EdgeType.WRITES, node_id("", var))
     for i, (prop_id, name, reads) in enumerate(invariants):
         graph.add_property(
             PropertyNode(
@@ -336,7 +352,7 @@ def _build_rw_graph(filepath, actions, state_vars, invariants=()):
             )
         )
         for var in reads:
-            graph.add_edge(prop_id, EdgeType.READS, var)
+            graph.add_edge(prop_id, EdgeType.READS, node_id("", var))
     return graph
 
 
@@ -490,11 +506,12 @@ def _build_unsorted_layers_graph():
     ):
         graph.add_action(
             ActionNode(
-                id=qualified,
+                id=node_id("", qualified),
                 name=qualified.split(".")[1],
                 qualified_name=qualified,
                 file=filepath,
                 line=1,
+                protocol="",
             )
         )
     for qualified, filepath in (
@@ -505,12 +522,13 @@ def _build_unsorted_layers_graph():
     ):
         graph.add_state_var(
             StateVarNode(
-                id=qualified,
+                id=node_id("", qualified),
                 name=qualified.split(".")[1],
                 qualified_name=qualified,
                 file=filepath,
                 line=1,
                 is_relation=False,
+                protocol="",
             )
         )
     return graph
@@ -559,24 +577,26 @@ def _build_guards_graph():
     )
     graph.add_action(
         ActionNode(
-            id="recv",
+            id="/recv",
             name="recv",
             qualified_name="g.recv",
             file="/test/guard_actions.ivy",
             line=1,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="g",
+            id="/g",
             name="g",
             qualified_name="g.g",
             file="/test/guard_actions.ivy",
             line=2,
             is_relation=False,
+            protocol="",
         )
     )
-    graph.add_edge(f"{later}:9", EdgeType.READS, "g")
+    graph.add_edge(f"{later}:9", EdgeType.READS, "/g")
     return graph
 
 
@@ -604,11 +624,12 @@ def _build_star_with_heavy_isolated_tail(n_readers=600, n_heavy=20):
         action_id = f"z_heavy_{i:02d}"
         graph.add_action(
             ActionNode(
-                id=action_id,
+                id=node_id("", action_id),
                 name=action_id,
                 qualified_name=f"heavy.{action_id}",
                 file=f"/test/heavy/{'x' * 1000}_{i:02d}.ivy",
                 line=1,
+                protocol="",
             )
         )
     return graph
@@ -681,9 +702,9 @@ class TestDependencyGraphCaps:
             server, {"includeStateVars": True, "maxItems": 2}
         )
         assert len(result["nodes"]) == 2
-        assert _ids(result) == ["conn_state", "recv_pkt"]
+        assert _ids(result) == ["/conn_state", "/recv_pkt"]
         assert len(result["edges"]) == 1
-        assert _edges(result) == [("conn_state", "recv_pkt", "reads", None)]
+        assert _edges(result) == [("/conn_state", "/recv_pkt", "reads", None)]
         assert result["total_nodes"] == 3
         assert result["total_edges"] == 3
         assert result["truncated"] is True
@@ -759,11 +780,12 @@ class TestLayeredOverviewCaps:
         graph = _build_graph()
         graph.add_action(
             ActionNode(
-                id="close_conn",
+                id="/close_conn",
                 name="close_conn",
                 qualified_name="other.close_conn",
                 file="/test/other.ivy",
                 line=3,
+                protocol="",
             )
         )
         server = _FakeServer(graph)
@@ -825,7 +847,7 @@ class TestStateMachineScope:
         result = handle_state_machine_view(
             server, {"protocolFilter": "protocol-testing/p/"}
         )
-        assert {n["id"] for n in result["nodes"]} == {"shared"}
+        assert {n["id"] for n in result["nodes"]} == {"/shared"}
         assert {t["action"] for t in result["transitions"]} == {"in_act"}
 
 
@@ -873,10 +895,10 @@ class TestDegreeRanking:
         """
         server = _FakeServer(_build_ranked_dependency_graph())
         result = handle_action_dependency_graph(server, {})
-        assert _ids(result) == ["b_writer", "a_reader", "c_reader"]
+        assert _ids(result) == ["/b_writer", "/a_reader", "/c_reader"]
         assert _edges(result) == [
-            ("b_writer", "a_reader", "shared_state", "x"),
-            ("b_writer", "c_reader", "shared_state", "x"),
+            ("/b_writer", "/a_reader", "shared_state", "x"),
+            ("/b_writer", "/c_reader", "shared_state", "x"),
         ]
 
     def test_dependency_writes_and_reads_count_under_include_state_vars(self):
@@ -887,21 +909,21 @@ class TestDegreeRanking:
         server = _FakeServer(_build_ranked_dependency_graph())
         result = handle_action_dependency_graph(server, {"includeStateVars": True})
         assert [(n["id"], n["type"]) for n in result["nodes"]] == [
-            ("a_reader", "action"),
-            ("b_writer", "action"),
-            ("x", "stateVar"),
-            ("c_reader", "action"),
-            ("y", "stateVar"),
-            ("z", "stateVar"),
+            ("/a_reader", "action"),
+            ("/b_writer", "action"),
+            ("/x", "stateVar"),
+            ("/c_reader", "action"),
+            ("/y", "stateVar"),
+            ("/z", "stateVar"),
         ]
         assert _edges(result) == [
-            ("a_reader", "y", "writes", None),
-            ("a_reader", "z", "writes", None),
-            ("b_writer", "a_reader", "shared_state", "x"),
-            ("b_writer", "x", "writes", None),
-            ("b_writer", "c_reader", "shared_state", "x"),
-            ("x", "a_reader", "reads", None),
-            ("x", "c_reader", "reads", None),
+            ("/a_reader", "/y", "writes", None),
+            ("/a_reader", "/z", "writes", None),
+            ("/b_writer", "/a_reader", "shared_state", "x"),
+            ("/b_writer", "/x", "writes", None),
+            ("/b_writer", "/c_reader", "shared_state", "x"),
+            ("/x", "/a_reader", "reads", None),
+            ("/x", "/c_reader", "reads", None),
         ]
 
     def test_an_action_and_a_state_var_sharing_an_id_rank_together(self):
@@ -913,16 +935,16 @@ class TestDegreeRanking:
         server = _FakeServer(_build_shared_id_dependency_graph())
         result = handle_action_dependency_graph(server, {"includeStateVars": True})
         assert [(n["id"], n["type"]) for n in result["nodes"]] == [
-            ("m", "action"),
-            ("m", "stateVar"),
-            ("w", "action"),
-            ("v", "stateVar"),
+            ("/m", "action"),
+            ("/m", "stateVar"),
+            ("/w", "action"),
+            ("/v", "stateVar"),
         ]
         assert _edges(result) == [
-            ("m", "w", "shared_state", "v"),
-            ("m", "v", "writes", None),
-            ("w", "m", "writes", None),
-            ("v", "w", "reads", None),
+            ("/m", "/w", "shared_state", "v"),
+            ("/m", "/v", "writes", None),
+            ("/w", "/m", "writes", None),
+            ("/v", "/w", "reads", None),
         ]
 
     def test_state_machine_self_loop_counts_once(self):
@@ -932,11 +954,11 @@ class TestDegreeRanking:
         """
         server = _FakeServer(_build_self_loop_state_graph())
         result = handle_state_machine_view(server, {})
-        assert _ids(result) == ["b", "a", "c", "d"]
+        assert _ids(result) == ["/b", "/a", "/c", "/d"]
         assert _transitions(result) == [
-            ("b", "c", "fan_act"),
-            ("b", "d", "fan_act"),
-            ("a", "a", "loop_act"),
+            ("/b", "/c", "fan_act"),
+            ("/b", "/d", "fan_act"),
+            ("/a", "/a", "loop_act"),
         ]
 
 
@@ -949,7 +971,7 @@ class TestZeroDegreeFill:
     def test_isolated_actions_appear_only_after_connected_ones(self):
         """Isolated actions inserted first come last, by (type, id), once N > 3."""
         server = _FakeServer(_build_isolated_actions_graph())
-        expected = ["w1", "r1", "r2", "m_idle", "z_idle"]
+        expected = ["/w1", "/r1", "/r2", "/m_idle", "/z_idle"]
         assert _ids(handle_action_dependency_graph(server, {})) == expected
         for n in range(1, len(expected) + 1):
             result = handle_action_dependency_graph(server, {"maxItems": n})
@@ -958,7 +980,7 @@ class TestZeroDegreeFill:
     def test_invariants_appear_only_after_states_and_by_id(self):
         """Invariants are degree 0: after both states, by id, once N > 2."""
         server = _FakeServer(_build_invariants_graph())
-        expected = ["p", "q", "/test/inv.ivy:301", "/test/inv.ivy:309"]
+        expected = ["/p", "/q", "/test/inv.ivy:301", "/test/inv.ivy:309"]
         assert _ids(handle_state_machine_view(server, {})) == expected
         for n in range(1, len(expected) + 1):
             result = handle_state_machine_view(server, {"maxItems": n})
@@ -976,8 +998,11 @@ class TestTotalsOnClosure:
         server = _FakeServer(_build_self_loop_state_graph())
         result = handle_state_machine_view(server, {"maxItems": 3})
         assert result.get("total_transitions") == 3
-        assert _ids(result) == ["b", "a", "c"]
-        assert _transitions(result) == [("b", "c", "fan_act"), ("a", "a", "loop_act")]
+        assert _ids(result) == ["/b", "/a", "/c"]
+        assert _transitions(result) == [
+            ("/b", "/c", "fan_act"),
+            ("/a", "/a", "loop_act"),
+        ]
         assert result["total_nodes"] == 4
         assert result["truncated"] is True
 
@@ -986,8 +1011,8 @@ class TestTotalsOnClosure:
         server = _FakeServer(_build_isolated_actions_graph())
         result = handle_action_dependency_graph(server, {"maxItems": 2})
         assert result.get("total_edges") == 2
-        assert _ids(result) == ["w1", "r1"]
-        assert _edges(result) == [("w1", "r1", "shared_state", "v")]
+        assert _ids(result) == ["/w1", "/r1"]
+        assert _edges(result) == [("/w1", "/r1", "shared_state", "v")]
         assert result["total_nodes"] == 5
         assert result["truncated"] is True
 
@@ -1010,11 +1035,11 @@ class TestGraphBackstop:
         )
         result = handle_action_dependency_graph(server, {**params, "maxItems": 5})
         assert "totalCount" not in result
-        assert _ids(result) == ["a_reader", "b_writer", "x"]
+        assert _ids(result) == ["/a_reader", "/b_writer", "/x"]
         assert _edges(result) == [
-            ("b_writer", "a_reader", "shared_state", "x"),
-            ("b_writer", "x", "writes", None),
-            ("x", "a_reader", "reads", None),
+            ("/b_writer", "/a_reader", "shared_state", "x"),
+            ("/b_writer", "/x", "writes", None),
+            ("/x", "/a_reader", "reads", None),
         ]
         assert result["total_nodes"] == 6
         assert result["total_edges"] == 7
@@ -1032,12 +1057,12 @@ class TestGraphBackstop:
         )
         result = handle_action_dependency_graph(server, params)
         assert "totalCount" not in result
-        assert _ids(result) == ["a_reader", "b_writer", "x", "c_reader"]
+        assert _ids(result) == ["/a_reader", "/b_writer", "/x", "/c_reader"]
         assert _edges(result) == [
-            ("b_writer", "a_reader", "shared_state", "x"),
-            ("b_writer", "x", "writes", None),
-            ("b_writer", "c_reader", "shared_state", "x"),
-            ("x", "a_reader", "reads", None),
+            ("/b_writer", "/a_reader", "shared_state", "x"),
+            ("/b_writer", "/x", "writes", None),
+            ("/b_writer", "/c_reader", "shared_state", "x"),
+            ("/x", "/a_reader", "reads", None),
         ]
         assert result["total_nodes"] == 6
         assert result["total_edges"] == 7
@@ -1059,11 +1084,11 @@ class TestGraphBackstop:
         )
         result = handle_state_machine_view(server, {})
         assert "totalCount" not in result
-        assert _ids(result) == ["a", "b", "c"]
+        assert _ids(result) == ["/a", "/b", "/c"]
         assert _transitions(result) == [
-            ("a", "a", "check_abc"),
-            ("a", "b", "check_abc"),
-            ("a", "c", "check_abc"),
+            ("/a", "/a", "check_abc"),
+            ("/a", "/b", "check_abc"),
+            ("/a", "/c", "check_abc"),
         ]
         assert "total_nodes" not in result
         assert result["total_transitions"] == 9
@@ -1087,9 +1112,9 @@ class TestGraphBackstop:
         monkeypatch.setattr(visualization_module, "MAX_RESPONSE_BYTES", limit)
         result = handle_action_dependency_graph(server, {})
         assert "totalCount" not in result
-        readers = [f"r{i:03d}" for i in range(559)]
-        assert _ids(result) == ["hub", *readers]
-        assert _edges(result) == [("hub", r, "shared_state", "v") for r in readers]
+        readers = [f"/r{i:03d}" for i in range(559)]
+        assert _ids(result) == ["/hub", *readers]
+        assert _edges(result) == [("/hub", r, "shared_state", "v") for r in readers]
         assert len(result["edges"]) > 500
         assert result["total_nodes"] == 621
         assert result["total_edges"] == 600
@@ -1106,9 +1131,9 @@ class TestGraphBackstop:
         )
         result = handle_state_machine_view(server, {"maxItems": 0})
         assert "totalCount" not in result
-        assert _ids(result) == ["a", "b", "c"]
+        assert _ids(result) == ["/a", "/b", "/c"]
         assert _transitions(result) == [
-            (source, target, "check_abc")
+            (f"/{source}", f"/{target}", "check_abc")
             for source in "abc"
             for target in "abc"
             if (source, target) != ("c", "c")
@@ -1148,11 +1173,11 @@ class TestBackstopOnNonMonotoneSizes:
         monkeypatch.setattr(visualization_module, "MAX_RESPONSE_BYTES", sizes[3])
         result = handle_state_machine_view(server, params)
         assert "totalCount" not in result
-        assert _ids(result) == ["A", "B", "C"]
+        assert _ids(result) == ["/A", "/B", "/C"]
         assert _transitions(result) == [
-            ("A", "B", "act_p"),
-            ("A", "C", "act_l1"),
-            ("A", "C", "act_l2"),
+            ("/A", "/B", "act_p"),
+            ("/A", "/C", "act_l1"),
+            ("/A", "/C", "act_l2"),
         ]
         assert "total_nodes" not in result
         assert result["total_transitions"] == 4
@@ -1280,29 +1305,29 @@ class TestOrderIndependentOfHashSeed:
         for output in outputs:
             result = json.loads(output)
             assert _ids(result) == [
-                "w_a",
-                "s1",
-                "r_a",
-                "r_b",
-                "r_c",
-                "w_b",
-                "alpha",
-                "zeta",
+                "/w_a",
+                "/s1",
+                "/r_a",
+                "/r_b",
+                "/r_c",
+                "/w_b",
+                "/alpha",
+                "/zeta",
             ]
             assert _edges(result) == [
-                ("w_a", "s1", "writes", None),
-                ("w_a", "r_a", "shared_state", "alpha"),
-                ("w_a", "r_b", "shared_state", "s1"),
-                ("w_a", "r_c", "shared_state", "s1"),
-                ("w_a", "alpha", "writes", None),
-                ("w_a", "zeta", "writes", None),
-                ("s1", "r_b", "reads", None),
-                ("s1", "r_c", "reads", None),
-                ("w_b", "s1", "writes", None),
-                ("w_b", "r_b", "shared_state", "s1"),
-                ("w_b", "r_c", "shared_state", "s1"),
-                ("alpha", "r_a", "reads", None),
-                ("zeta", "r_a", "reads", None),
+                ("/w_a", "/s1", "writes", None),
+                ("/w_a", "/r_a", "shared_state", "alpha"),
+                ("/w_a", "/r_b", "shared_state", "s1"),
+                ("/w_a", "/r_c", "shared_state", "s1"),
+                ("/w_a", "/alpha", "writes", None),
+                ("/w_a", "/zeta", "writes", None),
+                ("/s1", "/r_b", "reads", None),
+                ("/s1", "/r_c", "reads", None),
+                ("/w_b", "/s1", "writes", None),
+                ("/w_b", "/r_b", "shared_state", "s1"),
+                ("/w_b", "/r_c", "shared_state", "s1"),
+                ("/alpha", "/r_a", "reads", None),
+                ("/zeta", "/r_a", "reads", None),
             ]
 
     def test_state_machine(self):
@@ -1313,15 +1338,22 @@ class TestOrderIndependentOfHashSeed:
         assert outputs[0] == outputs[1]
         for output in outputs:
             result = json.loads(output)
-            assert _ids(result) == ["s", "p", "t", "q", "r", "/test/seed_sm.ivy:300"]
+            assert _ids(result) == [
+                "/s",
+                "/p",
+                "/t",
+                "/q",
+                "/r",
+                "/test/seed_sm.ivy:300",
+            ]
             assert _transitions(result) == [
-                ("s", "p", "act_y"),
-                ("p", "s", "act_x"),
-                ("p", "t", "act_x"),
-                ("q", "s", "act_x"),
-                ("q", "t", "act_x"),
-                ("r", "s", "act_x"),
-                ("r", "t", "act_x"),
+                ("/s", "/p", "act_y"),
+                ("/p", "/s", "act_x"),
+                ("/p", "/t", "act_x"),
+                ("/q", "/s", "act_x"),
+                ("/q", "/t", "act_x"),
+                ("/r", "/s", "act_x"),
+                ("/r", "/t", "act_x"),
             ]
 
     def test_layers(self):
@@ -1420,8 +1452,8 @@ class TestGuardsInSourceOrder:
         result = handle_state_machine_view(server, {})
         assert result["transitions"] == [
             {
-                "source": "g",
-                "target": "g",
+                "source": "/g",
+                "target": "/g",
                 "action": "recv",
                 "guards": ["a20_aa", "a20_zz", "b5_col0", "b5_col8", "b9_guard"],
             }

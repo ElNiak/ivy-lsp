@@ -300,9 +300,14 @@ class ScopedRequirementModel(RequirementGraph):
     scoped query methods that filter by test scope.
     """
 
-    def __init__(self) -> None:
-        """Initialize with empty test scopes and caches."""
-        super().__init__()
+    def __init__(self, workspace_root: Optional[str] = None) -> None:
+        """Initialize with empty test scopes and caches.
+
+        Args:
+            workspace_root: The workspace whose protocols name the nodes
+                (``RequirementGraph``).
+        """
+        super().__init__(workspace_root)
         self._test_scopes: Dict[str, TestScope] = {}
         self._file_to_tests: Dict[str, Set[str]] = defaultdict(set)
         self._active_test: Optional[str] = None

@@ -146,6 +146,7 @@ def handle_coverage_gaps(
                     {
                         "name": var_node.name,
                         "qualifiedName": var_node.qualified_name,
+                        "protocol": var_node.protocol,
                         "file": var_node.file,
                         "line": var_node.line,
                         "isWritten": is_written,
@@ -169,14 +170,18 @@ def handle_coverage_gaps(
             )
 
         # -- Orphan requirements --------------------------------------------
-        # Judged against every action in the graph, whatever the view holds.
+        # Judged against every action of the requirement's own protocol in the
+        # graph, whatever the view holds.
         orphans: List[dict] = []
         held_requirements = 0
         for req in snap.requirements.values():
             if not held(req.file):
                 continue
             held_requirements += 1
-            if req.monitor_action and req.monitor_action not in snap.actions:
+            if (
+                req.monitor_action
+                and graph.node_id_for(req.file, req.monitor_action) not in snap.actions
+            ):
                 orphans.append(
                     {
                         "id": req.id,

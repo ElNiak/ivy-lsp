@@ -35,35 +35,38 @@ def _build_hint_graph():
     graph.add_file_requirements("/test/quic.ivy", [r1])
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
     # Action with no monitors
     graph.add_action(
         ActionNode(
-            id="idle",
+            id="/idle",
             name="idle",
             qualified_name="quic.idle",
             file="/test/quic.ivy",
             line=30,
+            protocol="",
         )
     )
     # State var written but not guarded
     graph.add_state_var(
         StateVarNode(
-            id="pkt_count",
+            id="/pkt_count",
             name="pkt_count",
             qualified_name="quic.pkt_count",
             file="/test/quic.ivy",
             line=4,
             is_relation=False,
+            protocol="",
         )
     )
-    graph.add_edge(r1.id, EdgeType.WRITES, "pkt_count")
+    graph.add_edge(r1.id, EdgeType.WRITES, "/pkt_count")
     return graph
 
 
@@ -127,7 +130,7 @@ class TestComputeCoverageHints:
         """A state var that is read by a requirement should not be flagged."""
         graph = _build_hint_graph()
         # Add a READS edge so pkt_count becomes guarded
-        graph.add_edge("/test/quic.ivy:12", EdgeType.READS, "pkt_count")
+        graph.add_edge("/test/quic.ivy:12", EdgeType.READS, "/pkt_count")
         result = compute_coverage_hints(graph, "/test/quic.ivy")
         messages = [h.message for h in result]
         assert not any("pkt_count" in m and "written" in m.lower() for m in messages)
@@ -148,11 +151,12 @@ def test_dead_guard_detected():
     graph.add_file_requirements("/test/frame.ivy", [r1])
     graph.add_action(
         ActionNode(
-            id="frame.handle",
+            id="/frame.handle",
             name="handle",
             qualified_name="frame.handle",
             file="/test/frame.ivy",
             line=8,
+            protocol="",
         )
     )
     hints = compute_coverage_hints(graph, "/test/frame.ivy")
@@ -180,11 +184,12 @@ def test_normal_require_not_flagged_as_dead():
     graph.add_file_requirements("/test/quic.ivy", [r1])
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=3,
+            protocol="",
         )
     )
     hints = compute_coverage_hints(graph, "/test/quic.ivy")
@@ -209,35 +214,38 @@ def test_unused_state_var_detected():
     graph.add_file_requirements("/test/quic.ivy", [r1])
     graph.add_state_var(
         StateVarNode(
-            id="orphaned_var",
+            id="/orphaned_var",
             name="orphaned_var",
             qualified_name="quic.orphaned_var",
             file="/test/quic.ivy",
             line=20,
             is_relation=True,
+            protocol="",
         )
     )
     # Add a used var for contrast
     graph.add_state_var(
         StateVarNode(
-            id="pkt_count",
+            id="/pkt_count",
             name="pkt_count",
             qualified_name="quic.pkt_count",
             file="/test/quic.ivy",
             line=22,
             is_relation=True,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=28,
+            protocol="",
         )
     )
-    known_vars = {"orphaned_var", "pkt_count"}
+    known_vars = {"": {"orphaned_var", "pkt_count"}}
     graph.wire_state_var_edges(known_vars)
 
     hints = compute_coverage_hints(graph, "/test/quic.ivy")
@@ -311,11 +319,12 @@ def test_orphaned_hook_detected():
     # Add a real action with correct spelling
     graph.add_action(
         ActionNode(
-            id="send_ack_eliciting_packet",
+            id="/send_ack_eliciting_packet",
             name="send_ack_eliciting_packet",
             qualified_name="quic.send_ack_eliciting_packet",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
     # populate_actions_from_symbols backfills the typo'd action
@@ -344,11 +353,12 @@ def test_valid_monitor_not_flagged():
     # Action added after requirements so remove_file doesn't wipe it
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/test/quic.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.populate_actions_from_symbols([])

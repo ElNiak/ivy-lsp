@@ -24,6 +24,7 @@ from ivy_lsp.core.analysis.requirement_graph import (
     EdgeType,
     RequirementNode,
     StateVarNode,
+    node_id,
 )
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.compilation.graph_enrichment import enrich_requirement_graph
@@ -50,7 +51,14 @@ def _compile(
 
 
 def _parsed(name: str, file: str = MODULE, line: int = 7) -> ActionNode:
-    return ActionNode(id=name, name=name, qualified_name=name, file=file, line=line)
+    return ActionNode(
+        id=node_id("", name),
+        name=name,
+        qualified_name=name,
+        file=file,
+        line=line,
+        protocol="",
+    )
 
 
 def _symbol(name: str, file: str = MODULE, line: int = 7) -> SimpleNamespace:
@@ -79,8 +87,8 @@ class TestATestsCompileFoundActionsAreKept:
 
         graph.add_file_requirements(TEST_A, [])
 
-        assert {"ext:a", "ext:b"} <= set(graph.actions)
-        assert graph.compile_found_ids() == frozenset({"ext:a", "ext:b"})
+        assert {"/ext:a", "/ext:b"} <= set(graph.actions)
+        assert graph.compile_found_ids() == frozenset({"/ext:a", "/ext:b"})
 
     def test_removing_the_tests_rows_keeps_them(self):
         graph = ScopedRequirementModel()
@@ -88,8 +96,8 @@ class TestATestsCompileFoundActionsAreKept:
 
         graph.remove_file(TEST_A)
 
-        assert graph.actions["ext:a"].file == TEST_A
-        assert graph.actions["ext:a"].line == 0
+        assert graph.actions["/ext:a"].file == TEST_A
+        assert graph.actions["/ext:a"].line == 0
 
     def test_removing_the_tests_rows_still_removes_its_parsed_actions(self):
         graph = ScopedRequirementModel()
@@ -98,8 +106,8 @@ class TestATestsCompileFoundActionsAreKept:
 
         graph.remove_file(TEST_A)
 
-        assert "own" not in graph.actions
-        assert "ext:a" in graph.actions
+        assert "/own" not in graph.actions
+        assert "/ext:a" in graph.actions
 
 
 class TestANewerCompileReplacesTheSet:
@@ -109,8 +117,8 @@ class TestANewerCompileReplacesTheSet:
 
         enrich_requirement_graph(graph, _compile(TEST_A, ["ext:b", "ext:c"], 2))
 
-        assert graph.compile_found_ids() == frozenset({"ext:b", "ext:c"})
-        assert "ext:a" not in graph.actions
+        assert graph.compile_found_ids() == frozenset({"/ext:b", "/ext:c"})
+        assert "/ext:a" not in graph.actions
 
     def test_an_older_compile_changes_nothing(self):
         graph = ScopedRequirementModel()
@@ -118,7 +126,7 @@ class TestANewerCompileReplacesTheSet:
 
         enrich_requirement_graph(graph, _compile(TEST_A, ["ext:old"], 1))
 
-        assert graph.compile_found_ids() == frozenset({"ext:new"})
+        assert graph.compile_found_ids() == frozenset({"/ext:new"})
 
     def test_a_compile_delivered_without_an_order_replaces_the_set(self):
         graph = ScopedRequirementModel()
@@ -126,7 +134,7 @@ class TestANewerCompileReplacesTheSet:
 
         enrich_requirement_graph(graph, _compile(TEST_A, ["ext:unordered"], None))
 
-        assert graph.compile_found_ids() == frozenset({"ext:unordered"})
+        assert graph.compile_found_ids() == frozenset({"/ext:unordered"})
 
     def test_a_failed_compile_keeps_the_last_set(self):
         graph = ScopedRequirementModel()
@@ -134,7 +142,7 @@ class TestANewerCompileReplacesTheSet:
 
         enrich_requirement_graph(graph, _compile(TEST_A, [], 2, success=False))
 
-        assert graph.compile_found_ids() == frozenset({"ext:a"})
+        assert graph.compile_found_ids() == frozenset({"/ext:a"})
 
     def test_another_tests_compile_leaves_the_set_alone(self):
         graph = ScopedRequirementModel()
@@ -142,7 +150,7 @@ class TestANewerCompileReplacesTheSet:
 
         enrich_requirement_graph(graph, _compile(TEST_B, ["ext:b"], 1))
 
-        assert graph.compile_found_ids() == frozenset({"ext:a", "ext:b"})
+        assert graph.compile_found_ids() == frozenset({"/ext:a", "/ext:b"})
 
 
 class TestAParsedActionOfTheSameNameWins:
@@ -152,8 +160,8 @@ class TestAParsedActionOfTheSameNameWins:
 
         enrich_requirement_graph(graph, _compile(TEST_A, ["shared"], 1))
 
-        assert graph.actions["shared"].file == MODULE
-        assert "shared" not in graph.compile_found_ids()
+        assert graph.actions["/shared"].file == MODULE
+        assert "/shared" not in graph.compile_found_ids()
 
     def test_a_parse_that_lands_second_replaces_the_compile_node(self):
         graph = ScopedRequirementModel()
@@ -161,9 +169,9 @@ class TestAParsedActionOfTheSameNameWins:
 
         graph.add_action(_parsed("shared"))
 
-        assert graph.actions["shared"].file == MODULE
-        assert graph.actions["shared"].line == 7
-        assert "shared" not in graph.compile_found_ids()
+        assert graph.actions["/shared"].file == MODULE
+        assert graph.actions["/shared"].line == 7
+        assert "/shared" not in graph.compile_found_ids()
 
     def test_a_symbol_the_wiring_adds_replaces_the_compile_node(self):
         graph = ScopedRequirementModel()
@@ -171,8 +179,8 @@ class TestAParsedActionOfTheSameNameWins:
 
         graph.populate_actions_from_symbols([_symbol("shared", line=3)])
 
-        assert graph.actions["shared"].file == MODULE
-        assert graph.actions["shared"].line == 3
+        assert graph.actions["/shared"].file == MODULE
+        assert graph.actions["/shared"].line == 3
 
     def test_a_monitors_stand_in_replaces_the_compile_node(self):
         graph = ScopedRequirementModel()
@@ -181,9 +189,9 @@ class TestAParsedActionOfTheSameNameWins:
 
         graph.populate_actions_from_symbols([])
 
-        assert graph.actions["watched"].file == MODULE
-        assert graph.actions["watched"].line == 12
-        assert "watched" not in graph.compile_found_ids()
+        assert graph.actions["/watched"].file == MODULE
+        assert graph.actions["/watched"].line == 12
+        assert "/watched" not in graph.compile_found_ids()
 
     def test_adding_a_stand_in_if_absent_replaces_the_compile_node(self):
         graph = ScopedRequirementModel()
@@ -191,7 +199,7 @@ class TestAParsedActionOfTheSameNameWins:
 
         graph.add_action_if_absent(_parsed("watched", line=12))
 
-        assert graph.actions["watched"].file == MODULE
+        assert graph.actions["/watched"].file == MODULE
 
     def test_the_compile_node_returns_when_the_parsed_one_goes(self):
         graph = ScopedRequirementModel()
@@ -200,9 +208,9 @@ class TestAParsedActionOfTheSameNameWins:
 
         graph.remove_file(MODULE)
 
-        assert graph.actions["shared"].file == TEST_A
-        assert graph.actions["shared"].line == 0
-        assert "shared" in graph.compile_found_ids()
+        assert graph.actions["/shared"].file == TEST_A
+        assert graph.actions["/shared"].line == 0
+        assert "/shared" in graph.compile_found_ids()
 
 
 class TestAnActionSeveralTestsCompilesFind:
@@ -213,7 +221,7 @@ class TestAnActionSeveralTestsCompilesFind:
 
         enrich_requirement_graph(graph, _compile(TEST_A, [], 2))
 
-        assert graph.actions["ext:shared"].file == TEST_B
+        assert graph.actions["/ext:shared"].file == TEST_B
 
     def test_it_names_the_first_test_by_path_whichever_delivered_first(self):
         graph = ScopedRequirementModel()
@@ -221,7 +229,7 @@ class TestAnActionSeveralTestsCompilesFind:
 
         enrich_requirement_graph(graph, _compile(TEST_A, ["ext:shared"], 1))
 
-        assert graph.actions["ext:shared"].file == TEST_A
+        assert graph.actions["/ext:shared"].file == TEST_A
 
     def test_it_goes_when_no_test_holds_it(self):
         graph = ScopedRequirementModel()
@@ -231,7 +239,7 @@ class TestAnActionSeveralTestsCompilesFind:
         enrich_requirement_graph(graph, _compile(TEST_A, [], 2))
         enrich_requirement_graph(graph, _compile(TEST_B, [], 2))
 
-        assert "ext:shared" not in graph.actions
+        assert "/ext:shared" not in graph.actions
         assert graph.compile_found_ids() == frozenset()
 
 
@@ -243,8 +251,8 @@ class TestForgettingTheSets:
 
         graph.drop_compile_found(TEST_A)
 
-        assert graph.compile_found_ids() == frozenset({"ext:b", "ext:shared"})
-        assert graph.actions["ext:shared"].file == TEST_B
+        assert graph.compile_found_ids() == frozenset({"/ext:b", "/ext:shared"})
+        assert graph.actions["/ext:shared"].file == TEST_B
 
     def test_dropping_every_set_leaves_the_parsed_actions(self):
         graph = ScopedRequirementModel()
@@ -254,7 +262,7 @@ class TestForgettingTheSets:
 
         graph.drop_compile_found()
 
-        assert set(graph.actions) == {"own"}
+        assert set(graph.actions) == {"/own"}
         assert graph.compile_found_ids() == frozenset()
 
     def test_a_compile_after_a_drop_starts_a_new_set_whatever_its_order(self):
@@ -264,7 +272,7 @@ class TestForgettingTheSets:
 
         enrich_requirement_graph(graph, _compile(TEST_A, ["ext:b"], 1))
 
-        assert graph.compile_found_ids() == frozenset({"ext:b"})
+        assert graph.compile_found_ids() == frozenset({"/ext:b"})
 
 
 class TestAHandOverToTheGraphThatReplacesThisOne:
@@ -276,9 +284,9 @@ class TestAHandOverToTheGraphThatReplacesThisOne:
 
         old.hand_over_compile_found(new)
 
-        assert new.compile_found_ids() == frozenset({"ext:a", "ext:b"})
+        assert new.compile_found_ids() == frozenset({"/ext:a", "/ext:b"})
         enrich_requirement_graph(new, _compile(TEST_A, ["ext:older"], 2))
-        assert "ext:older" not in new.actions
+        assert "/ext:older" not in new.actions
 
     def test_a_parsed_action_in_the_new_graph_still_wins(self):
         old = ScopedRequirementModel()
@@ -288,7 +296,7 @@ class TestAHandOverToTheGraphThatReplacesThisOne:
 
         old.hand_over_compile_found(new)
 
-        assert new.actions["shared"].file == MODULE
+        assert new.actions["/shared"].file == MODULE
 
     def test_a_compile_recorded_on_the_old_graph_afterwards_reaches_the_new(self):
         old = ScopedRequirementModel()
@@ -297,7 +305,7 @@ class TestAHandOverToTheGraphThatReplacesThisOne:
 
         enrich_requirement_graph(old, _compile(TEST_A, ["ext:late"], 1))
 
-        assert new.compile_found_ids() == frozenset({"ext:late"})
+        assert new.compile_found_ids() == frozenset({"/ext:late"})
 
     def test_a_drop_on_the_old_graph_afterwards_reaches_the_new(self):
         old = ScopedRequirementModel()
@@ -319,10 +327,10 @@ class TestTheSetsAreNeverStored:
 
         loaded = pickle.loads(pickle.dumps(graph))
 
-        assert set(loaded.actions) == {"own"}
+        assert set(loaded.actions) == {"/own"}
         assert loaded.compile_found_ids() == frozenset()
-        assert set(loaded.snapshot().actions) == {"own"}
-        assert set(graph.actions) == {"own", "ext:a"}
+        assert set(loaded.snapshot().actions) == {"/own"}
+        assert set(graph.actions) == {"/own", "/ext:a"}
 
     def test_the_snapshot_names_the_compile_found_actions(self):
         graph = ScopedRequirementModel()
@@ -331,8 +339,8 @@ class TestTheSetsAreNeverStored:
 
         snap = graph.snapshot()
 
-        assert set(snap.actions) == {"own", "ext:a"}
-        assert snap.compile_found_ids == frozenset({"ext:a"})
+        assert set(snap.actions) == {"/own", "/ext:a"}
+        assert snap.compile_found_ids == frozenset({"/ext:a"})
 
 
 class _Server:
@@ -348,7 +356,12 @@ def _compiled_test_graph() -> ScopedRequirementModel:
     graph.add_action(_parsed("own_step", file=TEST_A, line=10))
     graph.add_state_var(
         StateVarNode(
-            id="var_v", name="var_v", qualified_name="var_v", file=TEST_A, line=2
+            id="/var_v",
+            name="var_v",
+            qualified_name="var_v",
+            file=TEST_A,
+            line=2,
+            protocol="",
         )
     )
     enrich_requirement_graph(graph, _compile(TEST_A, ["ext:lib.append"], 1))

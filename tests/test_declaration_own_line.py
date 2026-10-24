@@ -212,7 +212,13 @@ def test_code_lenses_open_on_their_declaration():
     graph = RequirementGraph()
     graph.add_state_var(
         StateVarNode(
-            id="up", name="up", qualified_name="up", file=PATH, line=0, is_relation=True
+            id="/up",
+            name="up",
+            qualified_name="up",
+            file=PATH,
+            line=0,
+            is_relation=True,
+            protocol="",
         )
     )
     requirement = RequirementNode(
@@ -226,8 +232,8 @@ def test_code_lenses_open_on_their_declaration():
         mixin_kind="before",
     )
     graph.add_requirement(requirement)
-    graph.add_edge(requirement.id, EdgeType.CONSTRAINS, "send")
-    graph.add_edge(requirement.id, EdgeType.READS, "up")
+    graph.add_edge(requirement.id, EdgeType.CONSTRAINS, "/send")
+    graph.add_edge(requirement.id, EdgeType.READS, "/up")
     invariant = PropertyNode(
         id=f"{PATH}:{_line('invariant')}",
         kind="invariant",
@@ -237,7 +243,7 @@ def test_code_lenses_open_on_their_declaration():
         line=_line("invariant"),
     )
     graph.add_property(invariant)
-    graph.add_edge(invariant.id, EdgeType.READS, "up")
+    graph.add_edge(invariant.id, EdgeType.READS, "/up")
 
     class _Indexer:
         requirement_graph = graph

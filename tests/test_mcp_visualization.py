@@ -24,6 +24,7 @@ from ivy_lsp.core.analysis.requirement_graph import (  # noqa: E402
     EdgeType,
     RequirementNode,
     StateVarNode,
+    node_id,
 )
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel  # noqa: E402
 from ivy_lsp.core.semantic.nodes import RfcRequirement  # noqa: E402
@@ -61,33 +62,36 @@ def _build_test_graph() -> ScopedRequirementModel:
     graph.add_file_requirements("/test/q.ivy", [r1, r2])
     graph.add_action(
         ActionNode(
-            id="send",
+            id="/send",
             name="send",
             qualified_name="quic.send",
             file="/test/q.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="recv",
+            id="/recv",
             name="recv",
             qualified_name="quic.recv",
             file="/test/q.ivy",
             line=20,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="conn_open",
+            id="/conn_open",
             name="conn_open",
             qualified_name="quic.conn_open",
             file="/test/q.ivy",
             line=5,
             is_relation=False,
+            protocol="",
         )
     )
-    graph.add_edge(r1.id, EdgeType.READS, "conn_open")
+    graph.add_edge(r1.id, EdgeType.READS, "/conn_open")
     return graph
 
 
@@ -368,12 +372,13 @@ def _build_graph_for_one_based_gap_lines() -> ScopedRequirementModel:
     for var_id, file, line in (("retries", "/test/q.ivy", 7), ("phantom", "", 0)):
         graph.add_state_var(
             StateVarNode(
-                id=var_id,
+                id=node_id("", var_id),
                 name=var_id,
                 qualified_name=var_id,
                 file=file,
                 line=line,
                 is_relation=False,
+                protocol="",
             )
         )
     return graph
@@ -428,47 +433,51 @@ def _build_dependency_graph() -> ScopedRequirementModel:
     graph.add_file_requirements("/test/q.ivy", [r1, r2, r3])
     graph.add_action(
         ActionNode(
-            id="send",
+            id="/send",
             name="send",
             qualified_name="quic.send",
             file="/test/q.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="recv",
+            id="/recv",
             name="recv",
             qualified_name="quic.recv",
             file="/test/q.ivy",
             line=20,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="conn_open",
+            id="/conn_open",
             name="conn_open",
             qualified_name="quic.conn_open",
             file="/test/q.ivy",
             line=5,
             is_relation=False,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="pkt_sent",
+            id="/pkt_sent",
             name="pkt_sent",
             qualified_name="quic.pkt_sent",
             file="/test/q.ivy",
             line=6,
             is_relation=False,
+            protocol="",
         )
     )
     # send reads conn_open, writes pkt_sent
-    graph.add_edge(r1.id, EdgeType.READS, "conn_open")
-    graph.add_edge(r2.id, EdgeType.WRITES, "pkt_sent")
+    graph.add_edge(r1.id, EdgeType.READS, "/conn_open")
+    graph.add_edge(r2.id, EdgeType.WRITES, "/pkt_sent")
     # recv reads pkt_sent
-    graph.add_edge(r3.id, EdgeType.READS, "pkt_sent")
+    graph.add_edge(r3.id, EdgeType.READS, "/pkt_sent")
     return graph
 
 
@@ -510,8 +519,8 @@ class TestIvyActionDependencyGraphTool:
         result = await mcp.call_tool("ivy_visualize", {"mode": "dependencies"})
         parsed = json.loads(_extract_text(result))
         node_ids = {n["id"] for n in parsed["nodes"] if n["type"] == "action"}
-        assert "send" in node_ids
-        assert "recv" in node_ids
+        assert "/send" in node_ids
+        assert "/recv" in node_ids
 
     @pytest.mark.asyncio
     async def test_shared_state_edge(self):
@@ -522,8 +531,8 @@ class TestIvyActionDependencyGraphTool:
         shared_edges = [e for e in parsed["edges"] if e["type"] == "shared_state"]
         assert len(shared_edges) >= 1
         edge = shared_edges[0]
-        assert edge["source"] == "send"
-        assert edge["target"] == "recv"
+        assert edge["source"] == "/send"
+        assert edge["target"] == "/recv"
 
     @pytest.mark.asyncio
     async def test_include_state_vars(self):
@@ -659,19 +668,20 @@ def _build_graph_for_one_based_view_lines() -> ScopedRequirementModel:
     graph = _build_dependency_graph()
     graph.add_state_var(
         StateVarNode(
-            id="ghost",
+            id="/ghost",
             name="ghost",
             qualified_name="ghost",
             file="",
             line=0,
             is_relation=False,
+            protocol="",
         )
     )
-    graph.add_edge("/test/q.ivy:22", EdgeType.READS, "ghost")
+    graph.add_edge("/test/q.ivy:22", EdgeType.READS, "/ghost")
     # stateVarsWritten correlates a "file:line:write:var" WRITES source with
     # the files of the requirements that CONSTRAIN the action.
-    graph.add_edge("/test/q.ivy:15", EdgeType.CONSTRAINS, "send")
-    graph.add_edge("/test/q.ivy:16:write:pkt_sent", EdgeType.WRITES, "pkt_sent")
+    graph.add_edge("/test/q.ivy:15", EdgeType.CONSTRAINS, "/send")
+    graph.add_edge("/test/q.ivy:16:write:pkt_sent", EdgeType.WRITES, "/pkt_sent")
     graph.add_property(
         PropertyNode(
             id="/test/q.ivy:30",
@@ -682,7 +692,7 @@ def _build_graph_for_one_based_view_lines() -> ScopedRequirementModel:
             line=30,
         )
     )
-    graph.add_edge("/test/q.ivy:30", EdgeType.READS, "conn_open")
+    graph.add_edge("/test/q.ivy:30", EdgeType.READS, "/conn_open")
     return graph
 
 
@@ -733,19 +743,19 @@ class TestVisualizeLinesAreOneBased:
             {"mode": "dependencies", "include_state_vars": True}
         )
         assert _view_lines_by_key(parsed["nodes"], "id") == {
-            "send": 11,
-            "recv": 21,
-            "conn_open": 6,
-            "pkt_sent": 7,
-            "ghost": 0,
+            "/send": 11,
+            "/recv": 21,
+            "/conn_open": 6,
+            "/pkt_sent": 7,
+            "/ghost": 0,
         }
 
     @pytest.mark.asyncio
     async def test_state_machine_mode_nodes_are_one_based_and_keep_their_ids(self):
         parsed = await _call_visualize_for_one_based_lines({"mode": "state_machine"})
         assert _view_lines_by_key(parsed["nodes"], "id") == {
-            "conn_open": 6,
-            "pkt_sent": 7,
-            "ghost": 0,
+            "/conn_open": 6,
+            "/pkt_sent": 7,
+            "/ghost": 0,
             "/test/q.ivy:30": 31,
         }

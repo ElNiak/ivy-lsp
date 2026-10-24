@@ -31,6 +31,7 @@ from ivy_lsp.core.analysis.requirement_graph import (
     EdgeType,
     RequirementNode,
     StateVarNode,
+    node_id,
 )
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.semantic.nodes import RfcRequirement
@@ -121,27 +122,29 @@ def _build_workspace(root) -> ScopedRequirementModel:
     ):
         graph.add_action(
             ActionNode(
-                id=action,
+                id=node_id("", action),
                 name=action,
                 qualified_name=f"m.{action}",
                 file=paths[key],
                 line=line,
+                protocol="",
             )
         )
     for var, key in (("v1", "a"), ("v2", "b"), ("v3", "c"), ("v4", "c")):
         graph.add_state_var(
             StateVarNode(
-                id=var,
+                id=node_id("", var),
                 name=var,
                 qualified_name=f"m.{var}",
                 file=paths[key],
                 line=1,
                 is_relation=False,
+                protocol="",
             )
         )
-    graph.add_edge(r_a1.id, EdgeType.READS, "v1")
-    graph.add_edge(r_b1.id, EdgeType.READS, "v1")
-    graph.add_edge(r_c1.id, EdgeType.READS, "v3")
+    graph.add_edge(r_a1.id, EdgeType.READS, "/v1")
+    graph.add_edge(r_b1.id, EdgeType.READS, "/v1")
+    graph.add_edge(r_c1.id, EdgeType.READS, "/v3")
     for req_id in _LOADED_IDS:
         graph.add_rfc_requirement(
             RfcRequirement(
@@ -351,11 +354,12 @@ def _small_server(tmp_path, actions) -> _FakeServer:
         graph.add_file_requirements(path, nodes)
         graph.add_action(
             ActionNode(
-                id=name,
+                id=node_id("", name),
                 name=name,
                 qualified_name=f"m.{name}",
                 file=path,
                 line=9,
+                protocol="",
             )
         )
     server = _FakeServer(graph)

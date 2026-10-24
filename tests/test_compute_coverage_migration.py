@@ -32,21 +32,23 @@ def _make_graph_with_unguarded_action() -> RequirementGraph:
     g = RequirementGraph()
     g.add_action(
         ActionNode(
-            id="send",
+            id="/send",
             name="send",
             qualified_name="send",
             file=FILEPATH,
             line=10,
+            protocol="",
         )
     )
     g.add_state_var(
         StateVarNode(
-            id="sent_pkt",
+            id="/sent_pkt",
             name="sent_pkt",
             qualified_name="sent_pkt",
             file=FILEPATH,
             line=5,
             is_relation=True,
+            protocol="",
         )
     )
     g.add_edge(f"{FILEPATH}:12:write:sent_pkt", EdgeType.WRITES, "sent_pkt")

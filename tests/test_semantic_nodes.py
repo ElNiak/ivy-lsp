@@ -133,11 +133,15 @@ class TestBackwardCompatReexports:
         assert n.kind == "require"
 
     def test_state_var_node_importable(self):
-        n = StateVarNode(id="v", name="v", qualified_name="v", file="x", line=0)
+        n = StateVarNode(
+            id="/v", name="v", qualified_name="v", file="x", line=0, protocol=""
+        )
         assert n.is_relation is False
 
     def test_action_node_importable(self):
-        n = ActionNode(id="a", name="a", qualified_name="a", file="x", line=0)
+        n = ActionNode(
+            id="/a", name="a", qualified_name="a", file="x", line=0, protocol=""
+        )
         assert n.name == "a"
 
     def test_property_node_importable(self):

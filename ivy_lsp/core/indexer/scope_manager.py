@@ -68,6 +68,53 @@ def real_protocol_directories(workspace_root: str) -> List[str]:
     return [os.path.realpath(d) for d in protocol_directories(workspace_root)]
 
 
+def protocol_root(
+    workspace_root: str, filepath: str, real_protocol_dirs: List[str]
+) -> str:
+    """Return the protocol directory that holds *filepath*.
+
+    A file under no protocol directory is held by the workspace root, which
+    covers a workspace that is itself one protocol directory.
+
+    Args:
+        workspace_root: The workspace root.
+        filepath: A file path; a relative one is held by the workspace root.
+        real_protocol_dirs: The workspace's protocol directories, each
+            symlink-resolved.
+
+    Returns:
+        The real path of the directory that holds the file.
+    """
+    from ivy_lsp.core.semantic.rfc_annotations import owning_protocol_dir
+
+    root = owning_protocol_dir(filepath, real_protocol_dirs)
+    if root is None:
+        root = os.path.realpath(workspace_root)
+    return root
+
+
+def protocol_of_file(
+    workspace_root: str, filepath: str, real_protocol_dirs: List[str]
+) -> str:
+    """Return the protocol *filepath* belongs to.
+
+    The protocol is the directory directly under ``protocol-testing/`` that
+    holds the file, so a system model under ``apt/apt_protocols/`` belongs to
+    apt; a file under no protocol directory belongs to the workspace root's
+    own name (:func:`protocol_root`).
+
+    Args:
+        workspace_root: The workspace root.
+        filepath: A file path.
+        real_protocol_dirs: The workspace's protocol directories, each
+            symlink-resolved.
+
+    Returns:
+        The protocol's name.
+    """
+    return os.path.basename(protocol_root(workspace_root, filepath, real_protocol_dirs))
+
+
 def path_below_protocol_root(
     workspace_root: str, filepath: str, real_protocol_dirs: List[str]
 ) -> str:
@@ -85,11 +132,7 @@ def path_below_protocol_root(
     Returns:
         The relative path test placement is read on.
     """
-    from ivy_lsp.core.semantic.rfc_annotations import owning_protocol_dir
-
-    root = owning_protocol_dir(filepath, real_protocol_dirs)
-    if root is None:
-        root = os.path.realpath(workspace_root)
+    root = protocol_root(workspace_root, filepath, real_protocol_dirs)
     return os.path.relpath(os.path.realpath(filepath), root)
 
 
@@ -595,28 +638,31 @@ class ScopeManagerMixin(_ScopeManagerBase):
         from lsprotocol.types import SymbolKind
 
         all_symbols = self._symbol_table.all_symbols()
+        graph = self._requirement_graph
 
         # Populate ActionNodes from symbol table + requirement references
-        self._requirement_graph.populate_actions_from_symbols(all_symbols)
+        graph.populate_actions_from_symbols(all_symbols)
 
-        # Build known_vars set from existing state vars + symbol table
-        known_vars = self._requirement_graph.get_all_state_var_names()
+        # Each protocol's known vars: its existing state vars + the names its
+        # own files' symbols declare
+        known_vars = graph.state_var_names_by_protocol()
         for sym in all_symbols:
             if sym.kind in (
                 SymbolKind.Variable,
                 SymbolKind.Function,
                 SymbolKind.Method,
             ):
-                known_vars.add(sym.name)
+                protocol = graph.protocol_of(sym.file_path or "")
+                known_vars.setdefault(protocol, set()).add(sym.name)
 
         # Populate StateVarNodes
-        self._requirement_graph.populate_state_vars(known_vars, all_symbols)
+        graph.populate_state_vars(known_vars, all_symbols)
 
         # Clear stale wiring edges before re-wiring
-        self._requirement_graph.clear_wiring_edges()
+        graph.clear_wiring_edges()
 
         # Wire edges
-        self._requirement_graph.wire_state_var_edges(known_vars)
+        graph.wire_state_var_edges(known_vars)
         self._requirement_graph.wire_dependency_edges()
 
         # Wire cross-file propagation edges

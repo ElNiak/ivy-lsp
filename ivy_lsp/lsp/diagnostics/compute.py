@@ -253,7 +253,10 @@ def compute_requirement_diagnostics(
                     )
                 )
         else:
-            reqs = graph.get_requirements_for_action(action_name)
+            # The open document's protocol's action
+            reqs = graph.get_requirements_for_action(
+                graph.node_id_for(abs_path, action_name)
+            )
             if not reqs:
                 diags.append(
                     IvyDiagnostic(
@@ -276,7 +279,9 @@ def compute_requirement_diagnostics(
     for match in _STATE_VAR_RE.finditer(source):
         var_name = match.group(1)
 
-        readers = graph.get_requirements_sharing_state_var(var_name)
+        readers = graph.get_requirements_sharing_state_var(
+            graph.node_id_for(abs_path, var_name)
+        )
         if active_scope is not None:
             scope_files = active_scope.include_closure
             readers = [r for r in readers if r.file in scope_files]

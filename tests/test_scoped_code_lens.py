@@ -70,20 +70,20 @@ def scoped_graph():
     # file_a: one require on quic.send
     req_a1 = _make_req(fp_a, 10, "require", "x > 0", "quic.send")
     model.add_requirement(req_a1)
-    model.add_edge(req_a1.id, EdgeType.CONSTRAINS, "quic.send")
+    model.add_edge(req_a1.id, EdgeType.CONSTRAINS, "/quic.send")
 
     # file_b: one require on quic.recv
     req_b1 = _make_req(fp_b, 10, "require", "y > 0", "quic.recv")
     model.add_requirement(req_b1)
-    model.add_edge(req_b1.id, EdgeType.CONSTRAINS, "quic.recv")
+    model.add_edge(req_b1.id, EdgeType.CONSTRAINS, "/quic.recv")
 
     # shared: one require on quic.send, one ensure on quic.recv
     req_s1 = _make_req(fp_shared, 5, "require", "connected", "quic.send")
     req_s2 = _make_req(fp_shared, 10, "ensure", "acked", "quic.recv")
     model.add_requirement(req_s1)
     model.add_requirement(req_s2)
-    model.add_edge(req_s1.id, EdgeType.CONSTRAINS, "quic.send")
-    model.add_edge(req_s2.id, EdgeType.CONSTRAINS, "quic.recv")
+    model.add_edge(req_s1.id, EdgeType.CONSTRAINS, "/quic.send")
+    model.add_edge(req_s2.id, EdgeType.CONSTRAINS, "/quic.recv")
 
     # Register scopes
     scope_a = TestScope(
@@ -133,7 +133,7 @@ class TestNoActiveScopeFallsBack:
         graph = RequirementGraph()
         req = _make_req(fp, 1, "require", "x > 0", "foo.step")
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "foo.step")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/foo.step")
         indexer = _make_indexer(graph=graph)
         source = "before foo.step {\n    require x > 0;\n}\n"
         lenses = compute_code_lenses(indexer, fp, source)
@@ -224,27 +224,29 @@ class TestScopedStateVarReads:
 
         # Add state var and READS edge from req_s1 (quic.send, in scope A)
         sv = StateVarNode(
-            id="sv_conn",
+            id="/sv_conn",
             name="conn_state",
             qualified_name="conn_state",
             file=fp_shared,
             line=1,
             is_relation=True,
+            protocol="",
         )
         scoped_graph.add_state_var(sv)
-        scoped_graph.add_edge(f"{fp_shared}:5", EdgeType.READS, "sv_conn")
+        scoped_graph.add_edge(f"{fp_shared}:5", EdgeType.READS, "/sv_conn")
 
         # Add another state var read from req_s2 (quic.recv, NOT in scope A)
         sv2 = StateVarNode(
-            id="sv_ack",
+            id="/sv_ack",
             name="ack_state",
             qualified_name="ack_state",
             file=fp_shared,
             line=2,
             is_relation=True,
+            protocol="",
         )
         scoped_graph.add_state_var(sv2)
-        scoped_graph.add_edge(f"{fp_shared}:10", EdgeType.READS, "sv_ack")
+        scoped_graph.add_edge(f"{fp_shared}:10", EdgeType.READS, "/sv_ack")
 
         scoped_graph.set_active_test(_abs("test_a.ivy"))
 
@@ -273,7 +275,7 @@ class TestNctCodeLensLabels:
         model = ScopedRequirementModel()
         req = _make_req(_abs("/f.ivy"), 10, "require", "x > 0", "quic.send")
         model.add_requirement(req)
-        model.add_edge(req.id, EdgeType.CONSTRAINS, "quic.send")
+        model.add_edge(req.id, EdgeType.CONSTRAINS, "/quic.send")
 
         scope = TestScope(
             test_file=_abs("/test.ivy"),
@@ -299,7 +301,7 @@ class TestNctCodeLensLabels:
         model = ScopedRequirementModel()
         req = _make_req(_abs("/f.ivy"), 10, "require", "tls_ready", "tls.handshake")
         model.add_requirement(req)
-        model.add_edge(req.id, EdgeType.CONSTRAINS, "tls.handshake")
+        model.add_edge(req.id, EdgeType.CONSTRAINS, "/tls.handshake")
 
         scope = TestScope(
             test_file=_abs("/test.ivy"),
@@ -330,8 +332,8 @@ class TestNctCodeLensLabels:
         req2 = _make_req(_abs("/f.ivy"), 20, "ensure", "y > 0", "quic.send")
         model.add_requirement(req1)
         model.add_requirement(req2)
-        model.add_edge(req1.id, EdgeType.CONSTRAINS, "quic.send")
-        model.add_edge(req2.id, EdgeType.CONSTRAINS, "quic.send")
+        model.add_edge(req1.id, EdgeType.CONSTRAINS, "/quic.send")
+        model.add_edge(req2.id, EdgeType.CONSTRAINS, "/quic.send")
 
         scope = TestScope(
             test_file=_abs("/test.ivy"),
@@ -360,7 +362,7 @@ class TestNctCodeLensLabels:
         model = ScopedRequirementModel()
         req = _make_req(_abs("/f.ivy"), 10, "require", "x > 0", "quic.send")
         model.add_requirement(req)
-        model.add_edge(req.id, EdgeType.CONSTRAINS, "quic.send")
+        model.add_edge(req.id, EdgeType.CONSTRAINS, "/quic.send")
 
         indexer = _make_indexer(graph=model)
         source = "before quic.send {\n    require x > 0;\n}\n"
@@ -375,7 +377,7 @@ class TestNctCodeLensLabels:
         model = ScopedRequirementModel()
         req = _make_req(_abs("/f.ivy"), 10, "require", "x > 0", "internal.action")
         model.add_requirement(req)
-        model.add_edge(req.id, EdgeType.CONSTRAINS, "internal.action")
+        model.add_edge(req.id, EdgeType.CONSTRAINS, "/internal.action")
 
         scope = TestScope(
             test_file=_abs("/test.ivy"),
@@ -401,7 +403,7 @@ class TestNctCodeLensLabels:
         graph = RequirementGraph()
         req = _make_req(_abs("/f.ivy"), 10, "require", "x > 0", "quic.send")
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "quic.send")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/quic.send")
 
         indexer = _make_indexer(graph=graph)
         source = "before quic.send {\n    require x > 0;\n}\n"

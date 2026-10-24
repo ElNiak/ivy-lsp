@@ -86,7 +86,7 @@ class TestReturnType:
                 mixin_kind="before",
             )
             graph.add_requirement(req)
-            graph.add_edge(req.id, EdgeType.READS, "connected")
+            graph.add_edge(req.id, EdgeType.READS, "/connected")
 
         indexer = _make_indexer_with_graph(graph)
         source = "#lang ivy1.7\n    relation connected(X:cid, Y:cid)\n"
@@ -212,7 +212,7 @@ class TestCanonicalCodes:
                 mixin_kind="before",
             )
             graph.add_requirement(req)
-            graph.add_edge(req.id, EdgeType.READS, "st")
+            graph.add_edge(req.id, EdgeType.READS, "/st")
         indexer = _make_indexer_with_graph(graph)
         source = "#lang ivy1.7\n    relation st(X:t)\n"
         diags = compute_requirement_diagnostics(
@@ -287,7 +287,7 @@ class TestRangePrecision:
                 mixin_kind="before",
             )
             graph.add_requirement(req)
-            graph.add_edge(req.id, EdgeType.READS, "st")
+            graph.add_edge(req.id, EdgeType.READS, "/st")
         indexer = _make_indexer_with_graph(graph)
         # Line 1 = "    relation st(X:t)"; "st" starts at column 13.
         source = "#lang ivy1.7\n    relation st(X:t)\n"

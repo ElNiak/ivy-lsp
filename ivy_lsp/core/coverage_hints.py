@@ -265,7 +265,7 @@ def compute_coverage_hints(
 
         # Orphaned hook: monitor targets a backfill-only action
         if req.monitor_action:
-            action = graph.actions.get(req.monitor_action)
+            action = graph.actions.get(graph.node_id_for(req.file, req.monitor_action))
             # Backfill-only actions inherit the monitor's file/line,
             # not a real declaration site.
             if (

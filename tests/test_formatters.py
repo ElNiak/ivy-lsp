@@ -1358,6 +1358,7 @@ def _build_graph_with_labels_unlike_ids():
         EdgeType,
         RequirementNode,
         StateVarNode,
+        node_id,
     )
     from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 
@@ -1389,25 +1390,27 @@ def _build_graph_with_labels_unlike_ids():
     ):
         graph.add_action(
             ActionNode(
-                id=action_id,
+                id=node_id("", action_id),
                 name=name,
                 qualified_name=f"quic.{name}",
                 file="/test/quic.ivy",
                 line=line,
+                protocol="",
             )
         )
     graph.add_state_var(
         StateVarNode(
-            id="conn_state",
+            id="/conn_state",
             name="conn_state",
             qualified_name="quic.conn_state",
             file="/test/quic.ivy",
             line=3,
             is_relation=False,
+            protocol="",
         )
     )
-    graph.add_edge(r_w.id, EdgeType.WRITES, "conn_state")
-    graph.add_edge(r_r.id, EdgeType.READS, "conn_state")
+    graph.add_edge(r_w.id, EdgeType.WRITES, "/conn_state")
+    graph.add_edge(r_r.id, EdgeType.READS, "/conn_state")
     return graph
 
 
@@ -1497,11 +1500,12 @@ class TestVisualizeFormatter:
         graph = _build_graph()
         graph.add_action(
             ActionNode(
-                id="close_conn",
+                id="/close_conn",
                 name="close_conn",
                 qualified_name="other.close_conn",
                 file="/test/other.ivy",
                 line=3,
+                protocol="",
             )
         )
         server = _FakeServer(graph)

@@ -8,6 +8,7 @@ analysis, and orphan detection.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -97,6 +98,22 @@ def write_site_file(source_id: str) -> Optional[str]:
     if last_colon > 0:
         return prefix[:last_colon]
     return prefix
+
+
+def node_id(protocol: str, qualified_name: str) -> str:
+    """Return the id of an action or a state-variable node.
+
+    A node is named within its protocol: two protocols declaring one qualified
+    name hold two nodes.
+
+    Args:
+        protocol: The protocol the node belongs to.
+        qualified_name: The node's qualified name.
+
+    Returns:
+        ``"<protocol>/<qualified name>"``.
+    """
+    return f"{protocol}/{qualified_name}"
 
 
 @dataclass
@@ -296,7 +313,7 @@ class RequirementNode:
 class StateVarNode:
     """A state variable (relation, function, individual) in the workspace."""
 
-    id: str  # qualified name
+    id: str  # node_id(protocol, qualified_name)
     name: str  # e.g. "sent_pkt"
     qualified_name: str  # e.g. "frame.ack.sent_pkt"
     file: str
@@ -305,19 +322,21 @@ class StateVarNode:
     params: Optional[str] = None  # e.g. "(C:cid, L:quic_packet_type)"
     start_col: int = 0  # 0-based; 0 falls through to line-start
     end_col: int = 0  # 0-based; 0 falls through to _DEFAULT_END_COLUMN at to_lsp()
+    protocol: str = field(kw_only=True)  # the protocol the node is named within
 
 
 @dataclass
 class ActionNode:
     """An action declaration in the workspace."""
 
-    id: str  # qualified name
+    id: str  # node_id(protocol, qualified_name)
     name: str
     qualified_name: str
     file: str
     line: int
     start_col: int = 0  # 0-based; 0 falls through to line-start
     end_col: int = 0  # 0-based; 0 falls through to _DEFAULT_END_COLUMN at to_lsp()
+    protocol: str = field(kw_only=True)  # the protocol the node is named within
 
 
 @dataclass
@@ -376,12 +395,26 @@ class RequirementGraph:
     an id several tests' sets hold names the first of those tests by path. A
     test's set belongs to its latest compile, so rewriting or removing the
     test's own rows leaves it. The sets are never pickled.
+
+    An action or a state-variable node is named within its protocol, the
+    directory directly under the workspace's ``protocol-testing/`` that holds
+    its file (:meth:`protocol_of`): its id is ``node_id(protocol, qualified
+    name)``, and a requirement's edges reach its own protocol's nodes. A name
+    several files of one protocol declare is one node, which shows the first
+    declaration by real path, then the lowest line. The workspace root is
+    never pickled: whoever holds the graph gives it one.
     """
 
-    def __init__(self) -> None:
-        """Initialize empty graph with lock and adjacency indices."""
+    def __init__(self, workspace_root: Optional[str] = None) -> None:
+        """Initialize empty graph with lock and adjacency indices.
+
+        Args:
+            workspace_root: The workspace whose protocols name the nodes; with
+                none, every node's protocol is ``""``.
+        """
         self._lock = threading.RLock()
         self._format: int = REQUIREMENT_GRAPH_FORMAT
+        self._set_protocol_reading(workspace_root)
 
         self.requirements: Dict[str, RequirementNode] = {}
         self.state_vars: Dict[str, StateVarNode] = {}
@@ -420,7 +453,9 @@ class RequirementGraph:
 
         Compile-found actions belong to the compile results of the server
         that holds the graph, so a stored graph holds the parsed actions only;
-        the cached snapshot, which holds the union, is not stored either.
+        the cached snapshot, which holds the union, is not stored either. Nor
+        is the workspace root and what was read from it: they belong to the
+        process that holds the graph.
         """
         state = self.__dict__.copy()
         del state["_lock"]
@@ -429,7 +464,12 @@ class RequirementGraph:
             for aid, node in self.actions.items()
             if aid not in self._compile_ids
         }
-        for name in ("_compile_found", "_compile_ids", "_successor"):
+        for name in (
+            "_compile_found",
+            "_compile_ids",
+            "_successor",
+            *self._PROTOCOL_READING,
+        ):
             state.pop(name, None)
         state["_cached_snapshot"] = None
         state["_cached_snapshot_version"] = -1
@@ -456,6 +496,105 @@ class RequirementGraph:
         self._compile_found = {}
         self._compile_ids = set()
         self._successor = None
+        self._set_protocol_reading(None)
+
+    # -- Protocols ----------------------------------------------------------
+
+    # The attributes _set_protocol_reading sets: never pickled.
+    _PROTOCOL_READING = (
+        "_naming_root",
+        "_protocol_dirs",
+        "_protocol_by_path",
+        "_real_paths",
+    )
+
+    def _set_protocol_reading(self, workspace_root: Optional[str]) -> None:
+        self._naming_root: Optional[str] = workspace_root
+        self._protocol_dirs: Optional[List[str]] = None
+        self._protocol_by_path: Dict[str, str] = {}
+        self._real_paths: Dict[str, str] = {}
+
+    def set_workspace_root(self, workspace_root: Optional[str]) -> None:
+        """Name this graph's nodes by *workspace_root*'s protocols from now on.
+
+        The owner of a graph that did not start with the root calls it before
+        wiring: a graph loaded from a stored index, or one that replaces
+        another.
+
+        Args:
+            workspace_root: The workspace root, or None for no protocols.
+        """
+        with self._lock:
+            self._set_protocol_reading(workspace_root)
+
+    def protocol_of(self, path: str) -> str:
+        """Return the protocol a file belongs to.
+
+        The protocol directory under ``protocol-testing/`` that holds the
+        file, else the workspace root's own name (``protocol_of_file``); ``""``
+        when the graph has no workspace root. The protocol directories are
+        listed once per root, and each path is read once.
+
+        Args:
+            path: The file's path.
+
+        Returns:
+            The protocol's name.
+        """
+        if self._naming_root is None:
+            return ""
+        protocol = self._protocol_by_path.get(path)
+        if protocol is None:
+            # Lazy: the scope manager imports this module's importers.
+            from ivy_lsp.core.indexer.scope_manager import (
+                protocol_of_file,
+                real_protocol_directories,
+            )
+
+            if self._protocol_dirs is None:
+                self._protocol_dirs = real_protocol_directories(self._naming_root)
+            protocol = protocol_of_file(self._naming_root, path, self._protocol_dirs)
+            self._protocol_by_path[path] = protocol
+        return protocol
+
+    def node_id_for(self, path: str, qualified_name: str) -> str:
+        """Return the id a name looked up from *path* resolves to.
+
+        A lookup by name resolves in the asker's own protocol: a requirement's
+        file for its edges, the open document for an editor feature, the
+        compiled test for its compile-found actions.
+
+        Args:
+            path: The asking file.
+            qualified_name: The name looked up.
+
+        Returns:
+            ``node_id(self.protocol_of(path), qualified_name)``.
+        """
+        return node_id(self.protocol_of(path), qualified_name)
+
+    def declaration_key(
+        self, path: str, line: int, col: int = 0
+    ) -> Tuple[str, int, int]:
+        """Return the order in which declarations of one node are compared.
+
+        The first by real path, then the lowest line, then the lowest column:
+        a node shared within one protocol shows the lowest key, whatever order
+        the build adds them in. Each path is resolved once.
+
+        Args:
+            path: The declaring file.
+            line: The declaration's 0-based line.
+            col: The declaration's 0-based column.
+
+        Returns:
+            ``(real path, line, col)``.
+        """
+        real = self._real_paths.get(path)
+        if real is None:
+            real = os.path.realpath(path) if path else ""
+            self._real_paths[path] = real
+        return (real, line, col)
 
     # -- Mutation -----------------------------------------------------------
 
@@ -522,9 +661,11 @@ class RequirementGraph:
         a single protocol's graph, which silently hides every other
         protocol's requirements.
 
-        Node ids are ``filepath:line`` and protocol directories do not
-        overlap, so cross-protocol collisions are not expected; where one
-        occurs the last merge wins, matching ``add_*`` replace semantics.
+        Requirement ids are ``filepath:line`` and an action's or a state
+        variable's id names its protocol (``node_id``), so two protocols that
+        declare one qualified name keep both nodes; an id both graphs hold is
+        one protocol's node, and the last merge wins, matching ``add_*``
+        replace semantics.
         Edges are deduplicated, so merging the same graph twice is safe.
         Only *other*'s parsed actions are merged: its compile-found actions
         belong to its own compile results.
@@ -734,7 +875,11 @@ class RequirementGraph:
         reqs: List[RequirementNode],
         writes: Optional[List[Tuple[str, str, int]]] = None,
     ) -> None:
-        """Bulk-add requirements from a single file and wire CONSTRAINS edges."""
+        """Bulk-add requirements from a single file and wire CONSTRAINS edges.
+
+        A requirement's CONSTRAINS edge reaches its own protocol's action, and
+        a write's WRITES edge its own file's protocol's state variable.
+        """
         with self._lock:
             # Clear stale nodes/edges from previous index of this file.
             # remove_file() also acquires self._lock (RLock), safe re-entrantly.
@@ -743,18 +888,32 @@ class RequirementGraph:
             for req in reqs:
                 self.add_requirement(req)
                 if req.monitor_action:
-                    self.add_edge(req.id, EdgeType.CONSTRAINS, req.monitor_action)
+                    self.add_edge(
+                        req.id,
+                        EdgeType.CONSTRAINS,
+                        self.node_id_for(req.file, req.monitor_action),
+                    )
 
             if writes:
                 for var_name, filepath_w, line in writes:
                     write_id = f"{filepath_w}:{line}:write:{var_name}"
-                    self.add_edge(write_id, EdgeType.WRITES, var_name)
+                    self.add_edge(
+                        write_id,
+                        EdgeType.WRITES,
+                        self.node_id_for(filepath_w, var_name),
+                    )
 
-    def wire_state_var_edges(self, known_vars: Set[str]) -> None:
+    def wire_state_var_edges(self, known_vars: Mapping[str, Set[str]]) -> None:
         """Wire READS edges from requirements/properties to state vars.
 
-        Clears existing wiring edges first to prevent duplicates on re-call.
-        Call after all files are indexed so ``known_vars`` is complete.
+        A requirement's or a property's formula is matched against its own
+        protocol's known names only, and each edge reaches that protocol's
+        node. Clears existing wiring edges first to prevent duplicates on
+        re-call. Call after all files are indexed so ``known_vars`` is
+        complete.
+
+        Args:
+            known_vars: Each protocol's state variables' qualified names.
         """
         with self._lock:
             self.clear_wiring_edges()
@@ -763,15 +922,15 @@ class RequirementGraph:
                 extract_state_var_references_text,
             )
 
-            for req in self.requirements.values():
-                refs = extract_state_var_references_text(req.formula_text, known_vars)
+            for reader in (*self.requirements.values(), *self.properties.values()):
+                protocol = self.protocol_of(reader.file)
+                refs = extract_state_var_references_text(
+                    reader.formula_text, known_vars.get(protocol, set())
+                )
                 for var_name in refs:
-                    self.add_edge(req.id, EdgeType.READS, var_name)
-
-            for prop in self.properties.values():
-                refs = extract_state_var_references_text(prop.formula_text, known_vars)
-                for var_name in refs:
-                    self.add_edge(prop.id, EdgeType.READS, var_name)
+                    self.add_edge(
+                        reader.id, EdgeType.READS, node_id(protocol, var_name)
+                    )
 
     def wire_dependency_edges(self) -> None:
         """Wire DEPENDS_ON edges between properties sharing state variables."""
@@ -866,74 +1025,143 @@ class RequirementGraph:
     def populate_actions_from_symbols(self, symbols: List[Any]) -> None:
         """Create ActionNodes from symbol table entries.
 
+        Each Function or Method symbol names an action within its file's
+        protocol. A name several symbols of one protocol declare is one node on
+        the lowest declaration (:meth:`declaration_key`), whatever order
+        *symbols* holds them in, and it replaces a node of that id that shows
+        another declaration, a monitor target's included.
+
         Also creates nodes from monitor_action references in existing
         requirements to ensure every CONSTRAINS target has a corresponding
-        ActionNode. Both kinds are parsed actions, so each replaces a
-        compile-found action of its id.
+        ActionNode, in the requirement's own protocol: a target still absent
+        gets the lowest monitoring requirement's file and line. Both kinds are
+        parsed actions, so each replaces a compile-found action of its id.
         """
         from lsprotocol.types import SymbolKind
 
         with self._lock:
+            declared: Dict[str, Tuple[Tuple[str, int, int], ActionNode]] = {}
             for sym in symbols:
-                if sym.kind in (SymbolKind.Function, SymbolKind.Method):
-                    if sym.name not in self.actions or sym.name in self._compile_ids:
-                        # IvySymbol.range is (start_line, start_col, end_line, end_col).
-                        sym_range = sym.range if sym.range else None
-                        self.add_action(
-                            ActionNode(
-                                id=sym.name,
-                                name=get_last_component(sym.name),
-                                qualified_name=sym.name,
-                                file=sym.file_path or "",
-                                line=sym_range[0] if sym_range else 0,
-                                start_col=sym_range[1] if sym_range else 0,
-                                end_col=sym_range[3] if sym_range else 0,
-                            )
-                        )
+                if sym.kind not in (SymbolKind.Function, SymbolKind.Method):
+                    continue
+                # IvySymbol.range is (start_line, start_col, end_line, end_col).
+                sym_range = sym.range if sym.range else None
+                file = sym.file_path or ""
+                line = sym_range[0] if sym_range else 0
+                start_col = sym_range[1] if sym_range else 0
+                key = self.declaration_key(file, line, start_col)
+                aid = self.node_id_for(file, sym.name)
+                if aid in declared and declared[aid][0] <= key:
+                    continue
+                declared[aid] = (
+                    key,
+                    ActionNode(
+                        id=aid,
+                        name=get_last_component(sym.name),
+                        qualified_name=sym.name,
+                        file=file,
+                        line=line,
+                        start_col=start_col,
+                        end_col=sym_range[3] if sym_range else 0,
+                        protocol=self.protocol_of(file),
+                    ),
+                )
+            for aid, (_key, node) in declared.items():
+                if aid in self._compile_ids or self.actions.get(aid) != node:
+                    self.add_action(node)
 
+            targets: Dict[str, Tuple[Tuple[str, int, int], RequirementNode]] = {}
             for req in self.requirements.values():
-                if req.monitor_action and (
-                    req.monitor_action not in self.actions
-                    or req.monitor_action in self._compile_ids
-                ):
-                    self.add_action(
-                        ActionNode(
-                            id=req.monitor_action,
-                            name=get_last_component(req.monitor_action),
-                            qualified_name=req.monitor_action,
-                            file=req.file,
-                            line=req.line,
-                            # No symbol available for monitor_action references;
-                            # leave start_col/end_col at default 0.
-                        )
+                if not req.monitor_action:
+                    continue
+                aid = self.node_id_for(req.file, req.monitor_action)
+                if aid in self.actions and aid not in self._compile_ids:
+                    continue
+                key = self.declaration_key(req.file, req.line, req.col)
+                if aid not in targets or key < targets[aid][0]:
+                    targets[aid] = (key, req)
+            for aid, (_key, req) in targets.items():
+                self.add_action(
+                    ActionNode(
+                        id=aid,
+                        name=get_last_component(req.monitor_action),
+                        qualified_name=req.monitor_action,
+                        file=req.file,
+                        line=req.line,
+                        # No symbol available for monitor_action references;
+                        # leave start_col/end_col at default 0.
+                        protocol=self.protocol_of(req.file),
                     )
+                )
 
-    def populate_state_vars(self, known_vars: Set[str], symbols: List[Any]) -> None:
-        """Create StateVarNodes from known variable names and the symbol table."""
+    def populate_state_vars(
+        self, known_vars: Mapping[str, Set[str]], symbols: List[Any]
+    ) -> None:
+        """Create StateVarNodes from each protocol's known variable names.
+
+        Each name of ``known_vars[protocol]`` is a node of that protocol. Its
+        file and line come from the lowest Variable or Field symbol of that
+        protocol and name (:meth:`declaration_key`), whatever order *symbols*
+        holds them in, and replace a node of that id that shows another
+        declaration; a name no such symbol declares gets a node with no file
+        when it has none.
+
+        Args:
+            known_vars: Each protocol's state variables' qualified names.
+            symbols: The symbol table's symbols.
+        """
         from lsprotocol.types import SymbolKind
 
         with self._lock:
-            sym_lookup: Dict[str, Any] = {}
+            declared: Dict[str, Tuple[Tuple[str, int, int], Any]] = {}
             for sym in symbols:
-                if sym.kind in (SymbolKind.Variable, SymbolKind.Field):
-                    sym_lookup[sym.name] = sym
+                if sym.kind not in (SymbolKind.Variable, SymbolKind.Field):
+                    continue
+                sym_range = sym.range if sym.range else None
+                file = sym.file_path or ""
+                key = self.declaration_key(
+                    file,
+                    sym_range[0] if sym_range else 0,
+                    sym_range[1] if sym_range else 0,
+                )
+                vid = self.node_id_for(file, sym.name)
+                if vid not in declared or key < declared[vid][0]:
+                    declared[vid] = (key, sym)
 
-            for var_name in known_vars:
-                if var_name not in self.state_vars:
-                    sym = sym_lookup.get(var_name)
-                    sym_range = sym.range if sym and sym.range else None
-                    self.add_state_var(
-                        StateVarNode(
-                            id=var_name,
-                            name=get_last_component(var_name),
-                            qualified_name=var_name,
-                            file=sym.file_path if sym and sym.file_path else "",
-                            line=sym_range[0] if sym_range else 0,
-                            is_relation=False,
-                            start_col=sym_range[1] if sym_range else 0,
-                            end_col=sym_range[3] if sym_range else 0,
-                        )
+            for protocol, names in known_vars.items():
+                for var_name in names:
+                    vid = node_id(protocol, var_name)
+                    current = self.state_vars.get(vid)
+                    found = declared.get(vid)
+                    if found is None:
+                        if current is None:
+                            self.add_state_var(
+                                StateVarNode(
+                                    id=vid,
+                                    name=get_last_component(var_name),
+                                    qualified_name=var_name,
+                                    file="",
+                                    line=0,
+                                    is_relation=False,
+                                    protocol=protocol,
+                                )
+                            )
+                        continue
+                    sym = found[1]
+                    sym_range = sym.range if sym.range else None
+                    node = StateVarNode(
+                        id=vid,
+                        name=get_last_component(var_name),
+                        qualified_name=var_name,
+                        file=sym.file_path or "",
+                        line=sym_range[0] if sym_range else 0,
+                        is_relation=False,
+                        start_col=sym_range[1] if sym_range else 0,
+                        end_col=sym_range[3] if sym_range else 0,
+                        protocol=protocol,
                     )
+                    if current != node:
+                        self.add_state_var(node)
 
     def wire_propagation_edges(self, include_graph: Any) -> None:
         """Wire PROPAGATED_FROM edges for cross-file requirement propagation.
@@ -1147,7 +1375,10 @@ class RequirementGraph:
         with self._lock:
             return [r for r in self.requirements.values() if r.file == filepath]
 
-    def get_all_state_var_names(self) -> Set[str]:
-        """Return all known state variable names."""
+    def state_var_names_by_protocol(self) -> Dict[str, Set[str]]:
+        """Return each protocol's state variables' qualified names."""
         with self._lock:
-            return set(self.state_vars.keys())
+            names: Dict[str, Set[str]] = {}
+            for node in self.state_vars.values():
+                names.setdefault(node.protocol, set()).add(node.qualified_name)
+            return names

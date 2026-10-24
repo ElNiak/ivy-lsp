@@ -419,10 +419,13 @@ def _after_keyword_completions(
     items: List[lsp.CompletionItem] = []
 
     if keyword in ("before", "after", "around"):
-        # Suggest action names from the graph
+        # Suggest the open document's protocol's action names from the graph
         if requirement_graph is not None:
+            protocol = requirement_graph.protocol_of(filepath)
             for action_id in requirement_graph.actions:
                 action = requirement_graph.actions[action_id]
+                if action.protocol != protocol:
+                    continue
                 if not prefix or action.name.lower().startswith(prefix.lower()):
                     items.append(
                         lsp.CompletionItem(
@@ -474,20 +477,26 @@ def compute_semantic_completions(
 
     completions: List[Dict[str, str]] = []
 
-    # Find which action's monitor block we're in
+    # Find which action's monitor block we're in; names resolve in the open
+    # document's protocol
     action_name = _find_enclosing_action(graph, filepath, line)
+    protocol = graph.protocol_of(filepath)
 
     if action_name and block_type in ("before", "body"):
         # In before/body blocks: suggest state vars commonly used in require
-        reqs = graph.get_requirements_for_action(action_name)
+        reqs = graph.get_requirements_for_action(
+            graph.node_id_for(filepath, action_name)
+        )
         seen_vars: Set[str] = set()
         for req in reqs:
             for etype, target_id in graph.get_outgoing_edges(req.id):
                 if etype == EdgeType.READS:
                     seen_vars.add(target_id)
 
-        # Suggest all state vars, prioritizing those already used
+        # Suggest all the protocol's state vars, prioritizing those already used
         for var_id, var_node in graph.state_vars.items():
+            if var_node.protocol != protocol:
+                continue
             priority = "high" if var_id in seen_vars else "low"
             completions.append(
                 {
@@ -504,9 +513,11 @@ def compute_semantic_completions(
             )
 
     elif action_name and block_type == "after":
-        # In after blocks: suggest state vars commonly written
+        # In after blocks: suggest the protocol's state vars commonly written
         written = graph.get_all_state_vars_written()
         for sv in written:
+            if sv.protocol != protocol:
+                continue
             completions.append(
                 {
                     "label": sv.name,

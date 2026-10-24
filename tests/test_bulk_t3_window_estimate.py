@@ -1222,7 +1222,7 @@ def test_a_start_that_re_analyses_the_first_window_loses_no_result(tmp_path, cle
 
     (rec,) = _finished(records)
     assert (rec["data"]["succeeded"], rec["data"]["by_cause"]) == (4, {})
-    assert set(graph.actions) == {os.path.basename(f) for f in files}
+    assert set(graph.actions) == {"/" + os.path.basename(f) for f in files}
 
 
 def test_an_unchanged_analysis_during_its_compile_keeps_the_result(tmp_path):
@@ -1238,7 +1238,7 @@ def test_an_unchanged_analysis_during_its_compile_keeps_the_result(tmp_path):
 
     (rec,) = _finished(records)
     assert (rec["data"]["succeeded"], rec["data"]["by_cause"]) == (1, {})
-    assert set(graph.actions) == {"o.ivy"}
+    assert set(graph.actions) == {"/o.ivy"}
 
 
 def test_a_result_whose_closure_changed_counts_stale_and_in_the_mean(tmp_path, caplog):
@@ -1262,7 +1262,7 @@ def test_a_result_whose_closure_changed_counts_stale_and_in_the_mean(tmp_path, c
         0,
         {"stale": 1},
     )
-    assert set(graph.actions) == {"later.ivy"}
+    assert set(graph.actions) == {"/later.ivy"}
     # It ran to completion, so the next run's estimate measures from it.
     second_start = _started(records)[1]["data"]
     assert (second_start["per_file_s"], second_start["basis"]) == (2.0, "measured")

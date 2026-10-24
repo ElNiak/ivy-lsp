@@ -23,10 +23,11 @@ def enrich_requirement_graph(
 ) -> None:
     """Make the compile's actions the compiled test's compile-found actions.
 
-    Each action becomes an ``ActionNode`` filed under the test at line 0, and
-    the set replaces the test's earlier one unless that came from a later
-    compile. ``record_compile_found`` handles locking, and a parsed action of
-    the same id wins over a compile-found one.
+    Each action becomes an ``ActionNode`` filed under the test at line 0, named
+    within the test's protocol, and the set replaces the test's earlier one
+    unless that came from a later compile. ``record_compile_found`` handles
+    locking, and a parsed action of the same id -- the same protocol's --
+    wins over a compile-found one.
 
     Gracefully returns without mutation when ``ir.success`` is False: a
     failed compile keeps the test's last set.
@@ -40,13 +41,15 @@ def enrich_requirement_graph(
 
     from ivy_lsp.core.analysis.requirement_graph import ActionNode
 
+    protocol = graph.protocol_of(ir.source_file)
     nodes = {
-        action_name: ActionNode(
-            id=action_name,
+        graph.node_id_for(ir.source_file, action_name): ActionNode(
+            id=graph.node_id_for(ir.source_file, action_name),
             name=get_last_component(action_name),
             qualified_name=action_name,
             file=ir.source_file,
             line=0,
+            protocol=protocol,
         )
         for action_name in ir.actions
     }

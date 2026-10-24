@@ -18,6 +18,7 @@ from ivy_lsp.core.analysis.requirement_graph import (
     RequirementGraph,
     RequirementNode,
     StateVarNode,
+    node_id,
 )
 from ivy_lsp.lsp.ui.code_lens import compute_code_lenses
 
@@ -88,7 +89,7 @@ class TestMonitorLenses:
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "foo.step")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/foo.step")
 
         indexer = _make_indexer(graph=graph)
         source = "before foo.step {\n    require x ~= x;\n}\n"
@@ -116,7 +117,7 @@ class TestMonitorLenses:
             mixin_kind="after",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "foo.step")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/foo.step")
 
         indexer = _make_indexer(graph=graph)
         source = "after foo.step {\n    ensure true;\n}\n"
@@ -141,16 +142,17 @@ class TestMonitorLenses:
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "foo.step")
-        graph.add_edge(req.id, EdgeType.READS, "connected")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/foo.step")
+        graph.add_edge(req.id, EdgeType.READS, "/connected")
 
         sv = StateVarNode(
-            id="connected",
+            id="/connected",
             name="connected",
             qualified_name="connected",
             file=filepath,
             line=0,
             is_relation=True,
+            protocol="",
         )
         graph.add_state_var(sv)
 
@@ -179,7 +181,7 @@ class TestMonitorLenses:
                 mixin_kind="before",
             )
             graph.add_requirement(req)
-            graph.add_edge(req.id, EdgeType.CONSTRAINS, action)
+            graph.add_edge(req.id, EdgeType.CONSTRAINS, node_id("", action))
 
         indexer = _make_indexer(graph=graph)
         source = "before foo.step {\n    require true;\n}\nbefore bar.step {\n    require true;\n}\n"
@@ -197,12 +199,13 @@ class TestStateVarLenses:
         graph = RequirementGraph()
 
         sv = StateVarNode(
-            id="connected",
+            id="/connected",
             name="connected",
             qualified_name="connected",
             file=filepath,
             line=0,
             is_relation=True,
+            protocol="",
         )
         graph.add_state_var(sv)
 
@@ -228,8 +231,8 @@ class TestStateVarLenses:
         )
         graph.add_requirement(req1)
         graph.add_requirement(req2)
-        graph.add_edge(req1.id, EdgeType.READS, "connected")
-        graph.add_edge(req2.id, EdgeType.READS, "connected")
+        graph.add_edge(req1.id, EdgeType.READS, "/connected")
+        graph.add_edge(req2.id, EdgeType.READS, "/connected")
 
         indexer = _make_indexer(graph=graph)
         source = "relation connected(X:cid, Y:cid)\n"
@@ -247,12 +250,13 @@ class TestStateVarLenses:
         graph = RequirementGraph()
 
         sv = StateVarNode(
-            id="lonely",
+            id="/lonely",
             name="lonely",
             qualified_name="lonely",
             file=filepath,
             line=0,
             is_relation=True,
+            protocol="",
         )
         graph.add_state_var(sv)
 
@@ -277,7 +281,7 @@ class TestStateVarLenses:
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.READS, "count")
+        graph.add_edge(req.id, EdgeType.READS, "/count")
 
         indexer = _make_indexer(graph=graph)
         source = "function count(X:t) : nat\n"
@@ -297,12 +301,13 @@ class TestPropertyLenses:
 
         # State variable that both property and requirement read
         sv = StateVarNode(
-            id="r",
+            id="/r",
             name="r",
             qualified_name="r",
             file=filepath,
             line=0,
             is_relation=True,
+            protocol="",
         )
         graph.add_state_var(sv)
 
@@ -315,7 +320,7 @@ class TestPropertyLenses:
             line=0,
         )
         graph.add_property(prop)
-        graph.add_edge(prop.id, EdgeType.READS, "r")
+        graph.add_edge(prop.id, EdgeType.READS, "/r")
 
         # A requirement also reads "r"
         req = RequirementNode(
@@ -329,7 +334,7 @@ class TestPropertyLenses:
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.READS, "r")
+        graph.add_edge(req.id, EdgeType.READS, "/r")
 
         indexer = _make_indexer(graph=graph)
         source = "axiom [sym] r(X,Y) -> r(Y,X)\n"
@@ -366,12 +371,13 @@ class TestPropertyLenses:
 
         # State variable shared by property and requirement
         sv = StateVarNode(
-            id="connected",
+            id="/connected",
             name="connected",
             qualified_name="connected",
             file=filepath,
             line=0,
             is_relation=True,
+            protocol="",
         )
         graph.add_state_var(sv)
 
@@ -384,7 +390,7 @@ class TestPropertyLenses:
             line=0,
         )
         graph.add_property(prop)
-        graph.add_edge(prop.id, EdgeType.READS, "connected")
+        graph.add_edge(prop.id, EdgeType.READS, "/connected")
 
         req = RequirementNode(
             id=f"{filepath}:10",
@@ -397,7 +403,7 @@ class TestPropertyLenses:
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.READS, "connected")
+        graph.add_edge(req.id, EdgeType.READS, "/connected")
 
         indexer = _make_indexer(graph=graph)
         source = "invariant [inv1] connected(X,Y) -> connected(Y,X)\n"
@@ -739,7 +745,7 @@ class TestLensRange:
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.CONSTRAINS, "foo.step")
+        graph.add_edge(req.id, EdgeType.CONSTRAINS, "/foo.step")
 
         indexer = _make_indexer(graph=graph)
         # The 'before' is on line 2 (0-indexed)
@@ -821,7 +827,7 @@ class TestClickableCodeLenses:
             mixin_kind="before",
         )
         graph.add_requirement(req)
-        graph.add_edge(req.id, EdgeType.READS, "connected")
+        graph.add_edge(req.id, EdgeType.READS, "/connected")
 
         indexer = _make_indexer(graph=graph)
         source = "relation connected(X:cid, Y:cid)\n"

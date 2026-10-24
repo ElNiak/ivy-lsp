@@ -14,7 +14,7 @@ import json
 
 import pytest
 
-from ivy_lsp.core.analysis.requirement_graph import ActionNode, RequirementNode
+from ivy_lsp.core.analysis.requirement_graph import ActionNode, RequirementNode, node_id
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
@@ -58,11 +58,12 @@ def _build_graph_with_uneven_requirement_counts() -> ScopedRequirementModel:
     for line, action in enumerate(("alpha", "beta", "gamma")):
         graph.add_action(
             ActionNode(
-                id=action,
+                id=node_id("", action),
                 name=action,
                 qualified_name=f"q.{action}",
                 file="/test/q.ivy",
                 line=line,
+                protocol="",
             )
         )
     return graph

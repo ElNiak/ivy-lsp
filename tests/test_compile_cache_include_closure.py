@@ -28,6 +28,7 @@ from test_compile_queue_manager import (
 
 from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
 from ivy_lsp.core.adapters.null_adapter import NullAstEnrichmentAdapter
+from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
 from ivy_lsp.core.compilation import compiler_manager as cm
 from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
 from ivy_lsp.core.parsing import token_stream
@@ -245,11 +246,8 @@ def test_a_closure_file_that_does_not_lex_is_never_cached(tmp_path):
 # -- the on-save compile enriches from what it delivered ---------------------
 
 
-class _RecordingGraph:
+class _RecordingGraph(RequirementGraph):
     """A requirement graph that records the actions it is given."""
-
-    def __init__(self) -> None:
-        self.actions: dict = {}
 
     def record_compile_found(self, test_file, order, actions) -> bool:
         for action in actions.values():
@@ -284,7 +282,7 @@ def test_the_on_save_compile_enriches_the_graph_from_its_own_result(tmp_path):
         _join_waiters()
 
         assert mgr.get_cached(top) is None
-    assert set(graph.actions) == {"quic.send"}
+    assert set(graph.actions) == {"/quic.send"}
 
 
 def test_an_on_save_compile_whose_include_changed_records_nothing(tmp_path):
@@ -370,7 +368,7 @@ def test_a_save_served_from_the_cache_supersedes_a_running_compile(
         _join_waiters()
 
     assert len(h.procs_for(top)) == 2
-    assert set(graph.actions) == {"new.a"}
+    assert set(graph.actions) == {"/new.a"}
     # The file keeps its newest submission's result: the hit's.
     (row,) = pipeline.get_tier3_file_results()
     assert (row["file"], row["success"], row["marker"]) == (top, True, None)

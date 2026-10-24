@@ -420,11 +420,12 @@ class TestDiagnosticEndPosition:
         graph = RequirementGraph()
         graph.add_action(
             ActionNode(
-                id="foo",
+                id="/foo",
                 name="foo",
                 qualified_name="q.foo",
                 file="/tmp/test.ivy",
                 line=2,
+                protocol="",
             )
         )
         indexer = MagicMock()
@@ -478,13 +479,14 @@ class TestDiagnosticEndPosition:
         graph = RequirementGraph()
         graph.add_action(
             ActionNode(
-                id="foo",
+                id="/foo",
                 name="foo",
                 qualified_name="q.foo",
                 file="/tmp/test.ivy",
                 line=2,
                 start_col=7,  # column of "foo" inside "action foo(x:cid)"
-                end_col=10,  # one past "foo"
+                end_col=10,
+                protocol="",  # one past "foo"
             )
         )
         indexer = MagicMock()

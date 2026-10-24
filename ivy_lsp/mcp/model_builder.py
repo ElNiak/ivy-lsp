@@ -480,7 +480,7 @@ def build_requirement_graph(
             # protocol's graph as the workspace's made the other six
             # invisible: their requirements answered "absent" exactly as a
             # genuinely missing requirement does.
-            merged = ScopedRequirementModel()
+            merged = ScopedRequirementModel(root)
             used: list[str] = []
             skipped: list[str] = []
             for proto, idx in workspace_context.protocol_indexes.items():
@@ -534,9 +534,10 @@ def build_requirement_graph(
         )
 
         t0 = time.monotonic()
-        graph = RequirementGraph()
+        graph = RequirementGraph(root)
         all_writes: list[tuple[str, str, int]] = []
-        known_vars: set[str] = set()
+        # Each protocol's known vars: the names its own files write.
+        known_vars: dict[str, set[str]] = {}
 
         # Tier 1 resolves every include through the layer-aware resolver, as
         # build_mcp_model does, so the graph and the symbol model load the
@@ -639,8 +640,10 @@ def build_requirement_graph(
             graph.add_file_requirements(abs_path, reqs, writes)
 
             # Collect write targets as known state vars
-            for var_name, _fp, _line in writes:
-                known_vars.add(var_name)
+            for var_name, filepath_w, _line in writes:
+                known_vars.setdefault(graph.protocol_of(filepath_w), set()).add(
+                    var_name
+                )
             all_writes.extend(writes)
 
         t1 = time.monotonic()
@@ -658,29 +661,39 @@ def build_requirement_graph(
         tier_counts = Counter(r.extraction_tier for r in graph.requirements.values())
         logger.info("Requirement graph: extraction tiers — %s", dict(tier_counts))
 
-        # Create ActionNodes from monitor_action references
-        for req in graph.requirements.values():
+        # Create ActionNodes from monitor_action references, each in its
+        # requirement's protocol, from the lowest requirement that monitors it
+        for req in sorted(
+            graph.requirements.values(),
+            key=lambda r: graph.declaration_key(r.file, r.line, r.col),
+        ):
             if req.monitor_action:
                 graph.add_action_if_absent(
                     ActionNode(
-                        id=req.monitor_action,
+                        id=graph.node_id_for(req.file, req.monitor_action),
                         name=get_last_component(req.monitor_action),
                         qualified_name=req.monitor_action,
                         file=req.file,
                         line=req.line,
+                        protocol=graph.protocol_of(req.file),
                     )
                 )
 
-        # Create StateVarNodes from write targets
-        for var_name, filepath_w, line_w in all_writes:
-            if var_name not in graph.state_vars:
+        # Create StateVarNodes from write targets, each in its write's
+        # protocol, from the lowest write site
+        for var_name, filepath_w, line_w in sorted(
+            all_writes, key=lambda w: graph.declaration_key(w[1], w[2])
+        ):
+            var_id = graph.node_id_for(filepath_w, var_name)
+            if var_id not in graph.state_vars:
                 graph.add_state_var(
                     StateVarNode(
-                        id=var_name,
+                        id=var_id,
                         name=get_last_component(var_name),
                         qualified_name=var_name,
                         file=filepath_w,
                         line=line_w,
+                        protocol=graph.protocol_of(filepath_w),
                     )
                 )
 
@@ -696,7 +709,7 @@ def build_requirement_graph(
         t2 = time.monotonic()
         logger.info(
             "Requirement graph: edge wiring done — %d vars in %.1fs",
-            len(known_vars),
+            sum(len(names) for names in known_vars.values()),
             t2 - t1,
         )
 

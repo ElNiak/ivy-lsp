@@ -558,6 +558,7 @@ def handle_action_dependency_graph(server: IvyServerProtocol, params: dict) -> d
                     "id": action_id,
                     "label": action_node.name,
                     "type": "action",
+                    "protocol": action_node.protocol,
                     "file": action_node.file,
                     "line": action_node.line,
                     "requirementCount": len(reqs),
@@ -605,6 +606,7 @@ def handle_action_dependency_graph(server: IvyServerProtocol, params: dict) -> d
                             "id": var_id,
                             "label": var_node.name,
                             "type": "stateVar",
+                            "protocol": var_node.protocol,
                             "file": var_node.file,
                             "line": var_node.line,
                         }
@@ -707,6 +709,7 @@ def handle_state_machine_view(server: IvyServerProtocol, params: dict) -> dict:
                     "id": var_id,
                     "label": var_node.name,
                     "type": "state",
+                    "protocol": var_node.protocol,
                     "file": var_node.file,
                     "line": var_node.line,
                 }

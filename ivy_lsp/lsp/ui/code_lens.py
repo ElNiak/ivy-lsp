@@ -157,11 +157,12 @@ def _monitor_lenses(
                 if r.monitor_action == action_name
             ]
         else:
-            # Unscoped: original behavior
-            reqs = graph.get_requirements_for_action(action_name)
+            # Unscoped: the open document's protocol's action
+            action_id = graph.node_id_for(filepath, action_name)
+            reqs = graph.get_requirements_for_action(action_id)
             if not reqs:
                 continue
-            counts = graph.get_requirement_counts_for_action(action_name)
+            counts = graph.get_requirement_counts_for_action(action_id)
 
         if not counts:
             continue
@@ -207,7 +208,9 @@ def _state_var_lenses(
             var_name = m.group(1)
             line = source[: m.start()].count("\n")
 
-            readers = graph.get_requirements_sharing_state_var(var_name)
+            readers = graph.get_requirements_sharing_state_var(
+                graph.node_id_for(filepath, var_name)
+            )
             if not readers:
                 continue
 

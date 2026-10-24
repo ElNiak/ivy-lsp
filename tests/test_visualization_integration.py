@@ -84,67 +84,73 @@ def _build_realistic_graph() -> ScopedRequirementModel:
     # -- File 1: quic_connection.ivy -----------------------------------------
     graph.add_action(
         ActionNode(
-            id="open_connection",
+            id="/open_connection",
             name="open_connection",
             qualified_name="quic.open_connection",
             file="/model/quic_connection.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="close_connection",
+            id="/close_connection",
             name="close_connection",
             qualified_name="quic.close_connection",
             file="/model/quic_connection.ivy",
             line=30,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="conn_state",
+            id="/conn_state",
             name="conn_state",
             qualified_name="quic.conn_state",
             file="/model/quic_connection.ivy",
             line=3,
             is_relation=False,
+            protocol="",
         )
     )
 
     # -- File 2: quic_packet.ivy ---------------------------------------------
     graph.add_action(
         ActionNode(
-            id="send_pkt",
+            id="/send_pkt",
             name="send_pkt",
             qualified_name="quic.send_pkt",
             file="/model/quic_packet.ivy",
             line=10,
+            protocol="",
         )
     )
     graph.add_action(
         ActionNode(
-            id="recv_pkt",
+            id="/recv_pkt",
             name="recv_pkt",
             qualified_name="quic.recv_pkt",
             file="/model/quic_packet.ivy",
             line=30,
+            protocol="",
         )
     )
     graph.add_state_var(
         StateVarNode(
-            id="pkt_num",
+            id="/pkt_num",
             name="pkt_num",
             qualified_name="quic.pkt_num",
             file="/model/quic_packet.ivy",
             line=3,
             is_relation=False,
+            protocol="",
         )
     )
 
     # -- Edges ---------------------------------------------------------------
-    graph.add_edge(r1.id, EdgeType.READS, "conn_state")
-    graph.add_edge(r2.id, EdgeType.WRITES, "pkt_num")
-    graph.add_edge(r3.id, EdgeType.WRITES, "conn_state")
+    graph.add_edge(r1.id, EdgeType.READS, "/conn_state")
+    graph.add_edge(r2.id, EdgeType.WRITES, "/pkt_num")
+    graph.add_edge(r3.id, EdgeType.WRITES, "/conn_state")
 
     return graph
 
@@ -196,8 +202,8 @@ class TestVisualizationIntegration:
         server = _FakeServer(graph)
         result = handle_action_dependency_graph(server, {"includeStateVars": True})
         node_ids = {n["id"] for n in result["nodes"]}
-        assert "send_pkt" in node_ids
-        assert "open_connection" in node_ids
+        assert "/send_pkt" in node_ids
+        assert "/open_connection" in node_ids
 
     def test_coverage_gaps_detect_state_vars(self):
         """State variable summary should reflect the graph."""
