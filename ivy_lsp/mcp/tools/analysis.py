@@ -23,6 +23,7 @@ from ivy_lsp.mcp.tools import (
     safe_tool,
 )
 from ivy_lsp.mcp.tools._helpers import (
+    _typed,
     existing_protocol_dir_or_error,
     files_honouring_exclude_paths,
     mark_includes_unchecked,
@@ -279,32 +280,56 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         req_graph = ctx.get_req_graph()
         if inspect.isawaitable(req_graph):
             req_graph = await req_graph
-        if req_graph is not None and hasattr(req_graph, "get_tests_for_file"):
-            tests = sorted(req_graph.get_tests_for_file(abs_path))
-            result["endpoint_mirrors"] = [os.path.relpath(t, ctx.root) for t in tests]
-            result["endpoint_mirror_count"] = len(tests)
+        if req_graph is None or not hasattr(req_graph, "get_tests_for_file"):
+            # With no requirement graph nothing was looked up, and an empty
+            # endpoint_mirrors would claim that no test scope holds the path.
+            # The graph is missing while it builds, after a failed build, and
+            # after a build that extracted nothing; ivy_search refuses the same
+            # state with the same reason.
+            return _tc.finish(
+                _typed(
+                    error_response(
+                        "The requirement graph is unavailable (still building, "
+                        "on retry cooldown, failed, or built from files with "
+                        "nothing to extract), so no test scope was looked up -- "
+                        "this is not an empty result. Retry shortly, or run "
+                        "ivy_index if the workspace is unindexed."
+                    ),
+                    "ivy_analysis",
+                    _outcome.ERROR,
+                    "model_not_ready",
+                )
+            )
 
-            if tests:
-                scope = req_graph.get_test_scope(tests[0])
-                if scope is not None:
-                    result["tester_role"] = scope.tester_role
-                    result["include_closure_size"] = len(scope.include_closure)
-                    result["include_closure"] = sorted(
-                        os.path.relpath(f, ctx.root) for f in scope.include_closure
-                    )
-                    result["exported_actions"] = sorted(scope.exported_actions)
-                    result["imported_actions"] = sorted(scope.imported_actions)
+        tests = sorted(req_graph.get_tests_for_file(abs_path))
+        result["endpoint_mirrors"] = [os.path.relpath(t, ctx.root) for t in tests]
+        result["endpoint_mirror_count"] = len(tests)
 
-            if len(tests) > 1:
-                roles = {}
-                for t in tests:
-                    sc = req_graph.get_test_scope(t)
-                    if sc:
-                        roles[os.path.relpath(t, ctx.root)] = sc.tester_role
-                result["mirror_roles"] = roles
+        # The figures are the path's own test scope's or none: a stack file's
+        # holders differ in role and size, so no one of them speaks for it.
+        scope = req_graph.get_test_scope(abs_path)
+        if scope is None:
+            result["test_scope"] = None
         else:
-            result["endpoint_mirrors"] = []
-            result["endpoint_mirror_count"] = 0
+            result["test_scope"] = {
+                "path": os.path.relpath(abs_path, ctx.root),
+                "kind": scope.kind,
+            }
+            result["tester_role"] = scope.tester_role
+            result["include_closure_size"] = len(scope.include_closure)
+            result["include_closure"] = sorted(
+                os.path.relpath(f, ctx.root) for f in scope.include_closure
+            )
+            result["exported_actions"] = sorted(scope.exported_actions)
+            result["imported_actions"] = sorted(scope.imported_actions)
+
+        if tests:
+            roles = {}
+            for t in tests:
+                sc = req_graph.get_test_scope(t)
+                if sc:
+                    roles[os.path.relpath(t, ctx.root)] = sc.tester_role
+            result["mirror_roles"] = roles
 
         resolver = ctx.include_resolver
         if resolver is not None:
@@ -529,7 +554,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
 
         Modes:
         - includes: include dependency graph → {file, includes, included_by, transitive_includes} (single-file) or {total_files, entry_points, most_included} (summary)
-        - scope: endpoint mirror scope → {file, endpoint_mirrors, tester_role, include_closure, partition, collision_report}
+        - scope: a file's test scope, or the tests that hold it → {file, test_scope, endpoint_mirrors, endpoint_mirror_count, mirror_roles, partition, collision_report}; test_scope is {path, kind} and tester_role, include_closure, include_closure_size, exported_actions and imported_actions appear only for a file with its own test scope; a stack file gets its tests' roles in mirror_roles, test_scope null
 
         Run ivy_index first for accurate include resolution. For workspace-level
         collisions, use ivy_diagnostics mode=collisions.

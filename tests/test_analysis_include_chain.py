@@ -234,22 +234,34 @@ class TestIncludeCounterMatchesTheSkippedCheck:
         assert payload["includes_unchecked"] == 2
 
 
-class _Scope:
-    tester_role = "client"
-    include_closure = frozenset()
-    exported_actions = frozenset({"send"})
-    imported_actions = frozenset()
+def _graph_with_apt_test(ws: Path):
+    """A requirement graph whose one test scope, apt_test's, holds quic's copy.
+
+    The workspace must be resolved: the tool resolves the path it is given, and
+    the graph is keyed by the paths the scope was registered under.
+    """
+    from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+    from ivy_lsp.core.analysis.test_scope import TestScope as _TestScope
+
+    graph = ScopedRequirementModel()
+    graph.register_test_scope(
+        _TestScope(
+            test_file=str(ws / _APT_TEST),
+            include_closure=frozenset({str(ws / _APT_TEST), str(ws / _QUIC_COPY)}),
+            exported_actions=frozenset({"send"}),
+            imported_actions=frozenset(),
+            tester_role="client",
+            kind="entry_point",
+        )
+    )
+    return graph
 
 
-class _FakeReqGraph:
-    def __init__(self, tests: set[str]):
-        self._tests = tests
+def _empty_graph():
+    """A requirement graph holding no test scope, so the scope mode answers."""
+    from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 
-    def get_tests_for_file(self, abs_path: str) -> set[str]:
-        return set(self._tests)
-
-    def get_test_scope(self, test: str) -> _Scope:
-        return _Scope()
+    return ScopedRequirementModel()
 
 
 class TestScope:
@@ -258,6 +270,7 @@ class TestScope:
         ws, resolver = _layered_workspace(tmp_path)
         try:
             ctx = _context(ws, resolver)
+            ctx.get_req_graph = _empty_graph
             data = await _call(
                 ctx, "ivy_analysis", mode="scope", relative_path=_QUIC_COPY
             )
@@ -275,6 +288,7 @@ class TestScope:
         ws, resolver = _layered_workspace(tmp_path)
         try:
             ctx = _context(ws, resolver)
+            ctx.get_req_graph = _empty_graph
             ctx.staging_dir = None
             ctx._include_resolver_value = resolver
             resolver._staging_dir = None
@@ -291,11 +305,10 @@ class TestScope:
     async def test_endpoint_mirrors_with_async_or_plain_req_graph(
         self, tmp_path: Path, awaitable: bool
     ):
-        ws, resolver = _layered_workspace(tmp_path)
+        ws, resolver = _layered_workspace(tmp_path.resolve())
         try:
             ctx = _context(ws, resolver)
-            test_abs = str(ws / _APT_TEST)
-            graph = _FakeReqGraph({test_abs})
+            graph = _graph_with_apt_test(ws)
             if awaitable:
 
                 async def _get():
@@ -309,7 +322,10 @@ class TestScope:
             )
             assert data["endpoint_mirrors"] == [_APT_TEST]
             assert data["endpoint_mirror_count"] == 1
-            assert data["tester_role"] == "client"
+            # quic's copy is a stack file: its test's role, never its figures.
+            assert data["mirror_roles"] == {_APT_TEST: "client"}
+            assert data["test_scope"] is None
+            assert "tester_role" not in data
         finally:
             resolver.cleanup_staging()
 

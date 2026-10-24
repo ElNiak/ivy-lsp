@@ -193,12 +193,25 @@ def _format_ivy_scope(data: dict) -> str:
     parts = [f"## Scope: `{file_}`"]
 
     mirrors = data.get("endpoint_mirrors", [])
+    if "test_scope" in data:
+        own = data["test_scope"]
+        if own:
+            parts.append(
+                _kv("Test scope", f"`{own.get('path', '')}` ({own.get('kind', '')})")
+            )
+        elif mirrors:
+            parts.append(
+                _kv("Test scope", "none of its own; the tests that hold it follow")
+            )
+
     if mirrors:
+        roles = data.get("mirror_roles") or {}
         parts.append(_kv("Endpoint mirrors", len(mirrors)))
         for m in mirrors:
-            parts.append(f"  - `{m}`")
+            role = roles.get(m)
+            parts.append(f"  - `{m}` -> {role}" if role else f"  - `{m}`")
     else:
-        parts.append("No endpoint mirrors found.")
+        parts.append("No test scope holds this file.")
 
     role = data.get("tester_role")
     if role:
@@ -225,13 +238,6 @@ def _format_ivy_scope(data: dict) -> str:
         parts.append("")
         parts.append(_section("Imported Actions"))
         parts.append(_bullet_list(imported))
-
-    mirror_roles = data.get("mirror_roles")
-    if mirror_roles:
-        parts.append("")
-        parts.append(_section("Mirror Roles"))
-        for m, r in mirror_roles.items():
-            parts.append(f"- `{m}` -> {r}")
 
     partition = data.get("partition")
     if partition:
