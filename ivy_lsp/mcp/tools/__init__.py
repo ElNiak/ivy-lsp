@@ -2021,6 +2021,42 @@ def inject_scope_metadata(
     result["include_closure_size"] = len(closure)
 
 
+def inject_counted_text(result: Any, report: dict) -> None:
+    """Name the files this server counts from text the disk does not hold.
+
+    Adds ``unsaved_documents`` (open documents, with the client's version) and
+    ``changed_on_disk`` (files changed on disk after the server read them), each
+    only when *report* holds some, with one warning for each. The counts and
+    the outcome are left as they are.
+
+    Args:
+        result: A tool result dict; anything else is left untouched.
+        report: What ``ToolContext.counted_text_report`` returned.
+    """
+    if not isinstance(result, dict) or not report:
+        return
+    warnings = []
+    unsaved = report.get("unsaved_documents")
+    if unsaved:
+        result["unsaved_documents"] = unsaved
+        named = ", ".join(f"{d['path']} (version {d['version']})" for d in unsaved)
+        pronoun = "it" if len(unsaved) == 1 else "them"
+        warnings.append(
+            f"This server's counts include unsaved text of {named}; save or close "
+            f"{pronoun}, or start a fresh session."
+        )
+    changed = report.get("changed_on_disk")
+    if changed:
+        result["changed_on_disk"] = changed
+        named = ", ".join(d["path"] for d in changed)
+        warnings.append(
+            "This server's counts include text read before these files changed on "
+            f"disk: {named}; start a fresh session."
+        )
+    if warnings:
+        result.setdefault("warnings", []).extend(warnings)
+
+
 def inject_dispatch_key(result: Any, value: str, key: str = "mode") -> Any:
     """Inject the dispatch key (mode/view/action) into a consolidated-tool result.
 

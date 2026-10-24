@@ -821,11 +821,24 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         an open is, and its includer pass follows the open's rule. A newer
         event of the document overtakes the replay at its next step. When set-up
         ended without the analysis pipeline, nothing is replayed.
+
+        First, each document whose text differs from disk is recorded in the
+        unsaved overlay, as its open would have recorded it had set-up already
+        had a workspace context; this holds when nothing is replayed too.
         """
         marked = list(_set_up_marks)
         _set_up_marks.clear()
         if not marked:
             return
+        ws_ctx = getattr(server, "_workspace_context", None)
+        if ws_ctx is not None and hasattr(ws_ctx, "unsaved_overlay"):
+            for uri in marked:
+                try:
+                    ws_ctx.unsaved_overlay.note_open(
+                        uri_to_path(uri), server.workspace.get_text_document(uri)
+                    )
+                except Exception:
+                    logger.debug("Overlay notification failed on replay", exc_info=True)
         if getattr(server, "analysis_pipeline", None) is None:
             log_phase(
                 logger,

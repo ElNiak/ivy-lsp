@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Dict, Optional
 
 from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
 
@@ -21,6 +21,32 @@ def _patch_symbol_file_paths(sym: Any, abs_path: str) -> None:
         s = stack.pop()
         s.file_path = abs_path
         stack.extend(s.children)
+
+
+def _stored_row_digests(proto_idx: Any) -> Dict[str, str]:
+    """Return the manifest's digest of each file a stored model holds rows for.
+
+    The manifest is written by the same build as the model, so its digest of a
+    file is the text the file's rows were made from. A file the manifest has no
+    digest for is left out: nothing then says which text its rows came from,
+    so it is never reported as changed on disk.
+
+    Args:
+        proto_idx: A loaded protocol index, with its ``index_dir``, ``manifest``
+            and ``semantic_model``.
+
+    Returns:
+        File path -> the digest of the file's bytes the index was built from.
+    """
+    protocol_dir = os.path.dirname(proto_idx.index_dir)
+    files_meta = (getattr(proto_idx, "manifest", None) or {}).get("files", {})
+    digests: Dict[str, str] = {}
+    for filepath in proto_idx.semantic_model.files:
+        meta = files_meta.get(os.path.relpath(filepath, protocol_dir))
+        digest = meta.get("sha256") if isinstance(meta, dict) else None
+        if digest:
+            digests[filepath] = digest
+    return digests
 
 
 def populate_from_offline_index(
@@ -121,6 +147,7 @@ def populate_from_offline_index(
                 logger.info("Lazy-initialized SemanticModel for offline cache merge")
             try:
                 semantic_model.merge_from(proto_idx.semantic_model)
+                semantic_model.note_stored_rows(_stored_row_digests(proto_idx))
                 loaded_model_protocols += 1
             except Exception:
                 logger.debug(

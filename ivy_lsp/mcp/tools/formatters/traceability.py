@@ -174,6 +174,12 @@ def _format_coverage_gaps(data: dict) -> str:
         if len(uncovered_rfc) > 30:
             parts.append(f"- ... and {len(uncovered_rfc) - 30} more")
 
+    warnings = data.get("warnings", [])
+    if warnings:
+        parts.append("")
+        for w in warnings:
+            parts.append(f"> **Warning**: {w}")
+
     return "\n".join(parts)
 
 
@@ -198,6 +204,12 @@ def _format_coverage_diff(data: dict) -> str:
         parts.append("")
         parts.append(_section(f"New Gaps ({len(new_gaps)})"))
         parts.append(_bullet_list(new_gaps))
+
+    warnings = data.get("warnings", [])
+    if warnings:
+        parts.append("")
+        for w in warnings:
+            parts.append(f"> **Warning**: {w}")
 
     return "\n".join(parts)
 

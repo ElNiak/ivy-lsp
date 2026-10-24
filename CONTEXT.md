@@ -89,8 +89,11 @@ _Avoid_: verification test, test (it is never compiled as a tester).
 
 **Unsaved text**:
 The text of an open document that differs from what the index last read from the file on disk. It exists
-from the client's change until the document is saved or closed. An editor can hold it for long; Claude
-Code's client saves each edit at once, so its documents hold none between edits.
+from the client's change, or from an open whose text is not the file's, until the document is saved or
+closed. An editor can hold it for long. Claude Code's client saves each edit at once, so its documents
+normally hold none between edits; but when the server starts during several edits, the client can open a
+document with the text of an earlier edit and never send the later ones, and that document then holds
+unsaved text nobody typed until the server restarts.
 _Avoid_: dirty (it once meant "touched this session"), in-flight edit, buffer (the client's copy, saved or
 not).
 
@@ -100,6 +103,13 @@ document (its symbols, its includes, its requirements, the references and edits 
 text, not from the file on disk, and an MCP result that used any names those documents.
 _Avoid_: session overlay (a session is a Claude Code session in the plugin's glossary), overlay alone
 (the plugin's workflow overlay), dirty layer, view.
+
+**Changed on disk**:
+Said of a file not open in the client whose text on disk is no longer the text the server last read from
+it: another program wrote it, and nothing told the server, which watches no files. The server goes on
+counting the text it read until the file is opened or the server restarts, and the coverage and index
+results it serves name the file.
+_Avoid_: stale file (a stale compile result is another thing), out of date, modified.
 
 ### Refreshing the workspace
 

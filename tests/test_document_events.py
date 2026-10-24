@@ -3,7 +3,9 @@
 An event re-indexes its own file, analyses it and publishes; the files that
 include it are re-indexed afterwards, in the background, and diagnostics are
 then published again. Of several events of one file the newest runs every
-step. A re-index that loses the parser lock is retried, not dropped.
+step. A re-index that loses the parser lock is retried, not dropped. The
+server names each file whose counted rows were made from text the disk no
+longer holds.
 """
 
 from __future__ import annotations
@@ -39,7 +41,9 @@ from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability.core import call_context, get_call_id
 from ivy_lsp.lsp import commands_helpers
 from ivy_lsp.lsp.diagnostics import publisher as pub_module
+from ivy_lsp.mcp.context import ToolContext
 from tests.helpers import save_targets
+from tests.helpers.mcp_helpers import extract_text
 from tests.helpers.scripted_interpreter import ScriptedInterpreter
 from tests.test_index_build_lock import _CountingLock
 from tests.test_pull_diagnostics import (
@@ -2136,3 +2140,322 @@ class TestTheDeepCheckRunsOnTheCheckTarget:
         else:
             [call] = interpreter.calls
             assert call.argv[-1] == os.path.basename(case.check)
+
+
+# ===========================================================================
+# 13. What this server counts that the disk does not hold
+# ===========================================================================
+
+#: A manifest holding the requirement each of ON_DISK and TYPED tags.
+COUNTED_MANIFEST = (
+    "rfc: RFC9000\n"
+    "requirements:\n"
+    "  rfc9000:17.2:\n"
+    "    text: The disk text MUST be counted.\n"
+    "    section: '17.2'\n"
+    "    level: MUST\n"
+    "    layer: transport\n"
+    "    testable: true\n"
+    "  rfc9000:12.4:\n"
+    "    text: Unsaved text MUST be named.\n"
+    "    section: '12.4'\n"
+    "    level: MUST\n"
+    "    layer: transport\n"
+    "    testable: true\n"
+)
+
+
+class TestTheCountedTextIsComparedWithTheDisk:
+    """The server names each file whose rows were made from text the disk no longer holds.
+
+    A differing file that is open is an unsaved document, with the client's
+    version; any other changed on disk after the server read it. A file whose
+    rows match the disk is not named, and nothing is removed from the counts.
+    """
+
+    @pytest.fixture
+    def counting(self, tmp_path):
+        """A server over one file on disk, with a real overlay, pipeline and model."""
+        root = os.path.realpath(tmp_path)
+        path = os.path.join(root, "doc.ivy")
+        with open(path, "w") as f:
+            f.write(ON_DISK)
+        indexer, _script = _make_indexer()
+        indexer._workspace_root = root
+        indexer.requirement_graph = None
+        server, handlers = _server_with(indexer)
+        server._indexer = indexer
+        server._workspace_context = SimpleNamespace(unsaved_overlay=UnsavedOverlay())
+        model = SemanticModel()
+        parser = MagicMock()
+        parser.parse.return_value = parser_session.ParseResult()
+        server.semantic_model = model
+        server._semantic_model = model
+        server.analysis_pipeline = AnalysisPipeline(
+            model=model,
+            parser_adapter=parser,
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+        document = server.workspace.get_text_document.return_value
+        document.source = ON_DISK
+        return SimpleNamespace(
+            server=server,
+            handlers=handlers,
+            model=model,
+            document=document,
+            root=root,
+            path=path,
+            uri="file://" + path,
+        )
+
+    @staticmethod
+    def _report(counting) -> dict:
+        """Return the report the server's sidecar tools read."""
+        return ToolContext.from_lsp_server(counting.server).counted_text_report()
+
+    @staticmethod
+    async def _open_with(counting, text: str, version: int) -> None:
+        """Open the document with *text* as the client's text, at *version*."""
+        counting.document.source = text
+        counting.document.version = version
+        counting.server.workspace.text_documents = {counting.uri: counting.document}
+        await _open(counting.handlers, counting.uri)
+        await _background_work()
+
+    @staticmethod
+    def _read_from_disk(counting) -> None:
+        """Analyse the file from disk, as the start-up bulk pass does."""
+        counting.server.analysis_pipeline.run_bulk_t1_t2(
+            [counting.path], include_t2=False
+        )
+
+    @staticmethod
+    def _rewrite(counting, text: str) -> None:
+        """Change the file on disk with no event, as another session would."""
+        with open(counting.path, "w") as f:
+            f.write(text)
+
+    @pytest.mark.asyncio
+    async def test_an_open_whose_text_the_disk_lacks_is_counted_and_named(
+        self, counting
+    ):
+        await self._open_with(counting, TYPED, version=3)
+
+        assert _tags(counting.model, counting.path) == ["rfc9000:12.4"]
+        assert self._report(counting) == {
+            "unsaved_documents": [{"path": "doc.ivy", "version": 3}]
+        }
+
+    @pytest.mark.asyncio
+    async def test_an_open_whose_text_is_the_disks_is_not_named(self, counting):
+        await self._open_with(counting, ON_DISK, version=1)
+
+        assert _tags(counting.model, counting.path) == ["rfc9000:17.2"]
+        assert self._report(counting) == {}
+
+    def test_a_file_changed_on_disk_after_it_was_read_is_named(self, counting):
+        self._read_from_disk(counting)
+        self._rewrite(counting, TYPED)
+
+        assert _tags(counting.model, counting.path) == ["rfc9000:17.2"]
+        assert self._report(counting) == {"changed_on_disk": [{"path": "doc.ivy"}]}
+
+    def test_a_file_unchanged_since_it_was_read_is_not_named(self, counting):
+        self._read_from_disk(counting)
+
+        assert self._report(counting) == {}
+
+    def test_a_file_gone_from_disk_after_it_was_read_is_named(self, counting):
+        self._read_from_disk(counting)
+        os.remove(counting.path)
+
+        assert self._report(counting) == {"changed_on_disk": [{"path": "doc.ivy"}]}
+
+    @pytest.mark.asyncio
+    async def test_a_close_that_re_reads_the_disk_leaves_nothing_named(self, counting):
+        await self._open_with(counting, ON_DISK, version=1)
+        counting.document.source = TYPED
+        counting.document.version = 2
+        await _event(counting.handlers, lsp.TEXT_DOCUMENT_DID_CHANGE, counting.uri)
+        await _until(lambda: _tags(counting.model, counting.path) == ["rfc9000:12.4"])
+
+        counting.server.workspace.text_documents = {}
+        _event(counting.handlers, lsp.TEXT_DOCUMENT_DID_CLOSE, counting.uri)
+        await _background_work()
+
+        assert _tags(counting.model, counting.path) == ["rfc9000:17.2"]
+        assert self._report(counting) == {}
+
+    @pytest.mark.asyncio
+    async def test_the_sidecars_coverage_counts_the_unsaved_text_and_names_it(
+        self, counting
+    ):
+        from ivy_lsp.mcp.server import create_mcp_app
+
+        with open(os.path.join(counting.root, "test_requirements.yaml"), "w") as f:
+            f.write(COUNTED_MANIFEST)
+        await self._open_with(counting, TYPED, version=3)
+        app = create_mcp_app(ToolContext.from_lsp_server(counting.server))
+
+        result = await app.call_tool("ivy_coverage", {"mode": "matrix", "max_items": 0})
+
+        data = json.loads(extract_text(result))
+        covered = {row["id"]: row["covered"] for row in data["matrix"]}
+        assert covered == {"rfc9000:17.2": False, "rfc9000:12.4": True}
+        assert data["unsaved_documents"] == [{"path": "doc.ivy", "version": 3}]
+        assert any("unsaved text of doc.ivy (version 3)" in w for w in data["warnings"])
+
+
+class TestRowsFromAStoredIndexAreComparedWithTheDisk:
+    """Rows a stored index supplied are vouched for by its manifest's digest of the file.
+
+    A stored model keeps no record of the text its rows were made from; the
+    manifest written beside it does. A file the manifest has no digest for is
+    never named: nothing says which text its rows came from.
+    """
+
+    @staticmethod
+    def _load(tmp_path, recorded: bool):
+        """Start from a stored index holding one file's rows; return its path and pipeline."""
+        import pickle
+
+        from ivy_lsp.infra.utils.hashing import file_sha256
+        from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
+
+        root = os.path.realpath(tmp_path)
+        path = os.path.join(root, "doc.ivy")
+        with open(path, "w") as f:
+            f.write(ON_DISK)
+        parser = MagicMock()
+        parser.parse.return_value = parser_session.ParseResult()
+
+        def pipeline_over(model: SemanticModel) -> AnalysisPipeline:
+            return AnalysisPipeline(
+                model=model,
+                parser_adapter=parser,
+                enrichment_adapter=NullAstEnrichmentAdapter(),
+                compiler_adapter=NullCompilerAdapter(),
+            )
+
+        built = SemanticModel()
+        pipeline_over(built).run_tier1(ON_DISK, path)
+        meta = {"sha256": file_sha256(path)} if recorded else {}
+        stored = SimpleNamespace(
+            index_dir=os.path.join(root, ".ivy-index"),
+            manifest={"files": {"doc.ivy": meta}},
+            symbols={},
+            includes=SimpleNamespace(to_edges=dict),
+            exports={},
+            requirement_graph=None,
+            semantic_model=pickle.loads(pickle.dumps(built)),
+        )
+        model = populate_from_offline_index(
+            SimpleNamespace(protocol_indexes={"p": stored}), MagicMock()
+        )
+        assert _tags(model, path) == ["rfc9000:17.2"]
+        return path, pipeline_over(model)
+
+    def test_an_unchanged_file_is_not_named(self, tmp_path):
+        _path, pipeline = self._load(tmp_path, recorded=True)
+
+        assert pipeline.counted_text_off_disk() == []
+
+    def test_a_file_changed_since_the_index_was_built_is_named(self, tmp_path):
+        path, pipeline = self._load(tmp_path, recorded=True)
+        with open(path, "w") as f:
+            f.write(TYPED)
+
+        assert pipeline.counted_text_off_disk() == [path]
+
+    def test_a_file_the_manifest_has_no_digest_for_is_never_named(self, tmp_path):
+        path, pipeline = self._load(tmp_path, recorded=False)
+        with open(path, "w") as f:
+            f.write(TYPED)
+
+        assert pipeline.counted_text_off_disk() == []
+
+
+class TestAnOpenDuringSetUpIsCheckedAgainstTheDisk:
+    """A document opened before set-up knew the workspace is noted once set-up ends.
+
+    While set-up runs there is no workspace context, so an open cannot note
+    its unsaved text. The replay that follows set-up notes it, so a later
+    close still gives the semantic model the disk text back.
+    """
+
+    @pytest.fixture
+    def setting_up(self, tmp_path):
+        """A server still setting up, with no workspace context, over one file on disk."""
+        root = os.path.realpath(tmp_path)
+        path = os.path.join(root, "doc.ivy")
+        with open(path, "w") as f:
+            f.write(ON_DISK)
+        indexer, _script = _make_indexer()
+        server, handlers, replay = _server_in_set_up(indexer=indexer)
+        server._workspace_context = None
+        document = server.workspace.get_text_document.return_value
+        document.source = TYPED
+        model = SemanticModel()
+        parser = MagicMock()
+        parser.parse.return_value = parser_session.ParseResult()
+        server.semantic_model = model
+        pipeline = AnalysisPipeline(
+            model=model,
+            parser_adapter=parser,
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+        return SimpleNamespace(
+            server=server,
+            handlers=handlers,
+            replay=replay,
+            indexer=indexer,
+            pipeline=pipeline,
+            model=model,
+            overlay=UnsavedOverlay(),
+            path=path,
+            uri="file://" + path,
+        )
+
+    @staticmethod
+    async def _open_then_end_set_up(setting_up, pipeline) -> None:
+        """Open during set-up, end set-up with *pipeline*, and run the replay."""
+        await _open(setting_up.handlers, setting_up.uri)
+        setting_up.server._workspace_context = SimpleNamespace(
+            unsaved_overlay=setting_up.overlay
+        )
+        _end_set_up(setting_up.server, setting_up.indexer, pipeline)
+        await _replay_from_set_up_thread(setting_up.replay)
+
+    @pytest.mark.asyncio
+    async def test_the_replay_notes_its_unsaved_text(self, setting_up):
+        await self._open_then_end_set_up(setting_up, setting_up.pipeline)
+
+        assert setting_up.overlay.unsaved_paths() == {setting_up.path}
+
+    @pytest.mark.asyncio
+    async def test_it_is_noted_when_set_up_ended_without_the_pipeline(self, setting_up):
+        await self._open_then_end_set_up(setting_up, None)
+
+        assert setting_up.overlay.unsaved_paths() == {setting_up.path}
+
+    @pytest.mark.asyncio
+    async def test_a_document_whose_text_is_the_disks_is_not_noted(self, setting_up):
+        setting_up.server.workspace.get_text_document.return_value.source = ON_DISK
+
+        await self._open_then_end_set_up(setting_up, setting_up.pipeline)
+
+        assert setting_up.overlay.unsaved_paths() == set()
+
+    @pytest.mark.asyncio
+    async def test_a_later_close_gives_the_model_the_disk_text_back(self, setting_up):
+        await self._open_then_end_set_up(setting_up, setting_up.pipeline)
+        await _until(
+            lambda: _tags(setting_up.model, setting_up.path) == ["rfc9000:12.4"]
+        )
+
+        _event(setting_up.handlers, lsp.TEXT_DOCUMENT_DID_CLOSE, setting_up.uri)
+        await _background_work()
+
+        assert _tags(setting_up.model, setting_up.path) == ["rfc9000:17.2"]

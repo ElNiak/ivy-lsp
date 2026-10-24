@@ -49,18 +49,29 @@ class SemanticModel:
             list
         )
 
+        # What each file's rows were last made from, as (kind, digest): "text"
+        # for a digest of the text an analysis read, "bytes" for a stored
+        # index's digest of the file it was built from.
+        self._row_texts: Dict[str, Tuple[str, str]] = {}
+
     # -- Pickle support (shared cache) ------------------------------------
 
     def __getstate__(self) -> dict:
-        """Strip the unpicklable RLock before serialization."""
+        """Strip the unpicklable RLock, and the row-text record, before serialization.
+
+        A stored index's rows are vouched for by its manifest instead, so a
+        stored model carries no record of its own.
+        """
         state = self.__dict__.copy()
         del state["_lock"]
+        state.pop("_row_texts", None)
         return state
 
     def __setstate__(self, state: dict) -> None:
-        """Rebuild the RLock after deserialization."""
+        """Rebuild the RLock, and an empty row-text record, after deserialization."""
         self.__dict__.update(state)
         self._lock = threading.RLock()
+        self._row_texts = {}
 
     # -- Name index helpers (caller must hold _lock) -------------------------
 
@@ -120,6 +131,7 @@ class SemanticModel:
     def remove_file(self, filepath: str) -> None:
         """Remove all nodes and edges originating from *filepath*."""
         with self._lock:
+            self._row_texts.pop(filepath, None)
             node_ids = set(self._nodes_by_file.pop(filepath, set()))
             if not node_ids:
                 return
@@ -160,16 +172,27 @@ class SemanticModel:
         nodes: List[Any],
         edges: List[Tuple[str, SemanticEdgeType, str]],
         tier: str,
+        text_digest: Optional[str] = None,
     ) -> None:
         """Atomically replace nodes/edges for *filepath* at *tier*.
 
         Preserves data from other tiers for the same file.  Higher tiers
         overwrite lower-tier data for the same node id.
+
+        Args:
+            filepath: The file the rows belong to.
+            nodes: The file's nodes at *tier*.
+            edges: The edges those nodes start.
+            tier: ``"tier1"``, ``"tier2"`` or ``"tier3"``.
+            text_digest: The digest of the text the rows were made from, if
+                known; it becomes the file's row-text record.
         """
         tier_rank = {"tier1": 1, "tier2": 2, "tier3": 3}
         new_rank = tier_rank.get(tier, 0)
 
         with self._lock:
+            if text_digest is not None:
+                self._row_texts[filepath] = ("text", text_digest)
             # Collect ids to remove: same file, same or lower tier
             old_ids = set(self._nodes_by_file.get(filepath, set()))
             ids_to_remove: Set[str] = set()
@@ -248,6 +271,28 @@ class SemanticModel:
                     self._outgoing[src].append((etype, dst))
                     self._incoming[dst].append((etype, src))
             self._version += 1
+
+    def note_stored_rows(self, digests: Dict[str, str]) -> None:
+        """Record which file text a stored index made each file's rows from.
+
+        A file whose rows an analysis has already written keeps that record.
+
+        Args:
+            digests: File path -> the stored index's digest of the file's bytes.
+        """
+        with self._lock:
+            for filepath, digest in digests.items():
+                self._row_texts.setdefault(filepath, ("bytes", digest))
+
+    def row_texts(self) -> Dict[str, Tuple[str, str]]:
+        """Return what each file's rows were last made from, as (kind, digest).
+
+        The kind is ``"text"`` for a digest of the analysed text and ``"bytes"``
+        for a stored index's digest of the file's bytes. A file whose rows no
+        analysis or stored index vouched for is absent.
+        """
+        with self._lock:
+            return dict(self._row_texts)
 
     def _rebuild_adjacency(self) -> None:
         """Rebuild adjacency indices from the edge list.

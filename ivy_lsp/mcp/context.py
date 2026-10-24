@@ -213,6 +213,11 @@ class ToolContext:
     # Whether ``find_ivy_files`` returns only the active workspace's files, so a
     # zero-file refusal can say its discovery was narrowed; read live.
     discovery_filtered_to_active: Callable[[], bool] = field(default=lambda: False)
+    # The files this server counts from text the disk does not hold, as
+    # ``inject_counted_text`` adds them to a result; {} when there are none, and
+    # always in the stdio MCP process, which holds no open document. A Language
+    # Server's sidecar reads its server live (from_lsp_server).
+    counted_text_report: Callable[[], dict] = field(default=lambda: {})
 
     # Dedicated thread pool for tool-originated blocking calls.
     # Isolates tool execution from the default pool used by model/graph builders,
@@ -426,9 +431,55 @@ class ToolContext:
                 return {"state": "ready"}
             return {"state": "not_built"}
 
+        def _counted_text_report() -> dict:
+            # Read live: the pipeline and the open documents are the server's,
+            # whatever workspace context this sidecar was built with. A report
+            # that cannot be made never fails the tool that asked for it.
+            from ivy_lsp.infra.utils import uri_to_path
+
+            try:
+                pipeline = getattr(server, "analysis_pipeline", None)
+                differing = (
+                    pipeline.counted_text_off_disk() if pipeline is not None else []
+                )
+                if not differing:
+                    return {}
+                versions = {
+                    uri_to_path(uri): document.version
+                    for uri, document in dict(server.workspace.text_documents).items()
+                }
+            except Exception:
+                logger.warning(
+                    "The files counted from text the disk does not hold could "
+                    "not be listed",
+                    exc_info=True,
+                )
+                return {}
+            root = _get_live_ws_root()
+
+            def _shown(path: str) -> str:
+                relative = os.path.relpath(path, root) if root else path
+                return path if relative.startswith("..") else relative
+
+            report: dict = {}
+            unsaved = [
+                {"path": _shown(path), "version": versions[path]}
+                for path in differing
+                if path in versions
+            ]
+            changed = [
+                {"path": _shown(path)} for path in differing if path not in versions
+            ]
+            if unsaved:
+                report["unsaved_documents"] = unsaved
+            if changed:
+                report["changed_on_disk"] = changed
+            return report
+
         ctx.get_model = _get_model
         ctx.get_model_status = _get_model_status
         ctx.get_req_graph = _get_req_graph
+        ctx.counted_text_report = _counted_text_report
         ctx.get_basename_cache = _get_basename_cache
         # Wire cache invalidation callback for workspace switching
         ctx._basename_cache_invalidate = _basename_cache_obj.invalidate

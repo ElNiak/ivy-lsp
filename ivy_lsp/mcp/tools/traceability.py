@@ -25,6 +25,7 @@ from ivy_lsp.infra.utils.source_masking import mask_non_code
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import (
     error_response,
+    inject_counted_text,
     inject_scope_metadata,
     preserved,
     safe_tool,
@@ -1039,6 +1040,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         IMPORTANT: point relative_path at a test entry point for NCT-aligned results -- a test resolves to its transitive include closure, which is the scope the methodology is defined over. A directory scopes to everything beneath it, and any other file scopes to itself.
 
         Every result also carries preserved_output: the uncut result, before max_items and compact, kept never rotated in the named protocol's preserved-output store ({digest, size, sub_kind, protocol}), or why none was kept. A protocol inferred from relative_path names no home.
+
+        In a Language Server, a result also names the files that server counts from text the disk does not hold -- unsaved_documents [{path, version}] and changed_on_disk [{path}], each with a warning -- with counts and outcome unchanged.
         """
         # Resolve a named scope -> relative_path when one is provided
         _resolved_scope = None
@@ -1108,6 +1111,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         if mode == "matrix":
             result_dict = await _ivy_traceability_matrix(relative_path, protocol)
+            inject_counted_text(result_dict, ctx.counted_text_report())
             _preserve_uncut(result_dict)
             if max_items > 0:
                 matrix = result_dict.get("matrix", [])
@@ -1119,6 +1123,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return _tc.finish(result_dict)
         elif mode == "gaps":
             result_dict = await _ivy_coverage_gaps(relative_path, protocol)
+            inject_counted_text(result_dict, ctx.counted_text_report())
             _preserve_uncut(result_dict)
             if max_items > 0:
                 for key, trunc_key, total_key in (
@@ -1155,6 +1160,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return _tc.finish(result_dict)
         elif mode == "diff":
             result_dict = await _ivy_coverage_diff(relative_path, protocol)
+            inject_counted_text(result_dict, ctx.counted_text_report())
             _preserve_uncut(result_dict)
             if max_items > 0:
                 for key in ("new_gaps", "recovered"):
@@ -1169,6 +1175,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             result_dict = await _ivy_requirement_coverage(
                 relative_path, protocol=protocol, store_baseline=True
             )
+            inject_counted_text(result_dict, ctx.counted_text_report())
             _preserve_uncut(result_dict)
             if compact:
                 result_dict.pop("_uncovered_ids_full", None)

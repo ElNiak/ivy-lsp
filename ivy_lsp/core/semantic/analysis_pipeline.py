@@ -66,6 +66,16 @@ _BULK_T3_STALL_REASON = "queue stalled"
 _BULK_T3_WINDOW_POLL_S = 0.5
 
 
+def _text_digest(text: str) -> str:
+    """Return the digest a file's row-text record holds for an analysed *text*.
+
+    The index's own content hash, so the two agree on what the same text is.
+    """
+    from ivy_lsp.core.indexer.scope_manager import content_hash
+
+    return content_hash(text)
+
+
 class _CancelSignal(Protocol):
     """What a bulk Tier 1/Tier 2 pass reads to know it must stop."""
 
@@ -457,6 +467,33 @@ class AnalysisPipeline:
         with self._state_lock:
             return filepath in self._tier2_files
 
+    def counted_text_off_disk(self) -> List[str]:
+        """Return the files whose rows were made from text the disk no longer holds.
+
+        Each file's record says what its rows were last made from: the text an
+        analysis read, or the file a stored index was built from. The disk is
+        read now, as the bulk pass reads it, and compared with that record. A
+        file gone from disk is included; a file with no record never is.
+
+        Returns:
+            The files' paths, sorted.
+        """
+        from ivy_lsp.infra.utils.hashing import content_unchanged
+
+        differing = []
+        for filepath, (kind, digest) in sorted(self._model.row_texts().items()):
+            if kind == "bytes":
+                same = content_unchanged(filepath, digest)
+            else:
+                try:
+                    with open(filepath) as f:
+                        same = _text_digest(f.read()) == digest
+                except OSError:
+                    same = False
+            if not same:
+                differing.append(filepath)
+        return differing
+
     def _files_in_any_scope(self, filepaths: List[str]) -> List[str]:
         """Filter to files in at least one test scope's include_closure.
 
@@ -493,7 +530,13 @@ class AnalysisPipeline:
             # RFC annotation parsing from comments
             annotations = parse_file_rfc_annotations(source, filepath)
 
-            self._model.update_file(filepath, list(annotations), edges, "tier1")
+            self._model.update_file(
+                filepath,
+                list(annotations),
+                edges,
+                "tier1",
+                text_digest=_text_digest(source),
+            )
         with self._state_lock:
             self._tier1_files.add(filepath)
         log_phase(
@@ -605,7 +648,9 @@ class AnalysisPipeline:
             for ann in annotations:
                 nodes.append(ann)
 
-            self._model.update_file(filepath, nodes, edges, "tier2")
+            self._model.update_file(
+                filepath, nodes, edges, "tier2", text_digest=_text_digest(source)
+            )
         with self._state_lock:
             self._tier2_files.add(filepath)
         log_phase(

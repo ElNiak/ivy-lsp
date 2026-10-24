@@ -18,6 +18,7 @@ from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import (
     error_response,
+    inject_counted_text,
     inject_dispatch_key,
     inject_scope_metadata,
     safe_tool,
@@ -575,7 +576,10 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
 
         Every path also carries the ``outcome`` envelope
         (``ivy_lsp.mcp.outcome``); read ``outcome.status`` for the verdict
-        rather than inferring one from these fields.
+        rather than inferring one from these fields. In a Language Server, every
+        path also names the files that server counts from text the disk does not
+        hold (``unsaved_documents``, ``changed_on_disk``, each with a warning),
+        which no rebuild of the index reaches.
 
         Run before ivy_coverage, ivy_visualize, or ivy_diagnostics mode=full. Use status=True to check staleness without rebuilding.
 
@@ -624,9 +628,11 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                     builder.check_status(proto_dir)
                     for proto_dir in protocol_directories(ctx.root)
                 ]
-                return _tc.finish({"status_reports": results})
+                status_result: dict = {"status_reports": results}
             else:
-                return _tc.finish(builder.check_status(named_dir))
+                status_result = builder.check_status(named_dir)
+            inject_counted_text(status_result, ctx.counted_text_report())
+            return _tc.finish(status_result)
 
         # Parallel by default. This tool runs under a fixed call timeout, and a
         # sequential full parse of a large protocol cannot finish inside it --
@@ -702,6 +708,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         # and keep default_outcome's PASS -- see its ivy_index comment.
         build_result: dict = {"summaries": summaries}
         build_result["outcome"] = _outcome.compute_index_outcome(build_result)
+        inject_counted_text(build_result, ctx.counted_text_report())
         return _tc.finish(build_result)
 
 

@@ -4,6 +4,8 @@ Covers:
 - ivy_extract_requirements (structured and manifest output)
 - Coverage diff against the baseline only stats sets, counting every uncovered ID
 - ivy_coverage mode dispatch
+- The files whose counted text is not the disk's, named by every coverage mode and
+  by ivy_index
 """
 
 import json
@@ -528,3 +530,134 @@ class TestCoverageLinesAreOneBased:
         assert [s["line"] for s in data["trivial_assertions"]] == [8]
         witness = data["outcome"]["evidence"]["witness"]
         assert [s["line"] for s in witness["trivial_assertions"]] == [8]
+
+
+# ---------------------------------------------------------------------------
+# The files whose counted text is not the disk's
+# ---------------------------------------------------------------------------
+
+#: What a Language Server's sidecar reports when its counts hold text the
+#: disk does not: an open document, and a file changed on disk since it was read.
+COUNTED_TEXT_REPORT = {
+    "unsaved_documents": [{"path": "protocol-testing/quic/a.ivy", "version": 3}],
+    "changed_on_disk": [{"path": "protocol-testing/quic/b.ivy"}],
+}
+UNSAVED_WARNING = (
+    "This server's counts include unsaved text of protocol-testing/quic/a.ivy "
+    "(version 3); save or close it, or start a fresh session."
+)
+CHANGED_WARNING = (
+    "This server's counts include text read before these files changed on disk: "
+    "protocol-testing/quic/b.ivy; start a fresh session."
+)
+COVERAGE_MODES = ["matrix", "stats", "gaps", "diff"]
+
+
+def _app_reporting(root: Path, report: dict):
+    """Run ``start_mcp`` over *root*, its tool context reporting *report*."""
+    from unittest.mock import patch
+
+    from ivy_lsp.mcp import startup
+
+    seen = []
+    real = startup.create_mcp_app
+
+    def capture(ctx):
+        seen.append(ctx)
+        return real(ctx)
+
+    with patch.object(startup, "create_mcp_app", side_effect=capture):
+        app = startup.start_mcp(workspace_root=str(root), _return_app=True)
+    (ctx,) = seen
+    ctx.counted_text_report = lambda: report
+    return app
+
+
+async def _coverage(app, mode: str) -> dict:
+    """Call ``ivy_coverage`` in *mode*; a diff first takes its stats baseline."""
+    if mode == "diff":
+        await app.call_tool("ivy_coverage", {"mode": "stats"})
+    return json.loads(extract_text(await app.call_tool("ivy_coverage", {"mode": mode})))
+
+
+class TestCoverageNamesTheFilesItCountsThatTheDiskDoesNotHold:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", COVERAGE_MODES)
+    async def test_every_mode_names_them_and_warns(self, annotated_workspace, mode):
+        data = await _coverage(
+            _app_reporting(annotated_workspace, COUNTED_TEXT_REPORT), mode
+        )
+
+        assert data["unsaved_documents"] == COUNTED_TEXT_REPORT["unsaved_documents"]
+        assert data["changed_on_disk"] == COUNTED_TEXT_REPORT["changed_on_disk"]
+        assert UNSAVED_WARNING in data["warnings"]
+        assert CHANGED_WARNING in data["warnings"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", COVERAGE_MODES)
+    async def test_with_nothing_to_report_nothing_is_added(
+        self, annotated_workspace, mode
+    ):
+        data = await _coverage(_app_reporting(annotated_workspace, {}), mode)
+
+        assert "unsaved_documents" not in data
+        assert "changed_on_disk" not in data
+        assert not any("This server's counts" in w for w in data.get("warnings", []))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", COVERAGE_MODES)
+    async def test_the_outcome_is_the_same_with_and_without_them(
+        self, annotated_workspace, mode
+    ):
+        named = await _coverage(
+            _app_reporting(annotated_workspace, COUNTED_TEXT_REPORT), mode
+        )
+        plain = await _coverage(_app_reporting(annotated_workspace, {}), mode)
+
+        assert named.get("outcome") == plain.get("outcome")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "args",
+        [{"status": True, "protocol": "all"}, {"status": True, "protocol": "bgp"}, {}],
+        ids=["status-of-all", "status-of-one", "build"],
+    )
+    async def test_ivy_index_names_them_on_every_path(self, tmp_path, args):
+        from ivy_lsp.mcp.context import ToolContext
+        from ivy_lsp.mcp.server import create_mcp_app
+        from tests._protocol_tree import build_protocol_tree
+
+        replies = {}
+        for name, report in (("named", COUNTED_TEXT_REPORT), ("plain", {})):
+            # A tree each: a build writes the index the other would then find.
+            (tmp_path / name).mkdir()
+            root = build_protocol_tree(tmp_path / name)
+            ctx = ToolContext(root=str(root), staging_dir=None)
+            ctx.counted_text_report = lambda report=report: report
+            result = await create_mcp_app(ctx).call_tool("ivy_index", args)
+            replies[name] = json.loads(extract_text(result))
+
+        named, plain = replies["named"], replies["plain"]
+        assert named["unsaved_documents"] == COUNTED_TEXT_REPORT["unsaved_documents"]
+        assert named["changed_on_disk"] == COUNTED_TEXT_REPORT["changed_on_disk"]
+        assert named["warnings"] == [UNSAVED_WARNING, CHANGED_WARNING]
+        assert named.get("outcome") == plain.get("outcome")
+        assert "unsaved_documents" not in plain and "warnings" not in plain
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {"uncoveredRfcRequirements": [], "warnings": [UNSAVED_WARNING]},
+            {
+                "delta_direction": "unchanged",
+                "warnings": [UNSAVED_WARNING],
+            },
+        ],
+        ids=["gaps", "diff"],
+    )
+    def test_the_gaps_and_diff_replies_show_the_warning(self, data):
+        from ivy_lsp.mcp.tools.formatters import format_tool_result
+
+        text = format_tool_result("ivy_coverage", data)
+
+        assert f"> **Warning**: {UNSAVED_WARNING}" in text

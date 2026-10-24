@@ -385,6 +385,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Added
 
+- `ivy_coverage` (every mode) and `ivy_index` (every path), run in a Language Server, name
+  the files that server counts from text the disk does not hold, each kind with a warning:
+  `unsaved_documents` (`[{path, version}]`, open documents whose text differs from disk,
+  such as a file Claude Code's client opened with the text of an earlier edit because the
+  server started during its edits) and `changed_on_disk` (`[{path}]`, files not open that
+  another program changed after the server read them; the server watches no files). Each
+  key appears only when it names a file. Nothing is removed from the counts, and the
+  outcome is unchanged. The disk is read at call time and compared with the semantic
+  model's record of the text each file's rows were made from; the record is never
+  pickled, and the rows a stored index supplied are vouched for by its manifest's digest
+  of each file. A document opened while set-up had no workspace context yet is noted as
+  holding unsaved text when set-up ends, so a later close gives the semantic model the
+  disk text back.
 - `ivy_workflow_state(action="standing")` returns a home's Standing report, derived
   afresh on every call and never kept: what is still undecided (open question and
   research tickets, each open effort's fog), what is still to do (open work tickets),
