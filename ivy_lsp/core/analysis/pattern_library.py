@@ -708,6 +708,11 @@ def analyze_protocol(
 # ---------------------------------------------------------------------------
 
 
+# Where a severity sorts among validate's issues; any other severity sorts after
+# these, grouped by its name.
+SEVERITY_SORT_RANK: Dict[str, int] = {"error": 0, "warning": 1, "info": 2}
+
+
 class PatternCrossReferencer:
     """Validates cross-references between detected patterns."""
 
@@ -719,13 +724,41 @@ class PatternCrossReferencer:
             self._by_kind.setdefault(p.kind, []).append(p)
 
     def validate_all(self) -> List[PatternValidationIssue]:
-        """Run all cross-reference validations."""
-        issues: List[PatternValidationIssue] = []
-        issues.extend(self.validate_serdes_coverage())
-        issues.extend(self.validate_monitor_coverage())
-        issues.extend(self.validate_shim_completeness())
-        issues.extend(self.validate_module_instances())
-        return issues
+        """Run all cross-reference validations.
+
+        Returns:
+            Every check's issues in one order, whatever the hash seed (the
+            monitor and module checks loop over sets): by severity (error,
+            warning, info, then any other severity, grouped by name), then by
+            the check that raised the issue, in the order they run here (serdes,
+            monitors, shim, module), then by ``related`` (a null one after any
+            name), then by message, then by file and then line (a null one after
+            any value).
+        """
+        checks = (
+            self.validate_serdes_coverage,
+            self.validate_monitor_coverage,
+            self.validate_shim_completeness,
+            self.validate_module_instances,
+        )
+        ranked = [
+            (rank, issue) for rank, check in enumerate(checks) for issue in check()
+        ]
+        ranked.sort(
+            key=lambda pair: (
+                SEVERITY_SORT_RANK.get(pair[1].severity, len(SEVERITY_SORT_RANK)),
+                pair[1].severity,
+                pair[0],
+                pair[1].related is None,
+                pair[1].related or "",
+                pair[1].message,
+                pair[1].file is None,
+                pair[1].file or "",
+                pair[1].line is None,
+                pair[1].line or 0,
+            )
+        )
+        return [issue for _, issue in ranked]
 
     def validate_serdes_coverage(self) -> List[PatternValidationIssue]:
         """Check that variant types have matching ser/deser state machines.
