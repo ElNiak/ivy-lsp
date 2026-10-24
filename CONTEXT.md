@@ -101,6 +101,13 @@ A file with its own export lines outside the test placement; it is verified, nev
 tester.
 _Avoid_: verification test, test (it is never compiled as a tester).
 
+**Tester role**:
+The part a test entry point's tester plays against the implementation under test: client, server,
+man-in-the-middle, or peer, the one part both sides of a symmetric protocol such as BGP play. In a
+client-server protocol it is the opposite of the implementation's part: a test of a server has a client
+tester. A verification harness, and a test whose behavior files name no part, read unknown.
+_Avoid_: role (alone), the implementation's role (the part the tester plays against).
+
 **Scope reading**:
 Which of three things a coverage call's `relative_path` was read as: a test's test scope, a
 directory, or one file; or the whole model when no path is given.
