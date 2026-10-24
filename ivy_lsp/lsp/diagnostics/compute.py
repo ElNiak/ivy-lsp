@@ -314,9 +314,9 @@ def _protocol_from_path(filepath: str) -> str | None:
 
     Delegates to ``infer_protocol_from_path`` in ``_helpers.py``.
 
-    Limitation: for APT-layout paths like
-    ``protocol-testing/apt/apt_protocols/quic/...``, this returns
-    ``"apt"`` rather than the actual protocol.
+    A system model, under ``protocol-testing/apt/apt_protocols/<name>/``,
+    gives ``"apt"``: it belongs to the apt protocol (the glossary's
+    **Protocol** and **System model**).
     """
     from ivy_lsp.mcp.tools._helpers import infer_protocol_from_path
 
