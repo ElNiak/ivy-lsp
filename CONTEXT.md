@@ -211,12 +211,14 @@ A bracket label on a line of an `.ivy` file that names one requirement by its do
 as `[rfc9000:4.1]`, `[rfc4271:4.2:hold_timer_calc]` or `[minip1:2.1]`: the document id is lowercase letters
 then digits, and the section starts with a digit. Each label of a bracket is read alone, from its text, never
 from a manifest. A coverage count credits a requirement only through an RFC tag that names it exactly; one
-that names no requirement of its protocol's manifest is still an RFC tag, and coverage warns about it.
+that names no requirement of its protocol's manifest is still an RFC tag, and coverage warns about it. On an
+assertion, an RFC tag claims that the assertion checks that requirement; an assertion that only relates to a
+requirement carries none.
 _Avoid_: bracket tag (any bracket label, local ones included), annotation (a line carrying RFC tags), bare
 tag (a bare number is never an RFC tag).
 
 **Local requirement label**:
-A bracket label that cites an item of its own file's requirement list, written in a comment of that file,
-such as `[8]`, `[1c]` or `[B:2]`. It is not an RFC tag: it names no requirement of any manifest and credits
-nothing.
+A bracket label that cites an item of a requirement list written in a comment of the model, such as `[8]`,
+`[1c]` or `[B:2]`; a require copied from another file keeps its original's label. It is not an RFC tag: it
+names no requirement of any manifest and credits nothing.
 _Avoid_: field marker, phantom tag, section number.
