@@ -8,9 +8,9 @@ and a term defined there keeps its meaning there.
 It currently covers what a protocol and a system model are, under "Protocols and models"; how the
 engine runs Ivy, under "Running Ivy"; what it counts as a test, under "Tests"; what it answers about a
 document the client has not saved, under "Unsaved documents"; how it refreshes the workspace, under
-"Refreshing the workspace"; where it serves its MCP tools, under "Serving the tools"; and how it tells a
-coverage change, under "Measuring coverage". Add other areas here as they are settled, never in a
-docstring.
+"Refreshing the workspace"; where it serves its MCP tools, under "Serving the tools"; how it tells a
+coverage change, under "Measuring coverage"; and how a line names the requirement it checks, under
+"Tagging requirements". Add other areas here as they are settled, never in a docstring.
 
 ## Language
 
@@ -180,3 +180,20 @@ statistics run sets it; a gaps run or a diff leaves it in place, so successive d
 same run.
 _Avoid_: snapshot, last result (the statistics reply is cut; the baseline is not), previous run (any
 coverage run, whatever its mode).
+
+### Tagging requirements
+
+**RFC tag**:
+A bracket label on a line of an `.ivy` file that names one requirement by its document id and section, such
+as `[rfc9000:4.1]`, `[rfc4271:4.2:hold_timer_calc]` or `[minip1:2.1]`: the document id is lowercase letters
+then digits, and the section starts with a digit. Each label of a bracket is read alone, from its text, never
+from a manifest. A coverage count credits a requirement only through an RFC tag that names it exactly; one
+that names no requirement of its protocol's manifest is still an RFC tag, and coverage warns about it.
+_Avoid_: bracket tag (any bracket label, local ones included), annotation (a line carrying RFC tags), bare
+tag (a bare number is never an RFC tag).
+
+**Local requirement label**:
+A bracket label that cites an item of its own file's requirement list, written in a comment of that file,
+such as `[8]`, `[1c]` or `[B:2]`; every bare number in a bracket is one. It is not an RFC tag: it names no
+requirement of any manifest and credits nothing.
+_Avoid_: field marker, phantom tag, section number.
