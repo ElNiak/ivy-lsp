@@ -194,6 +194,6 @@ tag (a bare number is never an RFC tag).
 
 **Local requirement label**:
 A bracket label that cites an item of its own file's requirement list, written in a comment of that file,
-such as `[8]`, `[1c]` or `[B:2]`; every bare number in a bracket is one. It is not an RFC tag: it names no
-requirement of any manifest and credits nothing.
+such as `[8]`, `[1c]` or `[B:2]`. It is not an RFC tag: it names no requirement of any manifest and credits
+nothing.
 _Avoid_: field marker, phantom tag, section number.
