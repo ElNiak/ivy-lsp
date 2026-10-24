@@ -569,6 +569,35 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- An action or a state variable is named within its protocol: a requirement graph's node is
+  identified by (protocol, qualified name), its id is `<protocol>/<qualified name>`
+  (`node_id`), and two protocols that declare one qualified name hold two nodes. A node was
+  keyed by its bare qualified name and the first writer kept it, so in a graph holding several
+  protocols quic's names collapsed into the apt protocol's system model of quic (336 shared
+  names), coap's (48) or bgp's (15), and which file a shared name showed followed the order
+  the scan's threads finished in. A file's protocol is the directory directly under
+  `protocol-testing/` that holds it, so apt's system models belong to apt; a file under no
+  protocol directory takes the workspace root's own name (`protocol_of_file`, beside
+  `path_below_protocol_root`, the two sharing `protocol_root`). A requirement's CONSTRAINS,
+  READS and WRITES edges reach its own protocol's nodes, and its formula is matched against its
+  own protocol's state variables only. Completion, code lenses and the requirement diagnostics
+  look a name up in the open document's protocol, the orphan list of `ivy_coverage(mode="gaps")`
+  and the orphaned-hook hint in the requirement's, compile-found actions in the compiled test's.
+  A node that several files of one protocol declare shows the first declaration by real path,
+  then the lowest line, whatever order the build adds symbols in, and replaces a node showing
+  another declaration, so a re-index of the first declarer no longer moves the node to another
+  file (`populate_actions_from_symbols`, `populate_state_vars`; the MCP process's live build
+  takes requirements and write sites in the same order). Every reply entry for an action or a
+  state variable carries `protocol`: `ivy_visualize`'s requirements view (its actions and their
+  state variables), summary rows, and dependencies and state-machine nodes, `ivy_quality`'s
+  suggestions, and `ivy_coverage(mode="gaps")`'s `unguardedStateVars`; `name`, `qualifiedName`
+  and `label` stay bare. A test scope still names its actions bare, so a scoped view's
+  `direction` is read from the qualified name. `RequirementGraph` and `ScopedRequirementModel`
+  take the workspace root, and a replaced graph is given it (`set_workspace_root`); the root is
+  never pickled, and no stored format changes, since no stored graph holds an action or a
+  state-variable node. `get_all_state_var_names` is `state_var_names_by_protocol`, and
+  `populate_state_vars` and `wire_state_var_edges` take each protocol's names. The glossary's
+  **Protocol** and **System model** entries name the two terms.
 - `ivy_patterns(mode="validate")` returns its issues in one order, whatever the process's
   string hash seed: by severity (`error`, `warning`, `info`, then any other, grouped by name),
   then by the check that raised the issue, in the order the checks run (serdes, monitors, shim,
