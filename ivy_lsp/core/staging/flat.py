@@ -45,6 +45,67 @@ _OWNER_FILENAME = ".ivy-lsp-owner"
 _MAX_LIFETIME_SECS = 86400
 
 
+class StagingDirRegistry:
+    """A thread-safe set of staging directory paths, removed together by a drain."""
+
+    def __init__(self) -> None:  # noqa: D107
+        self._paths: Set[str] = set()
+        self._paths_lock = threading.Lock()
+
+    def add(self, path: str) -> None:
+        """Register *path*; registering it twice keeps one entry.
+
+        Args:
+            path: A staging directory's path.
+        """
+        with self._paths_lock:
+            self._paths.add(path)
+
+    def discard(self, path: str) -> None:
+        """Forget *path*, if it is registered.
+
+        Args:
+            path: A staging directory's path.
+        """
+        with self._paths_lock:
+            self._paths.discard(path)
+
+    def drain(self) -> None:
+        """Remove every registered directory and empty the registry.
+
+        Never logs, and is idempotent: a second call finds the registry
+        empty. A directory already gone is skipped.
+        """
+        with self._paths_lock:
+            paths = list(self._paths)
+            self._paths.clear()
+        for path in paths:
+            shutil.rmtree(path, ignore_errors=True)
+
+    def __contains__(self, path: object) -> bool:
+        """Whether *path* is registered."""
+        with self._paths_lock:
+            return path in self._paths
+
+
+# Every staging directory this process prepared and has not removed. A process
+# that ends by os._exit skips atexit, so it drains this itself before exiting;
+# one that leaves through the interpreter drains it from atexit.
+staging_dirs = StagingDirRegistry()
+
+
+def drain_staging_dirs() -> None:
+    """Remove every directory in ``staging_dirs`` and empty it.
+
+    Never logs, so it can run where logging is no longer safe. It takes the
+    registry's lock, so it is not for a signal handler. Idempotent.
+    """
+    staging_dirs.drain()
+
+
+atexit.register(drain_staging_dirs)
+
+
 def _owner_is_alive(staging_dir: str) -> bool:
     """Whether *staging_dir* is claimed by a process that still exists.
 
@@ -174,7 +235,7 @@ class FlatStagingStrategy:
         self._cleanup_stale_dirs()
 
         staging = tempfile.mkdtemp(prefix="ivy-lsp-stage-")
-        atexit.register(lambda d=staging: shutil.rmtree(d, ignore_errors=True))
+        staging_dirs.add(staging)
         self._staging_dir = staging
         self._write_owner_marker(staging)
         self._staged_files.clear()
@@ -216,7 +277,7 @@ class FlatStagingStrategy:
         ``IncludeResolver.create_staging_directory`` stages them at start. The
         directory keeps its path; see :func:`relink_in_place`. A directory
         removed from under the server is made again at the same path, with
-        its owner marker.
+        its owner marker, and registered again for the drain.
 
         Args:
             source_files: Absolute paths of the files to stage now.
@@ -232,6 +293,7 @@ class FlatStagingStrategy:
             raise RuntimeError("no staging directory to re-link")
         if not os.path.isdir(self._staging_dir):
             os.makedirs(self._staging_dir, exist_ok=True)
+            staging_dirs.add(self._staging_dir)
             self._write_owner_marker(self._staging_dir)
         links, collision_map = _plan_links(source_files)
         wanted = dict(links)
@@ -259,7 +321,11 @@ class FlatStagingStrategy:
         return None
 
     def cleanup(self) -> None:
-        """Remove staging directory. H4 fix: restore onerror logging."""
+        """Remove staging directory; drop it from the registry once it is gone.
+
+        A removal that fails part way leaves the directory registered, for the
+        drain. H4 fix: restore onerror logging.
+        """
         if self._staging_dir and os.path.isdir(self._staging_dir):
 
             def _on_error(func, path, exc_info):
@@ -271,6 +337,8 @@ class FlatStagingStrategy:
                 )
 
             shutil.rmtree(self._staging_dir, onerror=_on_error)
+        if self._staging_dir and not os.path.lexists(self._staging_dir):
+            staging_dirs.discard(self._staging_dir)
         self._staging_dir = None
         self._staged_files.clear()
         self._collision_map.clear()

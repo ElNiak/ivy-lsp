@@ -5,8 +5,9 @@ Engine-landing ticket 05, under ticket 43's rulings 1 and 4. The sidecar host
 the ``--mcp`` delegator only reads it. So:
 
 - ``start_mcp_http_thread`` returns the exact path it wrote, the server keeps
-  it, and every removal -- the signal path, atexit, and ``_stop_mcp_sidecar``
-  -- unlinks that path, never one re-derived from a workspace root;
+  it, and every removal -- the signal path, the clean end, atexit, and
+  ``_stop_mcp_sidecar`` -- unlinks that path, never one re-derived from a
+  workspace root;
 - every removal is guarded: several hosts of one workspace overwrite the same
   file, so ``_remove_port_file(path, port)`` unlinks it only while it still
   names this sidecar's port. It runs inside the signal handler, so it never
@@ -358,8 +359,7 @@ class TestSessionSlotOwnershipInAChild:
             session_slot=True,
         )
 
-        # The exit path runs its removals last-registered first and the
-        # signal path first-registered first, so only the set is compared.
+        # The set is compared so the test does not pin an order.
         assert sorted(spy_calls(files)) == sorted(
             [
                 [str(files["port_file"]), CHILD_PORT],

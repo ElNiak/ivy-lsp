@@ -18,8 +18,9 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, NamedTuple
 
+from ivy_lsp.core.staging.flat import drain_staging_dirs
 from ivy_lsp.infra.engine_code import LIVE_FALLBACK, running_engine
 from ivy_lsp.infra.observability import (
     LogCategory,
@@ -240,12 +241,16 @@ def _cleanup_and_exit(actions: list[Callable[[], Any]], exit_code: int) -> None:
 
     The ``finally`` makes the exit unconditional: whatever
     ``kill_all_registered`` or an action raises, the process still ends with
-    *exit_code*. Runs inside the signal handler, so nothing here may log.
+    *exit_code*. The signal handler and the parent watchdog end through here
+    with the shared actions list, which therefore may not log. The clean end
+    (``end_cleanly``) ends through here too, with that list followed by its
+    own actions; only its last one logs.
 
     Args:
-        actions: Zero-argument callables run in order (PID file and port
-            file removal). ``_main_impl`` keeps appending to this
-            list after the handler is registered.
+        actions: Zero-argument callables run in order: the removals of the
+            PID file and the sidecar's port files, which ``_main_impl`` keeps
+            appending after the handler is registered, and, at the clean end,
+            ``end_cleanly``'s own actions after them.
         exit_code: The process exit status.
     """
     try:
@@ -255,6 +260,167 @@ def _cleanup_and_exit(actions: list[Callable[[], Any]], exit_code: int) -> None:
             action()
     finally:
         os._exit(exit_code)
+
+
+# The longest the clean end waits for one logging handler's lock. Nothing is
+# waited on at the clean end, so a thread may be mid-emit and hold one.
+_HANDLER_LOCK_TIMEOUT_S = 1.0
+
+
+class HandlerCloseResult(NamedTuple):
+    """The handlers ``close_log_handlers`` left open.
+
+    Attributes:
+        skipped: Handlers whose lock was not taken in time.
+        failed: Handlers whose flush or close raised.
+    """
+
+    skipped: list[logging.Handler]
+    failed: list[logging.Handler]
+
+
+def close_log_handlers(
+    handlers: Iterable[logging.Handler | None] | None = None,
+    *,
+    lock_timeout_s: float = _HANDLER_LOCK_TIMEOUT_S,
+) -> HandlerCloseResult:
+    """Flush and close logging handlers, waiting a bounded time for each lock.
+
+    ``logging.shutdown()`` makes the same walk but takes each handler's lock
+    with no bound. Here a handler whose lock is not taken within
+    *lock_timeout_s* is skipped. As there, a handler whose ``flushOnClose``
+    is false is closed without a flush. ``Handler.close`` still takes the
+    logging module's own lock with no bound; logging's configuration calls
+    (``getLogger``, ``setLevel``, ``addHandler``/``removeHandler``,
+    ``Handler.close``) hold it briefly.
+
+    Args:
+        handlers: The handlers to flush and close; None means every handler
+            ``logging.shutdown()`` would close, most recently created first.
+        lock_timeout_s: The longest wait for one handler's lock, in seconds.
+
+    Returns:
+        The handlers skipped because their lock was not taken in time, and
+        those whose flush or close raised.
+    """
+    if handlers is None:
+        # The weak references logging.shutdown walks, one per live handler.
+        handlers = [ref() for ref in reversed(logging._handlerList[:])]
+    result = HandlerCloseResult(skipped=[], failed=[])
+    for handler in handlers:
+        if handler is None:
+            continue
+        lock = handler.lock
+        if lock is not None and not lock.acquire(timeout=lock_timeout_s):
+            result.skipped.append(handler)
+            continue
+        try:
+            if getattr(handler, "flushOnClose", True):
+                handler.flush()
+            handler.close()
+        except (OSError, ValueError):
+            # As in logging.shutdown: the stream was closed under the handler.
+            # The caller names it; the other handlers are still closed.
+            result.failed.append(handler)
+        finally:
+            if lock is not None:
+                lock.release()
+    return result
+
+
+def _write_last_line_and_close_logs(
+    how: str,
+    exit_code: int,
+    started: float,
+    close_handlers: Callable[[], HandlerCloseResult],
+) -> None:
+    """Write the clean end's one last log line, then close the log handlers.
+
+    The LSP notification handler is removed first: it writes to stdout, which
+    the client has closed or pygls closed on ``exit``. A handler left open is
+    named in one line written straight to fd 2, since logging is closed by
+    then.
+
+    Args:
+        how: How the server ended, as the line names it.
+        exit_code: The exit status the line names.
+        started: ``time.perf_counter()`` when the cleanup began.
+        close_handlers: Flushes and closes the remaining logging handlers.
+    """
+    from ivy_lsp.lsp.lsp_log_handler import LspLogHandler
+
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        if isinstance(handler, LspLogHandler):
+            root.removeHandler(handler)
+    cleanup_ms = round((time.perf_counter() - started) * 1000)
+    log_phase(
+        logging.getLogger("ivy_lsp"),
+        category=LogCategory.MILESTONE,
+        phase="shutdown",
+        message=(
+            f"Server ended cleanly ({how}, PID={os.getpid()}); exit code "
+            f"{exit_code} after {cleanup_ms} ms of cleanup"
+        ),
+        data={"path": how, "exit_code": exit_code, "cleanup_ms": cleanup_ms},
+        level=logging.INFO,
+    )
+    left_open = close_handlers()
+    if left_open.skipped or left_open.failed:
+
+        def _names(handlers: list[logging.Handler]) -> str:
+            return ", ".join(type(h).__name__ for h in handlers) or "none"
+
+        os.write(
+            2,
+            (
+                "[SHUTDOWN] Log handlers left open at the clean end: lock not "
+                f"taken: {_names(left_open.skipped)}; close failed: "
+                f"{_names(left_open.failed)}\n"
+            ).encode(),
+        )
+
+
+def end_cleanly(
+    actions: list[Callable[[], Any]],
+    exit_notified: bool,
+    *,
+    drain_staging: Callable[[], Any] = drain_staging_dirs,
+    close_handlers: Callable[[], HandlerCloseResult] = close_log_handlers,
+) -> None:
+    """End the server after pygls returned from ``start_io``; never returns.
+
+    Runs, in order, what ``_cleanup_and_exit`` runs for *actions*, then the
+    staging drain, then the last log line and the handler close, and ends
+    with ``os._exit(0)``. Running work is not waited on. An action that
+    raises ends the cleanup there: the actions after it, the drain and the
+    last line are skipped, and ``os._exit(0)`` still runs.
+
+    Args:
+        actions: The shared cleanup actions the signal path also runs; they
+            are copied, never appended to.
+        exit_notified: Whether the client's ``exit`` notification ended the
+            server; otherwise its input ended.
+        drain_staging: Removes the staging directories.
+        close_handlers: Flushes and closes the logging handlers.
+    """
+    exit_code = 0
+    how = "the exit notification" if exit_notified else "end of input"
+    started = time.perf_counter()
+    _cleanup_and_exit(
+        [
+            *actions,
+            drain_staging,
+            functools.partial(
+                _write_last_line_and_close_logs,
+                how,
+                exit_code,
+                started,
+                close_handlers,
+            ),
+        ],
+        exit_code,
+    )
 
 
 def _make_signal_handler(
@@ -454,8 +620,8 @@ def _main_impl(startup_t0: float) -> None:
             level=logging.INFO,
         )
 
-    # Cleanup actions populated after discovery; the signal handler and the
-    # parent watchdog both exit through this list.
+    # Cleanup actions populated after discovery; the signal handler, the
+    # parent watchdog and the clean end all exit through this list.
     _cleanup_actions: list[Callable[[], Any]] = []
     _exit_with_cleanup = functools.partial(_cleanup_and_exit, _cleanup_actions)
 
@@ -605,10 +771,20 @@ def _main_impl(startup_t0: float) -> None:
     else:
         # LSP server mode (default): stdio + optional MCP HTTP sidecar
         try:
+            from lsprotocol import types as lsp
+
             from ivy_lsp.lsp.server import IvyLanguageServer
 
             server = IvyLanguageServer()
             _patch_pygls_converter(server)
+
+            # pygls runs this before it stops on `exit`; it only records that
+            # the notification came, for the last log line.
+            exit_notified = threading.Event()
+
+            @server.feature(lsp.EXIT)
+            def _on_exit(*_args: Any) -> None:
+                exit_notified.set()
 
             # Start MCP HTTP sidecar unless --lsp-only is passed
             if "--lsp-only" not in sys.argv:
@@ -630,6 +806,10 @@ def _main_impl(startup_t0: float) -> None:
                     atexit.register(_remove_port_file, slot_path, sidecar_port)
 
             server.start_io()
+            # pygls has returned (`exit`, or the end of stdin). Left to the
+            # interpreter, the exit would tear down the whole heap, minutes on
+            # a large workspace; os._exit skips that, after one cleanup here.
+            end_cleanly(_cleanup_actions, exit_notified.is_set())
         except ImportError as e:
             log.critical(
                 "Failed to start Ivy Language Server: missing dependency: %s",

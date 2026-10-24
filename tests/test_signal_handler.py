@@ -45,7 +45,12 @@ _EXIT_TIMEOUT_S = 30
 # ``_remove_port_file`` with a spy that records its arguments, and replaces
 # the blocking call of the chosen mode (``IvyLanguageServer.start_io`` for
 # the sidecar host, ``start_mcp`` for the ``--mcp`` delegator) with one that
-# writes a ready marker and then returns or sleeps until signalled.
+# writes a ready marker and then returns or sleeps until signalled. With
+# ``hold="serve"`` the real ``start_io`` runs pygls on the child's stdin,
+# after the ready marker. When asked, it also prepares one flat staging
+# directory under its own ``TMPDIR`` and records its path, and registers an
+# ``atexit`` marker just before ``main()``: the marker exists after exit only
+# when the interpreter's own exit ran.
 _CHILD_SCRIPT = r"""
 import json
 import sys
@@ -106,14 +111,56 @@ if cfg["delegator"]:
     import ivy_lsp.mcp.startup as startup
 
     startup.start_mcp = _hold
+elif cfg["hold"] == "serve":
+    from ivy_lsp.lsp.server import IvyLanguageServer
+
+    _serve = IvyLanguageServer.start_io
+
+    def _ready_then_serve(self, *args, **kwargs):
+        with open(cfg["ready"], "w"):
+            pass
+        return _serve(self, *args, **kwargs)
+
+    IvyLanguageServer.start_io = _ready_then_serve
 else:
     from ivy_lsp.lsp.server import IvyLanguageServer
 
     IvyLanguageServer.start_io = _hold
 
+if cfg["staging_record"]:
+    from ivy_lsp.core.staging.flat import FlatStagingStrategy
+
+    _strategy = FlatStagingStrategy()
+    _staged = _strategy.prepare([], cfg["workspace"])
+    with open(cfg["staging_record"], "w") as fh:
+        fh.write(_staged.staging_dir)
+
 sys.argv = cfg["argv"]
 
 import ivy_lsp.__main__ as entry
+
+if cfg["closing_marker"]:
+    import logging
+
+    class _MarkOnClose(logging.Handler):
+        def emit(self, record):
+            pass
+
+        def close(self):
+            with open(cfg["closing_marker"], "w"):
+                pass
+            super().close()
+
+    logging.getLogger("tests.clean_end.closing").addHandler(_MarkOnClose())
+
+if cfg["atexit_marker"]:
+    import atexit
+
+    def _mark_interpreter_exit():
+        with open(cfg["atexit_marker"], "w"):
+            pass
+
+    atexit.register(_mark_interpreter_exit)
 
 entry.main()
 """
@@ -134,7 +181,17 @@ def _read(path) -> str:
 
 
 def run_lsp_child(
-    tmp_path, *, hold, sig=None, delegator=False, spy=False, session_slot=False
+    tmp_path,
+    *,
+    hold,
+    sig=None,
+    delegator=False,
+    spy=False,
+    session_slot=False,
+    atexit_marker=False,
+    staging=False,
+    stdin_bytes=None,
+    closing_marker=False,
 ):
     """Run the real ``ivy_lsp.__main__.main()`` in a child until it exits.
 
@@ -143,16 +200,30 @@ def run_lsp_child(
         hold: What the faked blocking call does after writing the ready
             marker: ``"return"``, ``"loop"`` (sleep until signalled), or
             ``"raising_stderr"`` (replace ``sys.stderr`` with an object whose
-            ``write``/``flush`` raise ``RuntimeError``, then loop).
+            ``write``/``flush`` raise ``RuntimeError``, then loop). ``"serve"``
+            fakes nothing: the real ``start_io`` runs pygls on the child's
+            stdin once the ready marker is written.
         sig: Signal sent once the child is ready; None lets it exit alone.
         delegator: Run as the ``--mcp`` delegator instead of the sidecar host.
         spy: Replace ``ivy_lsp.mcp.sidecar._remove_port_file`` with a spy.
         session_slot: Have the faked sidecar start write a session slot too
             and return its path, as a host with a confirmed owner does.
+        atexit_marker: Have the child register an ``atexit`` function just
+            before ``main()`` that writes ``files["atexit_marker"]``.
+        staging: Have the child prepare one flat staging directory under its
+            own ``TMPDIR`` before ``main()`` and record its path in
+            ``files["staging_record"]``.
+        stdin_bytes: Written to the child's stdin once it is ready; stdin
+            then stays open until the child has exited. None gives the child
+            ``DEVNULL``, an immediate end of input.
+        closing_marker: Have the child attach, to a logger that is not the
+            root, a handler whose ``close()`` writes ``files["closing_marker"]``.
 
     Returns:
         ``(returncode, files, pid)``; ``files`` maps ``port_file``,
-        ``session_slot``, ``pid_file``, ``spy`` and ``stderr`` to their paths.
+        ``session_slot``, ``pid_file``, ``spy``, ``stderr``, ``log``,
+        ``atexit_marker``, ``staging_record`` and ``closing_marker`` to their
+        paths.
     """
     run_dir = tmp_path / "child"
     run_dir.mkdir()
@@ -166,6 +237,10 @@ def run_lsp_child(
         "spy": run_dir / "spy.jsonl",
         "stdout": run_dir / "stdout.txt",
         "stderr": run_dir / "stderr.txt",
+        "log": run_dir / "ivy-lsp.log",
+        "atexit_marker": run_dir / "atexit-ran",
+        "staging_record": run_dir / "staging-dir.txt",
+        "closing_marker": run_dir / "handler-closed",
     }
     # Pre-written, as the launcher does, with a live PID (this process).
     files["pid_file"].write_text(str(os.getpid()))
@@ -181,6 +256,10 @@ def run_lsp_child(
         "port_file": str(files["port_file"]),
         "session_slot": str(files["session_slot"]) if session_slot else None,
         "spy": str(files["spy"]) if spy else None,
+        "workspace": str(workspace),
+        "atexit_marker": str(files["atexit_marker"]) if atexit_marker else None,
+        "staging_record": str(files["staging_record"]) if staging else None,
+        "closing_marker": str(files["closing_marker"]) if closing_marker else None,
     }
     # The child runs without coverage. pytest-cov's COV_CORE_* and coverage's
     # COVERAGE_* variables would start it there through the venv's .pth
@@ -196,7 +275,10 @@ def run_lsp_child(
     }
     env.update(
         {
-            "IVY_LSP_LOG_FILE": str(run_dir / "ivy-lsp.log"),
+            "IVY_LSP_LOG_FILE": str(files["log"]),
+            # A level above INFO drops the clean end's last line from the log,
+            # as it drops every startup milestone.
+            "IVY_LSP_LOG_LEVEL": "INFO",
             "IVY_OBSERVABILITY_DIR": str(run_dir / "obs"),
             "IVY_PID_FILE": str(files["pid_file"]),
             "IVY_WORKSPACE_ROOT": str(workspace),
@@ -206,12 +288,18 @@ def run_lsp_child(
             ),
         }
     )
+    if staging:
+        # The child's staging directory, and its stale-directory sweep, stay
+        # inside run_dir.
+        child_tmp = run_dir / "tmp"
+        child_tmp.mkdir()
+        env["TMPDIR"] = str(child_tmp)
     with open(files["stdout"], "wb") as out, open(files["stderr"], "wb") as err:
         proc = subprocess.Popen(
             [sys.executable, "-c", _CHILD_SCRIPT, json.dumps(cfg)],
             cwd=str(run_dir),
             env=env,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if stdin_bytes is None else subprocess.PIPE,
             stdout=out,
             stderr=err,
         )
@@ -219,6 +307,9 @@ def run_lsp_child(
         deadline = time.monotonic() + _READY_TIMEOUT_S
         while not files["ready"].exists():
             if proc.poll() is not None:
+                # A child at end of input may be gone before the next look.
+                if files["ready"].exists():
+                    break
                 pytest.fail(
                     f"child exited (rc={proc.returncode}) before it was ready; "
                     f"stderr:\n{_read(files['stderr'])}"
@@ -229,6 +320,9 @@ def run_lsp_child(
                     f"stderr:\n{_read(files['stderr'])}"
                 )
             time.sleep(0.05)
+        if stdin_bytes is not None:
+            proc.stdin.write(stdin_bytes)
+            proc.stdin.flush()
         if sig is not None:
             proc.send_signal(sig)
         try:
@@ -243,6 +337,8 @@ def run_lsp_child(
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        if proc.stdin is not None:
+            proc.stdin.close()
     return returncode, files, proc.pid
 
 
