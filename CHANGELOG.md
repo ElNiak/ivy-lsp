@@ -569,6 +569,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_analysis(mode="scope")` gives a test's figures (`tester_role`, `include_closure`,
+  `include_closure_size`, `exported_actions`, `imported_actions`) only for a file that has
+  its own test scope, taken from that test scope, and names it in a new `test_scope` key:
+  `{path, kind}`, `kind` being `entry_point` or `harness`, or `null` for any other file.
+  Every figure used to come from the first test, by path, of those whose test scope holds
+  the file: a test got its own figures only because a test base sorts before the tests that
+  include it, and a stack file held by 107 tests answered with one client test's role and
+  66 files while 54 of those tests are server testers. A file with no test scope of its own
+  now gets no single test's figures, and `mirror_roles`, every holding test's role, is
+  present whenever `endpoint_mirrors` is not empty (it was written only for two or more
+  holders). With no requirement graph the mode is refused, ERROR `model_not_ready`; it
+  answered an empty `endpoint_mirrors`, which reads as "no test scope holds the file". The
+  markdown shows the test scope and each listed test's role.
 - A client whose handshake declares pull diagnostics (`textDocument.diagnostic`), as
   vscode-ivy's does, is sent no `publishDiagnostics`: it was given every diagnostic twice,
   pushed and pulled, into two collections. A client that declares none, Claude Code among
