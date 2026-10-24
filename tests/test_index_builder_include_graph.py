@@ -401,11 +401,11 @@ def test_an_index_of_another_format_counts_its_foreign_files_as_changed(built):
     )
 
 
-# -- A stored scope as the tools read it --------------------------------------
+# -- A stored scope as the context loads it -----------------------------------
 
 
 def test_a_stored_scope_loads_with_canonical_paths(built):
-    scope = _context(built).get_test_scope("p_cross_test")
+    scope = _context(built).protocol_indexes["p"].scopes.get("p_cross_test")
 
     assert scope is not None
     test = _real(built, "protocol-testing/p/" + _TEST)
@@ -415,5 +415,3 @@ def test_a_stored_scope_loads_with_canonical_paths(built):
         os.path.realpath(os.path.join(str(p_dir), relative)) for relative in _CLOSURE
     }
     assert test in scope.include_closure
-    # The path ivy_coverage's scope argument hands on as its relative_path.
-    assert os.path.relpath(scope.test_file, str(built)) == "protocol-testing/p/" + _TEST

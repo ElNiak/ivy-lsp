@@ -269,7 +269,7 @@ class TestFullRoundtrip:
     def test_roundtrip_scope_include_closure(self, build_index):
         """The test scope's include_closure contains the included file."""
         ctx, ws_root, _ = build_index(QUIC_WORKSPACE_FILES)
-        scope = ctx.get_test_scope("main")
+        scope = ctx.protocol_indexes["quic"].scopes.get("main")
         assert scope is not None
 
         # The include closure for main.ivy should contain types.ivy, loaded as

@@ -930,14 +930,12 @@ def _shape_delegated_verify(data: dict, call: dict) -> str | None:
     return full_output.unmarked_from_host(data, compact=compact)
 
 
-_TESTS_ROLE = {"client": "server", "server": "client", "mim": "network"}
-
-
 def _context_for(ctx: Any, result: dict) -> dict:
     """The ``_context`` block this process gives *result*.
 
     The workspace metadata of *ctx*, enriched from the result itself: the
-    scope's roles and name, and the include closure size a handler reported.
+    ``scope`` it names (``ivy_coverage``'s path) as ``mirror``, and the
+    include closure size a handler reported.
 
     Args:
         ctx: This process's tool context, or ``None`` for no metadata.
@@ -947,10 +945,6 @@ def _context_for(ctx: Any, result: dict) -> dict:
         The block; empty when there is nothing to say.
     """
     meta = ctx.build_context_metadata() if ctx is not None else {}
-    scope_role = result.get("scope_role")
-    if scope_role:
-        meta["ivy_role"] = scope_role
-        meta["tests_role"] = _TESTS_ROLE.get(scope_role, "unknown")
     scope_name = result.get("scope")
     if scope_name:
         meta["mirror"] = scope_name
@@ -2005,22 +1999,6 @@ def safe_tool(_fn=None, *, ctx=None):
     return _decorator
 
 
-def inject_scope_metadata(
-    result: dict, scope: str, resolved_scope: object | None
-) -> None:
-    """Inject scope, role, and closure size into a tool result dict.
-
-    Call from tool handlers after resolving a test scope.  No-op when
-    *resolved_scope* is ``None``.
-    """
-    if resolved_scope is None:
-        return
-    result["scope"] = scope
-    result["scope_role"] = getattr(resolved_scope, "tester_role", "unknown")
-    closure = getattr(resolved_scope, "include_closure", ())
-    result["include_closure_size"] = len(closure)
-
-
 def inject_counted_text(result: Any, report: dict) -> None:
     """Name the files this server counts from text the disk does not hold.
 
@@ -2167,7 +2145,6 @@ __all__ = [
     "get_tool_metadata",
     "get_tool_metrics",
     "inject_dispatch_key",
-    "inject_scope_metadata",
     "register_all_tools",
     "register_assumption_tools",
     "register_workspace_tools",

@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -345,19 +344,14 @@ async def test_the_fan_outs_probe_is_cached_for_a_later_per_action_call(tmp_path
 # ---------------------------------------------------------------------------
 
 
-#: A resolved test scope, so `inject_scope_metadata` writes what it writes.
-_SCOPE = SimpleNamespace(tester_role="client", include_closure=("x.ivy",))
-
-
 async def _probe_level(tmp_path, probe, *, cached=False, argument_error=False):
     """Run one probe-level outcome twice; return the payloads and the stubs.
 
     The second call proves nothing was cached and that the in-flight slot was
-    released: a leaked slot would hold it in the 60-second dedup poll. Both
-    calls name a resolved test scope. A verdict reached with no run says ``no
-    check ran`` (Ruling 10) and carries the scope metadata, like B1's P5
-    result. An argument error (``argument_error=True``) is the handler's bare
-    ``error_response``, with neither (controller Ruling 23).
+    released: a leaked slot would hold it in the 60-second dedup poll. A
+    verdict reached with no run says ``no check ran`` (Ruling 10). An argument
+    error (``argument_error=True``) is the handler's bare ``error_response``,
+    without that warning (controller Ruling 23).
     """
     if cached:
         cache = vc.create_probe_cache()
@@ -368,13 +362,10 @@ async def _probe_level(tmp_path, probe, *, cached=False, argument_error=False):
         ivy_verify, _ = _register(tmp_path)
         probe_stub = AsyncMock(return_value=probe)
     stub = _by_action({})
-    kwargs = {"protocol": "bgp", "use_cache": True, "scope": "s"}
-    with (
-        patch.object(
-            verify_journal, "journal_verify_result", return_value=[]
-        ) as journal,
-        patch.object(verification, "resolve_scope", return_value=_SCOPE),
-    ):
+    kwargs = {"protocol": "bgp", "use_cache": True}
+    with patch.object(
+        verify_journal, "journal_verify_result", return_value=[]
+    ) as journal:
         first = await asyncio.wait_for(
             _fan_out(ivy_verify, stub, probe_stub, **kwargs), 5
         )
@@ -389,11 +380,9 @@ async def _probe_level(tmp_path, probe, *, cached=False, argument_error=False):
         warnings = data.get("warnings", [])
         if argument_error:
             assert not any(w.startswith(_NOT_JOURNALLED) for w in warnings), warnings
-            assert "scope" not in data, "an argument error got scope metadata"
             assert "fan_out" not in data
         else:
             assert any(w.startswith(_NO_CHECK_RAN) for w in warnings), warnings
-            assert data["scope"] == "s"
     return first, probe_stub
 
 

@@ -23,13 +23,7 @@ from pydantic import Field
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.infra.utils.source_masking import mask_non_code
 from ivy_lsp.mcp import outcome as _outcome
-from ivy_lsp.mcp.tools import (
-    error_response,
-    inject_counted_text,
-    inject_scope_metadata,
-    preserved,
-    safe_tool,
-)
+from ivy_lsp.mcp.tools import error_response, inject_counted_text, preserved, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
     apply_scope_filter,
     build_viz_params,
@@ -1017,15 +1011,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "whatever max_items is."
             ),
         ] = 50,
-        scope: Annotated[
-            str,
-            Field(
-                description="Optional test scope name from the workspace "
-                "context. When set and relative_path is not provided, the "
-                "scope's test file becomes the relative_path. Empty string "
-                "(default) = no scope-based override."
-            ),
-        ] = "",
     ) -> dict:
         """Analyzes RFC requirement coverage across Ivy protocol models.
 
@@ -1043,28 +1028,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         In a Language Server, a result also names the files that server counts from text the disk does not hold -- unsaved_documents [{path, version}] and changed_on_disk [{path}], each with a warning -- with counts and outcome unchanged.
         """
-        # Resolve a named scope -> relative_path when one is provided
-        _resolved_scope = None
-        if (
-            scope
-            and not relative_path
-            and getattr(ctx, "workspace_context", None) is not None
-        ):
-            _resolved_scope = ctx.workspace_context.get_test_scope(scope)
-            if _resolved_scope is not None:
-                # Convert absolute test-file path to relative for the tool
-                relative_path = os.path.relpath(_resolved_scope.test_file, ctx.root)
-                logger.debug(
-                    "[ivy_coverage] Scope '%s' resolved to relative_path='%s'",
-                    scope,
-                    relative_path,
-                )
-            else:
-                logger.warning(
-                    "[ivy_coverage] Unknown scope '%s'; proceeding without scoping",
-                    scope,
-                )
-
         logger.debug(
             "[ivy_coverage] workspace=%s, args=%r",
             ctx.root,
@@ -1072,7 +1035,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "mode": mode,
                 "relative_path": relative_path,
                 "protocol": protocol,
-                "scope": scope,
             },
         )
         _tc = ToolTraceContext(
@@ -1081,7 +1043,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "mode": mode,
                 "relative_path": relative_path,
                 "protocol": protocol,
-                "scope": scope,
             },
         )
         _valid_modes = {"matrix", "stats", "gaps", "diff"}
@@ -1119,7 +1080,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                     result_dict["matrix"] = matrix[:max_items]
                     result_dict["matrix_truncated"] = True
                     result_dict["matrix_total"] = len(matrix)
-            inject_scope_metadata(result_dict, scope, _resolved_scope)
             return _tc.finish(result_dict)
         elif mode == "gaps":
             result_dict = await _ivy_coverage_gaps(relative_path, protocol)
@@ -1156,7 +1116,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                         pc[sub_key] = sub_items[:max_items]
                         pc[f"{sub_key}_truncated"] = True
                         pc[f"{sub_key}_total"] = len(sub_items)
-            inject_scope_metadata(result_dict, scope, _resolved_scope)
             return _tc.finish(result_dict)
         elif mode == "diff":
             result_dict = await _ivy_coverage_diff(relative_path, protocol)
@@ -1169,7 +1128,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                         result_dict[key] = items[:max_items]
                         result_dict[f"{key}_truncated"] = True
                         result_dict[f"{key}_total"] = len(items)
-            inject_scope_metadata(result_dict, scope, _resolved_scope)
             return _tc.finish(result_dict)
         else:  # default: stats
             result_dict = await _ivy_requirement_coverage(
@@ -1185,7 +1143,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                     if len(uncovered) > max_items:
                         result_dict["uncovered_ids"] = uncovered[:max_items]
                         result_dict["uncovered_ids_truncated"] = True
-            inject_scope_metadata(result_dict, scope, _resolved_scope)
             return _tc.finish(result_dict)
 
     # ------------------------------------------------------------------

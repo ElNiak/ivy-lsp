@@ -20,14 +20,12 @@ from ivy_lsp.mcp.tools import (
     error_response,
     inject_counted_text,
     inject_dispatch_key,
-    inject_scope_metadata,
     safe_tool,
 )
 from ivy_lsp.mcp.tools._helpers import (
     existing_protocol_dir_or_error,
     files_honouring_exclude_paths,
     mark_includes_unchecked,
-    resolve_scope,
     root_relative,
     validated_path_or_error,
 )
@@ -79,23 +77,17 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         relative_path: str | None,
         detail: str,
         limit: int,
-        scope: str,
         ctx: Any,
     ) -> dict:
         logger.debug(
             "[ivy_analysis/includes] workspace=%s, args=%r",
             ctx.root,
-            {"relative_path": relative_path, "scope": scope},
-        )
-
-        _resolved_scope = resolve_scope(ctx, scope, "ivy_analysis")
-        _scope_files: frozenset[str] | None = (
-            _resolved_scope.include_closure if _resolved_scope is not None else None
+            {"relative_path": relative_path},
         )
 
         _tc = ToolTraceContext(
             "ivy_analysis",
-            {"mode": "includes", "relative_path": relative_path, "scope": scope},
+            {"mode": "includes", "relative_path": relative_path},
         )
 
         def _build_graph():
@@ -124,10 +116,6 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         graph, basename_cache, _skipped = await loop.run_in_executor(
             ctx.tool_executor, _build_graph
         )
-
-        if _scope_files is not None:
-            scope_rel_files = {root_relative(ctx.root, f) for f in _scope_files}
-            graph = {fp: incs for fp, incs in graph.items() if fp in scope_rel_files}
 
         if relative_path is not None:
             includes = graph.get(relative_path)
@@ -175,7 +163,6 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                     "included_by": included_by,
                 }
                 mark_includes_unchecked(_unchecked_result, source, "ivy_analysis")
-                inject_scope_metadata(_unchecked_result, scope, _resolved_scope)
                 return _tc.finish(_unchecked_result)
 
             # resolve() returns realpaths; a relpath against a non-real root
@@ -218,7 +205,6 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                 "included_by": included_by,
                 "transitive_includes": sorted(transitive),
             }
-            inject_scope_metadata(_file_result, scope, _resolved_scope)
             return _tc.finish(_file_result)
         else:
             all_included = set()
@@ -241,13 +227,11 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                         "truncated": True,
                         "showing": limit,
                     }
-                    inject_scope_metadata(_trunc_result, scope, _resolved_scope)
                     return _tc.finish(_trunc_result)
                 _full_result: dict[str, Any] = {
                     "files": files_data,
                     "total_files": len(graph),
                 }
-                inject_scope_metadata(_full_result, scope, _resolved_scope)
                 return _tc.finish(_full_result)
             else:
                 include_counts: dict[str, int] = {}
@@ -269,7 +253,6 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                     "detail": "summary",
                     "hint": "Use detail='full' for the complete graph.",
                 }
-                inject_scope_metadata(_summary_result, scope, _resolved_scope)
                 return _tc.finish(_summary_result)
 
     async def _scope_impl(relative_path: str, ctx: Any) -> dict:
@@ -532,7 +515,6 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         relative_path: str | None = None,
         detail: str = "summary",
         limit: int = 30,
-        scope: str = "",
     ) -> dict:
         """Analyzes file relationships: include dependencies and endpoint mirror scoping.
 
@@ -544,7 +526,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         collisions, use ivy_diagnostics mode=collisions.
         """
         if mode == "includes":
-            result = await _include_graph_impl(relative_path, detail, limit, scope, ctx)
+            result = await _include_graph_impl(relative_path, detail, limit, ctx)
         else:  # mode == "scope"
             if not relative_path:
                 return error_response("mode='scope' requires 'relative_path'.")

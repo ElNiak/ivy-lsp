@@ -697,57 +697,6 @@ class TestDetect:
 
 
 # ---------------------------------------------------------------------------
-# Test: get_test_scope() across protocols
-# ---------------------------------------------------------------------------
-
-
-class TestGetTestScope:
-    """Test 8: get_test_scope() finds scope across protocols."""
-
-    def test_find_scope_in_first_protocol(self, ws):
-        """Scope found in the first protocol searched."""
-        idx = _make_manifest(ws, "quic")
-        _make_scope_file(
-            idx,
-            "test_stream",
-            _scope_dict(
-                "test_stream",
-                "tests/test_stream.ivy",
-                exports=["send_frame"],
-                role="client",
-            ),
-        )
-
-        ctx = WorkspaceContext.load(str(ws))
-        scope = ctx.get_test_scope("test_stream")
-        assert scope is not None
-        assert scope.tester_role == "client"
-        assert "send_frame" in scope.exported_actions
-
-    def test_find_scope_in_second_protocol(self, ws):
-        """Scope found when it's in a different protocol."""
-        _make_manifest(ws, "quic")  # No scopes
-        apt_idx = _make_manifest(ws, "apt")
-        _make_scope_file(
-            apt_idx,
-            "apt_test",
-            _scope_dict("apt_test", "tests/apt_test.ivy", role="server"),
-        )
-
-        ctx = WorkspaceContext.load(str(ws))
-        scope = ctx.get_test_scope("apt_test")
-        assert scope is not None
-        assert scope.tester_role == "server"
-
-    def test_missing_scope_returns_none(self, ws):
-        """Non-existent scope returns None."""
-        _make_manifest(ws, "quic")
-
-        ctx = WorkspaceContext.load(str(ws))
-        assert ctx.get_test_scope("nonexistent") is None
-
-
-# ---------------------------------------------------------------------------
 # Test: list_protocols()
 # ---------------------------------------------------------------------------
 

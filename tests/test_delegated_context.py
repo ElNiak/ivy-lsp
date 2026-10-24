@@ -236,18 +236,27 @@ async def test_the_end_row_says_when_the_host_sent_no_context(delegator):
 
 
 @pytest.mark.asyncio
-async def test_the_scope_fields_come_from_the_stamped_result():
+async def test_the_mirror_and_closure_size_come_from_the_stamped_result():
+    # No tool names a test scope any more, so no role is read from a result:
+    # a scope_role a host still sends is not stamped.
     _hold_host()
 
     result = await _delegate(
-        _host_reply(_passing(scope_role="client", scope="quic_client")),
+        _host_reply(
+            _passing(
+                scope_role="client",
+                scope="quic/quic_tests/x.ivy",
+                include_closure_size=3,
+            )
+        ),
         ctx=_Caller(),
     )
 
     stamp = result.structuredContent["_context"]
-    assert stamp["ivy_role"] == "client"
-    assert stamp["tests_role"] == "server"
-    assert stamp["mirror"] == "quic_client"
+    assert stamp["mirror"] == "quic/quic_tests/x.ivy"
+    assert stamp["closure_size"] == 3
+    assert "ivy_role" not in stamp
+    assert "tests_role" not in stamp
 
 
 @pytest.mark.asyncio

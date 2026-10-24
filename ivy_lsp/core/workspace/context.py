@@ -458,21 +458,6 @@ class WorkspaceContext:
         """Return sorted list of indexed protocol names."""
         return sorted(self.protocol_indexes.keys())
 
-    def get_test_scope(self, test_name: str) -> Optional[TestScope]:
-        """Look up a test scope by name across all protocol indexes.
-
-        Args:
-            test_name: The test name (scope key).
-
-        Returns:
-            The :class:`TestScope` if found, else ``None``.
-        """
-        for idx in self.protocol_indexes.values():
-            scope = idx.scopes.get(test_name)
-            if scope is not None:
-                return scope
-        return None
-
 
 # ---------------------------------------------------------------------------
 # Shared staleness decision

@@ -109,7 +109,8 @@ _VISUALIZE_MODES = (
 # names, order, types, defaults and the required set. Generated from the
 # pre-change (HEAD 643b48c) signatures, which the cut must reproduce exactly.
 # FastMCP builds the schema from the handler itself, so comparing the schema
-# with the handler's signature is circular; this literal is not.
+# with the handler's signature is circular; this literal is not. ``scope`` left
+# ivy_coverage and ivy_verify when no tool took a test's name any more.
 _STRIPPED_SCHEMAS = {
     "ivy_workflow_state": {
         "properties": {
@@ -249,7 +250,6 @@ _STRIPPED_SCHEMAS = {
             },
             "compact": {"default": True, "title": "Compact", "type": "boolean"},
             "max_items": {"default": 50, "title": "Max Items", "type": "integer"},
-            "scope": {"default": "", "title": "Scope", "type": "string"},
         },
         "title": "ivy_coverageArguments",
         "type": "object",
@@ -264,7 +264,6 @@ _STRIPPED_SCHEMAS = {
             },
             "use_cache": {"default": False, "title": "Use Cache", "type": "boolean"},
             "compact": {"default": True, "title": "Compact", "type": "boolean"},
-            "scope": {"default": "", "title": "Scope", "type": "string"},
             "timeout": {"default": 120.0, "title": "Timeout", "type": "number"},
             "fan_out": {"default": False, "title": "Fan Out", "type": "boolean"},
             "protocol": {

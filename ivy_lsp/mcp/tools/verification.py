@@ -21,18 +21,11 @@ from ivy_lsp.infra.observability import trace_tool
 from ivy_lsp.infra.utils.ivy_output import parse_ivy_output
 from ivy_lsp.infra.utils.validation import validate_ivy_param as _validate_ivy_param
 from ivy_lsp.mcp import outcome as _outcome
-from ivy_lsp.mcp.tools import (
-    error_response,
-    inject_scope_metadata,
-    preserved,
-    safe_tool,
-    tool_phase,
-)
+from ivy_lsp.mcp.tools import error_response, preserved, safe_tool, tool_phase
 from ivy_lsp.mcp.tools._helpers import (
     _typed,
     identifier_problem,
     resolve_effective_protocol,
-    resolve_scope,
     validated_path_or_error,
 )
 from ivy_lsp.mcp.tools.verification_cache import (
@@ -1180,9 +1173,8 @@ def _plan_action_fan_out(
     journalled. Each verdict among them (1-3 and 6-8) says ``no check ran`` in
     its warnings (controller Ruling 10). The two argument errors (4 and 5)
     are only a message, which the handler returns as its bare
-    ``error_response``: no such warning and no scope metadata, like every
-    other argument error (controller Ruling 23). They are checked in this
-    order:
+    ``error_response``, with no such warning, like every other argument
+    error (controller Ruling 23). They are checked in this order:
 
     1. The probe timed out: INCOMPLETE ``timeout``, with every action
        unevaluated (67 R3). The probe never listed the actions, so
@@ -1344,14 +1336,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 "summary are kept."
             ),
         ] = True,
-        scope: Annotated[
-            str,
-            Field(
-                description="Optional test scope name; when the workspace "
-                "context has a matching scope, the result summary names it. "
-                "Empty (default) means no scoping."
-            ),
-        ] = "",
         timeout: Annotated[
             float,
             Field(
@@ -1449,13 +1433,10 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 "relative_path": relative_path,
                 "isolate": isolate,
                 "use_cache": use_cache,
-                "scope": scope,
                 "action": action,
                 "seed": seed,
             },
         )
-
-        _resolved_scope = resolve_scope(ctx, scope, "ivy_verify")
 
         with trace_tool(
             "ivy_verify",
@@ -1463,7 +1444,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 "relative_path": relative_path,
                 "isolate": isolate,
                 "use_cache": use_cache,
-                "scope": scope,
                 "fan_out": fan_out,
                 "action": action,
                 "seed": seed,
@@ -1523,7 +1503,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                         f"{verify_journal._NOT_JOURNALLED}no check ran: the cached "
                         f"public-action probe could not create isolate {isolate}"
                     ]
-                    inject_scope_metadata(failed, scope, _resolved_scope)
                     _tt[0] = _with_verify_outcome(failed, isolate, action=bare_action)
                     return _tt[0]
                 known_actions = verdict.known_actions
@@ -1683,7 +1662,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                             # (controller Ruling 23).
                             _tt[0] = error_response(str(plan.refusal))
                             return _tt[0]
-                        inject_scope_metadata(finished, scope, _resolved_scope)
                         _tt[0] = finished
                         return _tt[0]
                     fan_out_actions = list(plan.actions)
@@ -1980,8 +1958,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # structured counterexample stays either way: it is the
             # machine-addressable form callers need to locate a failure, and
             # it is bounded in size unlike raw_output.
-            inject_scope_metadata(result, scope, _resolved_scope)
-
             _tt[0] = result
             return _tt[0]
 
@@ -1991,7 +1967,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
         relative_path: str,
         target: str = "test",
         isolate: str | None = None,
-        scope: str = "",
         protocol: str | None = None,
     ) -> dict:
         """Compiles an Ivy file to a test executable using ivyc, in this server's own interpreter.
@@ -2008,9 +1983,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             relative_path: Relative path to the .ivy file to compile.
             target: Compilation target (default: "test").
             isolate: Optional isolate name to compile in isolation.
-            scope: Optional test scope name.  When set and the workspace
-                context has a matching scope, the scope name is included in
-                the result summary.  Empty string (default) = no scoping.
             protocol: The home whose preserved-output store keeps this run's
                 whole output: the workflow's protocol, or "plugin". Never
                 derived from relative_path; omitted means nothing is kept.
@@ -2034,11 +2006,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 "relative_path": relative_path,
                 "target": target,
                 "isolate": isolate,
-                "scope": scope,
             },
         )
 
-        _resolved_scope = resolve_scope(ctx, scope, "ivy_compile")
         with trace_tool(
             "ivy_compile",
             {"relative_path": relative_path, "target": target, "isolate": isolate},
@@ -2099,8 +2069,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 staging_dir=ctx.staging_dir,
                 resolver=ctx.include_resolver,
             )
-
-            inject_scope_metadata(result, scope, _resolved_scope)
 
             raw = result.get("raw_output")
             if isinstance(raw, str):

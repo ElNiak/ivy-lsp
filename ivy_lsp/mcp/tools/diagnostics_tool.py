@@ -15,17 +15,8 @@ from ivy_lsp.core.patterns import ASSERTION_RE as _ASSERTION_RE
 from ivy_lsp.core.patterns import BRACKET_TAG_RE as _BRACKET_TAG_RE
 from ivy_lsp.core.patterns import EXPORT_RE, MONITOR_RE
 from ivy_lsp.infra.observability import ToolTraceContext
-from ivy_lsp.mcp.tools import (
-    error_response,
-    inject_dispatch_key,
-    inject_scope_metadata,
-    safe_tool,
-)
-from ivy_lsp.mcp.tools._helpers import (
-    mark_includes_unchecked,
-    resolve_scope,
-    validated_path_or_error,
-)
+from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
+from ivy_lsp.mcp.tools._helpers import mark_includes_unchecked, validated_path_or_error
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +37,6 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
         mode: Literal["structural", "full", "collisions", "dashboard"] = "full",
         layers: list[str] | None = None,
         min_severity: str | None = None,
-        scope: str = "",
     ) -> dict:
         """Diagnostic analysis of Ivy files, workspace collisions, and verification cache status.
 
@@ -68,13 +58,7 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                 "mode": mode,
                 "layers": layers,
                 "min_severity": min_severity,
-                "scope": scope,
             },
-        )
-
-        _resolved_scope = resolve_scope(ctx, scope, "ivy_diagnostics")
-        _scope_files: frozenset[str] | None = (
-            _resolved_scope.include_closure if _resolved_scope is not None else None
         )
 
         _tc = ToolTraceContext(
@@ -84,7 +68,6 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                 "mode": mode,
                 "layers": layers,
                 "min_severity": min_severity,
-                "scope": scope,
             },
         )
         if mode not in ("structural", "full", "collisions", "dashboard"):
@@ -111,23 +94,6 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
         if not os.path.isfile(abs_path):
             return _tc.finish(error_response(f"File not found: {relative_path}"))
 
-        # Skip file if it falls outside the requested scope
-        if _scope_files is not None and abs_path not in _scope_files:
-            return _tc.finish(
-                {
-                    "success": True,
-                    "file": relative_path,
-                    "mode": mode,
-                    "diagnostics": [],
-                    "diagnostic_count": 0,
-                    "error_count": 0,
-                    "warning_count": 0,
-                    "scope": scope,
-                    "scope_filtered": True,
-                    "note": f"File not in scope '{scope}' include closure; skipped.",
-                }
-            )
-
         with open(abs_path, encoding="utf-8", errors="replace") as f:
             source = f.read()
 
@@ -150,7 +116,6 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
             }
             if resolve_cb is None:
                 mark_includes_unchecked(_struct_result, source, "ivy_diagnostics")
-            inject_scope_metadata(_struct_result, scope, _resolved_scope)
             return _tc.finish(_struct_result)
 
         # Full mode: all 5 diagnostic layers
@@ -404,7 +369,6 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
         }
         if structural_ran and resolve_cb is None:
             mark_includes_unchecked(_diag_result, source, "ivy_diagnostics")
-        inject_scope_metadata(_diag_result, scope, _resolved_scope)
 
         return _tc.finish(_diag_result)
 

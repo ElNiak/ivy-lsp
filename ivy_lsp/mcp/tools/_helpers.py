@@ -535,21 +535,3 @@ async def apply_scope_filter(
             return [a for a in items if getattr(a, file_attr) in scope.include_closure]
 
     return [a for a in items if getattr(a, file_attr) == abs_path]
-
-
-def resolve_scope(ctx: Any, scope: str, tool_name: str) -> Any | None:
-    """Resolve scope and log warning if unknown.
-
-    Returns the resolved scope object, or None.
-    Replaces 7+ repeated scope resolution blocks across tool modules.
-    """
-    if not scope or getattr(ctx, "workspace_context", None) is None:
-        return None
-    resolved = ctx.workspace_context.get_test_scope(scope)
-    if resolved is None:
-        logger.warning(
-            "[%s] Unknown scope '%s'; proceeding without scoping",
-            tool_name,
-            scope,
-        )
-    return resolved
