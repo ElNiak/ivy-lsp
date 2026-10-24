@@ -569,6 +569,24 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_coverage(mode="gaps")` reads `relative_path` once, as `scope_reading` names it,
+  and every list keeps the items whose own file was read: `unguardedStateVars` and
+  `orphanRequirements` now follow a test's test scope, a directory, one file or the whole
+  model, as `uncoveredRfcRequirements` already did. At a test scope a state variable counts
+  as guarded, and as written, only by the requirements, properties and write sites inside
+  the test scope; at any other reading the whole graph supplies that evidence. An orphan is
+  still judged against every action in the graph. The summary's `totalActions`,
+  `totalRequirements` and `totalStateVars` count the files read, and `unguardedCount` and
+  `orphanReqCount` the lists before any cut. At a test the requirement graph holds, the
+  reply used to be ERROR `internal_error`, from a `TypeError` in its pattern step, with
+  both lists empty, and at any other path neither list narrowed. A graph that holds
+  requirements but no state variable now says so in one warning, so an empty
+  `unguardedStateVars` no longer reads as every variable guarded; the outcome is
+  unchanged. The Language Server's own `ivy/coverageGaps` request keeps reading its
+  `testFile`, else the active test, and its `scopeInfo` is now true at a known test.
+  `apply_scope_filter`'s reading is `read_scope`, which returns a `ScopeRead` (the reply's
+  `scope_reading` and the files it holds), and a WRITES edge's write-site file is read by
+  `write_site_file`.
 - `ivy_patterns`' description states the reply each mode builds. Each mode's line names its
   reply's top-level keys and row fields: validate's names `summary` (the detected patterns
   counted by kind), `issues` (`severity`, `pattern`, `message`, `file`, `line`, `related`) and
@@ -836,6 +854,11 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- From `ivy_coverage(mode="gaps")`: `patternCoverage` (its `serdesGaps`, `monitorGaps`
+  and `shimGaps`, and the `max_items` cut of them), which no reading ever filled; those
+  checks are `ivy_patterns(mode="validate")`'s. Its `scopeInfo`, since `scope_reading` is
+  the reply's one statement of the reading. And the "No cross-reference edges found for
+  this symbol." note, since the mode takes no symbol.
 - A stored index's `scopes/` folder (`.ivy-index/scopes/_meta.json` and one
   `<test>.json` per test), with `ProtocolIndex.scopes`, which loaded it. It was a
   second copy of each test's scope that nothing read any more. A build no longer
