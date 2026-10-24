@@ -312,7 +312,8 @@ def model_unavailable_response(ctx: Any, tool: str = "unknown") -> dict:
     The verdict comes from ``get_model_status()["state"]``, never from the
     message text. Matching on the prose is the drift this contract replaces.
     A ``queued`` build -- waiting on the build lock behind another build --
-    is INCOMPLETE like a building one and names the build it waits for.
+    is INCOMPLETE like a building one and names the build it waits for; one
+    queued behind the stored-index load names that load instead.
 
     Args:
         ctx: Workspace context exposing ``get_model_status()``.
@@ -339,15 +340,24 @@ def model_unavailable_response(ctx: Any, tool: str = "unknown") -> dict:
             "still_computing",
         )
     if state == "queued":
+        from ivy_lsp.mcp.server import WAITING_FOR_STORED_INDEX_LOAD
+
         waiting_for = queued_waiting_for(status)
+        if status.get("waiting_for") == WAITING_FOR_STORED_INDEX_LOAD:
+            note = (
+                "The build reads the stored indexes once they have loaded. "
+                "Try again shortly."
+            )
+        else:
+            note = (
+                "Only one build runs at a time; this one starts after "
+                f"{waiting_for}. Try again shortly."
+            )
         return _typed(
             {
                 "success": False,
                 "message": f"Semantic model build is queued, waiting for {waiting_for}",
-                "note": (
-                    "Only one build runs at a time; this one starts after "
-                    f"{waiting_for}. Try again shortly."
-                ),
+                "note": note,
             },
             tool,
             _outcome.INCOMPLETE,
@@ -396,6 +406,10 @@ async def get_model_or_error(
 ) -> tuple[Any | None, dict | None]:
     """Get the semantic model, or return an error response.
 
+    A build queued behind the stored-index load is let through to
+    ``ctx.get_model()``, which waits for it only briefly; any other state that
+    is neither ``ready`` nor ``not_built`` is refused at once, without waiting.
+
     Args:
         ctx: Workspace context exposing ``get_model_status()`` and ``get_model()``.
         tool: Bare tool name, forwarded onto the outcome envelope.
@@ -403,13 +417,42 @@ async def get_model_or_error(
     Returns:
         ``(model, None)`` on success, or ``(None, error_dict)`` on failure.
     """
+    from ivy_lsp.mcp.server import WAITING_FOR_STORED_INDEX_LOAD
+
     status = ctx.get_model_status()
-    if status.get("state") not in ("ready", "not_built"):
+    if status.get("state") not in ("ready", "not_built") and (
+        status.get("waiting_for") != WAITING_FOR_STORED_INDEX_LOAD
+    ):
         return None, model_unavailable_response(ctx, tool)
     model = await ctx.get_model()
     if model is None:
         return None, model_unavailable_response(ctx, tool)
     return model, None
+
+
+async def wait_for_stored_index_load(ctx: Any) -> None:
+    """Wait briefly, polling on the event loop, while the stored indexes load.
+
+    Returns when ``ctx.get_stored_index_load()`` no longer reads loading, or
+    after ``STORED_INDEX_LOAD_WAIT_SECONDS``, whichever comes first. A context
+    with no such reader never waits. Never blocks the event loop.
+
+    Args:
+        ctx: Workspace context, normally exposing ``get_stored_index_load()``.
+    """
+    import asyncio
+    import time
+
+    from ivy_lsp.mcp import server
+
+    read_load = getattr(ctx, "get_stored_index_load", None)
+    if read_load is None:
+        return
+    deadline = time.monotonic() + server.STORED_INDEX_LOAD_WAIT_SECONDS
+    while read_load().get("state") == server.StoredIndexLoad.LOADING:
+        if time.monotonic() >= deadline:
+            return
+        await asyncio.sleep(0.05)
 
 
 async def get_model_if_ready(ctx: Any) -> Any | None:

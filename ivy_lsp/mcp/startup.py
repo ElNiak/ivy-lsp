@@ -269,7 +269,9 @@ def start_mcp(
 
     # WorkspaceContext loading is deferred to the prewarm background thread
     # to avoid blocking the MCP stdio handshake (which has a 30s timeout).
-    # All workspace_context consumers already guard with `is not None` checks.
+    # While it runs, the builds and the readers consult the state's load record
+    # (stored_index_load): an `is not None` check alone reads a load in progress
+    # as "no index".
 
     mcp = create_mcp_app(ctx)
 
@@ -283,6 +285,7 @@ def start_mcp(
 
     if _return_app:
         # Synchronous load for test/sidecar callers (no stdio timeout concern)
+        state.stored_index_load.mark_loading()
         try:
             from ivy_lsp.core.workspace.context import WorkspaceContext
 
@@ -290,9 +293,11 @@ def start_mcp(
             ctx.workspace_context = ws_ctx
             state.workspace_context = ws_ctx
             ctx.workspace_context_error = None
+            state.stored_index_load.mark_loaded()
         except Exception as exc:
             logger.warning("WorkspaceContext loading failed in MCP", exc_info=True)
             ctx.workspace_context_error = f"{type(exc).__name__}: {exc}"
+            state.stored_index_load.mark_failed(ctx.workspace_context_error)
         _restore_workspace_at_boot(ctx, root)
         if state.compiler_manager is not None:
             # Nothing serves the returned app, so no finally shuts its manager

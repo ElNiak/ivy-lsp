@@ -16,8 +16,9 @@ import concurrent.futures
 import logging
 import os
 import threading
+import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from ivy_lsp.core.parsing.parser_session import ivy_build_gate
 
@@ -263,6 +264,180 @@ _MCP_INSTRUCTIONS = (
 
 
 # ---------------------------------------------------------------------------
+# StoredIndexLoad — the state of the process's stored-index load
+# ---------------------------------------------------------------------------
+
+
+class StoredIndexLoad:
+    """The state of this process's load of its stored indexes, shared across threads.
+
+    One of four states: ``not_started`` (no load was asked for: a state built
+    without ``prewarm()``), ``loading`` (since a monotonic time), ``loaded``, or
+    ``failed`` (with the error text). ``ended`` is set when a load ends, loaded
+    or failed. Builds wait on it while it reads loading; readers take a
+    ``snapshot()``.
+
+    While it reads loading, the record can owe a reload: an index build that
+    finished during the load asks for the stored indexes to be read again
+    before the load ends. The guard is a leaf lock: nothing else is acquired,
+    and nothing waits, while it is held.
+    """
+
+    NOT_STARTED = "not_started"
+    LOADING = "loading"
+    LOADED = "loaded"
+    FAILED = "failed"
+
+    def __init__(self) -> None:
+        """Start in the not-started state."""
+        self._guard = threading.Lock()
+        self._state = self.NOT_STARTED
+        self._loading_since: float | None = None
+        self._failure: str | None = None
+        self._reload_owed = False
+        self.ended = threading.Event()
+
+    def mark_loading(self) -> None:
+        """Record that a load has started now."""
+        with self._guard:
+            self._state = self.LOADING
+            self._loading_since = time.monotonic()
+            self._failure = None
+            self._reload_owed = False
+            self.ended.clear()
+
+    def mark_loaded(self) -> None:
+        """Record that the load ended with the stored indexes loaded."""
+        # Its caller, start_mcp's synchronous load, serves no tool during the load,
+        # so no reload can be owed: the pre-warm ends with
+        # mark_loaded_unless_reload_owed instead.
+        with self._guard:
+            self._end_holding_guard(self.LOADED, None)
+
+    def _end_holding_guard(self, state: str, failure: str | None) -> None:
+        # The end of a load, loaded or failed; the caller holds the guard.
+        self._state = state
+        self._failure = failure
+        self._reload_owed = False
+        self.ended.set()
+
+    def owe_reload(self) -> bool:
+        """Owe one more read of the stored indexes before the load ends.
+
+        Returns:
+            ``True`` when the record reads loading and now owes a reload;
+            ``False`` when no load is in progress, and nothing was owed.
+        """
+        with self._guard:
+            if self._state != self.LOADING:
+                return False
+            self._reload_owed = True
+            return True
+
+    def mark_loaded_unless_reload_owed(self, publish: Callable[[], None]) -> bool:
+        """End the load loaded, unless a reload is owed.
+
+        Atomic with ``owe_reload``: a reload owed before this step is seen
+        here, and one asked for after it is refused, so none is lost.
+
+        Args:
+            publish: Hands the loaded context to its holders. It runs under
+                the record's lock, just before the state reads loaded, so it
+                must only assign: never take a lock, never wait.
+
+        Returns:
+            ``True`` when the load ended loaded (``publish`` ran); ``False``
+            when a reload was owed: the owed mark is cleared, ``publish`` did
+            not run, and the record still reads loading.
+        """
+        with self._guard:
+            if self._reload_owed:
+                self._reload_owed = False
+                return False
+            publish()
+            self._end_holding_guard(self.LOADED, None)
+            return True
+
+    def mark_failed(self, error: str) -> None:
+        """Record that the load ended in a failure, whether or not a reload is owed.
+
+        Args:
+            error: The failure's text, ``f"{type(exc).__name__}: {exc}"`` for
+                an exception.
+        """
+        with self._guard:
+            self._end_holding_guard(self.FAILED, error)
+
+    def mark_failed_unless_reload_owed(self, error: str) -> bool:
+        """End the load failed, unless a reload is owed.
+
+        A load that read while an index build rewrote the files can fail on a
+        half-written index; the owed reload is the read that can succeed.
+        Atomic with ``owe_reload``, as ``mark_loaded_unless_reload_owed`` is.
+
+        Args:
+            error: The failure's text, ``f"{type(exc).__name__}: {exc}"`` for
+                an exception.
+
+        Returns:
+            ``True`` when the load ended failed; ``False`` when a reload was
+            owed: the owed mark is cleared and the record still reads loading.
+        """
+        with self._guard:
+            if self._reload_owed:
+                self._reload_owed = False
+                return False
+            self._end_holding_guard(self.FAILED, error)
+            return True
+
+    def is_loading(self) -> bool:
+        """Return whether a load is in progress."""
+        with self._guard:
+            return self._state == self.LOADING
+
+    def wait_until_not_loading(self) -> str:
+        """Block, with no bound, while the record reads loading.
+
+        Returns:
+            The state the record read when the wait ended: ``not_started``,
+            ``loaded`` or ``failed``, never ``loading``.
+        """
+        while True:
+            with self._guard:
+                if self._state != self.LOADING:
+                    return self._state
+            self.ended.wait()
+
+    def snapshot(self) -> dict:
+        """Return the record's state for readers.
+
+        Returns:
+            ``{"state": "not_started"}``, ``{"state": "loading", "seconds": s}``
+            (seconds since the load started, one decimal), ``{"state":
+            "loaded"}`` or ``{"state": "failed", "error": text}``.
+        """
+        with self._guard:
+            if self._state == self.LOADING and self._loading_since is not None:
+                return {
+                    "state": self.LOADING,
+                    "seconds": round(time.monotonic() - self._loading_since, 1),
+                }
+            if self._state == self.FAILED:
+                return {"state": self.FAILED, "error": self._failure}
+            return {"state": self._state}
+
+
+# How long a tool call waits, polling on the event loop, for the stored-index load to end
+# or for a model or graph build queued behind it: the bound get_model_or_none uses. Read at
+# call time, so a test may patch it.
+STORED_INDEX_LOAD_WAIT_SECONDS = 5.0
+
+# get_model_status()'s "waiting_for" value while the stored indexes load: a queued status
+# carrying it waits for the stored-index load, not for another build's lock.
+WAITING_FOR_STORED_INDEX_LOAD = "stored_index_load"
+
+
+# ---------------------------------------------------------------------------
 # McpServerState — replaces the nonlocal closures formerly in start_mcp()
 # ---------------------------------------------------------------------------
 
@@ -368,6 +543,9 @@ class McpServerState:
 
         # Workspace context — set after build_tool_context() by start_mcp()
         self.workspace_context: Any = None
+        # The load that sets it: prewarm() and start_mcp's synchronous path record it,
+        # and the model and graph builds wait while it reads loading.
+        self.stored_index_load = StoredIndexLoad()
 
     # --- File finding ---
 
@@ -451,12 +629,51 @@ class McpServerState:
         self._model_builder.value = value
 
     async def get_model(self) -> Any:
-        """Return the semantic model, building one if needed."""
+        """Return the semantic model, building one if needed.
+
+        While the stored indexes load, a build queues behind the load, so this
+        waits for the model only up to ``STORED_INDEX_LOAD_WAIT_SECONDS`` and
+        answers ``None`` then (at once if the build ends without a model).
+
+        Returns:
+            The semantic model, or ``None`` when it is not ready.
+        """
+        if self.stored_index_load.is_loading():
+            return await self._get_within_stored_index_load_wait(self._model_builder)
         return await self._model_builder.get()
 
     def get_model_status(self) -> dict:
-        """Return the current model build status for error surfacing."""
-        return self._model_builder.get_status()
+        """Return the current model build status for error surfacing.
+
+        While the stored indexes load and the model is not ready, the status
+        reads ``queued``, waiting for the stored-index load.
+
+        Returns:
+            The builder's status, or ``{"state": "queued", "waiting_for":
+            WAITING_FOR_STORED_INDEX_LOAD, "waited_s": s}`` (the load's seconds
+            so far) during the load.
+        """
+        status = self._model_builder.get_status()
+        if status.get("state") == "ready":
+            return status
+        load = self.stored_index_load.snapshot()
+        if load["state"] != StoredIndexLoad.LOADING:
+            return status
+        return {
+            "state": "queued",
+            "waiting_for": WAITING_FOR_STORED_INDEX_LOAD,
+            "waited_s": load["seconds"],
+        }
+
+    @staticmethod
+    async def _get_within_stored_index_load_wait(builder: LazyAsyncBuilder) -> Any:
+        # Both calls poll on the event loop. The first requests a build if none is queued or
+        # running (it queues behind the load) and returns at once; the second waits on that
+        # build up to the bound and returns as soon as it ends, with its value or None.
+        value = await builder.get_or_wait(0)
+        if value is not None:
+            return value
+        return await builder.get_or_wait(STORED_INDEX_LOAD_WAIT_SECONDS)
 
     async def get_model_or_none(self, timeout: float = 5.0) -> Any:
         """Return the model if ready, or wait briefly if building. Never blocks long."""
@@ -470,6 +687,10 @@ class McpServerState:
         """
         self._model_builder.invalidate()
         self._graph_builder.invalidate()
+        self._drop_file_caches()
+
+    def _drop_file_caches(self) -> None:
+        # The file half of invalidate_caches: the .ivy file list and the basename map.
         self._cached_ivy_files = None
         if self._basename_cache_obj is not None:
             self._basename_cache_obj.invalidate()
@@ -490,7 +711,24 @@ class McpServerState:
             find_ivy_files_fn=self.find_ivy_files,
         )
 
+    def _wait_for_stored_index_load(self, subject: str) -> None:
+        # Runs on a build's thread, after it took the build lock; the load never takes that
+        # lock, so the wait cannot deadlock. A record that reads not started does not wait.
+        load = self.stored_index_load
+        if not load.is_loading():
+            return
+        logger.info("[MCP-INDEX] %s build waits for the stored-index load", subject)
+        started = time.monotonic()
+        ended = load.wait_until_not_loading()
+        logger.info(
+            "[MCP-INDEX] %s build waited %.1f s for the stored-index load, which %s",
+            subject,
+            time.monotonic() - started,
+            ended,
+        )
+
     def _build_model(self):
+        self._wait_for_stored_index_load("SemanticModel")
         return build_mcp_model(
             workspace_context=self.workspace_context,
             root=self.root,
@@ -500,12 +738,22 @@ class McpServerState:
             find_ivy_files_fn=self.find_ivy_files_cached,
             stdlib_modules=self.discovered_stdlib,
             write_model_fn=self._write_protocol_models,
+            stored_index_load_error=self.stored_index_load.snapshot().get("error"),
         )
 
     # --- Lazy RequirementGraph (delegated to LazyAsyncBuilder) ---
 
     async def get_req_graph(self) -> Any:
-        """Return the requirement graph, lazily building one if needed."""
+        """Return the requirement graph, lazily building one if needed.
+
+        While the stored indexes load, this waits for the graph only up to
+        ``STORED_INDEX_LOAD_WAIT_SECONDS``, as ``get_model`` does.
+
+        Returns:
+            The requirement graph, or ``None`` when it is not ready.
+        """
+        if self.stored_index_load.is_loading():
+            return await self._get_within_stored_index_load_wait(self._graph_builder)
         return await self._graph_builder.get()
 
     def _populate_semantic_model_from_graph(self, graph: Any) -> None:
@@ -585,6 +833,7 @@ class McpServerState:
             )
 
     def _build_requirement_graph(self):
+        self._wait_for_stored_index_load("RequirementGraph")
         return build_requirement_graph(
             root=self.root,
             ivy_files=self.find_ivy_files_cached(self.root),
@@ -641,38 +890,82 @@ class McpServerState:
         def _prewarm_fn():
             import asyncio as _asyncio
 
-            # A stage that was not requested says so first, before the workspace load: the
-            # config has already decided it, and a reader of that stage's tokens then reads
-            # "off" at once rather than "building" while the load and the other stage run.
-            if not _prewarm_model:
-                logger.info("[INDEX-MODEL-SKIPPED] Model pre-warm not requested")
-            if not _prewarm_graph:
-                logger.info("[INDEX-GRAPH-SKIPPED] Graph pre-warm not requested")
-
-            # --- Phase 1: load workspace context (must run before model/graph) ---
+            # The record reads loading until this thread ends it, and a build waits on it:
+            # the finally ends it before Phase 2, whatever escapes before then.
+            load = self.stored_index_load
             try:
-                from ivy_lsp.core.workspace.context import WorkspaceContext
+                # A stage that was not requested says so first, before the workspace load:
+                # the config has already decided it, and a reader of that stage's tokens
+                # then reads "off" at once rather than "building" while the load and the
+                # other stage run.
+                if not _prewarm_model:
+                    logger.info("[INDEX-MODEL-SKIPPED] Model pre-warm not requested")
+                if not _prewarm_graph:
+                    logger.info("[INDEX-GRAPH-SKIPPED] Graph pre-warm not requested")
 
-                ws_ctx = WorkspaceContext.load(self.root)
-                self.workspace_context = ws_ctx
-                if tool_context is not None:
-                    tool_context.workspace_context = ws_ctx
-                    tool_context.workspace_context_error = None
-                if ws_ctx.has_index():
+                # --- Phase 1: load workspace context (must run before model/graph) ---
+                def _publish() -> None:
+                    # Runs under the record's lock as the load ends: assignments only.
+                    self.workspace_context = ws_ctx
+                    if tool_context is not None:
+                        tool_context.workspace_context = ws_ctx
+                        tool_context.workspace_context_error = None
+
+                # An index build that finished during the load owes a reload: the stored
+                # indexes are read again, the newer index on disk winning, while one is owed,
+                # whether the read before it loaded or failed. Only the final context reaches
+                # the holders, as the record ends.
+                ws_ctx: Any = None
+                protocols: list[str] | None = None
+                loaded = False
+                reloaded = False
+                while True:
+                    try:
+                        from ivy_lsp.core.workspace.context import WorkspaceContext
+
+                        ws_ctx = WorkspaceContext.load(self.root)
+                        protocols = (
+                            ws_ctx.list_protocols() if ws_ctx.has_index() else None
+                        )
+                        if reloaded:
+                            # Every build waits for the load, so none has read a context yet:
+                            # only the file caches go. Invalidating a builder would discard a
+                            # build that took the build lock during the load and waits on it.
+                            self._drop_file_caches()
+                        # Handing the context to its holders is part of the load: a raise
+                        # here ends the record failed with its error, and Phase 2 still runs.
+                        if load.mark_loaded_unless_reload_owed(_publish):
+                            loaded = True
+                            break
+                    except Exception as exc:
+                        logger.warning(
+                            "[MCP-INDEX] WorkspaceContext loading failed",
+                            exc_info=True,
+                        )
+                        error = f"{type(exc).__name__}: {exc}"
+                        if tool_context is not None:
+                            tool_context.workspace_context_error = error
+                        if load.mark_failed_unless_reload_owed(error):
+                            break
+                    reloaded = True
                     logger.info(
-                        "[MCP-INDEX] Loaded offline index for: %s",
-                        ", ".join(ws_ctx.list_protocols()),
+                        "[MCP-INDEX] An index build finished during the stored-index "
+                        "load; loading the stored indexes again"
                     )
-                else:
-                    logger.info("[MCP-INDEX] No offline indexes found")
-            except Exception as exc:
-                logger.warning(
-                    "[MCP-INDEX] WorkspaceContext loading failed",
-                    exc_info=True,
-                )
-                if tool_context is not None:
-                    tool_context.workspace_context_error = (
-                        f"{type(exc).__name__}: {exc}"
+                # Only after the load ended loaded, and outside the load's except: nothing
+                # here can turn a loaded record failed.
+                if loaded:
+                    if protocols is not None:
+                        logger.info(
+                            "[MCP-INDEX] Loaded offline index for: %s",
+                            ", ".join(protocols),
+                        )
+                    else:
+                        logger.info("[MCP-INDEX] No offline indexes found")
+            finally:
+                if load.is_loading():
+                    load.mark_failed(
+                        "the pre-warm thread stopped before the stored-index load ended"
                     )
 
             # --- Phase 2: pre-warm model and graph ---
@@ -772,6 +1065,9 @@ class McpServerState:
             finally:
                 loop.close()
 
+        # Marked here, before the thread starts, so a tool call that races the thread's
+        # start never reads "not started" and builds without waiting for the load.
+        self.stored_index_load.mark_loading()
         _prewarm_thread = threading.Thread(
             target=_prewarm_fn, name="mcp-prewarm", daemon=True
         )
@@ -797,6 +1093,8 @@ class McpServerState:
         ctx.get_model = self.get_model
         ctx.get_model_or_none = self.get_model_or_none
         ctx.get_model_status = self.get_model_status
+        ctx.get_stored_index_load = self.stored_index_load.snapshot
+        ctx.owe_stored_index_reload = self.stored_index_load.owe_reload
         ctx.get_req_graph = self.get_req_graph
         ctx.make_viz_server_proxy = self.make_viz_server_proxy
         ctx.get_basename_cache = self.get_basename_cache

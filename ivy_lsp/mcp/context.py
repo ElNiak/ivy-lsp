@@ -244,6 +244,16 @@ class ToolContext:
     # Set on a failed WorkspaceContext.load, cleared on success; health reads it only
     # when workspace_context is None.
     workspace_context_error: str | None = None
+    # The MCP process's stored-index load as McpServerState.stored_index_load's
+    # snapshot() reports it (build_tool_context wires it); a context with no such
+    # load reads not started.
+    get_stored_index_load: Callable[[], dict] = field(
+        default=lambda: {"state": "not_started"}
+    )
+    # Owes that load one more read of the stored indexes before it ends (an index
+    # build finished during it) and returns whether it did; False when no load is
+    # in progress, and always in a context with no such load.
+    owe_stored_index_reload: Callable[[], bool] = field(default=lambda: False)
 
     # LSP server reference for lazy resolver lookup (sidecar path only).
     # When set, the include_resolver descriptor can read the live indexer's

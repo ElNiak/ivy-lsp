@@ -107,7 +107,9 @@ def _run(tmp_path, monkeypatch, staleness="stale_major", cached=True, indexed=Tr
         indexes["stale"] = _index(
             stale_dir, _model("stale:1") if cached else None, staleness=staleness
         )
-    ctx = SimpleNamespace(has_index=lambda: True, protocol_indexes=indexes)
+    ctx = SimpleNamespace(
+        has_index=lambda: True, protocol_indexes=indexes, index_refusals={}
+    )
 
     model = model_builder.build_mcp_model(
         workspace_context=ctx,
@@ -225,6 +227,7 @@ def test_a_sourced_protocol_the_finder_misses_is_reported(
     )
     ctx = SimpleNamespace(
         has_index=lambda: True,
+        index_refusals={},
         protocol_indexes={
             "fresh": _index(fresh_dir, _model("cached:1")),
             "missed": _index(missed_dir, None, staleness="stale_major"),
@@ -280,6 +283,7 @@ def test_a_failed_rebuild_falls_through_to_the_full_build(tmp_path, monkeypatch)
 
     ctx = SimpleNamespace(
         has_index=lambda: True,
+        index_refusals={},
         protocol_indexes={
             "fresh": _index(fresh_dir, _model("cached:1")),
             "stale": _index(stale_dir, _model("stale:1"), staleness="stale_major"),
@@ -320,6 +324,7 @@ def test_a_protocol_with_no_sources_is_not_a_failure(tmp_path, monkeypatch):
 
     ctx = SimpleNamespace(
         has_index=lambda: True,
+        index_refusals={},
         protocol_indexes={
             "fresh": _index(fresh_dir, _model("cached:1")),
             "empty": _index(empty_dir, None),

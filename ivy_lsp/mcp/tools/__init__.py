@@ -251,9 +251,14 @@ def queued_waiting_for(status: dict) -> str:
         status: A ``get_model_status()`` dict whose state is ``queued``.
 
     Returns:
-        ``"the <behind> build"``, or ``"the build lock"`` when no holder is
-        named.
+        ``"the stored-index load"`` for a build queued behind the MCP
+        process's stored-index load; else ``"the <behind> build"``, or
+        ``"the build lock"`` when no holder is named.
     """
+    from ivy_lsp.mcp.server import WAITING_FOR_STORED_INDEX_LOAD
+
+    if status.get("waiting_for") == WAITING_FOR_STORED_INDEX_LOAD:
+        return "the stored-index load"
     behind = status.get("behind")
     return f"the {behind} build" if behind else "the build lock"
 

@@ -26,10 +26,13 @@ from ivy_lsp.core.semantic.readback import (
     witness_hash,
 )
 from ivy_lsp.core.semantic.readback_input import build_blind_input
+from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
+    _typed,
     load_requirements_from_manifests,
     resolve_effective_protocol,
+    wait_for_stored_index_load,
 )
 
 logger = logging.getLogger(__name__)
@@ -203,14 +206,29 @@ def _resolve_index_dir(ctx: Any, protocol: str | None) -> tuple[str, str] | dict
     already owned by `WorkspaceContext.load_indexes`, and a second copy of it
     here would drift.
 
+    While the stored indexes are still loading nothing is resolved yet, so the
+    answer says so rather than that no index is loaded.
+
     Args:
         ctx: MCP ToolContext.
         protocol: Explicit protocol name, or None to infer one.
 
     Returns:
         ``(index_dir, effective_protocol)`` on success, or an
-        ``error_response`` dict naming why no index directory was resolved.
+        ``error_response`` dict naming why no index directory was resolved
+        (typed INCOMPLETE ``still_computing`` while the stored indexes load).
     """
+    # Imported here: the tools package does not import the server module at load.
+    from ivy_lsp.mcp.server import StoredIndexLoad
+
+    read_load = getattr(ctx, "get_stored_index_load", None)
+    if read_load is not None and read_load().get("state") == StoredIndexLoad.LOADING:
+        return _typed(
+            error_response("The stored indexes are still loading; try again shortly."),
+            "ivy_readback",
+            _outcome.INCOMPLETE,
+            "still_computing",
+        )
     workspace_ctx = getattr(ctx, "workspace_context", None)
     effective = resolve_effective_protocol(protocol, None, workspace_ctx)
     if not effective:
@@ -316,6 +334,11 @@ def register_readback_tools(mcp: Any, ctx: Any) -> None:
                     return error_response(f"Cannot write read-back: {exc}")
 
             return report_readbacks(index_dir, ctx.root, effective_protocol)
+
+        if mode != "prepare":
+            # record and report resolve a protocol's index directory: give a
+            # stored-index load in progress a brief chance to end first.
+            await wait_for_stored_index_load(ctx)
 
         # Single exit so no branch can ship unstamped: the formatter registry
         # routes on result["mode"], so an unstamped return silently loses its

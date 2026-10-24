@@ -172,6 +172,7 @@ def _merge_protocol_models(
     find_ivy_files_fn: Any,
     stdlib_modules: frozenset[str],
     write_model_fn: Callable[[dict[str, Any]], None] | None,
+    stored_index_load_error: str | None,
 ) -> Any:
     """Build the workspace model one protocol directory at a time.
 
@@ -179,6 +180,10 @@ def _merge_protocol_models(
     ``.ivy-index/`` when that is usable, otherwise one rebuilt from that
     directory's sources alone. Nothing is ever split out of a merged model, so
     what is written back for a protocol is what its own build produced.
+
+    A protocol with no loaded index is rebuilt under one of four causes:
+    ``no stored index``, ``stored index refused: <reason>``, ``the
+    stored-index load failed: <error>`` or ``stored indexes not loaded``.
 
     Args:
         workspace_context: Loaded WorkspaceContext, or None.
@@ -188,6 +193,8 @@ def _merge_protocol_models(
         stdlib_modules: Set of known stdlib module names.
         write_model_fn: Optional callback given ``{protocol_dir: model}`` for
             the rebuilt protocols whose index can vouch for the new model.
+        stored_index_load_error: The failure text of the stored-index load
+            when it failed (so *workspace_context* is None), else None.
 
     Returns:
         The merged SemanticModel, or None when the workspace has to be built
@@ -202,19 +209,40 @@ def _merge_protocol_models(
         return None
 
     indexes: dict[str, Any] = {}
-    if workspace_context is not None and workspace_context.has_index():
-        indexes = workspace_context.protocol_indexes
+    refusals: dict[str, str] = {}
+    # The cause of a protocol with no loaded index and no recorded refusal, and
+    # why such a protocol, rebuilt under a manifest that was never read, is not
+    # written. Neither predicts the next start: the manifest may well load then.
+    if workspace_context is not None:
+        # Read even when no index loaded: every manifest may have been refused.
+        refusals = workspace_context.index_refusals
+        if workspace_context.has_index():
+            indexes = workspace_context.protocol_indexes
+        unloaded = "no stored index"
+        unread_why = "the stored-index load did not read the manifest on disk"
+    elif stored_index_load_error is not None:
+        unloaded = f"the stored-index load failed: {stored_index_load_error}"
+        unread_why = f"the stored-index load failed ({stored_index_load_error})"
+    else:
+        unloaded = "stored indexes not loaded"
+        unread_why = "the stored indexes were not loaded"
 
     all_files = find_ivy_files_fn(root)
     merged = SemanticModel()
     loaded: list[str] = []
     rebuilt: list[str] = []
     unwritten: list[str] = []
+    unread: list[str] = []
     to_write: dict[str, Any] = {}
     for proto_dir in proto_dirs:
         proto = os.path.basename(proto_dir)
         idx = indexes.get(proto)
-        fault = "no index" if idx is None else _manifest_fault(idx)
+        if idx is not None:
+            fault = _manifest_fault(idx)
+        elif proto in refusals:
+            fault = f"stored index refused: {refusals[proto]}"
+        else:
+            fault = unloaded
         if fault is None and idx.semantic_model is not None:
             merged.merge_from(idx.semantic_model)
             loaded.append(proto)
@@ -245,6 +273,8 @@ def _merge_protocol_models(
         rebuilt.append(f"{proto}({fault or 'no model'})")
         if _index_can_vouch(proto_dir, idx, fault):
             to_write[proto_dir] = sub_model
+        elif idx is None and proto not in refusals:
+            unread.append(proto)
         else:
             unwritten.append(proto)
 
@@ -274,6 +304,10 @@ def _merge_protocol_models(
             "%s. Run `ivy_lsp index <protocol dir>` or ivy_index to refresh.",
             ", ".join(unwritten),
         )
+    if unread:
+        logger.info(
+            "Rebuilt in memory only, because %s: %s.", unread_why, ", ".join(unread)
+        )
     # Persist so the rebuilt protocols load from cache next time.
     if to_write and write_model_fn is not None:
         write_model_fn(to_write)
@@ -290,6 +324,7 @@ def build_mcp_model(
     *,
     stdlib_modules: frozenset[str] = frozenset(),
     write_model_fn: Callable[[dict[str, Any]], None] | None = None,
+    stored_index_load_error: str | None = None,
 ) -> Any:
     """Build a lightweight semantic model from workspace files.
 
@@ -313,6 +348,9 @@ def build_mcp_model(
             whose index can vouch for the new model, so the caller can persist
             each one in its own ``.ivy-index/``. Never called with a
             whole-workspace model.
+        stored_index_load_error: The failure text of the stored-index load
+            when it failed (so *workspace_context* is None), else None; strategy
+            1 names it as the cause of each protocol it rebuilds.
 
     Returns:
         A SemanticModel instance, or None if the build failed entirely.
@@ -326,6 +364,7 @@ def build_mcp_model(
             find_ivy_files_fn,
             stdlib_modules,
             write_model_fn,
+            stored_index_load_error,
         )
         if merged is not None:
             return merged

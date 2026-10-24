@@ -430,10 +430,19 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                     "error": f"{type(exc).__name__}: {exc}",
                 }
 
+        # Never waits: a stored-index load in progress reads as such, not as "not loaded".
+        from ivy_lsp.mcp.server import StoredIndexLoad
+
+        load = getattr(ctx, "get_stored_index_load", lambda: {})()
         if ctx.workspace_context is not None:
             health["workspace_context"] = "loaded"
+        elif load.get("state") == StoredIndexLoad.LOADING:
+            health["workspace_context"] = f"loading ({load['seconds']:.1f} s so far)"
         elif err := getattr(ctx, "workspace_context_error", None):
             health["workspace_context"] = f"unavailable ({err})"
+        elif load.get("state") == StoredIndexLoad.FAILED:
+            # A pre-warm thread that stopped mid-load leaves only the record's error.
+            health["workspace_context"] = f"unavailable ({load['error']})"
         else:
             health["workspace_context"] = "unavailable (not loaded)"
 
@@ -641,16 +650,24 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             # reads the rebuilt index instead of being discarded by this
             # invalidation. It holds the build lock: never wait on a builder here.
 
-            # Reload workspace context after build
-            ws_ctx = getattr(ctx, "workspace_context", None)
-            if ws_ctx is not None:
-                try:
-                    from ivy_lsp.core.workspace.context import WorkspaceContext
+            # During the stored-index load no context is set yet: the load owes a reload
+            # instead, and hands the builds the rebuilt index when it ends. Never waits.
+            if getattr(ctx, "owe_stored_index_reload", lambda: False)():
+                logger.info(
+                    "[MCP-INDEX] Stored indexes are still loading; they are loaded "
+                    "again when the load ends"
+                )
+            else:
+                # Reload workspace context after build
+                ws_ctx = getattr(ctx, "workspace_context", None)
+                if ws_ctx is not None:
+                    try:
+                        from ivy_lsp.core.workspace.context import WorkspaceContext
 
-                    ctx.workspace_context = WorkspaceContext.load(ctx.root)
-                    logger.info("Reloaded WorkspaceContext after index build")
-                except Exception:
-                    logger.debug("WorkspaceContext reload failed", exc_info=True)
+                        ctx.workspace_context = WorkspaceContext.load(ctx.root)
+                        logger.info("Reloaded WorkspaceContext after index build")
+                    except Exception:
+                        logger.debug("WorkspaceContext reload failed", exc_info=True)
 
             # Invalidate semantic model and requirement graph caches so
             # ivy_coverage and other tools pick up the rebuilt index.

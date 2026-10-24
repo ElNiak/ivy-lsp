@@ -105,6 +105,8 @@ class WorkspaceContext:
         project_type: One of ``"panther"``, ``"standalone"``, or ``"fallback"``.
         workspace_config: The full :class:`WorkspaceConfig` from detection.
         protocol_indexes: Mapping of protocol name to :class:`ProtocolIndex`.
+        index_refusals: Mapping of protocol name to the reason
+            :meth:`load_indexes` refused the stored index on disk for it.
     """
 
     def __init__(
@@ -119,6 +121,7 @@ class WorkspaceContext:
         self.project_type = project_type
         self.workspace_config = workspace_config
         self.protocol_indexes: Dict[str, ProtocolIndex] = protocol_indexes or {}
+        self.index_refusals: Dict[str, str] = {}
         self.unsaved_overlay = UnsavedOverlay()
         self.active_workspace: ActiveWorkspace = ActiveWorkspace.cleared()
         # False until load_active_workspace has run: until then the cleared
@@ -151,8 +154,9 @@ class WorkspaceContext:
     def load_indexes(self) -> None:
         """Load offline protocol indexes from .ivy-index directories.
 
-        Populates ``self.protocol_indexes`` in place. Safe to call from
-        a background thread — only writes to ``protocol_indexes`` dict.
+        Populates ``self.protocol_indexes`` in place, and records in
+        ``self.index_refusals`` why each stored index on disk was refused.
+        Safe to call from a background thread — only writes to those two dicts.
         """
         for protocol_dir in protocol_directories(self.workspace_root):
             protocol = os.path.basename(protocol_dir)
@@ -180,7 +184,7 @@ class WorkspaceContext:
             if not os.path.isfile(os.path.join(index_dir, "manifest.json")):
                 continue
 
-            idx = self._load_protocol_index(protocol, index_dir)
+            idx = self._load_protocol_index(protocol, index_dir, self.index_refusals)
             if idx is not None:
                 self.protocol_indexes[protocol] = idx
                 logger.info(
@@ -262,7 +266,7 @@ class WorkspaceContext:
 
     @classmethod
     def _load_protocol_index(
-        cls, protocol: str, index_dir: str
+        cls, protocol: str, index_dir: str, refusals: Dict[str, str]
     ) -> Optional[ProtocolIndex]:
         """Load a single protocol's index from its ``.ivy-index/`` directory.
 
@@ -271,6 +275,12 @@ class WorkspaceContext:
         format is checked before any other artifact is read, so an index of
         another format never reaches the pickle loaders.
         All other artifacts are optional and default to empty on failure.
+
+        Args:
+            protocol: The protocol's name.
+            index_dir: Its ``.ivy-index/`` directory.
+            refusals: Receives ``protocol`` -> the reason whenever ``None`` is
+                returned.
         """
         from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
 
@@ -282,6 +292,7 @@ class WorkspaceContext:
                 protocol,
                 index_dir,
             )
+            refusals[protocol] = "manifest.json is corrupt or unreadable"
             return None
 
         found_version = manifest.get("version")
@@ -295,6 +306,11 @@ class WorkspaceContext:
                 INDEX_FORMAT_VERSION,
                 index_dir,
             )
+            refusals[protocol] = (
+                f"its format version is {found_version!r}"
+                if found_version is not None
+                else "it records no format version"
+            ) + f"; this engine reads {INDEX_FORMAT_VERSION}"
             return None
 
         # 2. symbols.json (optional)
