@@ -51,7 +51,11 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         from ivy_lsp.lsp.visualization import handle_action_requirements
 
         params, err = build_viz_params(
-            ctx, file_path=file_path, test_file=test_file, protocol=protocol
+            ctx,
+            file_path=file_path,
+            test_file=test_file,
+            protocol=protocol,
+            tool="ivy_visualize",
         )
         if err:
             return err

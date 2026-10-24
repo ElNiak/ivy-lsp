@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Set
 from ivy_lsp.core.analysis.requirement_graph import EdgeType
 from ivy_lsp.core.protocols import IvyServerProtocol
 from ivy_lsp.lsp.visualization import (
+    _belongs_to_file,
     _filter_by_protocol,
     _filter_by_scope,
     _get_requirement_graph,
@@ -151,45 +152,12 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                         }
                     )
 
-            # C3: File-scoped filtering with fuzzy path matching
+            # C3: a suggestion is the file's only when its own file is that
+            # file, never by basename, path suffix or a shared name; a
+            # suggestion with no file is no file's.
             if file_path:
-                file_base = os.path.basename(file_path)
-
-                def _file_matches(f: str) -> bool:
-                    return (
-                        f == file_path
-                        or os.path.basename(f) == file_base
-                        or f.endswith("/" + file_path)
-                    )
-
-                file_actions = {
-                    aid
-                    for aid, a in snap.actions.items()
-                    if _file_matches(a.file) and aid not in snap.compile_found_ids
-                }
-                file_vars = {
-                    vid for vid, v in snap.state_vars.items() if _file_matches(v.file)
-                }
-                file_action_names = {
-                    a.name for a in snap.actions.values() if a.id in file_actions
-                }
-                file_var_names = {
-                    v.name for v in snap.state_vars.values() if v.id in file_vars
-                }
-                if file_actions or file_vars:
-                    suggestions = [
-                        s
-                        for s in suggestions
-                        if _file_matches(s.get("file", ""))
-                        or s.get("name") in file_action_names
-                        or s.get("name") in file_var_names
-                    ]
-                else:
-                    # File has no actions/state vars — return only
-                    # file-matching suggestions, not the entire workspace
-                    suggestions = [
-                        s for s in suggestions if _file_matches(s.get("file", ""))
-                    ]
+                belongs = _belongs_to_file(file_path)
+                suggestions = [s for s in suggestions if belongs(s.get("file", ""))]
 
             # C3: Sort by line proximity when both file_path and line given
             if file_path and line:

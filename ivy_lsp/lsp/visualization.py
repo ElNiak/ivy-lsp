@@ -13,7 +13,7 @@ import logging
 import os
 import time
 from collections import defaultdict
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from ivy_lsp.core.analysis.requirement_graph import (
     EdgeType,
@@ -123,6 +123,33 @@ def _filter_by_scope(items: dict, scope_info: dict) -> dict:
     if not closure:
         return items
     return {k: v for k, v in items.items() if v.file in closure}
+
+
+def _belongs_to_file(file_path: str) -> Callable[[str], bool]:
+    """Return the test that an item's own file is the file a caller named.
+
+    Both paths are compared once resolved the same way, as the real path of an
+    absolute path (the rule ``PathResolver.canonicalize`` applies), so a file
+    reached through a symlinked directory is still that file. Each path is
+    resolved once per call. A relative or empty path, on either side, matches
+    nothing: graph items name absolute files, and a file of the same name in
+    another directory is another file.
+
+    Args:
+        file_path: The file the caller named.
+
+    Returns:
+        A predicate on an item's file.
+    """
+    resolved: Dict[str, str] = {}
+
+    def real(path: str) -> str:
+        if path not in resolved:
+            resolved[path] = os.path.realpath(path) if os.path.isabs(path) else ""
+        return resolved[path]
+
+    target = real(file_path)
+    return lambda item_file: bool(target) and real(item_file) == target
 
 
 def _filter_by_protocol(items: dict, protocol_filter: Optional[str]) -> dict:
@@ -276,20 +303,12 @@ def handle_action_requirements(server: IvyServerProtocol, params: dict) -> dict:
                 for k, v in actions_to_process.items()
                 if k not in snap.compile_found_ids
             }
-            # C8: Match by exact, basename, or suffix
-            exact = {
-                k: v for k, v in actions_to_process.items() if v.file == file_filter
+            # C8: an action is the file's only when its own file is that file,
+            # never by basename or path suffix.
+            belongs = _belongs_to_file(file_filter)
+            actions_to_process = {
+                k: v for k, v in actions_to_process.items() if belongs(v.file)
             }
-            if exact:
-                actions_to_process = exact
-            else:
-                filter_base = os.path.basename(file_filter)
-                actions_to_process = {
-                    k: v
-                    for k, v in actions_to_process.items()
-                    if os.path.basename(v.file) == filter_base
-                    or v.file.endswith("/" + file_filter)
-                }
 
         # Pagination: limit/offset to cap response size.
         # Default to returning all actions when no limit is specified,

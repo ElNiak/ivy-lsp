@@ -11,6 +11,7 @@ Covers:
 """
 
 import json
+import os
 
 import pytest
 
@@ -246,3 +247,86 @@ class TestSuggestionsLineIsOneBased:
 
         assert "line" not in handler_params
         assert result["context"]["line"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Tests: a suggestions path that names no file is refused
+# ---------------------------------------------------------------------------
+
+
+async def _suggest_at(root, relative_path: str) -> dict:
+    """Call ivy_quality(suggestions) at *relative_path* in a workspace at *root*."""
+    from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+    from ivy_lsp.mcp.startup import start_mcp
+
+    mcp = start_mcp(
+        workspace_root=str(root),
+        requirement_graph=ScopedRequirementModel(),
+        _return_app=True,
+    )
+    result = await mcp.call_tool(
+        "ivy_quality", {"mode": "suggestions", "relative_path": relative_path}
+    )
+    return json.loads(extract_text(result))
+
+
+def _assert_file_not_found(data: dict, given: str, places: list[str]) -> None:
+    from ivy_lsp.mcp import outcome as _outcome
+
+    assert data["success"] is False
+    assert "suggestions" not in data
+    outcome = data["outcome"]
+    assert outcome["tool"] == "ivy_quality"
+    assert outcome["status"] == _outcome.ERROR
+    assert outcome["reason"] == "file_not_found"
+    for text in (data["message"], outcome["detail"]):
+        assert given in text
+        for place in places:
+            assert place in text
+
+
+class TestSuggestionsRefuseAPathNamingNoFile:
+    @pytest.mark.asyncio
+    async def test_a_relative_path_naming_no_file_is_refused(self, tmp_path):
+        given = "nope/quic_frame.ivy"
+        data = await _suggest_at(tmp_path, given)
+        _assert_file_not_found(
+            data,
+            given,
+            [
+                os.path.join(str(tmp_path), given),
+                os.path.join(str(tmp_path), "protocol-testing", given),
+            ],
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_absolute_path_naming_no_file_names_one_place(self, tmp_path):
+        given = str(tmp_path / "nope" / "quic_frame.ivy")
+        data = await _suggest_at(tmp_path, given)
+        _assert_file_not_found(data, given, [given])
+        assert "protocol-testing" not in data["message"]
+
+    @pytest.mark.asyncio
+    async def test_a_directory_is_refused(self, tmp_path):
+        (tmp_path / "protocol-testing" / "p" / "p_stack").mkdir(parents=True)
+        given = "p/p_stack"
+        data = await _suggest_at(tmp_path, given)
+        _assert_file_not_found(
+            data,
+            given,
+            [
+                os.path.join(str(tmp_path), given),
+                os.path.join(str(tmp_path), "protocol-testing", given),
+            ],
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_file_named_without_the_protocol_testing_prefix_is_read(
+        self, tmp_path
+    ):
+        stack = tmp_path / "protocol-testing" / "p" / "p_stack"
+        stack.mkdir(parents=True)
+        (stack / "p_conn.ivy").write_text("#lang ivy1.7\n")
+        data = await _suggest_at(tmp_path, "p/p_stack/p_conn.ivy")
+        assert data.get("success") is not False
+        assert "suggestions" in data

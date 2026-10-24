@@ -34,7 +34,9 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
         """Get context-aware suggestions for improving the Ivy specification."""
         from ivy_lsp.lsp.viz_suggestions import handle_smart_suggestions
 
-        params, err = build_viz_params(ctx, file_path=file_path, protocol=protocol)
+        params, err = build_viz_params(
+            ctx, file_path=file_path, protocol=protocol, tool="ivy_quality"
+        )
         if err:
             return err
         server_proxy = await ctx.make_viz_server_proxy()

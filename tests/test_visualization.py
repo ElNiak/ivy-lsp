@@ -1,6 +1,7 @@
 """Tests for visualization endpoint handlers."""
 
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -100,6 +101,57 @@ def _build_graph() -> ScopedRequirementModel:
     return graph
 
 
+QUIC_FRAME = "/ws/protocol-testing/quic/quic_stack/quic_frame.ivy"
+SYSTEM_MODEL_FRAME = (
+    "/ws/protocol-testing/apt/apt_protocols/quic/quic_stack/quic_frame.ivy"
+)
+
+
+def _same_named_files_graph() -> ScopedRequirementModel:
+    """A graph whose only action is declared in a system model's ``quic_frame.ivy``.
+
+    quic's own ``quic_frame.ivy`` declares nothing here, as in a graph holding
+    both protocols, where the system model's file holds the node for every name
+    the two files share.
+    """
+    graph = ScopedRequirementModel()
+    graph.add_action(
+        ActionNode(
+            id="frame_ack",
+            name="frame_ack",
+            qualified_name="frame.ack",
+            file=SYSTEM_MODEL_FRAME,
+            line=4,
+        )
+    )
+    return graph
+
+
+def _graph_reached_through_a_link(tmp_path: Path) -> tuple[ScopedRequirementModel, str]:
+    """A graph whose action's file is named through a symlinked directory.
+
+    Returns:
+        The graph, and the same file's real path, as a caller's path reaches a
+        handler once ``build_viz_params`` has resolved it.
+    """
+    real_dir = tmp_path / "real" / "quic_stack"
+    real_dir.mkdir(parents=True)
+    (real_dir / "quic_frame.ivy").write_text("#lang ivy1.7\n")
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path / "real")
+    graph = ScopedRequirementModel()
+    graph.add_action(
+        ActionNode(
+            id="frame_ack",
+            name="frame_ack",
+            qualified_name="frame.ack",
+            file=str(link / "quic_stack" / "quic_frame.ivy"),
+            line=4,
+        )
+    )
+    return graph, os.path.realpath(real_dir / "quic_frame.ivy")
+
+
 class _FakeServer:
     def __init__(self, graph=None):
         self.indexer = type("I", (), {"requirement_graph": graph})() if graph else None
@@ -190,6 +242,26 @@ class TestHandleActionRequirements:
         result = handle_action_requirements(server, {"actionName": "send_pkt"})
         action = result["actions"][0]
         assert "rfc9000:4.1" in action["rfcTags"]
+
+    def test_a_same_named_file_in_another_directory_is_not_kept(self):
+        server = _FakeServer(_same_named_files_graph())
+        result = handle_action_requirements(server, {"filePath": QUIC_FRAME})
+        assert result["actions"] == []
+
+    def test_a_bare_file_name_keeps_nothing(self):
+        server = _FakeServer(_same_named_files_graph())
+        result = handle_action_requirements(server, {"filePath": "quic_frame.ivy"})
+        assert result["actions"] == []
+
+    def test_the_named_files_own_actions_are_kept(self):
+        server = _FakeServer(_same_named_files_graph())
+        result = handle_action_requirements(server, {"filePath": SYSTEM_MODEL_FRAME})
+        assert [a["actionName"] for a in result["actions"]] == ["frame_ack"]
+
+    def test_a_file_named_through_a_symlinked_directory_still_matches(self, tmp_path):
+        graph, real_file = _graph_reached_through_a_link(tmp_path)
+        result = handle_action_requirements(_FakeServer(graph), {"filePath": real_file})
+        assert [a["actionName"] for a in result["actions"]] == ["frame_ack"]
 
 
 # ---------------------------------------------------------------------------
@@ -1291,6 +1363,42 @@ class TestHandleSmartSuggestions:
         hints = [s for s in result["suggestions"] if s["type"] == "pattern_hint"]
         assert len(hints) >= 1
         assert "variant" in hints[0]["message"].lower()
+
+    def test_a_same_named_file_in_another_directory_brings_no_suggestion(self):
+        server = _FakeServer(_same_named_files_graph())
+        result = handle_smart_suggestions(server, {"filePath": QUIC_FRAME})
+        assert [s for s in result["suggestions"] if s["type"] != "pattern_hint"] == []
+
+    def test_a_suggestion_with_no_file_is_no_files_even_when_named_like_its_action(
+        self,
+    ):
+        conn = "/ws/protocol-testing/p/p_stack/p_conn.ivy"
+        graph = ScopedRequirementModel()
+        graph.add_action(
+            ActionNode(id="x", name="x", qualified_name="p.x", file=conn, line=3)
+        )
+        # A state variable no symbol matched has no file; nothing reads it.
+        graph.add_state_var(
+            StateVarNode(
+                id="p.x",
+                name="x",
+                qualified_name="p.x",
+                file="",
+                line=0,
+                is_relation=True,
+            )
+        )
+        result = handle_smart_suggestions(_FakeServer(graph), {"filePath": conn})
+        assert [(s["type"], s["name"], s["file"]) for s in result["suggestions"]] == [
+            ("uncovered_action", "x", conn)
+        ]
+
+    def test_a_file_named_through_a_symlinked_directory_still_matches(self, tmp_path):
+        graph, real_file = _graph_reached_through_a_link(tmp_path)
+        result = handle_smart_suggestions(_FakeServer(graph), {"filePath": real_file})
+        assert [
+            s["name"] for s in result["suggestions"] if s["type"] != "pattern_hint"
+        ] == ["frame_ack"]
 
 
 # ---------------------------------------------------------------------------

@@ -5,6 +5,7 @@ and that JSON schemas don't drift between versions.
 """
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -267,6 +268,83 @@ class TestActionRequirementsSchema:
         )
         parsed = json.loads(_extract_text(result))
         assert len(parsed["actions"]) == 5
+
+
+# ---------------------------------------------------------------------------
+# ivy_visualize(mode="requirements"): an action_file that names no file
+# ---------------------------------------------------------------------------
+
+
+async def _requirements_at(root, action_file: str) -> dict:
+    mcp = _get_mcp_app(
+        requirement_graph=ScopedRequirementModel(), workspace_root=str(root)
+    )
+    result = await mcp.call_tool(
+        "ivy_visualize", {"mode": "requirements", "action_file": action_file}
+    )
+    return json.loads(_extract_text(result))
+
+
+def _assert_file_not_found(data: dict, given: str, places: list[str]) -> None:
+    from ivy_lsp.mcp import outcome as _outcome
+
+    assert data["success"] is False
+    assert "actions" not in data
+    outcome = data["outcome"]
+    assert outcome["tool"] == "ivy_visualize"
+    assert outcome["status"] == _outcome.ERROR
+    assert outcome["reason"] == "file_not_found"
+    for text in (data["message"], outcome["detail"]):
+        assert given in text
+        for place in places:
+            assert place in text
+
+
+class TestActionFileNamingNoFile:
+    @pytest.mark.asyncio
+    async def test_a_bare_file_name_naming_no_file_is_refused(self, tmp_path):
+        given = "quic_frame.ivy"
+        data = await _requirements_at(tmp_path, given)
+        _assert_file_not_found(
+            data,
+            given,
+            [
+                os.path.join(str(tmp_path), given),
+                os.path.join(str(tmp_path), "protocol-testing", given),
+            ],
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_absolute_path_naming_no_file_names_one_place(self, tmp_path):
+        given = str(tmp_path / "quic" / "quic_frame.ivy")
+        data = await _requirements_at(tmp_path, given)
+        _assert_file_not_found(data, given, [given])
+        assert "protocol-testing" not in data["message"]
+
+    @pytest.mark.asyncio
+    async def test_a_directory_is_refused(self, tmp_path):
+        (tmp_path / "protocol-testing" / "quic" / "quic_stack").mkdir(parents=True)
+        given = "quic/quic_stack"
+        data = await _requirements_at(tmp_path, given)
+        _assert_file_not_found(
+            data,
+            given,
+            [
+                os.path.join(str(tmp_path), given),
+                os.path.join(str(tmp_path), "protocol-testing", given),
+            ],
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_file_named_without_the_protocol_testing_prefix_is_read(
+        self, tmp_path
+    ):
+        stack = tmp_path / "protocol-testing" / "quic" / "quic_stack"
+        stack.mkdir(parents=True)
+        (stack / "quic_frame.ivy").write_text("#lang ivy1.7\n")
+        data = await _requirements_at(tmp_path, "quic/quic_stack/quic_frame.ivy")
+        assert data.get("success") is not False
+        assert data["actions"] == []
 
 
 # ---------------------------------------------------------------------------

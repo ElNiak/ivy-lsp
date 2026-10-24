@@ -222,18 +222,35 @@ def build_viz_params(
     file_path: str | None = None,
     test_file: str | None = None,
     protocol: str | None = None,
+    tool: str = "unknown",
 ) -> tuple[dict[str, Any], dict | None]:
     """Build a params dict for visualization/quality handlers.
 
-    Validates path arguments and adds protocol filter.  Returns
-    ``(params, None)`` on success, or ``(params, error_dict)`` on the
-    first validation failure.
+    Validates path arguments and adds protocol filter. A ``file_path`` that
+    names no file -- nothing at either place it is looked for, or a
+    directory -- is refused ERROR ``file_not_found``: the handlers keep only
+    the items whose own file is that file, so such a call could only come
+    back empty.
+
+    Args:
+        ctx: A tool context with ``root`` and ``validate_path``.
+        file_path: A file whose own items the handler keeps, relative to the
+            workspace root or to its ``protocol-testing/``.
+        test_file: A test whose include closure scopes the view.
+        protocol: A protocol name; the handler keeps the items under it.
+        tool: The calling tool's bare name, for the refusal's outcome.
+
+    Returns:
+        ``(params, None)`` on success, or ``(params, error_dict)`` on the
+        first validation failure.
     """
     params: dict[str, Any] = {}
     if file_path:
         abs_path, err = validated_path_or_error(ctx, file_path)
         if err:
             return params, err
+        if not os.path.isfile(abs_path):
+            return params, _names_no_file(ctx.root, file_path, tool)
         params["filePath"] = abs_path
     if test_file:
         abs_path, err = validated_path_or_error(ctx, test_file)
@@ -243,6 +260,33 @@ def build_viz_params(
     if protocol:
         params["protocolFilter"] = f"protocol-testing/{protocol}/"
     return params, None
+
+
+def _names_no_file(root: str, file_path: str, tool: str) -> dict:
+    """Refuse a ``file_path`` that names no file, naming every place tried.
+
+    A relative path is looked for under the root, then under the root's
+    ``protocol-testing/``; an absolute path is looked for where it points.
+
+    Args:
+        root: The workspace root.
+        file_path: The path as the caller gave it.
+        tool: The calling tool's bare name.
+
+    Returns:
+        An ``error_response`` typed ERROR ``file_not_found``, its detail the
+        message.
+    """
+    if os.path.isabs(file_path):
+        detail = f"{file_path} names no file: tried {file_path}, which is not a file."
+    else:
+        first = os.path.join(root, file_path)
+        second = os.path.join(root, "protocol-testing", file_path)
+        detail = (
+            f"{file_path} names no file: tried {first} and {second}, and neither "
+            "is a file."
+        )
+    return _typed(error_response(detail), tool, _outcome.ERROR, "file_not_found")
 
 
 def _typed(payload: dict, tool: str, status: str, reason: str) -> dict:
