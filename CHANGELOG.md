@@ -520,6 +520,17 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A save whose on-save compile submission fails keeps its Tier 2 result. The submission (its
+  order, the disk read, the include-closure walk, the cache lookup and a served cache hit's
+  callback) runs on the save's own analysis thread, and an error raised there was re-raised
+  into the save's analysis, which lost its Tier 2 parse: the publisher logged `Pipeline
+  analysis failed for …` and the save's diagnostics parsed the file again. The error is now
+  logged at WARNING (`Tier 3 submission failed for …`) with its traceback, the Tier 3 running
+  flags are cleared as before, and the analysis returns its Tier 2 result. A callback that
+  raises on the submission's waiter thread is still logged by the compiler manager. The
+  pipeline's module docstring and `run_tier3_background`'s, and the compiler adapter
+  protocol's `compile_background`, no longer say "background thread": the submission runs on
+  the calling thread, and only the compile and its delivery run in the background.
 - `ivy_coverage`'s `diff` counts from the coverage baseline the last `stats` run left, whole.
   The baseline was the `stats` reply itself, and that reply drops its internal ID lists by
   default, so a `diff` after a default `stats` reported every covered requirement as
