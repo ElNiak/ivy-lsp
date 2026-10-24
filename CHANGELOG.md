@@ -520,6 +520,25 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A declaration's line is the line it is written on. The `.ivy`-source patterns opened
+  with `^\s*` under `re.MULTILINE`, and `\s` also matches a newline, so the match for a
+  declaration that follows blank lines started on the first of them, and every line taken
+  from the match came out one to three lines early: the lines `ivy_patterns` and
+  `ivy_propagation` show, the export line of an `ivy.action.noMonitor` diagnostic in
+  `ivy_diagnostics`, Tier 3 symbol ranges, instance and monitor reference lines, and the
+  monitor, state-variable and property code lenses (the property lens never found its
+  property). The regex requirement extractor, the fallback when the lexer fails, put the
+  first statement of every block on the line of its `{`, and its requirement lines and
+  their `file:line` ids, its writes, and its export and import lines took the same drift.
+  The 34 patterns spell their indentation `^[^\S\n]*`, as `ASSERTION_RE` already did, and
+  `tests/test_ivy_regex_indentation.py` refuses a new multiline pattern that opens with
+  `^\s*`. The stored-index format is 5: an index stored at 4 is not loaded, and a build
+  rebuilds it.
+- The pattern library sees a shim's network handlers. `detect_shims` looked for
+  `implement X.recv` (and `.connected`, `.accept`) among the matches of
+  `MONITOR_BLOCK_RE`, which matches `before`, `after` and `around` only, so it found none,
+  and `ivy_patterns(mode="validate")` warned "Entity roles defined but no shim recv handler
+  found" wherever an entity had role modules. It reads `IMPLEMENT_BLOCK_RE` now.
 - A save whose on-save compile submission fails keeps its Tier 2 result. The submission (its
   order, the disk read, the include-closure walk, the cache lookup and a served cache hit's
   callback) runs on the save's own analysis thread, and an error raised there was re-raised
