@@ -20,17 +20,16 @@ The loader never fails hard -- it always degrades to an empty index.
 
 from __future__ import annotations
 
-import glob
 import gzip
 import json
 import logging
 import os
 import pickle
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
-from ivy_lsp.core.analysis.test_scope import ExportImportInfo, TestScope
+from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 from ivy_lsp.core.parsing.symbols import IncludeGraph
 from ivy_lsp.core.workspace.active_workspace import (
     ActiveWorkspace,
@@ -39,7 +38,6 @@ from ivy_lsp.core.workspace.active_workspace import (
 from ivy_lsp.core.workspace.detection import WorkspaceConfig, detect_ivy_workspace
 from ivy_lsp.core.workspace.unsaved_overlay import UnsavedOverlay
 from ivy_lsp.infra.utils.hashing import content_unchanged
-from ivy_lsp.infra.utils.path_normalize import PathResolver
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +76,6 @@ class ProtocolIndex:
     symbols: Dict[str, List[dict]] = field(default_factory=dict)
     includes: IncludeGraph = field(default_factory=IncludeGraph)
     exports: Dict[str, ExportImportInfo] = field(default_factory=dict)
-    scopes: Dict[str, TestScope] = field(default_factory=dict)
     semantic_model: Optional[Any] = None
     requirement_graph: Optional[Any] = None
     staleness: StalenessInfo = field(
@@ -272,7 +269,7 @@ class WorkspaceContext:
         Returns ``None`` if the manifest is missing or corrupt, or if it
         records a stored-index format other than the engine's own; the
         format is checked before any other artifact is read, so an index of
-        another format never reaches the scope or pickle loaders.
+        another format never reaches the pickle loaders.
         All other artifacts are optional and default to empty on failure.
         """
         from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
@@ -334,24 +331,21 @@ class WorkspaceContext:
                         protocol,
                     )
 
-        # 5. scopes/ directory (optional)
-        scopes = _load_scopes(index_dir, protocol)
-
-        # 6. semantic_model.pickle.gz (optional)
+        # 5. semantic_model.pickle.gz (optional)
         semantic_model = _load_pickle(
             os.path.join(index_dir, "semantic_model.pickle.gz"),
             "semantic_model",
             protocol,
         )
 
-        # 7. requirement_graph.pickle.gz (optional)
+        # 6. requirement_graph.pickle.gz (optional)
         requirement_graph = _load_pickle(
             os.path.join(index_dir, "requirement_graph.pickle.gz"),
             "requirement_graph",
             protocol,
         )
 
-        # 8. Staleness check
+        # 7. Staleness check
         protocol_dir = os.path.dirname(index_dir)
         staleness = cls._check_staleness(manifest, protocol_dir)
 
@@ -362,7 +356,6 @@ class WorkspaceContext:
             symbols=symbols,
             includes=includes,
             exports=exports,
-            scopes=scopes,
             semantic_model=semantic_model,
             requirement_graph=requirement_graph,
             staleness=staleness,
@@ -727,72 +720,3 @@ def _load_pickle(path: str, artifact_name: str, protocol: str) -> Optional[Any]:
                 quarantine,
             )
         return None
-
-
-def _load_scopes(index_dir: str, protocol: str) -> Dict[str, TestScope]:
-    """Load test scopes from the ``scopes/`` subdirectory.
-
-    Reads ``scopes/_meta.json`` (if present) and individual
-    ``scopes/<test>.json`` files. A stored path is relative to the protocol
-    directory, and one into another protocol or the standard library starts
-    with ``..``; each is returned as the real absolute path the tools compare a
-    scope's files with, as the pickled scopes become through ``remap_paths``.
-
-    Returns:
-        Mapping of test name to :class:`TestScope`, its paths canonical.
-    """
-    scopes_dir = os.path.join(index_dir, "scopes")
-    if not os.path.isdir(scopes_dir):
-        return {}
-
-    result: Dict[str, TestScope] = {}
-
-    # Try _meta.json first (bulk format: list of scope dicts)
-    meta_path = os.path.join(scopes_dir, "_meta.json")
-    meta_data = _load_json(meta_path)
-    if isinstance(meta_data, list):
-        for entry in meta_data:
-            if not isinstance(entry, dict):
-                continue
-            try:
-                scope = TestScope.from_dict(entry)
-                test_name = entry.get(
-                    "test", os.path.basename(scope.test_file).replace(".ivy", "")
-                )
-                result[test_name] = scope
-            except Exception:
-                logger.warning(
-                    "Corrupt scope entry in _meta.json for protocol %s, skipping",
-                    protocol,
-                )
-
-    # Also load individual <test>.json files
-    scope_pattern = os.path.join(scopes_dir, "*.json")
-    for scope_path in sorted(glob.glob(scope_pattern)):
-        basename = os.path.basename(scope_path)
-        if basename == "_meta.json":
-            continue
-        test_name = basename.replace(".json", "")
-        if test_name in result:
-            continue  # Already loaded from _meta.json
-
-        scope_data = _load_json(scope_path)
-        if isinstance(scope_data, dict):
-            try:
-                result[test_name] = TestScope.from_dict(scope_data)
-            except Exception:
-                logger.warning(
-                    "Corrupt scope file %s for protocol %s, skipping",
-                    scope_path,
-                    protocol,
-                )
-
-    canonical = PathResolver(os.path.dirname(index_dir)).canonicalize
-    return {
-        test_name: replace(
-            scope,
-            test_file=canonical(scope.test_file),
-            include_closure=frozenset(canonical(f) for f in scope.include_closure),
-        )
-        for test_name, scope in result.items()
-    }

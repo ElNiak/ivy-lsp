@@ -172,7 +172,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.core.workspace.context", "_check_staleness"),
             ("ivy_lsp.core.workspace.context", "_load_json"),
             ("ivy_lsp.core.workspace.context", "_load_pickle"),
-            ("ivy_lsp.core.workspace.context", "_load_scopes"),
             ("ivy_lsp.lsp.index_cache", "_load_json"),
             ("ivy_lsp.lsp.index_writer", "_write_json"),
         }

@@ -9,6 +9,7 @@ import time
 import pytest
 from _ivy_samples import SAMPLE_IVY_MAIN, SAMPLE_IVY_TYPES
 
+from ivy_lsp.core.workspace.context import WorkspaceContext
 from ivy_lsp.core.workspace.detection import WorkspaceConfig
 from ivy_lsp.infra.utils.hashing import file_sha256 as _file_sha256
 from ivy_lsp.lsp.index_builder import (
@@ -132,6 +133,22 @@ def _read_index_json(protocol_dir, filename):
         return json.load(f)
 
 
+def _stored_graph(ws_root, protocol):
+    """Load the stored index and return *protocol*'s requirement graph.
+
+    Its scopes are keyed by paths relative to the protocol directory.
+    """
+    context = WorkspaceContext(
+        workspace_root=ws_root,
+        project_type="fallback",
+        workspace_config=_make_workspace_config(ws_root),
+    )
+    context.load_indexes()
+    graph = context.protocol_indexes[protocol].requirement_graph
+    assert graph is not None
+    return graph
+
+
 # ---------------------------------------------------------------------------
 # Test 1: Build from temp workspace - verify all output files created
 # ---------------------------------------------------------------------------
@@ -166,8 +183,6 @@ class TestBuildProtocol:
         assert os.path.isfile(os.path.join(index_dir, "includes.json"))
         assert os.path.isfile(os.path.join(index_dir, "exports.json"))
         assert os.path.isfile(os.path.join(index_dir, "requirements.json"))
-        assert os.path.isdir(os.path.join(index_dir, "scopes"))
-        assert os.path.isfile(os.path.join(index_dir, "scopes", "_meta.json"))
 
     def test_empty_protocol_dir(self, tmp_path):
         """Building an empty dir returns status='empty'."""
@@ -292,14 +307,16 @@ class TestIncludes:
 
 
 # ---------------------------------------------------------------------------
-# Test 5: Verify scopes/ directory has test scope files
+# Test 5: Verify test scopes are stored in the requirement graph alone
 # ---------------------------------------------------------------------------
 
 
 class TestScopes:
-    """Test scopes/ output."""
+    """A build stores each test's scope in the requirement graph, and only there."""
 
-    def test_scope_files_created(self, tmp_path):
+    def test_the_stored_graph_holds_a_scope_with_its_closure_role_and_actions(
+        self, tmp_path
+    ):
         ws_root, proto_dir = _make_protocol_workspace(
             tmp_path,
             "quic",
@@ -312,31 +329,82 @@ class TestScopes:
         builder = IndexBuilder(ws_root, config)
         builder.build_protocol(proto_dir)
 
-        scopes_dir = os.path.join(proto_dir, ".ivy-index", "scopes")
-        assert os.path.isdir(scopes_dir)
-
-        # _meta.json should exist
-        meta = _read_index_json(proto_dir, os.path.join("scopes", "_meta.json"))
-        assert isinstance(meta, list)
-
-        # main.ivy has exports -> should have a scope file
-        main_scope_path = os.path.join(scopes_dir, "main.json")
-        assert os.path.isfile(main_scope_path)
-
-        with open(main_scope_path) as f:
-            scope = json.load(f)
-        assert "entry_file" in scope
-        assert "role" in scope
-        assert "transitive_includes" in scope
-        assert "exported_actions" in scope
-        assert "imported_actions" in scope
+        # main.ivy has exports -> it has a scope
+        scope = _stored_graph(ws_root, "quic").get_test_scope("main.ivy")
+        assert scope is not None
+        assert scope.test_file == "main.ivy"
+        assert scope.tester_role == "unknown"
+        assert scope.exported_actions == {"send"}
+        assert scope.imported_actions == {"recv"}
 
         # The include closure should include types.ivy
-        assert "types.ivy" in scope["transitive_includes"]
+        assert scope.include_closure == {"main.ivy", "types.ivy"}
 
-    def test_stored_scopes_carry_their_kind(self, tmp_path):
-        from ivy_lsp.core.analysis.test_scope import TestScope
+    def test_a_build_writes_no_scopes_folder(self, tmp_path):
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path,
+            "quic",
+            {"main.ivy": SAMPLE_IVY_MAIN, "types.ivy": SAMPLE_IVY_TYPES},
+        )
 
+        summary = IndexBuilder(ws_root, _make_workspace_config(ws_root)).build_protocol(
+            proto_dir
+        )
+
+        assert summary["status"] == "ok"
+        assert summary["tests"] == 1
+        assert not os.path.lexists(os.path.join(proto_dir, ".ivy-index", "scopes"))
+
+    def test_a_build_removes_the_scopes_folder_an_earlier_build_left(self, tmp_path):
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path,
+            "quic",
+            {"main.ivy": SAMPLE_IVY_MAIN, "types.ivy": SAMPLE_IVY_TYPES},
+        )
+        scopes_dir = os.path.join(proto_dir, ".ivy-index", "scopes")
+        os.makedirs(scopes_dir)
+        for name in ("_meta.json", "main.json"):
+            with open(os.path.join(scopes_dir, name), "w") as f:
+                f.write("[]")
+
+        summary = IndexBuilder(ws_root, _make_workspace_config(ws_root)).build_protocol(
+            proto_dir
+        )
+
+        assert summary["status"] == "ok"
+        assert not os.path.lexists(os.path.join(scopes_dir, "_meta.json"))
+        assert not os.path.lexists(os.path.join(scopes_dir, "main.json"))
+        assert not os.path.lexists(scopes_dir)
+
+    def test_a_scopes_link_is_removed_as_a_link_and_its_target_is_kept(self, tmp_path):
+        # A removal that followed the link would delete files outside the
+        # index, so only the link itself may go.
+        ws_root, proto_dir = _make_protocol_workspace(
+            tmp_path,
+            "quic",
+            {"main.ivy": SAMPLE_IVY_MAIN, "types.ivy": SAMPLE_IVY_TYPES},
+        )
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "kept.json").write_text("[]")
+        index_dir = os.path.join(proto_dir, ".ivy-index")
+        os.makedirs(index_dir)
+        link = os.path.join(index_dir, "scopes")
+        os.symlink(str(outside), link, target_is_directory=True)
+
+        summary = IndexBuilder(ws_root, _make_workspace_config(ws_root)).build_protocol(
+            proto_dir
+        )
+
+        assert summary["status"] == "ok"
+        assert not os.path.lexists(link)
+        assert outside.is_dir()
+        assert sorted(os.listdir(outside)) == ["kept.json"]
+        assert (outside / "kept.json").read_text() == "[]"
+
+    def test_the_stored_graph_holds_one_scope_per_listed_test_with_its_kind(
+        self, tmp_path
+    ):
         base = "quic_tests/server_tests/quic_server_test.ivy"
         stream = "quic_tests/server_tests/quic_server_test_stream.ivy"
         ws_root, proto_dir = _make_protocol_workspace(
@@ -351,39 +419,16 @@ class TestScopes:
             },
         )
         builder = IndexBuilder(ws_root, _make_workspace_config(ws_root))
-        builder.build_protocol(proto_dir)
+        summary = builder.build_protocol(proto_dir)
 
-        meta = _read_index_json(proto_dir, os.path.join("scopes", "_meta.json"))
-        kinds = {entry["entry_file"]: TestScope.from_dict(entry).kind for entry in meta}
+        graph = _stored_graph(ws_root, "quic")
+        kinds = {test_file: scope.kind for test_file, scope in graph.iter_test_scopes()}
         assert kinds == {
             "main.ivy": "harness",
             base: "entry_point",
             stream: "entry_point",
         }
-
-    def test_scope_meta_matches_individual_files(self, tmp_path):
-        ws_root, proto_dir = _make_protocol_workspace(
-            tmp_path,
-            "quic",
-            {
-                "main.ivy": SAMPLE_IVY_MAIN,
-                "types.ivy": SAMPLE_IVY_TYPES,
-            },
-        )
-        config = _make_workspace_config(ws_root)
-        builder = IndexBuilder(ws_root, config)
-        builder.build_protocol(proto_dir)
-
-        meta = _read_index_json(proto_dir, os.path.join("scopes", "_meta.json"))
-        assert len(meta) >= 1
-
-        # Each entry in meta should have a corresponding individual file
-        for entry in meta:
-            test_name = entry["test"]
-            individual_path = os.path.join(
-                proto_dir, ".ivy-index", "scopes", f"{test_name}.json"
-            )
-            assert os.path.isfile(individual_path)
+        assert len(graph.list_test_files()) == summary["tests"]
 
 
 # ---------------------------------------------------------------------------
@@ -834,14 +879,11 @@ class TestTesterRoleDetection:
         builder = IndexBuilder(ws_root, config)
         builder.build_protocol(proto_dir)
 
-        # test.ivy has exports -> should have a scope
-        scopes_dir = os.path.join(proto_dir, ".ivy-index", "scopes")
-        test_scope_path = os.path.join(scopes_dir, "test.json")
-        if os.path.isfile(test_scope_path):
-            with open(test_scope_path) as f:
-                scope = json.load(f)
-            # server_behavior -> tester is "client"
-            assert scope["role"] == "client"
+        # test.ivy has exports -> it has a scope
+        scope = _stored_graph(ws_root, "quic").get_test_scope("test.ivy")
+        assert scope is not None
+        # server_behavior -> tester is "client"
+        assert scope.tester_role == "client"
 
 
 class TestRequirements:
@@ -1112,11 +1154,11 @@ class TestStoredRowsHoldTheFilesOwnDeclarations:
         )
         IndexBuilder(ws_root, _make_workspace_config(ws_root)).build_protocol(proto_dir)
 
-        meta = _read_index_json(proto_dir, os.path.join("scopes", "_meta.json"))
-        stream = next(e for e in meta if e["entry_file"] == _STREAM_TEST)
-        assert stream["kind"] == "entry_point"
-        assert stream["exported_actions"] == ["send"]
-        assert stream["imported_actions"] == ["recv"]
+        stream = _stored_graph(ws_root, "quic").get_test_scope(_STREAM_TEST)
+        assert stream is not None
+        assert stream.kind == "entry_point"
+        assert stream.exported_actions == {"send"}
+        assert stream.imported_actions == {"recv"}
 
     def test_rows_are_the_same_under_a_symlinked_workspace_root(self, tmp_path):
         pytest.importorskip("ivy")

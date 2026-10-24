@@ -1104,7 +1104,6 @@ class IndexBuilder:
             includes_raw=includes_raw,
             exports_map=exports_map,
             requirements_map=requirements_map,
-            scopes=scopes,
             semantic_model=semantic_model,
             requirement_graph=requirement_graph,
         )

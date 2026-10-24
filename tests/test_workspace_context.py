@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import builtins
+import dataclasses
 import gzip
+import io
 import json
 import os
 import pickle
@@ -17,7 +20,6 @@ from ivy_lsp.core.workspace.context import (
     WorkspaceContext,
     _load_json,
     _load_pickle,
-    _load_scopes,
 )
 from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
 
@@ -105,46 +107,10 @@ def _make_exports_json(index_dir, exports_data):
     (index_dir / "exports.json").write_text(json.dumps(exports_data))
 
 
-def _make_scope_file(index_dir, test_name, scope_data):
-    """Write a scopes/<test>.json file."""
-    scopes_dir = index_dir / "scopes"
-    scopes_dir.mkdir(exist_ok=True)
-    (scopes_dir / f"{test_name}.json").write_text(json.dumps(scope_data))
-
-
-def _make_scopes_meta(index_dir, entries):
-    """Write a scopes/_meta.json file."""
-    scopes_dir = index_dir / "scopes"
-    scopes_dir.mkdir(exist_ok=True)
-    (scopes_dir / "_meta.json").write_text(json.dumps(entries))
-
-
 def _make_pickle_gz(path, obj):
     """Write a gzipped pickle file."""
     with gzip.open(str(path), "wb") as f:
         pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
-
-
-def _scope_dict(
-    test_name,
-    entry_file,
-    includes=None,
-    exports=None,
-    imports=None,
-    role="unknown",
-    kind="entry_point",
-):
-    """Create a scope dict matching TestScope.from_dict() format."""
-    return {
-        "test": test_name,
-        "entry_file": entry_file,
-        "role": role,
-        "transitive_includes": includes or [],
-        "exported_actions": exports or [],
-        "imported_actions": imports or [],
-        "file_count": len(includes or []),
-        "kind": kind,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -219,46 +185,6 @@ class TestLoadWithValidIndex:
         einfo = idx.exports["test_client.ivy"]
         assert einfo.exports == ["send", "recv"]
         assert einfo.imports == ["open_connection"]
-
-    def test_load_with_scopes_individual_files(self, ws):
-        """Scopes load from individual <test>.json files."""
-        index_dir = _make_manifest(ws, "quic")
-        _make_scope_file(
-            index_dir,
-            "quic_server_test_stream",
-            _scope_dict(
-                "quic_server_test_stream",
-                "quic_tests/server_tests/quic_server_test_stream.ivy",
-                includes=["quic_types.ivy", "quic_frame.ivy"],
-                exports=["send_frame"],
-                role="client",
-            ),
-        )
-
-        ctx = WorkspaceContext.load(str(ws))
-        idx = ctx.protocol_indexes["quic"]
-        assert "quic_server_test_stream" in idx.scopes
-        scope = idx.scopes["quic_server_test_stream"]
-        assert scope.tester_role == "client"
-        quic_dir = os.path.realpath(str(ws / "protocol-testing" / "quic"))
-        assert os.path.join(quic_dir, "quic_types.ivy") in scope.include_closure
-
-    def test_load_with_scopes_meta(self, ws):
-        """Scopes load from _meta.json bulk format."""
-        index_dir = _make_manifest(ws, "quic")
-        _make_scopes_meta(
-            index_dir,
-            [
-                _scope_dict("test_a", "tests/test_a.ivy", role="server"),
-                _scope_dict("test_b", "tests/test_b.ivy", role="client"),
-            ],
-        )
-
-        ctx = WorkspaceContext.load(str(ws))
-        idx = ctx.protocol_indexes["quic"]
-        assert "test_a" in idx.scopes
-        assert "test_b" in idx.scopes
-        assert idx.scopes["test_a"].tester_role == "server"
 
 
 # ---------------------------------------------------------------------------
@@ -534,20 +460,46 @@ class TestCorruptJsonRecovery:
         # "bad.ivy" is a string, not a dict -> from_dict raises -> skipped
         assert "bad.ivy" not in idx.exports
 
-    def test_corrupt_scope_file_skipped(self, ws):
-        """Corrupt scope JSON file is skipped, other scopes load."""
+    def test_a_load_never_opens_a_scopes_folder(self, ws, monkeypatch, caplog):
+        """A ``scopes/`` folder an older build left is never listed or read.
+
+        A test's scope is read from the stored requirement graph alone, so a
+        load touches none of the folder's files, valid or corrupt.
+        """
         index_dir = _make_manifest(ws, "quic")
         scopes_dir = index_dir / "scopes"
         scopes_dir.mkdir()
-        (scopes_dir / "good_test.json").write_text(
-            json.dumps(_scope_dict("good_test", "tests/good_test.ivy"))
-        )
+        (scopes_dir / "_meta.json").write_text("[corrupt")
         (scopes_dir / "bad_test.json").write_text("{corrupt}")
+        (scopes_dir / "good_test.json").write_text(
+            json.dumps({"test": "good_test", "entry_file": "tests/good_test.ivy"})
+        )
+        under = os.path.realpath(str(scopes_dir))
+        touched = []
 
-        ctx = WorkspaceContext.load(str(ws))
-        idx = ctx.protocol_indexes["quic"]
-        assert "good_test" in idx.scopes
-        assert "bad_test" not in idx.scopes
+        # Every route to a file's bytes or a folder's entries: the builtin open,
+        # the one pathlib calls, and the listings glob and pathlib walk with.
+        def spy(real):
+            def call(*args, **kwargs):
+                if args and isinstance(args[0], (str, os.PathLike)):
+                    if os.path.realpath(os.fspath(args[0])).startswith(under):
+                        touched.append(os.fspath(args[0]))
+                return real(*args, **kwargs)
+
+            return call
+
+        monkeypatch.setattr(builtins, "open", spy(builtins.open))
+        monkeypatch.setattr(io, "open", spy(io.open))
+        monkeypatch.setattr(os, "listdir", spy(os.listdir))
+        monkeypatch.setattr(os, "scandir", spy(os.scandir))
+
+        with caplog.at_level("WARNING", logger="ivy_lsp"):
+            ctx = WorkspaceContext.load(str(ws))
+
+        assert "quic" in ctx.protocol_indexes
+        assert touched == []
+        assert not [r for r in caplog.records if under in r.getMessage()]
+        assert "scopes" not in {f.name for f in dataclasses.fields(ProtocolIndex)}
 
 
 # ---------------------------------------------------------------------------
@@ -603,19 +555,12 @@ class TestProtocolIsolation:
     """Test 6: Two protocols with independent indexes."""
 
     def test_two_protocols_independent(self, ws):
-        """Each protocol has its own symbols, scopes, etc."""
+        """Each protocol has its own symbols."""
         # Protocol: quic
         quic_idx = _make_manifest(ws, "quic")
         _make_symbols_json(
             quic_idx,
             {"quic_types.ivy": [{"name": "cid", "kind": 5, "range": [0, 0, 0, 3]}]},
-        )
-        _make_scope_file(
-            quic_idx,
-            "quic_test_stream",
-            _scope_dict(
-                "quic_test_stream", "tests/quic_test_stream.ivy", role="client"
-            ),
         )
 
         # Protocol: apt
@@ -623,11 +568,6 @@ class TestProtocolIsolation:
         _make_symbols_json(
             apt_idx,
             {"apt_types.ivy": [{"name": "pkt", "kind": 5, "range": [0, 0, 0, 3]}]},
-        )
-        _make_scope_file(
-            apt_idx,
-            "apt_test_basic",
-            _scope_dict("apt_test_basic", "tests/apt_test_basic.ivy", role="server"),
         )
 
         ctx = WorkspaceContext.load(str(ws))
@@ -640,18 +580,6 @@ class TestProtocolIsolation:
         assert "quic_types.ivy" not in apt.symbols
         assert "apt_types.ivy" in apt.symbols
         assert "apt_types.ivy" not in quic.symbols
-
-    def test_protocols_dont_share_scopes(self, ws):
-        """Scopes in one protocol don't appear in another."""
-        quic_idx = _make_manifest(ws, "quic")
-        _make_scope_file(
-            quic_idx, "quic_test", _scope_dict("quic_test", "tests/quic_test.ivy")
-        )
-        _make_manifest(ws, "apt")  # No scopes
-
-        ctx = WorkspaceContext.load(str(ws))
-        assert "quic_test" in ctx.protocol_indexes["quic"].scopes
-        assert "quic_test" not in ctx.protocol_indexes["apt"].scopes
 
 
 # ---------------------------------------------------------------------------
@@ -765,70 +693,6 @@ class TestLoadPickleHelper:
 
 
 # ---------------------------------------------------------------------------
-# Test: _load_scopes helper
-# ---------------------------------------------------------------------------
-
-
-class TestLoadScopesHelper:
-    """Unit tests for the _load_scopes helper."""
-
-    def test_no_scopes_dir(self, tmp_path):
-        """Missing scopes/ directory -> empty dict."""
-        assert _load_scopes(str(tmp_path), "quic") == {}
-
-    def test_meta_json_bulk_load(self, tmp_path):
-        """_meta.json with list of scope dicts."""
-        scopes_dir = tmp_path / "scopes"
-        scopes_dir.mkdir()
-        (scopes_dir / "_meta.json").write_text(
-            json.dumps(
-                [
-                    _scope_dict("test_a", "tests/test_a.ivy", role="client"),
-                    _scope_dict("test_b", "tests/test_b.ivy", role="server"),
-                ]
-            )
-        )
-
-        result = _load_scopes(str(tmp_path), "quic")
-        assert "test_a" in result
-        assert "test_b" in result
-        assert result["test_a"].tester_role == "client"
-
-    def test_individual_scope_files(self, tmp_path):
-        """Individual <test>.json files load independently."""
-        scopes_dir = tmp_path / "scopes"
-        scopes_dir.mkdir()
-        (scopes_dir / "my_test.json").write_text(
-            json.dumps(_scope_dict("my_test", "tests/my_test.ivy", role="mim"))
-        )
-
-        result = _load_scopes(str(tmp_path), "quic")
-        assert "my_test" in result
-        assert result["my_test"].tester_role == "mim"
-
-    def test_meta_takes_precedence(self, tmp_path):
-        """If test appears in both _meta.json and individual file, _meta wins."""
-        scopes_dir = tmp_path / "scopes"
-        scopes_dir.mkdir()
-
-        # _meta says role=client
-        (scopes_dir / "_meta.json").write_text(
-            json.dumps(
-                [
-                    _scope_dict("test_x", "tests/test_x.ivy", role="client"),
-                ]
-            )
-        )
-        # Individual file says role=server
-        (scopes_dir / "test_x.json").write_text(
-            json.dumps(_scope_dict("test_x", "tests/test_x.ivy", role="server"))
-        )
-
-        result = _load_scopes(str(tmp_path), "quic")
-        assert result["test_x"].tester_role == "client"
-
-
-# ---------------------------------------------------------------------------
 # Test: StalenessInfo and ProtocolIndex dataclasses
 # ---------------------------------------------------------------------------
 
@@ -851,7 +715,6 @@ class TestDataclasses:
         assert idx.symbols == {}
         assert idx.includes.to_edges() == {}
         assert idx.exports == {}
-        assert idx.scopes == {}
         assert idx.semantic_model is None
         assert idx.requirement_graph is None
         assert idx.staleness.status == "stale_major"

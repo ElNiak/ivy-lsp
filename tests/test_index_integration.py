@@ -3,8 +3,8 @@
 These tests exercise the full pipeline:
   1. Build an offline index with IndexBuilder.build_protocol()
   2. Load it back via WorkspaceContext.load()
-  3. Verify that the loaded artifacts (symbols, include graphs, scopes,
-     staleness) match expectations.
+  3. Verify that the loaded artifacts (symbols, include graphs, the test
+     scopes the requirement graph stores, staleness) match expectations.
 
 Unlike the unit-level test_index_builder.py and test_workspace_context.py
 which test each layer in isolation, these tests confirm that the serialized
@@ -252,31 +252,36 @@ class TestFullRoundtrip:
         ), f"Expected main.ivy -> types.ivy edge, got: {includes}"
 
     def test_roundtrip_test_scope_exists(self, build_index):
-        """At least one test scope is created for the file with exports."""
+        """At least one test scope is stored for the file with exports."""
         ctx, ws_root, _ = build_index(QUIC_WORKSPACE_FILES)
-        idx = ctx.protocol_indexes["quic"]
+        graph = ctx.protocol_indexes["quic"].requirement_graph
+        assert graph is not None
 
         # main.ivy has "export action send_packet" -> should produce a scope
+        test_files = graph.list_test_files()
         assert (
-            len(idx.scopes) >= 1
-        ), f"Expected at least 1 test scope, got {len(idx.scopes)}"
+            len(test_files) >= 1
+        ), f"Expected at least 1 test scope, got {len(test_files)}"
 
-        # The scope should be keyed by "main" (basename without .ivy)
+        # The scope is keyed by the test's path relative to the protocol directory
         assert (
-            "main" in idx.scopes
-        ), f"Expected scope key 'main', got keys: {list(idx.scopes.keys())}"
+            "main.ivy" in test_files
+        ), f"Expected scope key 'main.ivy', got keys: {test_files}"
 
     def test_roundtrip_scope_include_closure(self, build_index):
         """The test scope's include_closure contains the included file."""
         ctx, ws_root, _ = build_index(QUIC_WORKSPACE_FILES)
-        scope = ctx.protocol_indexes["quic"].scopes.get("main")
-        assert scope is not None
-
-        # The include closure for main.ivy should contain types.ivy, loaded as
-        # the canonical path the tools compare a scope's files with
+        idx = ctx.protocol_indexes["quic"]
+        assert idx.requirement_graph is not None
+        idx.requirement_graph.remap_paths(os.path.dirname(idx.index_dir))
         quic_dir = os.path.realpath(
             os.path.join(str(ws_root), "protocol-testing", "quic")
         )
+        scope = idx.requirement_graph.get_test_scope(os.path.join(quic_dir, "main.ivy"))
+        assert scope is not None
+
+        # The include closure for main.ivy should contain types.ivy, remapped
+        # to the canonical path the tools compare a scope's files with
         assert (
             os.path.join(quic_dir, "types.ivy") in scope.include_closure
         ), f"Expected types.ivy in closure, got: {scope.include_closure}"
@@ -384,21 +389,21 @@ class TestTwoProtocols:
         """Scopes from each protocol are separate."""
         ctx, ws_root, _ = build_index(DUAL_PROTOCOL_WORKSPACE_FILES)
 
-        quic_idx = ctx.protocol_indexes["quic"]
-        minip_idx = ctx.protocol_indexes["minip"]
+        quic_graph = ctx.protocol_indexes["quic"].requirement_graph
+        minip_graph = ctx.protocol_indexes["minip"].requirement_graph
+        assert quic_graph is not None
+        assert minip_graph is not None
 
-        # Both have the scope key "main" (both have main.ivy with exports)
-        # but the scopes should belong to their respective protocol indexes
-        assert "main" in quic_idx.scopes
-        assert "main" in minip_idx.scopes
+        # Both have a scope for "main.ivy" (both have main.ivy with exports)
+        # but each is stored in its own protocol's requirement graph
+        quic_scope = quic_graph.get_test_scope("main.ivy")
+        minip_scope = minip_graph.get_test_scope("main.ivy")
+        assert quic_scope is not None
+        assert minip_scope is not None
 
         # The include closures should be different
-        quic_closure = {
-            os.path.basename(f) for f in quic_idx.scopes["main"].include_closure
-        }
-        minip_closure = {
-            os.path.basename(f) for f in minip_idx.scopes["main"].include_closure
-        }
+        quic_closure = {os.path.basename(f) for f in quic_scope.include_closure}
+        minip_closure = {os.path.basename(f) for f in minip_scope.include_closure}
 
         assert "types.ivy" in quic_closure
         assert "types.ivy" not in minip_closure

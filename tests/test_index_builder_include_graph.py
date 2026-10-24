@@ -8,8 +8,9 @@ its own includes, and its export lines count towards a scope's kind and
 actions, but its row is never stored; a standard-library file is a leaf. The
 manifest lists every such file under ``foreign_files``, both staleness checks
 count it, a Language Server's start from the stored indexes joins its paths to
-the keys the other protocol's rows use, and a stored scope loads with the
-canonical paths the tools compare against.
+the keys the other protocol's rows use, and a stored scope, remapped as a
+reader remaps the stored graph, holds the canonical paths the tools compare
+against.
 """
 
 from __future__ import annotations
@@ -123,6 +124,12 @@ def _context(root: Path) -> WorkspaceContext:
     return context
 
 
+def _stored_graph(root: Path, protocol: str):
+    graph = _context(root).protocol_indexes[protocol].requirement_graph
+    assert graph is not None
+    return graph
+
+
 def _server_resolver(root: Path) -> IncludeResolver:
     resolver = IncludeResolver(
         str(root),
@@ -161,11 +168,12 @@ def _real(root: Path, relative: str) -> str:
 def test_a_placed_test_whose_exports_sit_in_another_protocol_is_a_stored_entry_point(
     built,
 ):
-    scope = _stored(built, "p", "scopes/p_cross_test.json")
+    scope = _stored_graph(built, "p").get_test_scope(_TEST)
 
-    assert scope["kind"] == "entry_point"
-    assert set(scope["transitive_includes"]) == _CLOSURE
-    assert "q_send" in scope["exported_actions"]
+    assert scope is not None
+    assert scope.kind == "entry_point"
+    assert set(scope.include_closure) == _CLOSURE
+    assert "q_send" in scope.exported_actions
 
 
 def test_the_stored_edges_are_the_walked_graph(built):
@@ -181,9 +189,7 @@ def test_the_stored_edges_are_the_walked_graph(built):
 
 def test_another_protocols_rows_are_never_stored_or_scoped(built):
     assert set(_stored(built, "p", "exports.json")) == _OWN
-    assert [entry["test"] for entry in _stored(built, "p", "scopes/_meta.json")] == [
-        "p_cross_test"
-    ]
+    assert [test for test, _ in _stored_graph(built, "p").iter_test_scopes()] == [_TEST]
 
 
 def test_the_manifest_vouches_for_every_foreign_file(built):
@@ -198,16 +204,6 @@ def test_the_manifest_vouches_for_every_foreign_file(built):
         assert entry["sha256"] == file_sha256(path)
         assert entry["size"] == os.path.getsize(path)
         assert entry["mtime"] == pytest.approx(os.path.getmtime(path))
-
-
-def test_the_pickled_scope_holds_the_same_closure(built):
-    graph = _context(built).protocol_indexes["p"].requirement_graph
-    assert graph is not None
-    scope = graph.get_test_scope(_TEST)
-
-    assert scope is not None
-    assert scope.kind == "entry_point"
-    assert set(scope.include_closure) == _CLOSURE
 
 
 def test_two_files_with_one_basename_resolve_from_the_including_files_folder(
@@ -401,14 +397,17 @@ def test_an_index_of_another_format_counts_its_foreign_files_as_changed(built):
     )
 
 
-# -- A stored scope as the context loads it -----------------------------------
+# -- A stored scope as a reader remaps it -------------------------------------
 
 
-def test_a_stored_scope_loads_with_canonical_paths(built):
-    scope = _context(built).protocol_indexes["p"].scopes.get("p_cross_test")
+def test_a_stored_scope_remaps_to_canonical_paths(built):
+    index = _context(built).protocol_indexes["p"]
+    assert index.requirement_graph is not None
+    index.requirement_graph.remap_paths(os.path.dirname(index.index_dir))
+    test = _real(built, "protocol-testing/p/" + _TEST)
+    scope = index.requirement_graph.get_test_scope(test)
 
     assert scope is not None
-    test = _real(built, "protocol-testing/p/" + _TEST)
     assert scope.test_file == test
     p_dir = built / "protocol-testing" / "p"
     assert set(scope.include_closure) == {
