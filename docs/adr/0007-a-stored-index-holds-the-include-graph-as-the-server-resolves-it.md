@@ -24,8 +24,10 @@ Another protocol's export lines count towards a stored scope's kind and its acti
 stored. The manifest lists every file outside the protocol that the stored graph names, with its
 modification time and digest, beside the protocol's own files, and both staleness checks count a
 removed or changed one, in their total as in their changes. A file outside the workspace root is left
-out and logged. A stored scope loads with canonical absolute paths. The stored-index format number is
-raised.
+out and logged. A stored scope loads with canonical absolute paths. (Since 2026-10-24 a stored index
+holds its test scopes only in its requirement graph, whose readers canonicalize their paths, and no
+`scopes/` folder is written or read; that change kept the format number.) The stored-index format
+number is raised.
 
 **Alternatives not taken.**
 

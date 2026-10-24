@@ -761,6 +761,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- A stored index's `scopes/` folder (`.ivy-index/scopes/_meta.json` and one
+  `<test>.json` per test), with `ProtocolIndex.scopes`, which loaded it. It was a
+  second copy of each test's scope that nothing read any more. A build no longer
+  writes it, and a build that writes a protocol's index removes the one an earlier
+  build left (`ivy_index(protocol="all")` skips a fresh index unless `force=True`,
+  so that folder stays until the protocol is next built). A load no longer opens
+  it. Each test keeps its scope in the stored requirement graph, where every reader
+  already found it; to read a test's stored scope, call
+  `ivy_analysis(mode="scope", relative_path=<test>)`. The stored-index format number
+  is unchanged.
 - `scope=` on `ivy_coverage`, `ivy_verify`, `ivy_compile`, `ivy_diagnostics` and
   `ivy_analysis` (its includes mode). It took a test's name and resolved it to the
   first loaded protocol's test of that name, so where two protocols hold one (apt
