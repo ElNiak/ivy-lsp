@@ -51,5 +51,6 @@ protocol's file, or to a standard-library file, that a stored graph names makes 
 protocol's index stale. A new file that would win a resolution elsewhere is not noticed until a
 rebuild, as inside one protocol. With the standard library installed outside the workspace root, a
 stored graph holds none of its files, while a scan's does. A tool's `scope=` argument reads a stored
-scope by the same absolute paths it compares files with. Stored indexes of the previous format are not
-loaded and must be rebuilt.
+scope by the same absolute paths it compares files with. (Since 2026-10-24 no MCP tool takes `scope=`:
+a test is named by its path, and its closure is read from the requirement graph.) Stored indexes of
+the previous format are not loaded and must be rebuilt.

@@ -726,6 +726,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- `scope=` on `ivy_coverage`, `ivy_verify`, `ivy_compile`, `ivy_diagnostics` and
+  `ivy_analysis` (its includes mode). It took a test's name and resolved it to the
+  first loaded protocol's test of that name, so where two protocols hold one (apt
+  mirrors quic's tests) a quic test's name reached apt's mirror, and an unknown
+  name ran unscoped with a log line only. A test is named by its path in
+  `relative_path`, which already scopes to its include closure. Gone with it:
+  `WorkspaceContext.get_test_scope`, `resolve_scope`, `inject_scope_metadata` and
+  the `scope`, `scope_role` and `include_closure_size` it added to a reply
+  (`ivy_analysis(mode="scope")` keeps its own `include_closure_size`);
+  `ivy_diagnostics`' skip of a file outside the named test's closure
+  (`scope_filtered`); `ivy_analysis`' include-graph filter; and the `_context`
+  block's `ivy_role` and `tests_role`. A call that still passes `scope` has the
+  key dropped and runs unscoped, as with any undeclared key.
 - The Python 3.10 support code: the three `sys.version_info` branches that chose
   between the builtin `BaseExceptionGroup` and the `exceptiongroup` backport
   (`__main__.py`, `mcp/startup.py`, `mcp/sidecar.py`), the backport dependency,
