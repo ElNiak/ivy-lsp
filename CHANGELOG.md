@@ -16,6 +16,39 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- A model or graph build the standalone MCP process starts now waits for the stored-index
+  load to end, success or failure, with no bound of its own, then reads what the load left.
+  Before, a tool call that arrived while the process's background thread was still loading
+  the stored indexes started a build that read no context and rebuilt every protocol from
+  source (minutes, holding the build lock), and reported its protocols as "no index" to be
+  rebuilt "again at every start until re-indexed" although the indexes existed. The log shows
+  `[MCP-INDEX] <Subject> build waits for the stored-index load` and
+  `[MCP-INDEX] <Subject> build waited <n.n> s for the stored-index load, which <loaded|failed>`;
+  the build's reporting deadline still counts from when it takes the build lock. A tool call
+  that needs the model during the load waits up to 5 s, then answers INCOMPLETE
+  `still_computing`, message `Semantic model build is queued, waiting for the stored-index
+  load`, note `The build reads the stored indexes once they have loaded. Try again shortly.`,
+  and the model status reads `{"state": "queued", "waiting_for": "stored_index_load",
+  "waited_s": <seconds>}`, where `waited_s` is the seconds the stored-index load has run so far
+  (the builder's own `queued` status uses the same key for the seconds since its build was
+  requested); a call that needs the requirement graph waits up to 5 s, then takes the graph's
+  usual not-ready answer. `ivy_status(mode="health")` reports `workspace_context`
+  as `loading (<s.s> s so far)` during the load, besides `loaded`, `unavailable (<error>)` and
+  `unavailable (not loaded)`, and never waits. `ivy_readback` (`record` and `report`) waits up
+  to 5 s for the load, then answers INCOMPLETE `still_computing`, `The stored indexes are still
+  loading; try again shortly.`, where it used to say to run `ivy_index` first while the index
+  existed. A build without a protocol's stored index names its cause per protocol: `no stored
+  index`, `stored index refused: <reason>` (the load now records why it refused an index: an
+  unreadable or corrupt manifest, or another format version), `the stored-index load failed:
+  <error>`, or `stored indexes not loaded` (a server that never loads). "Rebuilt in memory
+  only, and again at every start until re-indexed" now lists only the protocols for which that
+  is true (a refused index, or a loaded index that is stale or of another engine version); the
+  others get "Rebuilt in memory only, because <cause>: <protocols>.", which predicts nothing.
+  An `ivy_index` build that finishes during the load is read: the load runs again before it
+  ends, so the newer index on disk wins, with `[MCP-INDEX] An index build finished during the
+  stored-index load; loading the stored indexes again`; only the file-list caches are dropped
+  then, never a model or graph build. The Language Server's own sidecar is unchanged: it loads
+  its context synchronously and never had the race.
 - Every `ivy_coverage` reply names how it read `relative_path`: `scope_reading`
   `{path, read_as, files}` in `matrix`, `stats` and `gaps`, where `read_as` is
   `test_scope` (a file the requirement graph holds a test scope for; `files` is that

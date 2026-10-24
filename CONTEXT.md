@@ -150,6 +150,12 @@ compiler finds them; an Ivy run opens a file through its staged copy there. It l
 rebuilt in place, never moved.
 _Avoid_: cache, staging cache.
 
+**Stored index**:
+A protocol's saved record of its files' symbols, includes, requirements, semantic model and graph, which a
+server takes instead of reading the protocol's sources once that record vouches for the files it names.
+_Avoid_: offline index (the code's name for it), cache (a compile result is cached; a stored index is a
+record of the sources).
+
 ### Serving the tools
 
 **Sidecar**:
