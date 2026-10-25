@@ -1412,3 +1412,15 @@ class TestCoversEdgesFromRfcTagsOnly:
         graph.wire_coverage_edges()
         req_id = "/proto/quic_frame.ivy:10"
         assert _covers(graph) == {(req_id, "rfc9000:4.1"), (req_id, "rfc9000:4.6")}
+
+    def test_a_section_tag_links_its_named_entries(self):
+        graph = _tagged_graph(
+            [["rfc9000:4.6"]],
+            ["rfc9000:4.6:a", "rfc9000:4.6:b", "rfc9000:4.60:c"],
+        )
+        graph.wire_coverage_edges()
+        req_id = "/proto/quic_frame.ivy:10"
+        assert _covers(graph) == {
+            (req_id, "rfc9000:4.6:a"),
+            (req_id, "rfc9000:4.6:b"),
+        }

@@ -963,7 +963,9 @@ class RequirementGraph:
         Every stored tag is an RFC tag, which names its document itself, so
         each is matched against every loaded key with
         ``normalize_tag_to_manifest_ids``: exactly, or by prefix when it is
-        coarse (``rfc9000:4`` links ``rfc9000:4.1`` and ``rfc9000:4.6``).
+        coarse (``rfc9000:4`` links ``rfc9000:4.1`` and ``rfc9000:4.6``;
+        ``rfc9000:4.6`` links its named entries, such as
+        ``rfc9000:4.6:stream_limit``).
 
         Deliberately left on prefix/section-expansion semantics, unlike the
         exact-match-only counting in ``get_coverage_stats()`` /

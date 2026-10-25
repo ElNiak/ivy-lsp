@@ -103,3 +103,30 @@ class TestQualifiedTagAcrossDocuments:
     def test_coarse_qualified_tag_expands_inside_its_own_document(self):
         keys = {"rfc9000:4.1", "rfc9001:4.2"}
         assert normalize_tag_to_manifest_ids("rfc9000:4", keys) == {"rfc9000:4.1"}
+
+
+class TestSectionTagReachesItsNamedEntries:
+    """A section's named entries continue its tag with ':', its subsections with '.'."""
+
+    def test_a_section_tag_expands_to_its_named_entries(self):
+        keys = {"rfc9000:4.6:a", "rfc9000:4.6:b"}
+        assert normalize_tag_to_manifest_ids("rfc9000:4.6", keys) == keys
+        assert is_tag_covered("rfc9000:4.6", keys)
+
+    def test_a_longer_section_number_is_not_a_continuation(self):
+        """rfc9000:4.60's entries are not rfc9000:4.6's, by ':' or by '.'."""
+        keys = {"rfc9000:4.6:a", "rfc9000:4.60:a", "rfc9000:4.60.1"}
+        assert normalize_tag_to_manifest_ids("rfc9000:4.6", keys) == {"rfc9000:4.6:a"}
+
+    def test_a_tag_that_is_a_key_stays_exact_beside_its_named_entries(self):
+        """The bgp shape: rfc4271:4.2 is an entry, with named and deeper entries."""
+        keys = {
+            "rfc4271:4.2",
+            "rfc4271:4.2:hold_timer_calc",
+            "rfc4271:4.2.2",
+            "rfc4271:4.2.3",
+        }
+        assert normalize_tag_to_manifest_ids("rfc4271:4.2", keys) == {"rfc4271:4.2"}
+
+    def test_an_unqualified_tag_reaches_no_named_entry(self):
+        assert normalize_tag_to_manifest_ids("4", {"4:a", "4.1"}) == set()

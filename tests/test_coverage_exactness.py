@@ -68,14 +68,14 @@ class TestCoarseTagWarnsAndDoesNotCover:
         # Must name the (26) entries it used to claim, not just a count.
         for rid in sub_ids:
             assert rid in warning
-        assert stats.previously_credited_via_prefix == 26
+        assert stats.reached_only_via_prefix == 26
 
     def test_coarse_tag_with_partial_exact_overlap_still_warns(self):
         """A coarse tag alongside an exact tag for one of its own targets.
 
         The exactly-tagged requirement is covered via its own exact tag;
         the coarse tag still warns (it is still not an exact identifier)
-        but no longer contributes to ``previously_credited_via_prefix`` for
+        but no longer contributes to ``reached_only_via_prefix`` for
         the one ID that ended up covered through the exact tag.
         """
         reqs = {
@@ -91,7 +91,27 @@ class TestCoarseTagWarnsAndDoesNotCover:
         # The coarse tag warning still fires for [rfc4271:5].
         assert any(w.startswith("Coarse tag [rfc4271:5]") for w in stats.warnings)
         # rfc4271:5.2 is the only requirement that lost prefix-credit.
-        assert stats.previously_credited_via_prefix == 1
+        assert stats.reached_only_via_prefix == 1
+
+
+class TestSectionTagWhoseEntriesCarryNames:
+    def test_it_draws_the_coarse_warning_naming_them_and_credits_neither(self):
+        reqs = {
+            "rfc9000:4.6:a": _req("rfc9000:4.6:a", "4.6"),
+            "rfc9000:4.6:b": _req("rfc9000:4.6:b", "4.6"),
+        }
+        anns = [_ann("rfc9000:4.6")]
+
+        stats = compute_coverage(anns, reqs)
+
+        assert stats.covered == 0
+        assert stats.total == 2
+        assert stats.warnings == [
+            "Coarse tag [rfc9000:4.6] is not an exact requirement ID; it only "
+            "resolves via prefix expansion to 2 requirement(s), none credited "
+            "as covered: ['rfc9000:4.6:a', 'rfc9000:4.6:b']. Use an exact tag "
+            "per requirement."
+        ]
 
 
 class TestUnresolvableTagWarnsDistinctly:
@@ -107,7 +127,7 @@ class TestUnresolvableTagWarnsDistinctly:
         assert len(stats.warnings) == 1
         warning = stats.warnings[0]
         assert "rfc4271:8.2.2" in warning
-        assert stats.previously_credited_via_prefix == 0
+        assert stats.reached_only_via_prefix == 0
 
     def test_unresolvable_and_coarse_warnings_are_worded_differently(self):
         """The two warning kinds must not be textually identical or interchangeable."""
@@ -138,9 +158,25 @@ class TestCoverageDropSummary:
 
         stats = compute_coverage(anns, reqs)
 
-        assert stats.previously_credited_via_prefix == 3
+        assert stats.reached_only_via_prefix == 3
         assert "3" in stats.summary_line
         assert stats.summary_line != ""
+
+    def test_summary_line_states_the_present(self):
+        reqs = {
+            "rfc9000:4.6:a": _req("rfc9000:4.6:a", "4.6"),
+            "rfc9000:4.6:b": _req("rfc9000:4.6:b", "4.6"),
+        }
+        anns = [_ann("rfc9000:4.6")]
+
+        stats = compute_coverage(anns, reqs)
+
+        assert stats.reached_only_via_prefix == 2
+        assert stats.summary_line == (
+            "2 requirement(s) reached only through coarse-tag prefix expansion "
+            "are not counted as covered; coverage requires an exact tag per "
+            "requirement."
+        )
 
     def test_summary_line_empty_when_nothing_was_prefix_only(self):
         reqs = {"rfc4271:6.1": _req("rfc4271:6.1", "6.1")}
@@ -148,5 +184,5 @@ class TestCoverageDropSummary:
 
         stats = compute_coverage(anns, reqs)
 
-        assert stats.previously_credited_via_prefix == 0
+        assert stats.reached_only_via_prefix == 0
         assert stats.summary_line == ""

@@ -66,6 +66,30 @@ class TestComputeSemanticDiagnostics:
         orphan_diags = [d for d in diags if "Orphaned RFC tag" in d.message]
         assert len(orphan_diags) == 0
 
+    def test_no_orphan_when_a_section_tag_reaches_named_entries(self):
+        """A section tag resolves, coarsely, to its section's named entries."""
+        model = SemanticModel()
+        ann = RfcAnnotation(
+            id="/tmp/test.ivy:5:0",
+            file="/tmp/test.ivy",
+            line=5,
+            tags=["rfc9000:4.6"],
+        )
+        model.add_node(ann)
+        req = RfcRequirement(
+            id="rfc9000:4.6:stream_limit",
+            rfc="RFC9000",
+            section="4.6",
+            text="Endpoints MUST NOT exceed the limit set by their peer.",
+            level="MUST",
+        )
+        model.add_node(req)
+
+        source = "#lang ivy1.7\n\n\n\n\nrequire x > 0;  # [rfc9000:4.6]\n"
+        diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
+        orphan_diags = [d for d in diags if "Orphaned RFC tag" in d.message]
+        assert len(orphan_diags) == 0
+
     def test_missing_tag_hint(self):
         model = SemanticModel()
         source = "#lang ivy1.7\n" "before send_pkt {\n" "    require x > 0;\n" "}\n"

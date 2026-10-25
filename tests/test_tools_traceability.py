@@ -378,6 +378,95 @@ class TestCoverageExactMatchAcrossSurfaces:
         assert any(w.startswith("Coarse tag [rfc9000:6]") for w in warnings)
 
 
+@pytest.fixture
+def named_section_workspace(tmp_path):
+    """Workspace whose section 4.6 holds only named entries.
+
+    The .ivy source tags one require with the section tag [rfc9000:4.6], which
+    names no entry exactly, and another with the exact tag [rfc9000:8.1].
+    """
+    manifest = tmp_path / "test_requirements.yaml"
+    manifest.write_text(
+        "rfc: RFC9000\n"
+        "requirements:\n"
+        "  'rfc9000:4.6:stream_limit':\n"
+        "    text: Endpoints MUST NOT exceed the limit set by their peer.\n"
+        "    section: '4.6'\n"
+        "    level: MUST\n"
+        "    layer: transport\n"
+        "    testable: true\n"
+        "  'rfc9000:4.6:oversized_max_streams_error':\n"
+        "    text: An endpoint MUST treat an oversized MAX_STREAMS as an error.\n"
+        "    section: '4.6'\n"
+        "    level: MUST\n"
+        "    layer: transport\n"
+        "    testable: true\n"
+        "  rfc9000:8.1:\n"
+        "    text: Receiver SHOULD validate address.\n"
+        "    section: '8.1'\n"
+        "    level: SHOULD\n"
+        "    layer: transport\n"
+        "    testable: true\n"
+    )
+    types_file = tmp_path / "types.ivy"
+    types_file.write_text("#lang ivy1.7\n\ntype cid\n")
+    monitor_file = tmp_path / "monitor.ivy"
+    monitor_file.write_text(
+        "#lang ivy1.7\n"
+        "\n"
+        "include types\n"
+        "\n"
+        "action send(src:cid, dst:cid)\n"
+        "\n"
+        "before send {\n"
+        "    require src ~= dst; # [rfc9000:4.6]\n"
+        "    require src ~= dst; # [rfc9000:8.1]\n"
+        "}\n"
+    )
+    return tmp_path
+
+
+class TestSectionTagReachesItsNamedEntries:
+    NAMED = [
+        "rfc9000:4.6:oversized_max_streams_error",
+        "rfc9000:4.6:stream_limit",
+    ]
+
+    @pytest.mark.asyncio
+    async def test_stats_mode_warns_coarse_and_credits_neither(
+        self, named_section_workspace
+    ):
+        mcp = get_mcp_app(workspace_root=str(named_section_workspace))
+        result = await mcp.call_tool("ivy_coverage", {"mode": "stats"})
+        data = json.loads(extract_text(result))
+
+        assert data["total"] == 3
+        assert data["covered"] == 1  # only rfc9000:8.1, exact
+        warnings = data.get("warnings", [])
+        assert (
+            "Coarse tag [rfc9000:4.6] is not an exact requirement ID; it only "
+            "resolves via prefix expansion to 2 requirement(s), none credited "
+            f"as covered: {self.NAMED}. Use an exact tag per requirement."
+        ) in warnings
+        assert not any(w.startswith("Unresolvable tag") for w in warnings)
+
+    @pytest.mark.asyncio
+    async def test_matrix_mode_lists_the_section_tag_under_each_named_entry(
+        self, named_section_workspace
+    ):
+        mcp = get_mcp_app(workspace_root=str(named_section_workspace))
+        result = await mcp.call_tool("ivy_coverage", {"mode": "matrix"})
+        data = json.loads(extract_text(result))
+
+        assert data["total_requirements"] == 3
+        assert data["covered"] == 1
+        assert data["coarse_matches"] == 2
+        by_id = {row["id"]: row for row in data["matrix"]}
+        for rid in self.NAMED:
+            assert by_id[rid]["covered"] is False
+            assert [a["exact"] for a in by_id[rid]["assertions"]] == [False]
+
+
 # ---------------------------------------------------------------------------
 # ivy_coverage mode validation
 # ---------------------------------------------------------------------------

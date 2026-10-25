@@ -327,7 +327,7 @@ def _wire_semantic_edges(
     # 1. COVERS: RfcAnnotation -> RfcRequirement
     # Use normalize_tag_to_manifest_ids for proper tag resolution: an RFC
     # tag matches its manifest id exactly, and a coarse one such as
-    # "rfc9000:4" matches every "rfc9000:4.*" entry.
+    # "rfc9000:4" matches every "rfc9000:4.*" and "rfc9000:4:*" entry.
     req_by_id: dict[str, object] = {
         n.id: n for n in model.get_nodes_by_type(RfcRequirement)
     }
