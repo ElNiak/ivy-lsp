@@ -45,9 +45,12 @@ logger = logging.getLogger(__name__)
 class _CoverageBaseline:
     """What a coverage ``diff`` compares against: one ``stats`` run's sets, uncut.
 
-    Only ``stats`` writes one, from its result before the reply's cuts, so the
-    ``compact`` strip and the ``max_items`` cap never reach it, and a ``gaps``
-    or ``diff`` call never moves it.
+    Every ``stats`` run writes one, an empty scope's included, and no other
+    mode does. It is copied from the run's result before the reply's cuts, so
+    the ``compact`` strip and the ``max_items`` cap never reach it, and a
+    ``gaps`` or ``diff`` call never moves it. ``empty_scope`` marks a run whose
+    scope held no RFC annotations; its two sets are empty, as are those of a
+    run with no manifest loaded, so only the mark tells the two apart.
     """
 
     covered_ids: frozenset[str]
@@ -55,6 +58,7 @@ class _CoverageBaseline:
     coverage_percent: float
     extraction_tiers: tuple[str, ...] | None
     scope_reading: dict[str, Any]
+    empty_scope: bool
 
 
 def _baseline_key(effective_protocol: str | None, relative_path: str | None) -> str:
@@ -344,6 +348,30 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
     # _baseline_key.
     _coverage_baselines: dict[str, _CoverageBaseline] = {}
 
+    def _store_baseline(
+        effective_protocol: str | None,
+        relative_path: str | None,
+        result: dict[str, Any],
+        *,
+        empty_scope: bool,
+    ) -> None:
+        """Keep a stats result's sets as its scope's coverage baseline.
+
+        Copied from the uncut result: the reply's compact strip and max_items
+        cap come later and work on the reply alone.
+        """
+        tiers = result["extraction_tiers"]
+        _coverage_baselines[_baseline_key(effective_protocol, relative_path)] = (
+            _CoverageBaseline(
+                covered_ids=frozenset(result["_covered_ids"]),
+                uncovered_ids=frozenset(result["_uncovered_ids_full"]),
+                coverage_percent=result["coverage_percent"],
+                extraction_tiers=None if tiers is None else tuple(tiers),
+                scope_reading=dict(result["scope_reading"]),
+                empty_scope=empty_scope,
+            )
+        )
+
     # ------------------------------------------------------------------
     # Private helpers (former standalone tool bodies)
     # ------------------------------------------------------------------
@@ -503,8 +531,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             protocol: Protocol whose manifests to count against; inferred from
                 ``relative_path`` when omitted.
             store_baseline: Keep this result's sets as the scope's coverage
-                baseline. Only the ``stats`` mode passes it, so ``gaps`` and
-                ``diff`` compute coverage without moving the baseline.
+                baseline, an empty scope's result included. Only the ``stats``
+                mode passes it, so ``gaps`` and ``diff`` compute coverage
+                without moving the baseline.
             read: ``relative_path`` as the caller already read it, so the
                 annotations kept and the ``scope_reading`` named are that
                 reading's, and the path is not read again. Only the ``gaps``
@@ -587,6 +616,12 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "model_state": model_state,
             }
             empty["outcome"] = _outcome.compute_coverage_outcome(empty)
+            if store_baseline:
+                # The last stats run is this one, so it replaces any older
+                # baseline of the scope, with the sets its reply shows.
+                _store_baseline(
+                    effective_protocol, relative_path, empty, empty_scope=True
+                )
             return empty
 
         req_ids = {r.id for r in requirements}
@@ -723,18 +758,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             ]
 
         if store_baseline:
-            # Copied from the uncut result: the reply's compact strip and
-            # max_items cap come later and work on the reply alone.
-            _coverage_baselines[_baseline_key(effective_protocol, relative_path)] = (
-                _CoverageBaseline(
-                    covered_ids=frozenset(covered_ids),
-                    uncovered_ids=frozenset(uncovered_ids),
-                    coverage_percent=result["coverage_percent"],
-                    extraction_tiers=(
-                        None if extraction_tiers is None else tuple(extraction_tiers)
-                    ),
-                    scope_reading=dict(scope_reading),
-                )
+            _store_baseline(
+                effective_protocol, relative_path, result, empty_scope=False
             )
 
         return result
@@ -914,6 +939,12 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         if current.get("success") is False:
             return current
 
+        # No requirement loaded comes ahead of the baseline lookup too: "run
+        # stats first" would send the caller to a stats that cannot help. An
+        # empty scope is not that case; it is compared like any other reading.
+        if not current.get("total") and not current.get("empty_scope"):
+            return error_response("No requirements found")
+
         baseline = _coverage_baselines.get(
             _baseline_key(effective_protocol, relative_path)
         )
@@ -923,9 +954,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 + (f" for scope '{relative_path}'" if relative_path else "")
                 + ". Run ivy_coverage(mode='stats') first."
             )
-
-        if not current.get("total"):
-            return error_response("No requirements found")
 
         current_covered = set(current["_covered_ids"])
         current_uncovered = set(current["_uncovered_ids_full"])
@@ -937,7 +965,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         baseline_pct = baseline.coverage_percent
         current_pct = current["coverage_percent"]
-        delta = round(current_pct - baseline_pct, 1)
+        # Two empty readings both count an int 0; the summary prints every
+        # delta with one decimal.
+        delta = round(float(current_pct - baseline_pct), 1)
 
         if delta > 0:
             direction = "improved"
@@ -966,6 +996,18 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 f"The baseline's scope reading ({_reading_words(baseline_reading)}) "
                 f"differs from this run's ({_reading_words(current_reading)}): the "
                 "delta compares two different sets of files."
+            )
+        # An empty side counts no requirement, covered or uncovered, so its
+        # scope reading's file count alone does not show it: each says so.
+        if baseline.empty_scope:
+            warnings.append(
+                "The baseline's scope held no RFC annotations: it counted no "
+                "requirement."
+            )
+        if current.get("empty_scope"):
+            warnings.append(
+                "This run's scope holds no RFC annotations: every requirement the "
+                "baseline covered is a new gap."
             )
 
         diff: dict[str, Any] = {

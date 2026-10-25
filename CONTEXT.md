@@ -204,6 +204,11 @@ same run.
 _Avoid_: snapshot, last result (the statistics reply is cut; the baseline is not), previous run (any
 coverage run, whatever its mode).
 
+**Empty scope**:
+A scope reading whose files carry no RFC annotation, however many files it reads, on which a statistics
+run counts no requirement.
+_Avoid_: empty directory, no files.
+
 ### Tagging requirements
 
 **RFC tag**:

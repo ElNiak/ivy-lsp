@@ -111,9 +111,13 @@ class TestIvyExtractRequirements:
 
 class TestCoverageDiff:
     @pytest.mark.asyncio
-    async def test_diff_without_baseline_returns_error(self):
-        """ivy_coverage(mode='diff') without prior stats returns an error."""
-        mcp = get_mcp_app()
+    async def test_diff_without_baseline_returns_error(self, annotated_workspace):
+        """ivy_coverage(mode='diff') without prior stats returns an error.
+
+        The workspace loads a manifest, so the reply is about the missing
+        baseline: with no manifest, diff names that first.
+        """
+        mcp = get_mcp_app(workspace_root=str(annotated_workspace))
         result = await mcp.call_tool("ivy_coverage", {"mode": "diff"})
         text = extract_text(result)
         data = json.loads(text)
@@ -210,6 +214,163 @@ class TestCoverageDiff:
         assert diff["success"] is False
         assert diff["message"] == stats["message"]
         assert "baseline" not in diff["message"].lower()
+
+    @pytest.mark.asyncio
+    async def test_diff_with_no_manifest_names_it_before_any_baseline(
+        self, annotated_workspace
+    ):
+        """With no requirement manifest, diff says so before it looks for a baseline.
+
+        "Run stats first" would send the caller to a stats that cannot help.
+        """
+        (annotated_workspace / "test_requirements.yaml").unlink()
+        app = get_mcp_app(workspace_root=str(annotated_workspace))
+        for mcp, args in ((get_mcp_app(), {}), (app, {}), (app, _MONITOR_SCOPE)):
+            diff = json.loads(
+                extract_text(
+                    await mcp.call_tool("ivy_coverage", {"mode": "diff", **args})
+                )
+            )
+            assert diff["success"] is False
+            assert diff["message"] == "No requirements found"
+
+
+# ---------------------------------------------------------------------------
+# Coverage diff on an empty scope: a scope whose files carry no RFC annotation
+# ---------------------------------------------------------------------------
+
+_MONITOR_SCOPE = {"relative_path": "monitor.ivy"}
+_BASELINE_EMPTY = (
+    "The baseline's scope held no RFC annotations: it counted no requirement."
+)
+_CURRENT_EMPTY = (
+    "This run's scope holds no RFC annotations: every requirement the baseline "
+    "covered is a new gap."
+)
+
+
+async def _scoped(mcp, mode: str) -> dict:
+    """One uncut ivy_coverage call on monitor.ivy."""
+    return json.loads(
+        extract_text(
+            await mcp.call_tool(
+                "ivy_coverage", {"mode": mode, "max_items": 0, **_MONITOR_SCOPE}
+            )
+        )
+    )
+
+
+async def _write_monitor(mcp, workspace: Path, tagged: str, *, tag: bool) -> None:
+    """Write monitor.ivy with or without its one RFC tag, then drop the model."""
+    text = tagged if tag else tagged.replace(" # [rfc9000:4.1]", "")
+    assert text != tagged or tag
+    (workspace / "monitor.ivy").write_text(text)
+    # ivy_index drops the cached model, so the next call reads the disk.
+    await mcp.call_tool("ivy_index", {})
+
+
+class TestCoverageDiffOnAnEmptyScope:
+    """An empty scope is a reading like any other.
+
+    Every stats stores its scope's baseline, an empty scope's with the sets its
+    reply shows (none covered, none uncovered), and diff compares an empty
+    reading as it compares any two, adding one warning per empty side.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_tag_added_after_an_empty_stats_is_recovered(
+        self, annotated_workspace
+    ):
+        tagged = (annotated_workspace / "monitor.ivy").read_text()
+        mcp = get_mcp_app(workspace_root=str(annotated_workspace))
+        await _write_monitor(mcp, annotated_workspace, tagged, tag=False)
+        assert (await _scoped(mcp, "stats"))["empty_scope"] is True
+        await _write_monitor(mcp, annotated_workspace, tagged, tag=True)
+
+        diff = await _scoped(mcp, "diff")
+
+        assert diff.get("success", True), diff
+        assert diff["recovered"] == ["rfc9000:4.1"]
+        assert diff["new_gaps"] == []
+        assert diff["summary"] == "Coverage improved by 50.0% (1 recovered)"
+        assert _BASELINE_EMPTY in diff["warnings"]
+        assert _CURRENT_EMPTY not in diff["warnings"]
+
+    @pytest.mark.asyncio
+    async def test_a_tag_removed_after_a_stats_is_a_new_gap(self, annotated_workspace):
+        tagged = (annotated_workspace / "monitor.ivy").read_text()
+        mcp = get_mcp_app(workspace_root=str(annotated_workspace))
+        stats = await _scoped(mcp, "stats")
+        assert (stats["covered"], stats["total"]) == (1, 2)
+        await _write_monitor(mcp, annotated_workspace, tagged, tag=False)
+
+        diff = await _scoped(mcp, "diff")
+
+        assert diff.get("success", True), diff
+        assert diff["new_gaps"] == ["rfc9000:4.1"]
+        assert diff["recovered"] == []
+        assert diff["summary"] == "Coverage regressed by 50.0% (1 new gaps)"
+        assert _CURRENT_EMPTY in diff["warnings"]
+        assert _BASELINE_EMPTY not in diff["warnings"]
+
+    @pytest.mark.asyncio
+    async def test_an_empty_stats_replaces_the_baseline_an_earlier_stats_left(
+        self, annotated_workspace
+    ):
+        """The baseline is the last stats run's, so a diff counts from it."""
+        tagged = (annotated_workspace / "monitor.ivy").read_text()
+        mcp = get_mcp_app(workspace_root=str(annotated_workspace))
+        assert (await _scoped(mcp, "stats"))["covered"] == 1
+        await _write_monitor(mcp, annotated_workspace, tagged, tag=False)
+        assert (await _scoped(mcp, "stats"))["empty_scope"] is True
+
+        diff = await _scoped(mcp, "diff")
+
+        assert diff.get("success", True), diff
+        assert diff["summary"] == "Coverage unchanged by 0.0% (no changes)"
+        assert diff["new_gaps"] == []
+        assert diff["recovered"] == []
+        assert _BASELINE_EMPTY in diff["warnings"]
+        assert _CURRENT_EMPTY in diff["warnings"]
+
+    @pytest.mark.asyncio
+    async def test_a_baseline_counted_before_a_manifest_existed_is_not_an_empty_scope(
+        self, annotated_workspace
+    ):
+        """Its two sets are empty too; only the mark tells it from an empty scope."""
+        manifest = annotated_workspace / "test_requirements.yaml"
+        manifest_text = manifest.read_text()
+        manifest.unlink()
+        tagged = (annotated_workspace / "monitor.ivy").read_text()
+        mcp = get_mcp_app(workspace_root=str(annotated_workspace))
+        stats = await _scoped(mcp, "stats")
+        assert stats["total"] == 0
+        assert "empty_scope" not in stats
+        manifest.write_text(manifest_text)
+        await _write_monitor(mcp, annotated_workspace, tagged, tag=True)
+
+        diff = await _scoped(mcp, "diff")
+
+        assert diff.get("success", True), diff
+        assert diff["recovered"] == ["rfc9000:4.1"]
+        assert _BASELINE_EMPTY not in diff.get("warnings", [])
+        assert _CURRENT_EMPTY not in diff.get("warnings", [])
+
+    @pytest.mark.asyncio
+    async def test_the_rendered_diff_shows_the_empty_side_warning(
+        self, annotated_workspace
+    ):
+        from ivy_lsp.mcp.tools.formatters import format_tool_result
+
+        tagged = (annotated_workspace / "monitor.ivy").read_text()
+        mcp = get_mcp_app(workspace_root=str(annotated_workspace))
+        await _scoped(mcp, "stats")
+        await _write_monitor(mcp, annotated_workspace, tagged, tag=False)
+
+        rendered = format_tool_result("ivy_coverage", await _scoped(mcp, "diff"))
+
+        assert rendered.startswith("## Coverage Diff: regressed")
+        assert f"> **Warning**: {_CURRENT_EMPTY}" in rendered
 
 
 # ---------------------------------------------------------------------------
