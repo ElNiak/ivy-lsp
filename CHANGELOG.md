@@ -615,7 +615,7 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   now on the declaration line. Built from a copy of the corpus with this engine and without
   it, the stored rows are the same but for 356 declared actions' lines in bgp, minip and
   quic, and no declared action sits off its declaration line; the expansions of a same-file
-  module's action still take the file's first declaration of that name (the 25
+  module's action still take the file's first declaration of that name (the 24
   `trans_params_ops` `set` rows on `quic_transport_parameters.ivy`'s first `action set`).
   The outline, go-to-definition, the requirement graph's action
   nodes and the hints drawn on them, and the semantic model's `call` references follow. The
