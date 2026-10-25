@@ -569,6 +569,11 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_patterns(mode="validate")`'s monitor check names every monitor kind it accepts: an
+  exported action other than `_finalize` with no monitor is reported as `Exported action '<a>'
+  has no before, after or around monitor`. Before, the warning read `has no before/after
+  monitor`, although an `around` monitor already satisfied the check, so it left out one of the
+  fixes that clear it. The check itself is unchanged.
 - `ivy_coverage(mode="diff")` answers a refusal of the current coverage as itself, before it looks
   for a baseline: whenever the current computation refuses (`success: false`), `diff` returns that
   refusal unchanged as its whole reply. While the MCP process loads its stored indexes, or while the
