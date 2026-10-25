@@ -599,6 +599,15 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A Language Server's semantic diagnostics read the model's names under the model's lock, so
+  an open file's diagnostics are no longer lost to a race with the deep index. The
+  shadow-declaration check walked the model's name index while the deep index wrote rows on its
+  own thread, and the walk could raise "dictionary changed size during iteration": the
+  publish made when the server finished setting up then logged "Publishing … again after
+  set-up failed", and the open file kept the structural diagnostics it was given before the
+  index existed. The check now walks a copy of the name index that the new
+  `SemanticModel.name_index()` takes under the lock. Which declarations it reports, and how,
+  is unchanged.
 - A file read below the parser tier gives an `export action` or `import action` the two rows
   the parser gives, and hover reads an export's row as its statement. The lexer scan took the
   keyword `action` for the name of such a statement's row, so `export action send(x:t)` gave
