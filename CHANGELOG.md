@@ -16,6 +16,22 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- The readers of RFC tags speak only of RFC tags. `ivy_coverage`'s `stats` and `matrix` warn "The
+  semantic model holds no RFC tag for this scope, so no requirement is credited." where they said
+  "Semantic model contains no RFC annotations. Run ivy_index to build the workspace index and
+  populate the model, then retry.": once the index is built a scope may simply hold no RFC tag, and
+  the warning now states only what was read. The untagged-assertion hint
+  `ivy.rfc.missingBracketTag` and its quick fix are gone from the Language Server and from
+  `ivy_diagnostics`, since an assertion that only relates to a requirement carries no RFC tag;
+  `ivy.rfc.tagDuplicate` and `ivy.rfc.tagGap` are gone too (two assertions may check one
+  requirement, and the sections a file cites are not a numbered sequence), and so is the
+  registered but never emitted `ivy.rfc.tagFormatError`. The orphaned-tag diagnostic is unchanged.
+  The quality gate's `annotations_exist` check counts the RFC tags the coverage stores read
+  (`parse_file_rfc_annotations`), its detail "N RFC tags found", so a local requirement label and
+  the tag of a commented-out assertion count for nothing, and a protocol whose only brackets are
+  local labels fails it at the comprehensive level. `ASSERTION_RE` and `BRACKET_TAG_RE` leave
+  `core/patterns.py` with their last readers, and the engine's prose says "RFC tag" where it said
+  "bracket tag".
 - A Language Server's sidecar binds a loopback port the operating system picks, instead of
   searching 19847 to 19857, so it starts however many servers already hold ports on the
   machine. Before, a server that found those eleven ports taken logged "No available port
