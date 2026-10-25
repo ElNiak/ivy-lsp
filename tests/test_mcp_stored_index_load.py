@@ -30,7 +30,7 @@ import re
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -732,6 +732,71 @@ def test_concurrent_readers_during_the_load_do_not_block_each_other(
         _assert_queued_for_the_load(payload)
     # Run one after the other, the two waits would take at least _LATE.
     assert took < _LATE, took
+
+
+_TOOLS_LOGGER = "ivy_lsp.mcp.tools"
+
+
+async def _coverage_diff(ctx: ToolContext) -> dict:
+    result = await create_mcp_app(ctx).call_tool("ivy_coverage", {"mode": "diff"})
+    return json.loads(extract_text(result))
+
+
+def _routes(caplog) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == _TOOLS_LOGGER and "[TOOL-ROUTE]" in r.getMessage()
+    ]
+
+
+def _assert_ran_locally(caplog) -> None:
+    routes = _routes(caplog)
+    assert len(routes) == 1, routes
+    assert routes[0].startswith("[TOOL-ROUTE] ivy_coverage -> local "), routes
+
+
+def test_a_coverage_diff_during_the_load_is_told_it_is_queued_not_that_no_baseline_exists(
+    make_state, slow_load, builds, monkeypatch, caplog
+):
+    _set_bound(monkeypatch, _BOUND)
+    caplog.set_level(logging.DEBUG, logger=_TOOLS_LOGGER)
+    _, ctx = _loading(make_state)
+
+    payload, took = _timed(_coverage_diff(ctx))
+
+    _assert_ran_locally(caplog)
+    _assert_queued_for_the_load(payload)
+    assert payload["outcome"]["tool"] == "ivy_coverage"
+    assert _BOUND * 0.8 <= took < _LATE, took
+
+
+def test_a_coverage_diff_queued_behind_another_build_is_told_so_not_that_no_baseline_exists(
+    tmp_path, caplog
+):
+    caplog.set_level(logging.DEBUG, logger=_TOOLS_LOGGER)
+    ctx = ToolContext(root=str(tmp_path), staging_dir=None)
+    ctx.get_model_status = lambda: {
+        "state": "queued",
+        "behind": "index",
+        "waited_s": 1.0,
+    }
+    ctx.get_model = AsyncMock(return_value=None)
+
+    payload, _ = _timed(_coverage_diff(ctx))
+
+    _assert_ran_locally(caplog)
+    assert payload["success"] is False
+    assert "No coverage baseline cached" not in payload["message"]
+    assert payload["message"] == (
+        "Semantic model build is queued, waiting for the index build"
+    )
+    assert "Only one build runs at a time" in payload["note"]
+    assert payload["outcome"]["status"] == oc.INCOMPLETE
+    assert payload["outcome"]["reason"] == "still_computing"
+    assert payload["outcome"]["tool"] == "ivy_coverage"
+    # A build queued behind another is refused at once, never waited on.
+    ctx.get_model.assert_not_awaited()
 
 
 # --- An index build that finishes during the load is loaded when the load ends ------------

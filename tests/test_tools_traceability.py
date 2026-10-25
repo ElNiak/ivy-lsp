@@ -183,6 +183,34 @@ class TestCoverageDiff:
             assert diff["unchanged_covered"] == 0
             assert diff["delta_direction"] == "regressed"
 
+    @pytest.mark.asyncio
+    async def test_diff_on_a_path_outside_the_root_gives_the_refusal_stats_gives(
+        self, annotated_workspace
+    ):
+        """A path that fails validation is refused by diff as stats refuses it.
+
+        stats left no baseline for that path, so "no baseline cached" would be
+        true but would hide why.
+        """
+        mcp = get_mcp_app(workspace_root=str(annotated_workspace))
+        outside = {"relative_path": "../outside.ivy"}
+        stats = json.loads(
+            extract_text(
+                await mcp.call_tool("ivy_coverage", {"mode": "stats", **outside})
+            )
+        )
+        diff = json.loads(
+            extract_text(
+                await mcp.call_tool("ivy_coverage", {"mode": "diff", **outside})
+            )
+        )
+
+        assert stats["success"] is False
+        assert "escapes workspace root" in stats["message"]
+        assert diff["success"] is False
+        assert diff["message"] == stats["message"]
+        assert "baseline" not in diff["message"].lower()
+
 
 # ---------------------------------------------------------------------------
 # Coverage baseline: two protocols must not share a _coverage_baselines entry

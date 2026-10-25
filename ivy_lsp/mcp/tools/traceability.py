@@ -907,10 +907,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         # used to look up the baseline below.
         current = await _ivy_requirement_coverage(relative_path, protocol=protocol)
 
-        # A placed test with no test scope is refused ahead of the baseline
-        # lookup: stats refused the same path, so no baseline exists for it,
-        # and "no baseline cached" would hide why.
-        if (current.get("outcome") or {}).get("reason") == "no_test_scope":
+        # A refusal -- no model yet, a path that fails validation, or a placed
+        # test with no test scope -- is this mode's reply whole, ahead of the
+        # baseline lookup: there is no current coverage to compare, and "no
+        # baseline cached" would hide why.
+        if current.get("success") is False:
             return current
 
         baseline = _coverage_baselines.get(
