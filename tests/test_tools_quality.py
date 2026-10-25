@@ -8,6 +8,7 @@ Covers:
 - Nonexistent directory error
 - Unreadable file -> skipped_files
 - Mode validation (unknown mode -> error)
+- The manifest check reads the protocol's requirements manifests
 """
 
 import json
@@ -382,3 +383,113 @@ class TestQualityGateCountsRfcTags:
         )
         assert check["passed"] is False
         assert check["detail"] == "0 RFC tags found"
+
+
+_MINIP_MANIFEST = "protocol-testing/minip/minip1_requirements.yaml"
+
+_ONE_REQUIREMENT = (
+    "rfc: MINIP-1\n"
+    "requirements:\n"
+    "  'minip1:1':\n"
+    "    text: A ping MUST be answered.\n"
+    "    section: '1'\n"
+    "    level: MUST\n"
+)
+
+_NO_SECTION = (
+    "rfc: MINIP-1\n"
+    "requirements:\n"
+    "  'minip1:1':\n"
+    "    text: A ping MUST be answered.\n"
+    "    level: MUST\n"
+)
+
+_NO_REQUIREMENT = "rfc: MINIP-1\nrequirements: {}\n"
+
+
+class TestQualityGateReadsRequirementsManifests:
+    """Check 7 passes on a requirements manifest of the protocol that lists one."""
+
+    @staticmethod
+    async def _gate(tmp_path, manifests):
+        ws = _create_protocol_workspace(tmp_path)
+        test_file = ws / "protocol-testing" / "minip" / "minip_stack"
+        test_file = test_file / "minip_test_basic.ivy"
+        text = test_file.read_text()
+        test_file.write_text(
+            text.replace(
+                "    require src ~= dst;\n", "    require src ~= dst; # [minip1:1]\n"
+            )
+        )
+        for rel_path, body in manifests.items():
+            path = ws / rel_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body)
+        mcp = get_mcp_app(workspace_root=str(ws))
+        result = await mcp.call_tool(
+            "ivy_quality",
+            {"mode": "gate", "protocol": "minip", "gate_level": "comprehensive"},
+        )
+        return json.loads(extract_text(result))
+
+    @staticmethod
+    def _manifest_check(data):
+        (check,) = [c for c in data["checks"] if c["check"] == "manifest_exists"]
+        return check
+
+    @pytest.mark.asyncio
+    async def test_a_manifest_listing_a_requirement_passes_the_gate(self, tmp_path):
+        data = await self._gate(tmp_path, {_MINIP_MANIFEST: _ONE_REQUIREMENT})
+        check = self._manifest_check(data)
+        assert check["passed"] is True
+        assert check["detail"] == (
+            "1 requirements manifest: "
+            "protocol-testing/minip/minip1_requirements.yaml (1 requirements)"
+        )
+        assert [c["check"] for c in data["checks"] if not c["passed"]] == []
+        assert data["passed"] is True
+        assert data["checks_passed"] == data["checks_total"] == 8
+
+    @pytest.mark.asyncio
+    async def test_no_manifest_fails(self, tmp_path):
+        check = self._manifest_check(await self._gate(tmp_path, {}))
+        assert check["passed"] is False
+        assert check["detail"] == (
+            "No requirements manifest under protocol-testing/minip/"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_sibling_protocols_manifest_does_not_count(self, tmp_path):
+        data = await self._gate(
+            tmp_path,
+            {"protocol-testing/quic/rfc9000_requirements.yaml": _ONE_REQUIREMENT},
+        )
+        check = self._manifest_check(data)
+        assert check["passed"] is False
+        assert check["detail"] == (
+            "No requirements manifest under protocol-testing/minip/"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_manifest_listing_no_requirement_fails(self, tmp_path):
+        data = await self._gate(tmp_path, {_MINIP_MANIFEST: _NO_REQUIREMENT})
+        check = self._manifest_check(data)
+        assert check["passed"] is False
+        assert check["detail"] == (
+            "No requirements manifest under protocol-testing/minip/ lists a "
+            "requirement: protocol-testing/minip/minip1_requirements.yaml: "
+            "no requirement listed"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_validation_warning_is_named_and_does_not_fail(self, tmp_path):
+        data = await self._gate(tmp_path, {_MINIP_MANIFEST: _NO_SECTION})
+        check = self._manifest_check(data)
+        assert check["passed"] is True
+        assert check["detail"] == (
+            "1 requirements manifest: "
+            "protocol-testing/minip/minip1_requirements.yaml (1 requirements)"
+            " — 1 validation warnings, the first: "
+            "protocol-testing/minip/minip1_requirements.yaml: "
+            "minip1:1: missing or empty 'section' field"
+        )

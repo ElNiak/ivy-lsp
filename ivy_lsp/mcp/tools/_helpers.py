@@ -589,6 +589,68 @@ def load_requirements_from_manifests(root: str, protocol: str | None = None) -> 
     return reqs
 
 
+def requirements_manifest_reading(root: str, protocol: str) -> tuple[bool, str]:
+    """Say whether a protocol has a requirements manifest that lists a requirement.
+
+    Every ``*_requirements.yaml`` under ``protocol-testing/<protocol>/`` is read
+    with ``load_manifest_with_metadata``, the reader coverage credits
+    requirements from. A manifest that lists a requirement counts even when it
+    carries validation warnings; the first warning is named. A warning is
+    quoted by its first line only.
+
+    The caller must have refused a protocol with no directory first: for a
+    missing directory, ``find_manifests`` searches every protocol's.
+
+    Args:
+        root: The workspace root that holds ``protocol-testing/``.
+        protocol: A directory directly under ``protocol-testing/``.
+
+    Returns:
+        ``(found, detail)``: whether any manifest lists a requirement, and a
+        detail naming each manifest by its root-relative path with its
+        requirement count, or saying why none counts.
+    """
+    from ivy_lsp.core.semantic.rfc_annotations import (
+        find_manifests,
+        load_manifest_with_metadata,
+    )
+
+    loaded = [
+        (root_relative(root, path), load_manifest_with_metadata(path))
+        for path in find_manifests(root, protocol=protocol)
+    ]
+    folder = f"protocol-testing/{protocol}/"
+    if not loaded:
+        return False, f"No requirements manifest under {folder}"
+    if not any(m.requirements for _, m in loaded):
+        reasons = "; ".join(
+            f"{path}: "
+            + (_first_line(m.warnings[0]) if m.warnings else "no requirement listed")
+            for path, m in loaded
+        )
+        return False, (
+            f"No requirements manifest under {folder} lists a requirement: {reasons}"
+        )
+    noun = "requirements manifest" if len(loaded) == 1 else "requirements manifests"
+    listed = "; ".join(
+        f"{path} ({len(m.requirements)} requirements)" for path, m in loaded
+    )
+    detail = f"{len(loaded)} {noun}: {listed}"
+    warned = [(path, w) for path, m in loaded for w in m.warnings]
+    if warned:
+        path, first = warned[0]
+        detail += (
+            f" — {len(warned)} validation warnings, the first: "
+            f"{path}: {_first_line(first)}"
+        )
+    return True, detail
+
+
+def _first_line(text: str) -> str:
+    """Return *text* up to its first newline (a YAML parse error spans several)."""
+    return text.partition("\n")[0]
+
+
 @dataclass(frozen=True)
 class ScopeRead:
     """How ``relative_path`` was read, and which files the reading holds.

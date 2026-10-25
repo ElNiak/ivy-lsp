@@ -13,6 +13,7 @@ from ivy_lsp.mcp.tools import error_response, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
     build_viz_params,
     protocol_files_or_no_match,
+    requirements_manifest_reading,
     validated_identifier_or_error,
 )
 
@@ -239,7 +240,11 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
         if gate_level == "comprehensive":
             # --- COMPREHENSIVE checks ---
             # 7. Manifest exists
-            has_manifest = any(f.endswith("_requirements.yaml") for f in prot_files)
+            # A requirements manifest of the protocol lists a requirement, read
+            # as coverage reads it (prot_files holds only the .ivy files).
+            has_manifest, manifest_detail = requirements_manifest_reading(
+                ctx.root, protocol
+            )
             if not has_manifest:
                 all_passed = False
             checks.append(
@@ -247,11 +252,7 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
                     "check": "manifest_exists",
                     "level": "comprehensive",
                     "passed": has_manifest,
-                    "detail": (
-                        "Requirements manifest found"
-                        if has_manifest
-                        else "No requirements manifest"
-                    ),
+                    "detail": manifest_detail,
                 }
             )
 

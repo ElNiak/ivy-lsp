@@ -11,6 +11,7 @@ from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
     one_based_line,
     protocol_files_or_no_match,
+    requirements_manifest_reading,
     validated_identifier_or_error,
 )
 
@@ -163,11 +164,11 @@ def register_pattern_tools(mcp: Any, ctx: Any) -> None:
         present = len(layers_present)
         score = round(present / total * 100) if total else 0
 
-        # Check for manifest (prot_files only has .ivy files, scan directory)
-        has_manifest = any(
-            f.endswith("_requirements.yaml") or f.endswith("_requirements.yml")
-            for f in os.listdir(prot_dir)
-            if os.path.isfile(os.path.join(prot_dir, f))
+        # Check for manifest: one of the protocol's requirements manifests lists a
+        # requirement, read as coverage and the quality gate read it (prot_files
+        # holds only the .ivy files).
+        has_manifest, manifest_detail = requirements_manifest_reading(
+            ctx.root, protocol
         )
         if not has_manifest:
             suggestions.append(
@@ -175,7 +176,7 @@ def register_pattern_tools(mcp: Any, ctx: Any) -> None:
                     "layer": "traceability",
                     "priority": "medium",
                     "suggestion": (
-                        "No requirements manifest found. Use "
+                        f"{manifest_detail}. Use "
                         "ivy_extract_requirements(mode='manifest') to create one from RFC text."
                     ),
                 }

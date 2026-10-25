@@ -6,6 +6,7 @@ Covers:
 - Mode validation (unknown mode -> error)
 - Mode aliasing ("analyze" -> "detect")
 - Mode "check" routes to scaffold
+- Scaffold check: has_manifest reads the protocol's requirements manifests
 - Each mode's reply keys, and the description naming them
 """
 
@@ -128,6 +129,49 @@ class TestScaffoldCheck:
         data = json.loads(extract_text(result))
         assert data["success"] is False
         assert "not found" in data["message"].lower()
+
+    @staticmethod
+    async def _check_with_manifest(tmp_path, rel_path, body):
+        ws = _create_layered_workspace(tmp_path)
+        path = ws / rel_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body)
+        mcp = get_mcp_app(workspace_root=str(ws))
+        result = await mcp.call_tool(
+            "ivy_patterns", {"protocol": "minip", "mode": "check"}
+        )
+        return json.loads(extract_text(result))
+
+    @pytest.mark.asyncio
+    async def test_a_manifest_below_the_protocols_top_folder_counts(self, tmp_path):
+        data = await self._check_with_manifest(
+            tmp_path,
+            "protocol-testing/minip/minip_stack/minip1_requirements.yaml",
+            "rfc: MINIP-1\n"
+            "requirements:\n"
+            "  'minip1:1':\n"
+            "    text: A ping MUST be answered.\n"
+            "    section: '1'\n"
+            "    level: MUST\n",
+        )
+        assert data["has_manifest"] is True
+        assert [s for s in data["suggestions"] if s["layer"] == "traceability"] == []
+
+    @pytest.mark.asyncio
+    async def test_a_manifest_listing_no_requirement_does_not_count(self, tmp_path):
+        data = await self._check_with_manifest(
+            tmp_path,
+            "protocol-testing/minip/minip1_requirements.yaml",
+            "rfc: MINIP-1\nrequirements: {}\n",
+        )
+        assert data["has_manifest"] is False
+        (suggestion,) = [s for s in data["suggestions"] if s["layer"] == "traceability"]
+        assert suggestion["suggestion"] == (
+            "No requirements manifest under protocol-testing/minip/ lists a "
+            "requirement: protocol-testing/minip/minip1_requirements.yaml: "
+            "no requirement listed. Use ivy_extract_requirements(mode='manifest') "
+            "to create one from RFC text."
+        )
 
 
 # ---------------------------------------------------------------------------
