@@ -434,6 +434,13 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Added
 
+- A requirement manifest entry whose RFC sentence carries no BCP 14 keyword stores
+  `level: NONE`, which the manifest validator accepts as a sixth level beside `MUST`,
+  `MUST NOT`, `SHOULD`, `SHOULD NOT` and `MAY`: such an entry loads with no warning, and
+  the invalid-level warning lists the six. Coverage's `by_level` (in `compute_coverage` and
+  `ivy_coverage`) gets a `NONE` bucket, and the hover and code lens print the level as they
+  print any other. A level outside the six still warns, and so does a YAML null level
+  (`level:`, `~`, `null`), which is no level and never reads as `NONE`.
 - `ivy_coverage` (every mode) and `ivy_index` (every path), run in a Language Server, name
   the files that server counts from text the disk does not hold, each kind with a warning:
   `unsaved_documents` (`[{path, version}]`, open documents whose text differs from disk,
