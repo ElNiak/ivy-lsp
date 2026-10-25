@@ -569,6 +569,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A view given a file and no test, as `ivy_visualize(mode="requirements", action_file=…)`
+  without `relative_path` is, takes that file's own test scope when the file is a test entry
+  point or a verification harness, and is otherwise unscoped: `scopeInfo` reads
+  `{testFile: null, scoped: false}` and every action's `direction` is null. It used to take
+  whichever test holding the file came first in the string hash, so a stack file's
+  directions and `scopeInfo.testFile` changed from one process to the next (quic's
+  `quic_stack/quic_frame.ivy`, held by 107 tests, took a different client test under each of
+  three hash seeds), and a test base could take an includer's scope instead of its own. A
+  file no test holds no longer takes the active test's scope: the active test scopes a view
+  only when the request names neither a file nor a test.
 - `ivy_patterns(mode="validate")`'s monitor check names every monitor kind it accepts: an
   exported action other than `_finalize` with no monitor is reported as `Exported action '<a>'
   has no before, after or around monitor`. Before, the warning read `has no before/after
