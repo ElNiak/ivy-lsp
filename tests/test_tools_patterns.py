@@ -414,3 +414,26 @@ class TestDescriptionNamesTheReply:
 
         assert len(mode_lines) == 5, mode_lines
         assert _VALIDATE_PASS_SENTENCE in description
+
+
+# ---------------------------------------------------------------------------
+# Tests: validate's monitor message names every monitor kind its check accepts
+# ---------------------------------------------------------------------------
+
+
+class TestValidateMonitorMessage:
+    @pytest.mark.asyncio
+    async def test_unmonitored_export_names_before_after_and_around(self, tmp_path):
+        # The check counts a before, after or around monitor, so a message naming
+        # only two of them sends the reader to the wrong fix.
+        write_linep(tmp_path, unmonitored_export=True)
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+        result = await mcp.call_tool(
+            "ivy_patterns", {"protocol": "linep", "mode": "validate"}
+        )
+        data = json.loads(extract_text(result))
+        messages = [i["message"] for i in data["issues"] if i["pattern"] == "monitors"]
+
+        assert messages == [
+            "Exported action 'send' has no before, after or around monitor"
+        ]

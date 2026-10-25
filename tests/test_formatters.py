@@ -1040,8 +1040,8 @@ class TestPatternsFormatter:
         ) in md
         # The monitor check names no file: its cell is a dash.
         assert (
-            "| warning | monitors | Exported action 'send' has no before/after "
-            "monitor | — | 0 | `send` |"
+            "| warning | monitors | Exported action 'send' has no before, after "
+            "or around monitor | — | 0 | `send` |"
         ) in md
         assert "showing" not in md
 

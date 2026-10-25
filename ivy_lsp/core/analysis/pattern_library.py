@@ -813,10 +813,10 @@ class PatternCrossReferencer:
         return issues
 
     def validate_monitor_coverage(self) -> List[PatternValidationIssue]:
-        """Check that exported actions have before/after monitors.
+        """Check that exported actions have before, after or around monitors.
 
-        For each export action, verify there is at least one before or after
-        monitor targeting that action.
+        For each export action other than ``_finalize``, verify there is at
+        least one before, after or around monitor targeting that action.
         """
         issues = []
         monitors = self._by_kind.get(PatternKind.MONITORS, [])
@@ -836,7 +836,10 @@ class PatternCrossReferencer:
                     PatternValidationIssue(
                         severity="warning",
                         pattern=PatternKind.MONITORS,
-                        message=f"Exported action '{action}' has no before/after monitor",
+                        message=(
+                            f"Exported action '{action}' has no before, after "
+                            "or around monitor"
+                        ),
                         related=action,
                     )
                 )
