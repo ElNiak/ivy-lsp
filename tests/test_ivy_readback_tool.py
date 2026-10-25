@@ -447,16 +447,7 @@ async def test_a_prepare_result_carries_no_file_path(tmp_path):
 
 
 class _StubCtxWithBuildingModel(_StubCtx):
-    """A ctx whose semantic model is mid-build.
-
-    ``_check_model_readiness`` returns early at its ``hasattr(ctx,
-    "semantic_model")`` check, so a ctx without that attribute cannot
-    distinguish ``needs_model`` True from False -- flipping the metadata
-    entry back to True would leave every other test green while the tool
-    refused to run during every model build.
-    """
-
-    semantic_model = None
+    """A ctx whose semantic model is mid-build."""
 
     def get_model_status(self):
         return {"state": "building"}
@@ -464,7 +455,11 @@ class _StubCtxWithBuildingModel(_StubCtx):
 
 @pytest.mark.mcp
 async def test_readback_runs_while_the_semantic_model_is_building(tmp_path):
-    """Pins needs_model=False: ivy_readback never reads the semantic model."""
+    """ivy_readback answers mid-build.
+
+    It reads source, requirement manifests and readbacks.json, never the
+    semantic model, so a model build in progress does not stop it.
+    """
     protocol_dir = tmp_path / "protocol-testing" / "bgp"
     index_dir = protocol_dir / ".ivy-index"
     protocol_dir.mkdir(parents=True)

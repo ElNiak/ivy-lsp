@@ -20,7 +20,6 @@ import os
 import re
 import threading
 import time
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -619,41 +618,6 @@ def test_get_model_or_error_refuses_a_queued_model_without_waiting_for_it():
     assert "waiting for the requirement_graph build" in error["message"]
     assert asyncio.run(get_model_if_ready(ctx)) is None
     ctx.get_model.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    "behind,wording",
-    [("index", "waiting for the index build"), (None, "waiting for the build lock")],
-)
-def test_the_readiness_gate_returns_incomplete_on_a_queued_model(behind, wording):
-    from ivy_lsp.mcp.tools import _check_model_readiness
-
-    res = _check_model_readiness(_QueuedContext(behind), "ivy_coverage")
-
-    assert res is not None, "a queued model must take the early exit"
-    out = res.structuredContent["outcome"]
-    assert out["status"] == oc.INCOMPLETE
-    assert out["reason"] == "still_computing"
-    assert out["tool"] == "ivy_coverage"
-    oc.validate(out)
-    message = res.structuredContent["message"]
-    assert wording in message
-    assert "still building" not in message
-    assert res.structuredContent["retry_after_seconds"] == 30
-
-
-def test_the_readiness_gate_keeps_its_building_wording():
-    from ivy_lsp.mcp.tools import _check_model_readiness
-
-    ctx = SimpleNamespace(
-        semantic_model=None, get_model_status=lambda: {"state": "building"}
-    )
-    res = _check_model_readiness(ctx, "ivy_coverage")
-
-    assert res is not None
-    assert res.structuredContent["message"].startswith(
-        "Model is still building (~30s remaining)"
-    )
 
 
 # --- ticket 16 ruling 1 ---------------------------------------------------------------

@@ -182,7 +182,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.mcp.tools", "_Heartbeat"),
             ("ivy_lsp.mcp.tools", "_LOCAL_ONLY_TOOLS"),
             ("ivy_lsp.mcp.tools", "_cancel_safe_wait_for"),
-            ("ivy_lsp.mcp.tools", "_check_model_readiness"),
             ("ivy_lsp.mcp.tools", "_cleanup_sidecar"),
             ("ivy_lsp.mcp.tools", "_error_result"),
             ("ivy_lsp.mcp.tools", "_format_result"),

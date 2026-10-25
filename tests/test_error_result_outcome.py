@@ -16,7 +16,7 @@ import asyncio
 import pytest
 
 from ivy_lsp.mcp import outcome as oc
-from ivy_lsp.mcp.tools import _check_model_readiness, _error_result, safe_tool
+from ivy_lsp.mcp.tools import _error_result, safe_tool
 
 
 def _outcome_of(result):
@@ -74,38 +74,6 @@ def test_an_outcome_the_caller_already_set_is_preserved():
     prior = oc.make("ivy_verify", oc.VACUOUS, reason="empty_scope")
     res = _error_result({"success": False, "outcome": prior, "tool": "ivy_verify"})
     assert _outcome_of(res) is prior
-
-
-class _BuildingContext:
-    """A workspace context whose semantic model is still being built."""
-
-    semantic_model = None
-
-    def get_model_status(self):
-        return {"state": "building"}
-
-
-def test_the_model_not_ready_call_site_is_typed_not_just_the_helper():
-    """The readiness gate, driven through its real caller.
-
-    ``_check_model_readiness`` short-circuits every model-dependent tool before
-    the handler runs. Without an outcome the caller sees a payload of zeroes and
-    an invitation to reindex, with nothing saying the run never happened.
-
-    The gate fires only while the model is *building*, so the verdict is
-    INCOMPLETE: its own message reads "retry this tool in 30 seconds". Typing it
-    ERROR/model_not_ready sent the reader to repair an environment that is
-    working -- see ``test_outcome_on_the_wire`` for the same rule at the
-    ``model_unavailable_response`` branches.
-    """
-    res = _check_model_readiness(_BuildingContext(), "ivy_coverage")
-    assert res is not None
-    out = _outcome_of(res)
-    assert out["tool"] == "ivy_coverage"
-    assert out["status"] == oc.INCOMPLETE
-    assert out["reason"] == "still_computing"
-    assert oc.next_action(out["status"]) == "retry_with_budget"
-    oc.validate(out)
 
 
 def test_a_user_cancellation_reaches_the_consumer_as_incomplete():

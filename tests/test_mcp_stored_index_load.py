@@ -42,7 +42,7 @@ from ivy_lsp.mcp import outcome as oc
 from ivy_lsp.mcp import server, startup
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import McpServerState, create_mcp_app
-from ivy_lsp.mcp.tools import _check_model_readiness, queued_waiting_for
+from ivy_lsp.mcp.tools import queued_waiting_for
 from ivy_lsp.mcp.tools._helpers import get_model_or_error
 from ivy_lsp.mcp.tools.readback import register_readback_tools
 from tests.helpers.mcp_helpers import extract_text
@@ -589,12 +589,6 @@ def test_the_model_status_during_the_load_reads_queued_for_the_load(
         assert set(status) == {"state", "waiting_for", "waited_s"}
         assert isinstance(status["waited_s"], float)
         assert queued_waiting_for(status) == "the stored-index load"
-
-    gate = _check_model_readiness(
-        SimpleNamespace(semantic_model=None, get_model_status=state.get_model_status),
-        "ivy_coverage",
-    )
-    assert "waiting for the stored-index load" in gate.structuredContent["message"]
 
     slow_load.release.set()
     _join_prewarm()

@@ -51,7 +51,7 @@ CLIENT_DESCRIPTION_LIMIT = 2048
 DESCRIPTION_BUDGET = 1900
 
 # ---------------------------------------------------------------------------
-# Per-tool metadata (cost, category, model dependency)
+# Per-tool metadata (cost, category, rendering, tier)
 # `local_only`: skip sidecar delegation — tool runs faster locally than via HTTP round-trip.
 # `install_gate`: what an Ivy install mismatch does to the tool (see
 # _check_ivy_install) -- "refuse" or "warn"; absent means no effect.
@@ -61,7 +61,6 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
     "ivy_verify": {
         "cost": "high",
         "category": "verification",
-        "needs_model": False,
         "rendering": "hook",
         "tier": "blocking",
         "install_gate": "refuse",
@@ -69,7 +68,6 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
     "ivy_assumptions": {
         "cost": "medium",
         "category": "verification",
-        "needs_model": False,
         # The MCP process compiles it through its own compile manager, and a
         # Language Server's sidecar through one it builds for itself; never
         # through the Language Server's own.
@@ -81,7 +79,6 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
     "ivy_compile": {
         "cost": "high",
         "category": "verification",
-        "needs_model": False,
         "rendering": "hook",
         "tier": "blocking",
         "install_gate": "refuse",
@@ -89,7 +86,6 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
     "ivy_model_info": {
         "cost": "medium",
         "category": "analysis",
-        "needs_model": False,
         "rendering": "raw",
         "tier": "fast",
         "install_gate": "warn",
@@ -97,21 +93,18 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
     "ivy_diagnostics": {
         "cost": "medium",
         "category": "analysis",
-        "needs_model": True,
         "rendering": "hook",
         "tier": "fast",
     },
     "ivy_analysis": {
         "cost": "medium",
         "category": "analysis",
-        "needs_model": True,
         "rendering": "raw",
         "tier": "slow",
     },
     "ivy_status": {
         "cost": "low",
         "category": "analysis",
-        "needs_model": False,
         "local_only": True,
         "rendering": "raw",
         "tier": "instant",
@@ -119,88 +112,66 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
     "ivy_index": {
         "cost": "high",
         "category": "analysis",
-        "needs_model": False,
         "rendering": "raw",
         "tier": "blocking",
     },
     "ivy_coverage": {
         "cost": "high",
         "category": "traceability",
-        "needs_model": True,
         "rendering": "hook",
         "tier": "slow",
     },
     "ivy_extract_requirements": {
         "cost": "low",
         "category": "traceability",
-        "needs_model": False,
         "rendering": "raw",
         "tier": "fast",
     },
     "ivy_manifest": {
         "cost": "medium",
         "category": "traceability",
-        "needs_model": False,
         "rendering": "raw",
         "tier": "fast",
     },
-    # needs_model is False: ivy_readback reads source, requirement manifests
-    # and readbacks.json, never the semantic model. Marking it True would make
-    # _check_model_readiness return INCOMPLETE while the model builds, for a
-    # tool that would have succeeded.
     "ivy_readback": {
         "cost": "medium",
         "category": "traceability",
-        "needs_model": False,
         "rendering": "raw",
         "tier": "fast",
     },
-    # needs_model is False despite ivy_search reading the requirement graph:
-    # _check_model_readiness gates on ctx.semantic_model, a different object.
-    # _build_requirement_graph takes no semantic model -- it *populates* one
-    # via populate_semantic_model_fn, which no-ops while the model is None.
-    # So the corpus is readable before the model is, and marking this True
-    # would return INCOMPLETE for a tool that would have succeeded. The real
-    # guard is the handler's own `graph is None` branch.
     "ivy_search": {
         "cost": "low",
         "category": "analysis",
-        "needs_model": False,
         "rendering": "raw",
         "tier": "fast",
     },
     "ivy_visualize": {
         "cost": "medium",
         "category": "visualization",
-        "needs_model": True,
         "rendering": "raw",
         "tier": "fast",
     },
     "ivy_patterns": {
         "cost": "medium",
         "category": "patterns",
-        "needs_model": False,
         "rendering": "raw",
         "tier": "fast",
     },
     "ivy_quality": {
         "cost": "medium",
         "category": "quality",
-        "needs_model": True,
         "rendering": "hook",
         "tier": "slow",
     },
     "ivy_propagation": {
         "cost": "medium",
         "category": "propagation",
-        "needs_model": True,
         "rendering": "raw",
         "tier": "slow",
     },
     "ivy_rfc": {
         "cost": "low",
         "category": "rfc",
-        "needs_model": False,
         "local_only": True,
         "rendering": "raw",
         "tier": "fast",
@@ -208,7 +179,6 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
     "ivy_workspace": {
         "cost": "low",
         "category": "workspace",
-        "needs_model": False,
         "local_only": True,
         "rendering": "raw",
         "tier": "instant",
@@ -216,7 +186,6 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
     "ivy_workflow_state": {
         "cost": "low",
         "category": "workflow",
-        "needs_model": False,
         "local_only": True,
         "rendering": "raw",
         "tier": "instant",
@@ -224,7 +193,6 @@ _TOOL_METADATA: dict[str, dict[str, Any]] = {
     "ivy_iut_test": {
         "cost": "high",
         "category": "testing",
-        "needs_model": False,
         "rendering": "raw",
         "tier": "blocking",
         "install_gate": "refuse",
@@ -261,32 +229,6 @@ def queued_waiting_for(status: dict) -> str:
         return "the stored-index load"
     behind = status.get("behind")
     return f"the {behind} build" if behind else "the build lock"
-
-
-def _model_not_ready_response(tool_name: str, status: dict | None = None) -> dict:
-    """Return a structured dict when the semantic model is still building or queued.
-
-    Args:
-        tool_name: The tool being refused.
-        status: The model's ``get_model_status()``; a ``queued`` one is
-            worded as waiting for the build it is queued behind.
-    """
-    if status is not None and status.get("state") == "queued":
-        state_line = (
-            f"Model build is queued, waiting for {queued_waiting_for(status)}. "
-        )
-    else:
-        state_line = "Model is still building (~30s remaining). "
-    return {
-        "success": False,
-        "tool": tool_name,
-        "message": (
-            state_line
-            + "Use ivy_diagnostics(mode='structural') for immediate results, "
-            "or retry this tool in 30 seconds."
-        ),
-        "retry_after_seconds": 30,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -1138,37 +1080,6 @@ class _DelegationRecord:
         )
 
 
-def _check_model_readiness(ctx: Any, tool_name: str) -> dict | None:
-    """Return an early-exit error if the tool needs a model that isn't ready.
-
-    Returns ``None`` when the tool can proceed.
-    """
-    meta = _TOOL_METADATA.get(tool_name, {})
-    if not meta.get("needs_model"):
-        return None
-    if ctx is None or not hasattr(ctx, "semantic_model"):
-        return None
-    if ctx.semantic_model is None:
-        status = ctx.get_model_status()
-        if status.get("state") in ("pending", "building", "queued"):
-            logger.info(
-                "[TOOL-SKIP] %s: model not ready (state=%s)",
-                tool_name,
-                status.get("state"),
-            )
-            # The model is building, or queued behind another build, and the
-            # response says so: "retry this tool in 30 seconds". Waiting is the
-            # action, so this is INCOMPLETE, not an environment fault to go
-            # repair. ERROR belongs to a build that already failed -- see
-            # model_unavailable_response.
-            return _error_result(
-                _model_not_ready_response(tool_name, status),
-                status=_outcome.INCOMPLETE,
-                reason="still_computing",
-            )
-    return None
-
-
 def _check_ivy_install(tool_name: str) -> tuple[CallToolResult | None, str | None]:
     """Apply *tool_name*'s Ivy-install gate against this process's record.
 
@@ -1632,13 +1543,8 @@ def safe_tool(_fn=None, *, ctx=None):
             if sidecar_result is not None:
                 return sidecar_result
 
-            # --- Model readiness pre-check ---
             from ivy_lsp.infra.config import get_config
             from ivy_lsp.infra.observability import get_session_logger
-
-            model_err = _check_model_readiness(ctx, tool_name)
-            if model_err is not None:
-                return model_err
 
             # --- Ivy install gate (after delegation: this process's record) ---
             install_refusal, install_warning = _check_ivy_install(tool_name)
@@ -1951,11 +1857,9 @@ def safe_tool(_fn=None, *, ctx=None):
             "tool_phase": tool_phase,
             "in_flight": in_flight,
             "_TOOL_METADATA": _TOOL_METADATA,
-            "_model_not_ready_response": _model_not_ready_response,
             "_try_sidecar_delegation": _try_sidecar_delegation,
             "_runner_deadline": _runner_deadline,
             "_render_timeout": _render_timeout,
-            "_check_model_readiness": _check_model_readiness,
             "_check_ivy_install": _check_ivy_install,
             "_attach_install_warning": _attach_install_warning,
             "_with_install_warning": _with_install_warning,

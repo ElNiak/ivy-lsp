@@ -200,6 +200,5 @@ class TestToolMetadataRegistration:
         meta = get_tool_metadata("ivy_rfc")
         assert meta, "ivy_rfc not registered"
         assert meta["category"] == "rfc"
-        assert meta["needs_model"] is False
         assert meta["rendering"] == "raw"
         assert meta["tier"] == "fast"

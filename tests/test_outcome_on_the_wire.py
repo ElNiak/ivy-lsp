@@ -15,7 +15,8 @@ import asyncio
 import pytest
 
 from ivy_lsp.mcp import outcome as oc
-from ivy_lsp.mcp.tools import _check_model_readiness, safe_tool
+from ivy_lsp.mcp.context import ToolContext
+from ivy_lsp.mcp.tools import safe_tool
 from ivy_lsp.mcp.tools._helpers import model_unavailable_response
 
 
@@ -29,7 +30,6 @@ class _StubContext:
 
     def __init__(self, state, **extra):
         self._status = {"state": state, **extra}
-        self.semantic_model = None
 
     def get_model_status(self):
         return dict(self._status)
@@ -149,22 +149,32 @@ def test_the_unavailable_outcome_survives_to_structured_content(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 2d-3: the decorator's readiness gate
+# 2d-3: a model-needing tool answers in its own handler's words
 # ---------------------------------------------------------------------------
 
 
-def test_the_readiness_gate_says_wait_not_repair():
-    """``_model_not_ready_response`` reads "retry this tool in 30 seconds".
+def test_a_tool_that_needs_the_model_answers_in_its_handlers_words(
+    tmp_path, monkeypatch
+):
+    """Through ``safe_tool`` with the context the server builds, mid-build.
 
-    Task 2b typed this call site ERROR/model_not_ready on a wrong instruction.
-    The model is building; the action is to wait, not to repair anything.
+    A ``ToolContext`` carries no semantic model of its own: a tool asks
+    ``get_model_status()`` and its handler answers. So ``ivy_coverage`` called
+    while the model builds reaches its handler, and the reply is the handler's
+    ``model_unavailable_response``, with nothing in front of it.
     """
-    res = _check_model_readiness(_StubContext("building"), "ivy_coverage")
-    assert res is not None
-    out = res.structuredContent["outcome"]
+    monkeypatch.delenv("IVY_LSP_RAW_JSON", raising=False)
+    ctx = ToolContext(root=str(tmp_path))
+    ctx.get_model_status = lambda: {"state": "building"}
+
+    @safe_tool(ctx=ctx)
+    async def ivy_coverage():
+        return model_unavailable_response(ctx, tool="ivy_coverage")
+
+    data = _call(ivy_coverage).structuredContent
+    assert data["message"] == "Semantic model is currently building"
+    out = data["outcome"]
     assert out["tool"] == "ivy_coverage"
     assert out["status"] == oc.INCOMPLETE
     assert out["reason"] == "still_computing"
-    assert out["partial"] is True
-    assert oc.next_action(out["status"]) == "retry_with_budget"
     oc.validate(out)
