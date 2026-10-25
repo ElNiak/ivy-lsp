@@ -6,7 +6,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from ivy_lsp.core.indexer.include_resolver import is_excluded_path
 from ivy_lsp.core.patterns import INCLUDE_RE
@@ -161,13 +161,55 @@ def files_honouring_exclude_paths(ctx: Any) -> list[str]:
     Returns:
         Root-relative paths of the discovered files outside every excluded path.
     """
+    return [rel for rel, _ in _discovered_honouring_exclude_paths(ctx)]
+
+
+def _discovered_honouring_exclude_paths(ctx: Any) -> list[tuple[str, str]]:
+    """Pair each discovered file outside ``exclude_paths`` with its absolute path.
+
+    Args:
+        ctx: A tool context, as :func:`files_honouring_exclude_paths` takes.
+
+    Returns:
+        ``(root-relative, absolute)`` pairs in discovery order. The absolute
+        path is discovery's own when it is absolute (sidecar discovery), else
+        the root-relative one joined to the root (standalone discovery).
+    """
     getter = getattr(ctx, "get_exclude_paths", None)
     excludes = tuple(getter()) if callable(getter) else ()
-    return [
-        rel
-        for rel in (root_relative(ctx.root, p) for p in ctx.find_ivy_files(ctx.root))
-        if not is_excluded_path(rel, excludes)
-    ]
+    pairs = []
+    for path in ctx.find_ivy_files(ctx.root):
+        rel = root_relative(ctx.root, path)
+        if not is_excluded_path(rel, excludes):
+            absolute = path if os.path.isabs(path) else os.path.join(ctx.root, path)
+            pairs.append((rel, absolute))
+    return pairs
+
+
+def workspace_members(ctx: Any, paths: Iterable[str]) -> tuple[str, ...]:
+    """Keep the given paths that are workspace files.
+
+    The workspace files are every ``.ivy`` file the include resolver finds,
+    unnarrowed by an active workspace; a standard-library file is never one.
+    A context with no resolver reads its own discovery instead. Both sides
+    are compared by real path, so a path given through a symlink is kept.
+
+    Args:
+        ctx: A tool context with ``root``, ``include_resolver`` and
+            ``find_ivy_files``.
+        paths: Absolute paths, in any path form.
+
+    Returns:
+        The given paths that are workspace files, as given and in their order.
+    """
+    resolver = getattr(ctx, "include_resolver", None)
+    if resolver is not None:
+        discovered = resolver.find_all_ivy_files()
+    else:
+        discovered = ctx.find_ivy_files(ctx.root)
+    # Standalone discovery is root-relative; joining leaves an absolute path as is.
+    members = {os.path.realpath(os.path.join(ctx.root, p)) for p in discovered}
+    return tuple(p for p in paths if os.path.realpath(p) in members)
 
 
 def protocol_files_or_no_match(
@@ -660,22 +702,29 @@ class ScopeRead:
         holds: Whether an item's own absolute file is among the files read, or
             None for the whole model, which keeps every item -- including one
             whose file is empty -- rather than the discovered files only.
+        workspace_files: The absolute workspace files the reading holds (see
+            :func:`workspace_members`): the discovered files outside
+            ``exclude_paths`` for the whole model, those beneath a directory,
+            the workspace files of a test scope -- never its standard-library
+            files, which ``reading["files"]`` still counts -- and one file
+            when it is a workspace file.
     """
 
     reading: dict
     holds: Callable[[str], bool] | None
+    workspace_files: tuple[str, ...] = ()
 
     @property
     def is_test_scope(self) -> bool:
         """Whether the path was read as a test's test scope."""
         return self.reading["read_as"] == "test_scope"
 
-    def keep(self, items: list, file_attr: str = "file") -> list:
+    def keep(self, items: list) -> list:
         """Keep the items whose file the reading holds.
 
         Args:
-            items: The items to keep or drop, each naming its file.
-            file_attr: The item attribute holding its absolute file path.
+            items: The items to keep or drop, each naming its absolute file
+                in ``file``.
 
         Returns:
             A new list of the kept items, in their order; every item when
@@ -683,7 +732,7 @@ class ScopeRead:
         """
         if self.holds is None:
             return list(items)
-        return [a for a in items if self.holds(getattr(a, file_attr))]
+        return [a for a in items if self.holds(a.file)]
 
 
 async def read_scope(
@@ -731,11 +780,9 @@ async def read_scope(
         validation, or the refusal, which carries its outcome.
     """
     if not relative_path:
+        discovered = tuple(path for _, path in _discovered_honouring_exclude_paths(ctx))
         return ScopeRead(
-            _scope_reading(
-                None, "whole_model", len(files_honouring_exclude_paths(ctx))
-            ),
-            None,
+            _scope_reading(None, "whole_model", len(discovered)), None, discovered
         )
 
     try:
@@ -745,11 +792,11 @@ async def read_scope(
 
     if os.path.isdir(abs_path):
         prefix = abs_path.rstrip(os.sep) + os.sep
+        beneath = tuple(_discovered_beneath(ctx, abs_path))
         return ScopeRead(
-            _scope_reading(
-                relative_path, "directory", _discovered_beneath(ctx, abs_path)
-            ),
+            _scope_reading(relative_path, "directory", len(beneath)),
             lambda f: f.startswith(prefix),
+            beneath,
         )
 
     graph = await ctx.get_req_graph()
@@ -760,6 +807,7 @@ async def read_scope(
         return ScopeRead(
             _scope_reading(relative_path, "test_scope", len(closure)),
             closure.__contains__,
+            workspace_members(ctx, sorted(closure)),
         )
 
     from ivy_lsp.core.indexer.scope_manager import placed_as_test_in_workspace
@@ -767,39 +815,11 @@ async def read_scope(
     if placed_as_test_in_workspace(ctx.root, abs_path):
         return _no_test_scope(tool, relative_path, _missing_test_scope_cause(graph))
 
-    return ScopeRead(_scope_reading(relative_path, "file", 1), lambda f: f == abs_path)
-
-
-async def apply_scope_filter(
-    items: list,
-    *,
-    relative_path: str | None = None,
-    ctx: Any,
-    tool: str,
-    file_attr: str = "file",
-) -> tuple[list, dict] | dict:
-    """Keep the items in one scope, and say how ``relative_path`` was read.
-
-    The path is read with :func:`read_scope`, and the items its reading holds
-    are kept.
-
-    Args:
-        items: The items to keep or drop, each naming its file.
-        relative_path: The path to read, relative to the workspace root, or
-            None for the whole model.
-        ctx: A tool context, as :func:`read_scope` takes.
-        tool: The calling tool's bare name, for the refusal's outcome.
-        file_attr: The item attribute holding its absolute file path.
-
-    Returns:
-        ``(kept, scope_reading)``, where ``scope_reading`` is the reading
-        :func:`read_scope` names. Or the ``error_response`` dict it returns: a
-        path that fails validation, or the refusal, which carries its outcome.
-    """
-    read = await read_scope(relative_path, ctx=ctx, tool=tool)
-    if isinstance(read, dict):
-        return read
-    return read.keep(items, file_attr), read.reading
+    return ScopeRead(
+        _scope_reading(relative_path, "file", 1),
+        lambda f: f == abs_path,
+        workspace_members(ctx, [abs_path]),
+    )
 
 
 def _scope_reading(path: str | None, read_as: str, files: int) -> dict:
@@ -807,20 +827,24 @@ def _scope_reading(path: str | None, read_as: str, files: int) -> dict:
     return {"path": path, "read_as": read_as, "files": files}
 
 
-def _discovered_beneath(ctx: Any, abs_dir: str) -> int:
-    """Count the discovered ``.ivy`` files beneath *abs_dir*.
+def _discovered_beneath(ctx: Any, abs_dir: str) -> list[str]:
+    """List the discovered ``.ivy`` files beneath *abs_dir*, as absolute paths.
 
     Args:
         ctx: A tool context, as :func:`files_honouring_exclude_paths` takes.
         abs_dir: An absolute directory under the workspace root.
 
     Returns:
-        How many of the files :func:`files_honouring_exclude_paths` lists lie
-        beneath it.
+        The files :func:`files_honouring_exclude_paths` lists that lie beneath
+        it, in discovery order.
     """
     rel = os.path.relpath(abs_dir, os.path.realpath(ctx.root))
     prefix = rel.rstrip(os.sep) + os.sep
-    return sum(1 for f in files_honouring_exclude_paths(ctx) if f.startswith(prefix))
+    return [
+        path
+        for f, path in _discovered_honouring_exclude_paths(ctx)
+        if f.startswith(prefix)
+    ]
 
 
 def _missing_test_scope_cause(graph: Any) -> str:

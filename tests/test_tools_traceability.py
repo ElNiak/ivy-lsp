@@ -1114,3 +1114,170 @@ class TestNoRfcTagWarningStatesWhatWasRead:
         warnings = data.get("warnings", [])
         assert NO_RFC_TAG_WARNING in warnings
         assert not any("ivy_index" in w for w in warnings)
+
+
+def _app_with_record(root: Path, record):
+    """Run ``start_mcp`` over *root*, its tool context reading *record*."""
+    from unittest.mock import patch
+
+    from ivy_lsp.mcp import startup
+
+    seen = []
+    real = startup.create_mcp_app
+
+    def capture(ctx):
+        seen.append(ctx)
+        return real(ctx)
+
+    with patch.object(startup, "create_mcp_app", side_effect=capture):
+        app = startup.start_mcp(workspace_root=str(root), _return_app=True)
+    (ctx,) = seen
+    ctx.read_analysis_record = record
+    return app
+
+
+def _record_analysing_none(files, tier):
+    files = list(files)
+    return {"of": len(files), "unanalysed": files, "phase": "idle", "bulk_pass": None}
+
+
+def _record_analysing_all(files, tier):
+    files = list(files)
+    return {"of": len(files), "unanalysed": [], "phase": "idle", "bulk_pass": None}
+
+
+class TestTheStdioProcessReadsItsWholeModel:
+    """The stdio MCP process builds its model whole: every reply is complete."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", COVERAGE_MODES)
+    async def test_every_mode_reads_every_workspace_file_analysed(
+        self, annotated_workspace, mode
+    ):
+        data = await _coverage(
+            get_mcp_app(workspace_root=str(annotated_workspace)), mode
+        )
+
+        assert data["analysed"] == {"files": 2, "of": 2}
+        assert not any("analys" in w for w in data.get("warnings", []))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode,total_key", [("stats", "total"), ("matrix", "total_requirements")]
+    )
+    async def test_the_outcome_is_the_one_read_without_the_record(
+        self, annotated_workspace, mode, total_key
+    ):
+        from ivy_lsp.mcp import outcome as oc
+
+        data = await _coverage(
+            get_mcp_app(workspace_root=str(annotated_workspace)), mode
+        )
+
+        bare = {k: v for k, v in data.items() if k not in ("analysed", "outcome")}
+        expected = oc.compute_coverage_outcome({**bare, "total": data[total_key]})
+        assert data["outcome"] == expected
+        assert data["outcome"]["status"] == oc.PASS
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["gaps", "diff"])
+    async def test_gaps_and_diff_answer_no_outcome_of_their_own(
+        self, annotated_workspace, mode
+    ):
+        data = await _coverage(
+            get_mcp_app(workspace_root=str(annotated_workspace)), mode
+        )
+
+        # The handler's reply carries none; safe_tool stamps its default later.
+        assert "outcome" not in data
+        assert data["analysed"] == {"files": 2, "of": 2}
+
+
+class TestAPathScopeNotAnalysedIsNeverEmpty:
+    """A path whose files are not analysed yet holds no tag the model read."""
+
+    @pytest.mark.asyncio
+    async def test_unanalysed_it_is_incomplete_and_no_empty_scope(
+        self, annotated_workspace
+    ):
+        from ivy_lsp.mcp import outcome as oc
+
+        app = _app_with_record(annotated_workspace, _record_analysing_none)
+
+        result = await app.call_tool(
+            "ivy_coverage", {"mode": "stats", "relative_path": "types.ivy"}
+        )
+        data = json.loads(extract_text(result))
+
+        assert (data["outcome"]["status"], data["outcome"]["reason"]) == (
+            oc.INCOMPLETE,
+            "still_computing",
+        )
+        assert "empty_scope" not in data
+        assert data["analysed"] == {"files": 0, "of": 1}
+
+    @pytest.mark.asyncio
+    async def test_analysed_with_no_rfc_tag_it_is_an_empty_scope(
+        self, annotated_workspace
+    ):
+        from ivy_lsp.mcp import outcome as oc
+
+        app = _app_with_record(annotated_workspace, _record_analysing_all)
+
+        result = await app.call_tool(
+            "ivy_coverage", {"mode": "stats", "relative_path": "types.ivy"}
+        )
+        data = json.loads(extract_text(result))
+
+        assert data["empty_scope"] is True
+        assert (data["outcome"]["status"], data["outcome"]["reason"]) == (
+            oc.VACUOUS,
+            "empty_scope",
+        )
+        assert data["analysed"] == {"files": 1, "of": 1}
+
+
+_ANALYSED_ROW = "**Analysed files**: 1 of 3"
+
+
+class TestTheMarkdownNamesTheAnalysedFiles:
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {"total": 2, "covered": 1, "coverage_percent": 50.0},
+            {"matrix": [], "total_requirements": 2, "covered": 1, "uncovered": 1},
+            {"uncoveredRfcRequirements": [], "summary": {"totalRfcReqs": 2}},
+        ],
+        ids=["stats", "matrix", "gaps"],
+    )
+    @pytest.mark.parametrize(
+        "files, rows", [(1, 1), (3, 0)], ids=["window", "complete"]
+    )
+    def test_one_row_while_files_are_not_analysed(self, data, files, rows):
+        from ivy_lsp.mcp.tools.formatters import format_tool_result
+
+        text = format_tool_result(
+            "ivy_coverage", {**data, "analysed": {"files": files, "of": 3}}
+        )
+
+        assert text.count("**Analysed files**") == rows
+        assert text.count(_ANALYSED_ROW) == rows
+
+    def test_a_complete_diff_shows_its_baseline_and_no_row(self):
+        from ivy_lsp.mcp.tools.formatters import format_tool_result
+
+        text = format_tool_result(
+            "ivy_coverage",
+            {
+                "delta_direction": "unchanged",
+                "delta_percent": 0.0,
+                "baseline_coverage_percent": 50.0,
+                "current_coverage_percent": 50.0,
+                "summary": "Coverage unchanged by 0.0% (no changes)",
+                "analysed": {"files": 3, "of": 3},
+            },
+        )
+
+        assert "## Coverage Diff: unchanged" in text
+        assert "**Baseline**: 50.0%" in text
+        assert "Analysed files" not in text

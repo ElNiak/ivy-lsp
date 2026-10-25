@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from ivy_lsp.infra.utils.ivy_output import find_ivy_files
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.tools import verification
@@ -110,6 +111,11 @@ def _register(tmp_path, *, probe_cache=None, isolates=(), source="#lang ivy1.7\n
 
         ctx.get_model = _get_model
         ctx.get_model_status = lambda: {"state": "ready"}
+        # The MCP process's discovery, which isolate detection reads to know
+        # the workspace files (the dataclass default takes no root); the
+        # default analysis record answers every file analysed, as that
+        # process's is.
+        ctx.find_ivy_files = find_ivy_files
     mcp = _FakeMcp()
     if probe_cache is None:
         verification.register_verification_tools(mcp, ctx)

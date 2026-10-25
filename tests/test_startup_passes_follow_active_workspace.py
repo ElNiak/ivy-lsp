@@ -21,10 +21,16 @@ from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
+from ivy_lsp.core.adapters.null_adapter import (
+    NullAstEnrichmentAdapter,
+    NullCompilerAdapter,
+)
 from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
+from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
+from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.workspace.active_workspace import ActiveWorkspace, selection_file_path
 from ivy_lsp.core.workspace.context import WorkspaceContext
 from ivy_lsp.core.workspace.detection import WorkspaceConfig, WorkspaceLayer
@@ -502,6 +508,144 @@ def test_recompile_all_compiles_the_test_entry_points_only(layered):
     assert reply["testFileCount"] == 2
     handed = host.analysis_pipeline.run_bulk_tier3.call_args.args[0]
     assert sorted(handed) == layered.paths(*_APT_ENTRY_POINTS)
+
+
+class _SucceedingParser:
+    """The pipeline's parser: every parse succeeds."""
+
+    def parse(self, source: str, filepath: str) -> SimpleNamespace:
+        return SimpleNamespace(success=True, ast=None, errors=[])
+
+
+def _pipeline(model: Optional[SemanticModel] = None, graph_provider=None):
+    return AnalysisPipeline(
+        model if model is not None else SemanticModel(),
+        _SucceedingParser(),
+        NullAstEnrichmentAdapter(),
+        NullCompilerAdapter(),
+        graph_provider=graph_provider,
+    )
+
+
+@pytest.mark.parametrize("group", [None, "apt"])
+def test_the_bulk_analysis_of_the_covered_files_gives_every_one_tier_1(layered, group):
+    """A covered file no test scope includes gets Tier 1, and no Tier 2."""
+    if group is not None:
+        layered.activate(group)
+    indexer = layered.indexer()
+    pipeline = _pipeline(graph_provider=lambda: indexer.requirement_graph)
+    covered = indexer.covered_files()
+    graph = indexer.requirement_graph
+    unscoped = [f for f in covered if not graph.get_tests_for_file(f)]
+    assert layered.files["apt_orphan"] in unscoped
+
+    pipeline.run_bulk_t1_t2(covered)
+
+    assert pipeline.unanalysed_files(covered, 1) == []
+    assert pipeline.unanalysed_files(covered, 2) == unscoped
+
+
+# -- A stored-index start -----------------------------------------------------
+
+
+_TAGGED = "#lang ivy1.7\nrequire x; # [rfc9000:4.1]\n"
+
+
+def _stored(protocol_dir: Path, model, own: List[str], foreign: List[str] = ()):
+    """A loaded protocol index whose manifest lists *own* and *foreign* files."""
+    return SimpleNamespace(
+        index_dir=str(protocol_dir / ".ivy-index"),
+        manifest={
+            "files": {rel: {} for rel in own},
+            "foreign_files": {rel: {} for rel in foreign},
+        },
+        symbols={},
+        includes=SimpleNamespace(to_edges=dict),
+        exports={},
+        requirement_graph=None,
+        semantic_model=model,
+    )
+
+
+def _rows_for(*paths: str) -> SemanticModel:
+    """A stored semantic model holding one tagged row in each of *paths*."""
+    model = SemanticModel()
+    builder = _pipeline(model)
+    for path in paths:
+        builder.run_tier1(_TAGGED, path)
+    return model
+
+
+def test_a_stored_index_start_marks_every_file_its_own_manifest_lists(tmp_path, caplog):
+    protocol_dir = tmp_path / "protocol-testing" / "quic"
+    tagged = str(protocol_dir / "quic_stack" / "quic_frame.ivy")
+    untagged = str(protocol_dir / "quic_stack" / "quic_types.ivy")
+    stored = _stored(
+        protocol_dir,
+        _rows_for(tagged),
+        ["quic_stack/quic_frame.ivy", "quic_stack/./quic_types.ivy"],
+    )
+    assert untagged not in stored.semantic_model.files
+    pipeline = _pipeline()
+    caplog.set_level(logging.INFO)
+
+    populate_from_offline_index(
+        SimpleNamespace(protocol_indexes={"quic": stored}), MagicMock(), pipeline
+    )
+
+    assert pipeline.unanalysed_files([tagged, untagged], 1) == []
+    assert pipeline.unanalysed_files([tagged, untagged], 2) == []
+    marked = [
+        r.getMessage()
+        for r in caplog.records
+        if "tracking_sets_prepopulated" in r.getMessage()
+    ]
+    assert len(marked) == 1
+    assert "tracking sets with 2 cached files" in marked[0]
+    assert '"cached_files": 2' in marked[0]
+
+
+def test_a_stored_index_start_marks_no_file_of_its_foreign_files(tmp_path):
+    protocol_dir = tmp_path / "protocol-testing" / "apt"
+    own = str(protocol_dir / "apt_stack" / "apt_model.ivy")
+    foreign = str(tmp_path / "protocol-testing" / "quic" / "quic_types.ivy")
+    stored = _stored(
+        protocol_dir,
+        _rows_for(own),
+        ["apt_stack/apt_model.ivy"],
+        foreign=["../quic/quic_types.ivy"],
+    )
+    pipeline = _pipeline()
+
+    populate_from_offline_index(
+        SimpleNamespace(protocol_indexes={"apt": stored}), MagicMock(), pipeline
+    )
+
+    assert pipeline.unanalysed_files([own, foreign], 1) == [foreign]
+
+
+def test_a_protocol_whose_stored_model_failed_to_merge_marks_nothing(tmp_path):
+    quic_dir = tmp_path / "protocol-testing" / "quic"
+    apt_dir = tmp_path / "protocol-testing" / "apt"
+    quic_file = str(quic_dir / "quic_types.ivy")
+    apt_file = str(apt_dir / "apt_model.ivy")
+    apt_untagged = str(apt_dir / "apt_entry.ivy")
+    # A model a merge cannot read: it holds a file but none of a model's rows.
+    unmergeable = SimpleNamespace(files={apt_file})
+    indexes = {
+        "quic": _stored(quic_dir, _rows_for(quic_file), ["quic_types.ivy"]),
+        "apt": _stored(apt_dir, unmergeable, ["apt_model.ivy", "apt_entry.ivy"]),
+    }
+    pipeline = _pipeline()
+
+    populate_from_offline_index(
+        SimpleNamespace(protocol_indexes=indexes), MagicMock(), pipeline
+    )
+
+    assert pipeline.unanalysed_files([quic_file, apt_file, apt_untagged], 1) == [
+        apt_file,
+        apt_untagged,
+    ]
 
 
 # -- The selection reaches the resolver ---------------------------------------

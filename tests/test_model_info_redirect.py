@@ -22,6 +22,7 @@ from ivy_lsp.core.analysis.test_scope import (  # noqa: E402
     ScopedRequirementModel,
     TestScope,
 )
+from ivy_lsp.infra.utils.ivy_output import find_ivy_files  # noqa: E402
 from ivy_lsp.mcp.context import ToolContext  # noqa: E402
 from ivy_lsp.mcp.tools import verification  # noqa: E402
 from ivy_lsp.mcp.tools.formatters.verification import (  # noqa: E402
@@ -312,6 +313,9 @@ async def test_detect_isolates_warns_on_a_path_it_cannot_read(tmp_path, caplog):
 
     model = _Model()
     ctx = ToolContext(root=str(tmp_path))
+    # The MCP process's discovery (the dataclass default takes no root); the
+    # default analysis record answers every file analysed, as that process's is.
+    ctx.find_ivy_files = find_ivy_files
     ctx.get_model_status = lambda: {"state": "ready"}
 
     async def _get_model():

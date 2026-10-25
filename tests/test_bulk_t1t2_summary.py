@@ -16,6 +16,7 @@ from ivy_lsp.core.adapters.null_adapter import (
     NullAstEnrichmentAdapter,
     NullCompilerAdapter,
 )
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel, TestScope
 from ivy_lsp.core.parsing.parser_session import ParseResult
 from ivy_lsp.core.semantic import analysis_pipeline as ap
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
@@ -291,6 +292,7 @@ def test_exactly_one_milestone_record_message_rendered_from_data(caplog):
     ):
         assert key in data
     assert (data["total"], data["t1_completed"], data["t2_completed"]) == (2, 2, 1)
+    assert data["t2_total"] == 2
     assert data["by_cause"] == {"parse_error": 1}
     assert isinstance(data["duration_s"], float)
     assert rec["message"] == (
@@ -315,11 +317,47 @@ def test_record_is_info_when_nothing_failed():
     )
 
 
+def test_a_clean_pass_counts_t2_over_the_files_in_a_test_scope():
+    """Files outside every test scope get no T2, and are not counted as missing it."""
+    with tempfile.TemporaryDirectory() as d:
+        scoped = [_write(d, "in0.ivy"), _write(d, "in1.ivy")]
+        unscoped = [_write(d, "out0.ivy"), _write(d, "out1.ivy")]
+        graph = ScopedRequirementModel()
+        for test_file in scoped:
+            graph.register_test_scope(
+                TestScope(
+                    test_file=test_file,
+                    include_closure=frozenset([test_file]),
+                    exported_actions=frozenset(),
+                    imported_actions=frozenset(),
+                    tester_role="client",
+                    kind="entry_point",
+                )
+            )
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=_Parser(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+            graph_provider=lambda: graph,
+        )
+        result, calls = _capture_bulk_record(pipeline, scoped + unscoped)
+
+    data = calls[0]["data"]
+    assert (data["total"], data["t2_total"], data["t2_completed"]) == (4, 2, 2)
+    assert result.t2_total == 2
+    assert calls[0]["level"] == logging.INFO
+    assert calls[0]["message"] == (
+        "Bulk analysis finished: T1 4/4, T2 2/2, 0 errors, cancelled=False"
+    )
+
+
 def test_t2_not_requested_renders_not_attempted():
     with tempfile.TemporaryDirectory() as d:
         paths = [_write(d, "a.ivy")]
         _, calls = _capture_bulk_record(_pipeline(), paths, include_t2=False)
 
+    assert calls[0]["data"]["t2_total"] == 0
     assert calls[0]["message"] == (
         "Bulk analysis finished: T1 1/1, T2 not attempted, 0 errors, cancelled=False"
     )

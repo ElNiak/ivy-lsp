@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set
 
 from ivy_lsp.infra.observability import LogCategory, LogEvent, StructuredLogAdapter
 
@@ -47,6 +47,27 @@ def _stored_row_digests(proto_idx: Any) -> Dict[str, str]:
         if digest:
             digests[filepath] = digest
     return digests
+
+
+def _own_built_files(proto_idx: Any) -> Set[str]:
+    """Return the files a protocol index's build read, as absolute paths.
+
+    Every file the manifest's own ``files`` map lists, joined to the
+    protocol's directory and normalised (the form its include edges are
+    loaded under), plus every file its stored model holds rows for. The
+    manifest's ``foreign_files`` are left out.
+
+    Args:
+        proto_idx: A loaded protocol index, with its ``index_dir``, ``manifest``
+            and ``semantic_model``.
+
+    Returns:
+        The files' absolute paths.
+    """
+    protocol_dir = os.path.dirname(proto_idx.index_dir)
+    files_meta = (getattr(proto_idx, "manifest", None) or {}).get("files", {})
+    built = {os.path.normpath(os.path.join(protocol_dir, rel)) for rel in files_meta}
+    return built | set(proto_idx.semantic_model.files)
 
 
 def populate_from_offline_index(
@@ -138,6 +159,10 @@ def populate_from_offline_index(
 
     semantic_model: Any = None
     loaded_model_protocols = 0
+    # Each stored model is built from its own protocol's files only, so the
+    # files its build read are analysed once it merged; a protocol whose
+    # model failed to merge adds none.
+    analysed_files: Set[str] = set()
     for proto_name, proto_idx in frozen_indexes.items():
         if proto_idx.semantic_model is not None:
             if semantic_model is None:
@@ -146,9 +171,11 @@ def populate_from_offline_index(
                 semantic_model = SemanticModel()
                 logger.info("Lazy-initialized SemanticModel for offline cache merge")
             try:
+                built_files = _own_built_files(proto_idx)
                 semantic_model.merge_from(proto_idx.semantic_model)
                 semantic_model.note_stored_rows(_stored_row_digests(proto_idx))
                 loaded_model_protocols += 1
+                analysed_files |= built_files
             except Exception:
                 logger.debug(
                     "Skipping incompatible semantic model for %s",
@@ -169,16 +196,15 @@ def populate_from_offline_index(
             },
         )
         if analysis_pipeline is not None:
-            cached_files = semantic_model.files
-            analysis_pipeline.mark_files_analyzed(cached_files)
+            analysis_pipeline.mark_files_analyzed(analysed_files)
             slog.info(
                 "Pre-populated T1/T2 tracking sets with %d cached files",
-                len(cached_files),
+                len(analysed_files),
                 extra={
                     "event": LogEvent(
                         LogCategory.MILESTONE,
                         "tracking_sets_prepopulated",
-                        {"cached_files": len(cached_files)},
+                        {"cached_files": len(analysed_files)},
                     )
                 },
             )

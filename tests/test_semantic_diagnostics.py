@@ -1,11 +1,20 @@
 """Tests for semantic diagnostics (Task 11)."""
 
 import os
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from ivy_lsp.core.adapters.null_adapter import (
+    NullAstEnrichmentAdapter,
+    NullCompilerAdapter,
+)
+from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement, SymbolNode
 from ivy_lsp.lsp.diagnostics.compute import compute_semantic_diagnostics
+from ivy_lsp.mcp.context import ToolContext
+from tests.helpers.null_parser import NullParserAdapter
 
 
 class TestComputeSemanticDiagnostics:
@@ -187,7 +196,12 @@ def test_repeated_and_integer_ended_rfc_tags_draw_no_duplicate_or_gap():
 
 
 class _ReadyModelContext:
-    """The members ``ivy_diagnostics`` reads for its semantic layer, model ready."""
+    """The members ``ivy_diagnostics`` reads for its semantic layer, model ready.
+
+    It models the stdio MCP process, whose model is built whole: its discovery
+    is the process's walk, and its analysis record is ``ToolContext``'s default,
+    which answers every file analysed.
+    """
 
     def __init__(self, root, model):
         self.root = root
@@ -195,6 +209,14 @@ class _ReadyModelContext:
 
     def validate_path(self, relative_path):
         return os.path.join(self.root, relative_path)
+
+    def find_ivy_files(self, root):
+        from ivy_lsp.infra.utils.ivy_output import find_ivy_files
+
+        return find_ivy_files(root)
+
+    def read_analysis_record(self, files, tier):
+        return ToolContext(root=self.root).read_analysis_record(files, tier)
 
     def make_resolve_callback(self):
         return None
@@ -258,6 +280,175 @@ async def test_the_mcp_semantic_layer_draws_no_hint_for_an_untagged_assertion(
     result = await tools["ivy_diagnostics"].__wrapped__(
         relative_path="x.ivy", mode="full", layers=["semantic"]
     )
+
+    assert result["layer_errors"] == []
+    assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]
+
+
+# ---------------------------------------------------------------------------
+# The MCP semantic layer checks a file's RFC tags only once it is analysed
+# ---------------------------------------------------------------------------
+
+_TAGGED_SOURCE = (
+    "#lang ivy1.7\n"
+    "before send_pkt {\n"
+    "    require y > 0;  # [rfc9000:99.99]\n"
+    "}\n"
+)
+
+
+def _model_with_an_orphaned_tag(path) -> SemanticModel:
+    """A model whose rows for *path* hold one RFC tag no requirement matches."""
+    model = SemanticModel()
+    model.add_node(
+        RfcRequirement(
+            id="rfc9000:4.1",
+            rfc="RFC9000",
+            section="4.1",
+            text="senders MUST NOT...",
+            level="MUST",
+        )
+    )
+    model.add_node(
+        RfcAnnotation(id=f"{path}:2:0", file=str(path), line=2, tags=["rfc9000:99.99"])
+    )
+    return model
+
+
+def _language_server_context(root, model):
+    """A Language Server's sidecar context over *root*, its model ready.
+
+    The server's analysis pipeline starts with nothing on record and its
+    resolver discovers the ``.ivy`` files under *root*.
+
+    Returns:
+        ``(ctx, pipeline)``.
+    """
+    pipeline = AnalysisPipeline(
+        model=SemanticModel(),
+        parser_adapter=NullParserAdapter(),
+        enrichment_adapter=NullAstEnrichmentAdapter(),
+        compiler_adapter=NullCompilerAdapter(),
+    )
+    server = MagicMock()
+    server._indexer = SimpleNamespace(
+        resolver=IncludeResolver(str(root)),
+        _workspace_root=str(root),
+        get_deep_index_progress=lambda: {
+            "running": False,
+            "total_test_files": 0,
+            "completed_test_files": 0,
+            "current_file": None,
+            "started_at": 1.0,
+            "file_status_count": 0,
+            "file_statuses": {},
+        },
+    )
+    server._semantic_model = model
+    server._workspace_context = None
+    server.analysis_pipeline = pipeline
+    return ToolContext.from_lsp_server(server), pipeline
+
+
+async def _semantic_layer(ctx, relative_path) -> dict:
+    """Run ``ivy_diagnostics``' semantic layer alone on *relative_path*."""
+    from ivy_lsp.mcp.tools.diagnostics_tool import register_diagnostic_tools
+
+    tools = {}
+    mcp = MagicMock()
+
+    def capture_tool():
+        def decorator(fn):
+            tools[fn.__name__] = fn
+            return fn
+
+        return decorator
+
+    mcp.tool = capture_tool
+    register_diagnostic_tools(mcp, ctx, dict)
+    return await tools["ivy_diagnostics"].__wrapped__(
+        relative_path=relative_path, mode="full", layers=["semantic"]
+    )
+
+
+async def test_an_unanalysed_workspace_file_is_named_and_its_tags_go_unchecked(
+    tmp_path,
+):
+    """A file the server has not analysed has empty rows: no tag scan reads them."""
+    ivy_file = tmp_path / "x.ivy"
+    ivy_file.write_text(_TAGGED_SOURCE)
+    ctx, _pipeline = _language_server_context(
+        tmp_path, _model_with_an_orphaned_tag(ivy_file)
+    )
+
+    result = await _semantic_layer(ctx, "x.ivy")
+
+    assert result["layer_errors"] == [
+        {
+            "layer": "semantic",
+            "error": (
+                "x.ivy is not analysed yet, so its RFC tags were not checked; "
+                "retry once the server has analysed it (when the file is "
+                "opened, in its background analysis, or at its next start)"
+            ),
+        }
+    ]
+    assert result["diagnostics"] == []
+
+
+async def test_an_analysed_workspace_file_has_its_tags_checked(tmp_path):
+    ivy_file = tmp_path / "x.ivy"
+    ivy_file.write_text(_TAGGED_SOURCE)
+    ctx, pipeline = _language_server_context(
+        tmp_path, _model_with_an_orphaned_tag(ivy_file)
+    )
+    pipeline.run_tier1(_TAGGED_SOURCE, str(ivy_file))
+
+    result = await _semantic_layer(ctx, "x.ivy")
+
+    assert result["layer_errors"] == []
+    assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]
+
+
+async def test_the_mcp_process_context_has_every_file_checked(tmp_path):
+    """The stdio MCP process builds its model whole, so no file waits on it."""
+    from ivy_lsp.infra.utils.ivy_output import find_ivy_files
+
+    ivy_file = tmp_path / "x.ivy"
+    ivy_file.write_text(_TAGGED_SOURCE)
+    model = _model_with_an_orphaned_tag(ivy_file)
+    ctx = ToolContext(root=str(tmp_path), staging_dir=None)
+    walks = []
+
+    def _find(root):
+        walks.append(root)
+        return find_ivy_files(root)
+
+    ctx.find_ivy_files = _find
+    ctx.get_model_status = lambda: {"state": "ready"}
+
+    async def _get_model():
+        return model
+
+    ctx.get_model = _get_model
+
+    result = await _semantic_layer(ctx, "x.ivy")
+
+    assert result["layer_errors"] == []
+    assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]
+    assert walks == [], "a record naming nothing unanalysed needs no walk"
+
+
+async def test_a_file_outside_the_workspace_draws_no_analysis_error(tmp_path):
+    """Only workspace files are analysed, so only they can be waiting on it."""
+    ivy_file = tmp_path / "build" / "x.ivy"
+    ivy_file.parent.mkdir()
+    ivy_file.write_text(_TAGGED_SOURCE)
+    ctx, _pipeline = _language_server_context(
+        tmp_path, _model_with_an_orphaned_tag(ivy_file)
+    )
+
+    result = await _semantic_layer(ctx, "build/x.ivy")
 
     assert result["layer_errors"] == []
     assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]

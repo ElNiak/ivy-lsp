@@ -11,7 +11,7 @@ import logging
 import os
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from ivy_lsp.core.structural_lint import (
     check_commented_out_requires,
@@ -194,7 +194,8 @@ class ToolContext:
     staging_dir: str | None = _StagingDirDescriptor()  # type: ignore[assignment]
 
     # Callable helpers — assigned after construction inside start_mcp()
-    find_ivy_files: Callable[..., list[str]] = field(default=lambda: [])
+    # Takes the root to walk, as every caller passes it; finds nothing.
+    find_ivy_files: Callable[..., list[str]] = field(default=lambda _root=None: [])
     get_model: Callable[..., Any] = field(default=lambda: None)
     get_model_or_none: Callable[..., Any] = field(default=lambda: None)
     get_model_status: Callable[..., dict] = field(
@@ -218,6 +219,21 @@ class ToolContext:
     # always in the stdio MCP process, which holds no open document. A Language
     # Server's sidecar reads its server live (from_lsp_server).
     counted_text_report: Callable[[], dict] = field(default=lambda: {})
+    # Which of the given files the semantic model has analysed through the
+    # given tier, and what the server is doing:
+    # ``{of, unanalysed, phase, bulk_pass}``, where ``phase`` is ``indexing``,
+    # ``analysing`` (``bulk_pass`` then holds the pass's ``completed`` and
+    # ``total``) or ``idle``. The stdio MCP process builds its model whole, so
+    # every file is analysed there; a Language Server's sidecar reads its
+    # server live (from_lsp_server).
+    read_analysis_record: Callable[[Sequence[str], int], dict] = field(
+        default=lambda files, tier: {
+            "of": len(files),
+            "unanalysed": [],
+            "phase": "idle",
+            "bulk_pass": None,
+        }
+    )
 
     # Dedicated thread pool for tool-originated blocking calls.
     # Isolates tool execution from the default pool used by model/graph builders,
@@ -486,10 +502,62 @@ class ToolContext:
                 report["changed_on_disk"] = changed
             return report
 
+        def _deep_index_unfinished(indexer: Any) -> bool:
+            # A re-index runs the deep index again without resetting its
+            # counts, so the running flag is what says a pass is under way;
+            # the counts and the start time cover a pass not yet begun.
+            if indexer is None:
+                return True
+            progress = indexer.get_deep_index_progress()
+            return (
+                progress["running"]
+                or progress["started_at"] is None
+                or progress["completed_test_files"] < progress["total_test_files"]
+            )
+
+        def _read_analysis_record(files: Sequence[str], tier: int) -> dict:
+            # Read live: the sidecar starts before the server's indexer and
+            # pipeline exist. A record that cannot be read never fails the
+            # tool that asked: every file is then unanalysed while indexing,
+            # so nothing claims a file analysed that nothing checked.
+            files = list(files)
+            try:
+                pipeline = getattr(server, "analysis_pipeline", None)
+                if pipeline is None:
+                    unanalysed, state = list(files), {}
+                else:
+                    unanalysed = pipeline.unanalysed_files(files, tier)
+                    state = pipeline.get_pipeline_state()
+                bulk_pass = None
+                if state.get("bulkAnalysisRunning"):
+                    phase = "analysing"
+                    bulk_pass = {
+                        "completed": int(state["bulkAnalysisCompleted"]),
+                        "total": int(state["bulkAnalysisTotal"]),
+                    }
+                elif _deep_index_unfinished(_get_live_indexer()):
+                    phase = "indexing"
+                else:
+                    phase = "idle"
+            except Exception:
+                logger.warning(
+                    "The semantic model's analysis record could not be read; "
+                    "every file is answered unanalysed",
+                    exc_info=True,
+                )
+                unanalysed, phase, bulk_pass = list(files), "indexing", None
+            return {
+                "of": len(files),
+                "unanalysed": unanalysed,
+                "phase": phase,
+                "bulk_pass": bulk_pass,
+            }
+
         ctx.get_model = _get_model
         ctx.get_model_status = _get_model_status
         ctx.get_req_graph = _get_req_graph
         ctx.counted_text_report = _counted_text_report
+        ctx.read_analysis_record = _read_analysis_record
         ctx.get_basename_cache = _get_basename_cache
         # Wire cache invalidation callback for workspace switching
         ctx._basename_cache_invalidate = _basename_cache_obj.invalidate

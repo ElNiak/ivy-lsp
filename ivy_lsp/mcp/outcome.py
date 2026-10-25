@@ -42,7 +42,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "5b74a55f78150db29726fc68c5f440a9bd1ea0309350e210c426c0f8d33e4b54"
+    "6190c06fa825c553d3395a9001e169850855aa6d2b192605d4f6bf2843cbc367"
 )
 
 PASS = "PASS"
@@ -909,6 +909,12 @@ def compute_coverage_outcome(result: dict) -> dict:
     precondition is now INCOMPLETE, whose next_action is ``retry_with_budget``
     rather than the reindex that could not have helped.
 
+    A model fills one analysed file at a time, so a reading taken before it
+    has analysed every file in the scope counts only the files it has. Such a
+    reading is INCOMPLETE however its counts read: a low count is never a
+    PASS and an empty one is never VACUOUS, since the files not yet analysed
+    may hold the very annotations the counts lack.
+
     Args:
         result: The dict the coverage handler returns before formatting.
             ``covered`` is expected to be the *honest* count, with
@@ -960,18 +966,6 @@ def compute_coverage_outcome(result: dict) -> dict:
             )
         )
 
-    if freshness in {"absent", "stale_major"}:
-        return _validated(
-            make(
-                "ivy_coverage",
-                INCOMPLETE,
-                reason="index_stale",
-                detail=f"index is {freshness}; coverage would understate reality",
-                evidence_=evidence("requirements"),
-                freshness=known,
-            )
-        )
-
     covered = result.get("covered", 0)
     total = result.get("total", 0)
     witness = {
@@ -987,6 +981,39 @@ def compute_coverage_outcome(result: dict) -> dict:
         skipped=max(total - covered, 0),
         witness=witness,
     )
+
+    # A model that is still filling has not read every file in the scope, so
+    # none of the readings below -- stale, empty, zero or covered -- can be
+    # made of it yet. The counts stay, as a reading over the analysed files.
+    analysed = result.get("analysed")
+    if isinstance(analysed, dict):
+        files, of = analysed.get("files"), analysed.get("of")
+        if isinstance(files, int) and isinstance(of, int) and files < of:
+            return _validated(
+                make(
+                    "ivy_coverage",
+                    INCOMPLETE,
+                    reason="still_computing",
+                    detail=f"{files} of {of} files in the scope are analysed; "
+                    "the counts read those files only",
+                    evidence_=ev,
+                    partial=is_partial("still_computing"),
+                    freshness=known,
+                )
+            )
+
+    if freshness in {"absent", "stale_major"}:
+        return _validated(
+            make(
+                "ivy_coverage",
+                INCOMPLETE,
+                reason="index_stale",
+                detail=f"index is {freshness}; coverage would understate reality",
+                evidence_=evidence("requirements"),
+                freshness=known,
+            )
+        )
+
     if result.get("empty_scope"):
         # Freshness is beside the point here: an empty scope has nothing for
         # a stale index to have missed, so this stays a fact about the scope.

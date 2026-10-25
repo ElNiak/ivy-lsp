@@ -7,10 +7,12 @@ entry whose include closure could not be fully resolved is allowed to claim.
 """
 
 import inspect
+import logging
 import os
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -19,10 +21,20 @@ if str(IVY_ROOT) not in sys.path:
     sys.path.insert(0, str(IVY_ROOT))
 
 
+from ivy_lsp.core.adapters.null_adapter import (  # noqa: E402
+    NullAstEnrichmentAdapter,
+    NullCompilerAdapter,
+)
+from ivy_lsp.core.indexer.include_resolver import IncludeResolver  # noqa: E402
+from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline  # noqa: E402
+from ivy_lsp.core.semantic.model import SemanticModel  # noqa: E402
 from ivy_lsp.core.verification import detect_isolates_for_file  # noqa: E402,F401
+from ivy_lsp.infra.utils.ivy_output import find_ivy_files  # noqa: E402
 from ivy_lsp.mcp import outcome as _outcome  # noqa: E402
 from ivy_lsp.mcp.context import ToolContext  # noqa: E402
 from ivy_lsp.mcp.tools import verification  # noqa: E402
+from ivy_lsp.mcp.tools.verification_cache import IncludeClosure  # noqa: E402
+from tests.helpers.null_parser import NullParserAdapter  # noqa: E402
 
 pytestmark = pytest.mark.unit
 
@@ -87,6 +99,10 @@ def _register(tmp_path, isolates, source="#lang ivy1.7\n", model_state="ready"):
     model = _FakeModel({abs_path: nodes, os.path.realpath(abs_path): nodes})
 
     ctx = ToolContext(root=str(tmp_path))
+    # The MCP process's discovery, which isolate detection reads to know the
+    # workspace files (the dataclass default takes no root); the default
+    # analysis record answers every file analysed, as that process's is.
+    ctx.find_ivy_files = find_ivy_files
 
     async def _get_model():
         return model
@@ -256,7 +272,9 @@ async def test_an_unbuilt_model_is_never_built_on_the_verify_path(tmp_path):
         ctx, str(tmp_path / "entry.ivy"), closure
     )
 
-    assert names is None, "an unread model must not answer 'declares none'"
+    assert (
+        names is verification.IsolatesUnread.MODEL_NOT_BUILT
+    ), "an unread model must not answer 'declares none'"
     assert built == [], "the verify path built a semantic model"
 
 
@@ -282,6 +300,297 @@ async def test_an_unbuilt_model_degrades_the_fan_out_to_whole_file(tmp_path):
     assert (
         "no isolate is declared" not in reason
     ), "the model was never read, so the file's isolates are unknown"
+
+
+# ---------------------------------------------------------------------------
+# A Language Server's model is read only where it has analysed the closure
+# ---------------------------------------------------------------------------
+
+# A deep index that has finished, as WorkspaceIndexer.get_deep_index_progress
+# gives it: the record, not the phase, is what these tests vary.
+_DEEP_INDEX_FINISHED = {
+    "running": False,
+    "total_test_files": 1,
+    "completed_test_files": 1,
+    "current_file": None,
+    "started_at": 1.0,
+    "file_status_count": 0,
+    "file_statuses": {},
+}
+
+
+def _language_server_closure(tmp_path, isolates_by_file):
+    """A Language Server's sidecar context over an entry and the stack it includes.
+
+    The server's semantic model declares *isolates_by_file* (keyed ``entry`` and
+    ``stack``); its analysis pipeline starts with nothing on record, and its
+    resolver discovers the two files under *tmp_path*.
+
+    Returns:
+        ``(ctx, pipeline, entry, stack)``, the paths as strings.
+    """
+    entry = tmp_path / "entry.ivy"
+    stack = tmp_path / "stack.ivy"
+    entry.write_text("#lang ivy1.7\ninclude stack\n")
+    stack.write_text("#lang ivy1.7\n")
+    nodes_by_file = {}
+    for key, path in (("entry", entry), ("stack", stack)):
+        nodes = [_Node(name, "isolate") for name in isolates_by_file.get(key, [])]
+        nodes_by_file[str(path)] = nodes
+        nodes_by_file[os.path.realpath(path)] = nodes
+    pipeline = AnalysisPipeline(
+        model=SemanticModel(),
+        parser_adapter=NullParserAdapter(),
+        enrichment_adapter=NullAstEnrichmentAdapter(),
+        compiler_adapter=NullCompilerAdapter(),
+    )
+    server = MagicMock()
+    server._indexer = SimpleNamespace(
+        resolver=IncludeResolver(str(tmp_path)),
+        _workspace_root=str(tmp_path),
+        get_deep_index_progress=lambda: dict(_DEEP_INDEX_FINISHED),
+    )
+    server._semantic_model = _FakeModel(nodes_by_file)
+    server._workspace_context = None
+    server.analysis_pipeline = pipeline
+    ctx = ToolContext.from_lsp_server(server)
+    return ctx, pipeline, str(entry), str(stack)
+
+
+async def test_a_closure_member_not_analysed_through_tier_2_is_not_read(
+    tmp_path, caplog
+):
+    """A file the server has not analysed has empty rows, not "no isolate".
+
+    The stack has had Tier 1 only, so its declarations are not in the model
+    yet: reading it would answer for a file nothing has checked.
+    """
+    ctx, pipeline, entry, stack = _language_server_closure(
+        tmp_path, {"stack": ["iso_a"]}
+    )
+    pipeline.mark_files_analyzed({entry})
+    pipeline.run_tier1("#lang ivy1.7\n", stack)
+
+    with caplog.at_level(logging.DEBUG, logger=verification.logger.name):
+        names = await verification._detect_isolates(
+            ctx, entry, IncludeClosure(mtimes={stack: 0.0})
+        )
+
+    assert (
+        names is verification.IsolatesUnread.NOT_ANALYSED
+    ), "an unanalysed closure must not be read as declaring"
+    assert any(
+        stack in rec.getMessage()
+        for rec in caplog.records
+        if rec.name == verification.logger.name and rec.levelno == logging.DEBUG
+    ), [rec.getMessage() for rec in caplog.records]
+
+
+async def test_an_analysed_closure_that_declares_no_isolate_reads_empty(tmp_path):
+    ctx, pipeline, entry, stack = _language_server_closure(tmp_path, {})
+    pipeline.mark_files_analyzed({entry, stack})
+
+    names = await verification._detect_isolates(
+        ctx, entry, IncludeClosure(mtimes={stack: 0.0})
+    )
+
+    assert names == []
+
+
+async def test_an_analysed_closure_that_declares_isolates_reads_their_names(
+    tmp_path,
+):
+    ctx, pipeline, entry, stack = _language_server_closure(
+        tmp_path, {"entry": ["iso_a"], "stack": ["iso_b"]}
+    )
+    pipeline.mark_files_analyzed({entry, stack})
+
+    names = await verification._detect_isolates(
+        ctx, entry, IncludeClosure(mtimes={stack: 0.0})
+    )
+
+    assert names == ["iso_a", "iso_b"]
+
+
+async def test_a_standard_library_member_no_pass_analyses_is_still_read(
+    tmp_path, tmp_path_factory
+):
+    """The standard library is never analysed, so it never holds detection off."""
+    library = tmp_path_factory.mktemp("include") / "collections.ivy"
+    library.write_text("#lang ivy1.7\n")
+    ctx, pipeline, entry, stack = _language_server_closure(
+        tmp_path, {"stack": ["iso_a"]}
+    )
+    pipeline.mark_files_analyzed({entry, stack})
+
+    names = await verification._detect_isolates(
+        ctx, entry, IncludeClosure(mtimes={stack: 0.0, str(library): 0.0})
+    )
+
+    assert names == ["iso_a"]
+
+
+async def test_the_mcp_process_never_walks_the_workspace_to_detect_isolates(
+    tmp_path,
+):
+    """Its record names nothing unanalysed, so no file's membership is asked."""
+    _ivy_verify, ctx = _register(tmp_path, ["iso_a"])
+    walks = []
+    ctx.find_ivy_files = lambda root: walks.append(root) or []
+
+    names = await verification._detect_isolates(
+        ctx, str(tmp_path / "entry.ivy"), IncludeClosure(mtimes={})
+    )
+
+    assert names == ["iso_a"]
+    assert walks == []
+
+
+async def test_an_unanalysed_entry_is_not_read(tmp_path):
+    """The entry's own rows are empty too until the server analyses it."""
+    ctx, pipeline, entry, stack = _language_server_closure(
+        tmp_path, {"stack": ["iso_a"]}
+    )
+    pipeline.run_tier1("#lang ivy1.7\ninclude stack\n", entry)
+    pipeline.mark_files_analyzed({stack})
+
+    names = await verification._detect_isolates(
+        ctx, entry, IncludeClosure(mtimes={stack: 0.0})
+    )
+
+    assert names is verification.IsolatesUnread.NOT_ANALYSED
+
+
+def _refuse_the_record(_files, _tier):
+    raise RuntimeError("record unreadable")
+
+
+async def test_a_record_that_cannot_be_read_is_its_own_cause(tmp_path):
+    ctx, pipeline, entry, stack = _language_server_closure(
+        tmp_path, {"stack": ["iso_a"]}
+    )
+    pipeline.mark_files_analyzed({entry, stack})
+    ctx.read_analysis_record = _refuse_the_record
+
+    names = await verification._detect_isolates(
+        ctx, entry, IncludeClosure(mtimes={stack: 0.0})
+    )
+
+    assert names is verification.IsolatesUnread.RECORD_UNREADABLE
+
+
+async def test_a_workspace_discovery_that_fails_is_the_same_cause(tmp_path):
+    """The record names a file, and which files are the workspace's is unknown."""
+    ctx, pipeline, entry, stack = _language_server_closure(
+        tmp_path, {"stack": ["iso_a"]}
+    )
+    pipeline.mark_files_analyzed({stack})
+
+    def refuse_discovery(*_args, **_kwargs):
+        raise RuntimeError("discovery failed")
+
+    ctx.include_resolver.find_all_ivy_files = refuse_discovery
+
+    names = await verification._detect_isolates(
+        ctx, entry, IncludeClosure(mtimes={stack: 0.0})
+    )
+
+    assert names is verification.IsolatesUnread.RECORD_UNREADABLE
+
+
+_NOT_BUILT_REASON = (
+    "the semantic model is not built, so this file's isolates could not be read"
+)
+_NOT_ANALYSED_REASON = (
+    "the server has not analysed this file and its includes yet, so this "
+    "file's isolates could not be read"
+)
+_RECORD_UNREADABLE_REASON = (
+    "the server could not tell whether it has analysed this file and its "
+    "includes, so this file's isolates could not be read"
+)
+
+
+async def _two_fan_outs(tmp_path, prepare):
+    """Run two cached fan-outs of the entry over a Language Server's context.
+
+    *prepare* receives ``(ctx, pipeline, entry, stack)`` before the calls, to
+    set what the server has analysed and how its model and record read.
+
+    Returns:
+        ``(first, second, stub)``: the two replies and the ``ivy_check`` stub.
+    """
+    ctx, pipeline, entry, stack = _language_server_closure(
+        tmp_path, {"stack": ["iso_a"]}
+    )
+    prepare(ctx, pipeline, entry, stack)
+    mcp = _FakeMcp()
+    verification.register_verification_tools(mcp, ctx)
+    ivy_verify = mcp.tools["ivy_verify"]
+    stub = _stub_checks({None: _check_run("this")})
+    with (
+        patch.object(verification, "shared_ivy_check", stub),
+        patch.object(verification, "ivy_entry_importable", return_value=True),
+    ):
+        first = _payload(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
+        )
+        second = _payload(
+            await ivy_verify(relative_path="entry.ivy", fan_out=True, use_cache=True)
+        )
+    return first, second, stub
+
+
+async def test_a_fan_out_over_an_unanalysed_closure_says_so_and_is_not_kept(
+    tmp_path,
+):
+    """The cause passes once the server analyses the files, so no cache keeps it."""
+
+    def prepare(_ctx, pipeline, entry, _stack):
+        pipeline.mark_files_analyzed({entry})
+
+    first, second, stub = await _two_fan_outs(tmp_path, prepare)
+
+    assert first["fan_out"] is False
+    assert first["fan_out_skipped_reason"] == _NOT_ANALYSED_REASON
+    assert stub.await_count == 2, "the degraded run was served from the cache"
+    assert second["cached"] is False
+    assert second["fan_out_skipped_reason"] == _NOT_ANALYSED_REASON
+
+
+async def test_a_fan_out_whose_record_cannot_be_read_says_so_and_is_not_kept(
+    tmp_path,
+):
+    def prepare(ctx, pipeline, entry, stack):
+        pipeline.mark_files_analyzed({entry, stack})
+        ctx.read_analysis_record = _refuse_the_record
+
+    first, second, stub = await _two_fan_outs(tmp_path, prepare)
+
+    assert first["fan_out"] is False
+    assert first["fan_out_skipped_reason"] == _RECORD_UNREADABLE_REASON
+    assert stub.await_count == 2, "the degraded run was served from the cache"
+    assert second["cached"] is False
+
+
+async def test_a_fan_out_over_an_unbuilt_model_says_so_and_is_kept(tmp_path):
+    """An unbuilt model reads and caches as it always has.
+
+    This also shows the closure here is cacheable, so the two tests above
+    that see no cached reply are not vacuous.
+    """
+
+    def prepare(ctx, pipeline, entry, stack):
+        pipeline.mark_files_analyzed({entry, stack})
+        ctx.get_model_status = lambda: {"state": "not_built"}
+
+    first, second, stub = await _two_fan_outs(tmp_path, prepare)
+
+    assert first["fan_out"] is False
+    assert first["fan_out_skipped_reason"] == _NOT_BUILT_REASON
+    assert stub.await_count == 1
+    assert second["cached"] is True
+    assert second["fan_out_skipped_reason"] == _NOT_BUILT_REASON
 
 
 async def test_an_explicit_isolate_with_fan_out_runs_its_public_actions(tmp_path):

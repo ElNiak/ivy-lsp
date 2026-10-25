@@ -2181,3 +2181,70 @@ class TestWhichFilesCountAsAnalysed:
         pipeline.reset_tracking()
 
         assert not pipeline.is_file_analyzed("a.ivy")
+
+
+class TestWhichFilesAreUnanalysed:
+    """The pipeline names the given files its record does not hold, per tier."""
+
+    @staticmethod
+    def _pipeline() -> AnalysisPipeline:
+        return AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+        )
+
+    def test_a_tier1_analysis_counts_for_tier1_only(self, tmp_path):
+        a, b = str(tmp_path / "a.ivy"), str(tmp_path / "b.ivy")
+        pipeline = self._pipeline()
+        pipeline.run_tier1("#lang ivy1.7\n", a)
+
+        assert pipeline.unanalysed_files([a, b], 1) == [b]
+        assert pipeline.unanalysed_files([a, b], 2) == [a, b]
+
+    def test_a_marked_file_counts_for_both_tiers(self, tmp_path):
+        a, b = str(tmp_path / "a.ivy"), str(tmp_path / "b.ivy")
+        pipeline = self._pipeline()
+        pipeline.mark_files_analyzed({a})
+
+        assert pipeline.unanalysed_files([a, b], 1) == [b]
+        assert pipeline.unanalysed_files([a, b], 2) == [b]
+
+    def test_the_input_order_and_form_are_kept(self, tmp_path):
+        names = [str(tmp_path / n) for n in ("c.ivy", "a.ivy", "d.ivy", "b.ivy")]
+        pipeline = self._pipeline()
+        pipeline.mark_files_analyzed({names[1]})
+        rest = [names[0], names[2], names[3]]
+
+        assert pipeline.unanalysed_files(names, 1) == rest
+        assert pipeline.unanalysed_files(iter(names), 2) == rest
+
+    def test_a_symlinked_form_matches_its_real_path_both_ways(self, tmp_path):
+        real_dir = tmp_path / "real"
+        real_dir.mkdir()
+        (real_dir / "a.ivy").write_text("#lang ivy1.7\n")
+        (real_dir / "b.ivy").write_text("#lang ivy1.7\n")
+        link_dir = tmp_path / "link"
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+        real_a, link_a = str(real_dir / "a.ivy"), str(link_dir / "a.ivy")
+        real_b, link_b = str(real_dir / "b.ivy"), str(link_dir / "b.ivy")
+        pipeline = self._pipeline()
+        # One recorded in its symlinked form, the other in its real form.
+        pipeline.run_tier1("#lang ivy1.7\n", link_a)
+        pipeline.run_tier1("#lang ivy1.7\n", real_b)
+
+        assert pipeline.unanalysed_files([real_a, link_b], 1) == []
+        assert pipeline.unanalysed_files([link_a, real_b], 1) == []
+        assert pipeline.unanalysed_files([real_a, link_b], 2) == [real_a, link_b]
+
+    def test_no_file_is_analysed_before_any_analysis(self, tmp_path):
+        a = str(tmp_path / "a.ivy")
+
+        assert self._pipeline().unanalysed_files([a], 1) == [a]
+        assert self._pipeline().unanalysed_files([], 1) == []
+
+    @pytest.mark.parametrize("tier", [0, 3, "1"])
+    def test_a_tier_other_than_one_or_two_is_refused(self, tier):
+        with pytest.raises(ValueError):
+            self._pipeline().unanalysed_files(["a.ivy"], tier)

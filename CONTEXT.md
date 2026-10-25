@@ -206,19 +206,26 @@ _Avoid_: body line, first line.
 ### Measuring coverage
 
 **Coverage baseline**:
-The covered and uncovered requirements that the last coverage statistics run left for one scope (a
-protocol and a path), every one of them, whatever its reply listed. A coverage diff counts from it: a
-requirement covered then and not now is a new gap, one covered now and not then is recovered. Only a
-statistics run sets it; a gaps run or a diff leaves it in place, so successive diffs count from the
-same run. It is kept by the server process that answered the statistics run, so a diff answered by
-another server process does not find it.
+The covered and uncovered requirements that the last coverage statistics run to store them left for
+one scope (a protocol and a path), every one of them, whatever its reply listed. A coverage diff
+counts from it: a requirement covered then and not now is a new gap, one covered now and not then is
+recovered. Only a statistics run sets it; a gaps run or a diff leaves it in place, so successive
+diffs count from the same run. It is kept by the server process that answered the statistics run, so
+a diff answered by another server process does not find it. A statistics run whose scope holds a
+file not yet analysed (the standard library's aside) sets none and leaves the previous one in place.
 _Avoid_: snapshot, last result (the statistics reply is cut; the baseline is not), previous run (any
 coverage run, whatever its mode).
 
 **Empty scope**:
-A scope reading whose files carry no RFC annotation, however many files it reads, on which a statistics
-run counts no requirement.
+A scope reading whose files carry no RFC annotation and are analysed (the standard library's aside),
+however many files it reads, on which a statistics run counts no requirement.
 _Avoid_: empty directory, no files.
+
+**Analysed file**:
+A file whose rows the server's semantic model holds for the text it last read: from an analysis (an
+open, a change, a save, the bulk pass, the deep index on a test entry point) or from a stored index
+that vouches for it. A coverage reply counts only analysed files and says when its scope holds others.
+_Avoid_: ready, loaded, filled.
 
 ### Tagging requirements
 

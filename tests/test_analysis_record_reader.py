@@ -1,0 +1,280 @@
+"""A tool context says which of a scope's files the semantic model has analysed.
+
+``ToolContext.read_analysis_record(files, tier)`` answers
+``{of, unanalysed, phase, bulk_pass}``: how many files were asked about, the ones
+not analysed through *tier*, and what the server is doing -- ``indexing`` until
+its deep index has finished, ``analysing`` while the bulk Tier 1/Tier 2 pass
+runs (with that pass's counts), ``idle`` otherwise.
+
+The stdio MCP process builds its model whole, so its default answers every file
+analysed. A Language Server's sidecar reads its server live at each call, since
+it starts before the indexer and the pipeline exist; a read that cannot be made
+answers every file unanalysed while indexing, and never fails the tool.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from ivy_lsp.core.adapters.null_adapter import (
+    NullAstEnrichmentAdapter,
+    NullCompilerAdapter,
+)
+from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
+from ivy_lsp.core.semantic.model import SemanticModel
+from ivy_lsp.mcp.context import ToolContext
+from tests.helpers.null_parser import NullParserAdapter
+
+pytestmark = pytest.mark.unit
+
+_CONTEXT_LOGGER = "ivy_lsp.mcp.context"
+
+# The deep index's progress, as WorkspaceIndexer.get_deep_index_progress gives it.
+NOT_STARTED = {"running": False, "started_at": None, "total": 0, "completed": 0}
+RUNNING = {"running": True, "started_at": 1.0, "total": 3, "completed": 1}
+# A re-index runs a second deep index without resetting the counts, so the
+# completed count can already exceed the total while it runs.
+RERUNNING = {"running": True, "started_at": 1.0, "total": 3, "completed": 5}
+FINISHED = {"running": False, "started_at": 1.0, "total": 3, "completed": 3}
+
+
+def _progress(state: dict) -> dict:
+    return {
+        "running": state["running"],
+        "total_test_files": state["total"],
+        "completed_test_files": state["completed"],
+        "current_file": None,
+        "started_at": state["started_at"],
+        "file_status_count": 0,
+        "file_statuses": {},
+    }
+
+
+def _indexer(state: dict) -> SimpleNamespace:
+    """A stand-in indexer whose deep index is in *state*."""
+    return SimpleNamespace(
+        resolver=None, get_deep_index_progress=lambda: _progress(state)
+    )
+
+
+def _pipeline() -> AnalysisPipeline:
+    return AnalysisPipeline(
+        model=SemanticModel(),
+        parser_adapter=NullParserAdapter(),
+        enrichment_adapter=NullAstEnrichmentAdapter(),
+        compiler_adapter=NullCompilerAdapter(),
+    )
+
+
+def _sidecar(server) -> ToolContext:
+    return ToolContext.from_lsp_server(server)
+
+
+def _server(indexer=None, pipeline=None) -> MagicMock:
+    """A stand-in Language Server with *indexer* and *pipeline*, either None."""
+    server = MagicMock()
+    server._indexer = indexer
+    server.analysis_pipeline = pipeline
+    return server
+
+
+def _context_warnings(caplog) -> list:
+    return [
+        r
+        for r in caplog.records
+        if r.name == _CONTEXT_LOGGER and r.levelno >= logging.WARNING
+    ]
+
+
+@pytest.fixture
+def files(tmp_path):
+    names = [str(tmp_path / n) for n in ("b.ivy", "a.ivy", "c.ivy")]
+    for name in names:
+        with open(name, "w") as f:
+            f.write("#lang ivy1.7\n")
+    return names
+
+
+class TestTheDefault:
+    def test_every_file_is_analysed_and_nothing_is_running(self):
+        ctx = ToolContext(root="/w", staging_dir=None)
+
+        assert ctx.read_analysis_record(["/w/a.ivy", "/w/b.ivy"], 1) == {
+            "of": 2,
+            "unanalysed": [],
+            "phase": "idle",
+            "bulk_pass": None,
+        }
+
+    def test_no_file_asked_about_is_none_analysed(self):
+        ctx = ToolContext(root="/w", staging_dir=None)
+
+        assert ctx.read_analysis_record([], 2)["of"] == 0
+
+
+class TestTheSidecarReadsTheRecord:
+    def test_with_no_pipeline_every_file_is_unanalysed(self, files, caplog):
+        ctx = _sidecar(_server(_indexer(FINISHED), None))
+
+        record = ctx.read_analysis_record(files, 1)
+
+        assert record == {
+            "of": 3,
+            "unanalysed": files,
+            "phase": "idle",
+            "bulk_pass": None,
+        }
+        assert _context_warnings(caplog) == []
+
+    def test_only_the_files_not_analysed_are_named(self, files, caplog):
+        pipeline = _pipeline()
+        pipeline.run_tier1("#lang ivy1.7\n", files[1])
+        ctx = _sidecar(_server(_indexer(FINISHED), pipeline))
+
+        tier1 = ctx.read_analysis_record(files, 1)
+        tier2 = ctx.read_analysis_record(files, 2)
+
+        assert tier1["unanalysed"] == [files[0], files[2]]
+        assert tier1["of"] == 3
+        assert tier1["phase"] == "idle"
+        assert tier2["unanalysed"] == files
+        assert _context_warnings(caplog) == []
+
+    def test_a_pipeline_that_appears_later_is_read(self, files):
+        server = _server(_indexer(FINISHED), None)
+        ctx = _sidecar(server)
+        pipeline = _pipeline()
+        pipeline.mark_files_analyzed(set(files))
+        server.analysis_pipeline = pipeline
+
+        assert ctx.read_analysis_record(files, 2)["unanalysed"] == []
+
+    def test_a_running_bulk_pass_is_named_with_its_counts(self, files, caplog):
+        pipeline = _pipeline()
+        state = {
+            **pipeline.get_pipeline_state(),
+            "bulkAnalysisRunning": True,
+            "bulkAnalysisCompleted": 2,
+            "bulkAnalysisTotal": 5,
+        }
+        ctx = _sidecar(_server(_indexer(FINISHED), pipeline))
+
+        with patch.object(pipeline, "get_pipeline_state", return_value=state):
+            record = ctx.read_analysis_record(files, 1)
+
+        assert record["phase"] == "analysing"
+        assert record["bulk_pass"] == {"completed": 2, "total": 5}
+        assert record["unanalysed"] == files
+        assert _context_warnings(caplog) == []
+
+
+class TestTheSidecarReadsThePhase:
+    @pytest.mark.parametrize(
+        "state, phase",
+        [
+            (NOT_STARTED, "indexing"),
+            (RUNNING, "indexing"),
+            (RERUNNING, "indexing"),
+            (FINISHED, "idle"),
+        ],
+        ids=["not-started", "running", "re-running", "finished"],
+    )
+    def test_the_deep_index_decides_between_indexing_and_idle(
+        self, files, caplog, state, phase
+    ):
+        ctx = _sidecar(_server(_indexer(state), _pipeline()))
+
+        record = ctx.read_analysis_record(files, 1)
+
+        assert record["phase"] == phase
+        assert record["bulk_pass"] is None
+        assert _context_warnings(caplog) == []
+
+    def test_with_no_indexer_the_server_is_indexing(self, files, caplog):
+        ctx = _sidecar(_server(None, None))
+
+        record = ctx.read_analysis_record(files, 1)
+
+        assert record["phase"] == "indexing"
+        assert record["unanalysed"] == files
+        assert _context_warnings(caplog) == []
+
+    def test_a_real_deep_index_reads_indexing_until_it_finishes(self, tmp_path, caplog):
+        """The phase follows a real deep index from before its start to its end."""
+        path = tmp_path / "a.ivy"
+        path.write_text("#lang ivy1.7\ntype t\n")
+        entered, release, done = threading.Event(), threading.Event(), threading.Event()
+
+        def hold_the_first_report(completed, total, current):
+            if not entered.is_set():
+                entered.set()
+                release.wait(10)
+
+        indexer = WorkspaceIndexer(
+            str(tmp_path),
+            MagicMock(),
+            IncludeResolver(str(tmp_path)),
+            progress_callback=hold_the_first_report,
+            done_callback=done.set,
+        )
+        ctx = _sidecar(_server(indexer, _pipeline()))
+        files = [str(path)]
+
+        before = ctx.read_analysis_record(files, 1)["phase"]
+        try:
+            indexer.index_workspace()
+            assert entered.wait(10)
+            during = ctx.read_analysis_record(files, 1)["phase"]
+        finally:
+            release.set()
+        assert done.wait(10)
+        after = ctx.read_analysis_record(files, 1)["phase"]
+
+        assert (before, during, after) == ("indexing", "indexing", "idle")
+        assert _context_warnings(caplog) == []
+
+
+class TestAReadThatRaises:
+    def test_every_file_is_unanalysed_while_indexing_and_a_warning_is_logged(
+        self, files, caplog
+    ):
+        def refuse(*_args):
+            raise RuntimeError("record unreadable")
+
+        pipeline = SimpleNamespace(
+            unanalysed_files=refuse, get_pipeline_state=lambda: {}
+        )
+        ctx = _sidecar(_server(_indexer(FINISHED), pipeline))
+
+        with caplog.at_level(logging.WARNING, logger=_CONTEXT_LOGGER):
+            record = ctx.read_analysis_record(files, 1)
+
+        assert record == {
+            "of": 3,
+            "unanalysed": files,
+            "phase": "indexing",
+            "bulk_pass": None,
+        }
+        (warning,) = _context_warnings(caplog)
+        assert warning.exc_info is not None
+
+    def test_a_deep_index_progress_that_raises_reads_the_same(self, files, caplog):
+        def refuse():
+            raise RuntimeError("progress unreadable")
+
+        indexer = SimpleNamespace(resolver=None, get_deep_index_progress=refuse)
+        ctx = _sidecar(_server(indexer, _pipeline()))
+
+        with caplog.at_level(logging.WARNING, logger=_CONTEXT_LOGGER):
+            record = ctx.read_analysis_record(files, 1)
+
+        assert record["unanalysed"] == files
+        assert record["phase"] == "indexing"
+        assert len(_context_warnings(caplog)) == 1

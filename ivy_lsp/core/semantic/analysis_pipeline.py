@@ -11,6 +11,7 @@ background.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import threading
 import time
@@ -23,6 +24,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     List,
     Optional,
     Protocol,
@@ -124,12 +126,16 @@ class BulkAnalysisResult:
     Counting is per file: a file is *failed* when it did not complete every
     requested stage, and carries exactly one cause from
     :data:`DEGRADATION_CAUSES` plus the joined per-stage details.
+
+    ``total`` counts the files the run works on, every one of which gets T1;
+    ``t2_total`` counts those of them that also get T2.
     """
 
     total: int = 0
     attempted: int = 0
     t1_completed: int = 0
     t2_completed: int = 0
+    t2_total: int = 0
     failures: Dict[str, Tuple[str, str]] = field(default_factory=dict)
     cancelled: bool = False
 
@@ -177,14 +183,16 @@ def render_bulk_summary(data: Dict[str, Any]) -> str:
 
     Args:
         data: The record's data: ``total``, ``t1_completed``, ``t2_requested``,
-            ``t2_completed``, ``failed`` and ``cancelled``.
+            ``t2_completed``, ``t2_total`` (the files that get T2), ``failed``
+            and ``cancelled``.
 
     Returns:
-        The ``Bulk analysis finished: ...`` line.
+        The ``Bulk analysis finished: ...`` line: T1 over ``total``, T2 over
+        ``t2_total``.
     """
     total = data["total"]
     t2 = (
-        f"T2 {data['t2_completed']}/{total}"
+        f"T2 {data['t2_completed']}/{data['t2_total']}"
         if data["t2_requested"]
         else "T2 not attempted"
     )
@@ -438,9 +446,10 @@ class AnalysisPipeline:
 
         The running pass is cancelled and waited for until it has left its
         loop, so no file it analyses is marked after the record is cleared,
-        and the next pass analyses every file in a test scope: a semantic
-        model the server started from a stored index no longer lets it skip
-        any (:meth:`record_restarted`).
+        and the next pass analyses every file it is given through T1, and
+        every one in a test scope through T2: a semantic model the server
+        started from a stored index no longer lets it skip any
+        (:meth:`record_restarted`).
         """
         self._stop_running_bulk_pass()
         with self._state_lock:
@@ -469,6 +478,32 @@ class AnalysisPipeline:
         """
         with self._state_lock:
             return filepath in self._tier2_files
+
+    def unanalysed_files(self, filepaths: Iterable[str], tier: int) -> List[str]:
+        """Return the given files not on record as analysed through *tier*.
+
+        The record holds each path in the form its analysis received it, so
+        both sides are compared by real path: a file recorded through a
+        symlink counts as analysed under its real path, and the reverse.
+
+        Args:
+            filepaths: The files to look up, in any path form.
+            tier: 1 for the Tier 1 record, 2 for the Tier 2 record.
+
+        Returns:
+            The given paths, as given and in their order, whose real path the
+            tier's record does not hold.
+
+        Raises:
+            ValueError: If *tier* is neither 1 nor 2.
+        """
+        if tier not in (1, 2) or isinstance(tier, bool):
+            raise ValueError(f"tier must be 1 or 2, not {tier!r}")
+        with self._state_lock:
+            recorded = set(self._tier1_files if tier == 1 else self._tier2_files)
+        # Resolving touches the disk, so it runs outside the lock.
+        analysed = {os.path.realpath(path) for path in recorded}
+        return [path for path in filepaths if os.path.realpath(path) not in analysed]
 
     def counted_text_off_disk(self) -> List[str]:
         """Return the files whose rows were made from text the disk no longer holds.
@@ -808,6 +843,11 @@ class AnalysisPipeline:
         deep indexing completes.  Each file is processed independently;
         errors are recorded but never crash the batch.
 
+        Every given file not yet analysed through T1 gets T1; with
+        *include_t2*, a given file in some test scope's include closure not
+        yet analysed through T2 gets T1 then T2.  The pass works on those
+        files, in the given order, and its progress counts them.
+
         When ``IVY_LSP_BULK_WORKERS`` > 1 (default 4), T1 analysis runs
         in a thread pool for ~2-4x speedup.  T2 remains sequential
         because the Ivy parser may have global state.
@@ -820,7 +860,8 @@ class AnalysisPipeline:
             progress_callback: Called after each file with (completed, total, current_file).
             cancel_event: If set, the batch aborts early. A newer pass stops
                 it too.
-            include_t2: When *False*, only T1 runs (~5x faster).
+            include_t2: When *False*, only T1 runs (~5x faster), on every
+                given file.
 
         Returns:
             A :class:`BulkAnalysisResult` summarising outcomes.
@@ -870,23 +911,33 @@ class AnalysisPipeline:
             payload={"files": len(filepaths), "include_t2": include_t2},
         ):
             with self._state_lock:
-                if include_t2:
-                    remaining = [f for f in filepaths if f not in self._tier2_files]
-                else:
-                    remaining = [f for f in filepaths if f not in self._tier1_files]
-            remaining = self._files_in_any_scope(remaining)
-            if len(remaining) < len(filepaths):
+                t1_done = set(self._tier1_files)
+                t2_done = set(self._tier2_files)
+            t1_files = {f for f in filepaths if f not in t1_done}
+            t2_files: Set[str] = set()
+            if include_t2:
+                t2_files = {
+                    f
+                    for f in self._files_in_any_scope(list(filepaths))
+                    if f not in t2_done
+                }
+            remaining = [f for f in filepaths if f in t1_files or f in t2_files]
+            if len(t2_files) < len(filepaths) or len(t1_files) < len(filepaths):
+                # Every file the pass works on runs Tier 1, a Tier 2 file
+                # already on record through Tier 1 included.
                 logger.info(
-                    "Scope filtering: %d/%d files in test scopes",
-                    len(remaining),
+                    "Scope filtering: %d/%d files in test scopes get Tier 2; "
+                    "%d files get Tier 1",
+                    len(t2_files),
                     len(filepaths),
+                    len(remaining),
                 )
             with self._state_lock:
                 self._bulk.running = True
                 self._bulk.total = len(remaining)
                 self._bulk.completed = 0
 
-            result = BulkAnalysisResult(total=len(remaining))
+            result = BulkAnalysisResult(total=len(remaining), t2_total=len(t2_files))
 
             num_workers = get_config().bulk_workers
             try:
@@ -896,7 +947,7 @@ class AnalysisPipeline:
                         result,
                         progress_callback,
                         cancel_event,
-                        include_t2,
+                        t2_files,
                     )
                 else:
                     self._run_bulk_sequential(
@@ -904,7 +955,7 @@ class AnalysisPipeline:
                         result,
                         progress_callback,
                         cancel_event,
-                        include_t2,
+                        t2_files,
                     )
             finally:
                 with self._state_lock:
@@ -918,6 +969,7 @@ class AnalysisPipeline:
             "total": result.total,
             "t1_completed": result.t1_completed,
             "t2_completed": result.t2_completed,
+            "t2_total": result.t2_total,
             "t2_requested": include_t2,
         }
         log_phase(
@@ -952,9 +1004,12 @@ class AnalysisPipeline:
         result: BulkAnalysisResult,
         progress_callback: Optional[Callable[[int, int, Optional[str]], None]],
         cancel_event: Optional[_CancelSignal],
-        include_t2: bool,
+        t2_files: Set[str],
     ) -> None:
-        """Sequential bulk T1+T2 with parse-result reuse."""
+        """Sequential bulk T1+T2 with parse-result reuse.
+
+        Every file gets T1; a file in *t2_files* then gets T2.
+        """
         for i, filepath in enumerate(remaining):
             if cancel_event is not None and cancel_event.is_set():
                 result.cancelled = True
@@ -964,7 +1019,7 @@ class AnalysisPipeline:
             try:
                 with open(filepath) as f:
                     source = f.read()
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 logger.debug("Bulk T1/T2 failed for %s: unreadable (%s)", filepath, exc)
                 result.record_failure(filepath, "unreadable", str(exc))
                 self._bulk_progress_tick(i, len(remaining), filepath, progress_callback)
@@ -982,7 +1037,7 @@ class AnalysisPipeline:
                 self._bulk_progress_tick(i, len(remaining), filepath, progress_callback)
                 continue
 
-            if include_t2:
+            if filepath in t2_files:
                 self._run_bulk_t2(source, filepath, t1_annotations, result)
 
             self._bulk_progress_tick(i, len(remaining), filepath, progress_callback)
@@ -1043,13 +1098,13 @@ class AnalysisPipeline:
         result: BulkAnalysisResult,
         progress_callback: Optional[Callable[[int, int, Optional[str]], None]],
         cancel_event: Optional[_CancelSignal],
-        include_t2: bool,
+        t2_files: Set[str],
     ) -> None:
         """Parallel T1 + sequential T2.
 
-        T1 (regex-based) is fully thread-safe and runs in a thread pool.
-        T2 (Ivy parser) runs sequentially afterwards because the parser
-        may have global state.
+        T1 (regex-based) is fully thread-safe and runs in a thread pool, on
+        every file. T2 (Ivy parser) runs sequentially afterwards, on the
+        files in *t2_files*, because the parser may have global state.
         """
         num_workers = get_config().bulk_workers
 
@@ -1067,7 +1122,7 @@ class AnalysisPipeline:
             try:
                 with open(filepath) as f:
                     src = f.read()
-            except OSError as exc:
+            except (OSError, UnicodeDecodeError) as exc:
                 logger.debug("Bulk T1/T2 failed for %s: unreadable (%s)", filepath, exc)
                 return filepath, None, None, ("unreadable", str(exc))
             try:
@@ -1120,8 +1175,10 @@ class AnalysisPipeline:
             return
 
         # Phase B: sequential T2 (parser may have global state)
-        if include_t2:
+        if t2_files:
             for filepath in remaining:
+                if filepath not in t2_files:
+                    continue
                 if cancel_event is not None and cancel_event.is_set():
                     result.cancelled = True
                     break

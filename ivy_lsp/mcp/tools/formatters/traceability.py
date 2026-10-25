@@ -23,8 +23,8 @@ from ivy_lsp.mcp.tools.formatters.primitives import (
 
 def _format_ivy_coverage(data: dict) -> str:
     """Dispatcher: detects mode from response shape."""
-    # diff mode
-    if "delta_direction" in data:
+    # diff mode; a diff that compared nothing carries no delta
+    if "delta_direction" in data or "current_scope_reading" in data:
         return _format_coverage_diff(data)
     # matrix mode
     if "matrix" in data:
@@ -36,6 +36,20 @@ def _format_ivy_coverage(data: dict) -> str:
     return _format_coverage_stats(data)
 
 
+def _analysed_row(data: dict) -> str | None:
+    """The row naming how many of the scope's files are analysed, or None.
+
+    Shown only while some are not: the counts then read the analysed files only.
+    """
+    analysed = data.get("analysed")
+    if not isinstance(analysed, dict):
+        return None
+    files, of = analysed.get("files"), analysed.get("of")
+    if isinstance(files, int) and isinstance(of, int) and files < of:
+        return _kv("Analysed files", f"{files} of {of}")
+    return None
+
+
 def _format_coverage_stats(data: dict) -> str:
     total = data.get("total", 0)
     covered = data.get("covered", 0)
@@ -43,6 +57,9 @@ def _format_coverage_stats(data: dict) -> str:
     parts = ["## RFC Coverage Statistics"]
     parts.append(_pct_bar(pct))
     parts.append(f"{covered}/{total} requirements covered")
+    analysed_row = _analysed_row(data)
+    if analysed_row:
+        parts.append(analysed_row)
 
     by_level = data.get("by_level", {})
     if by_level:
@@ -104,6 +121,9 @@ def _format_coverage_matrix(data: dict) -> str:
     uncovered = data.get("uncovered", 0)
     parts = [f"## Traceability Matrix"]
     parts.append(f"{covered}/{total_reqs} covered, {uncovered} uncovered")
+    analysed_row = _analysed_row(data)
+    if analysed_row:
+        parts.append(analysed_row)
 
     matrix = data.get("matrix", [])
     if matrix:
@@ -150,6 +170,9 @@ def _format_coverage_gaps(data: dict) -> str:
         parts.append(_kv("Total RFC reqs", summary.get("totalRfcReqs", "?")))
         parts.append(_kv("Uncovered RFC", summary.get("uncoveredRfcCount", "?")))
         parts.append(_kv("Unguarded state vars", summary.get("unguardedCount", "?")))
+    analysed_row = _analysed_row(data)
+    if analysed_row:
+        parts.append(analysed_row)
 
     unguarded = data.get("unguardedStateVars", [])
     if unguarded:
@@ -184,6 +207,21 @@ def _format_coverage_gaps(data: dict) -> str:
 
 
 def _format_coverage_diff(data: dict) -> str:
+    analysed_row = _analysed_row(data)
+    if analysed_row:
+        # Nothing was compared: a Baseline or Delta row would read 0.0%.
+        parts = ["## Coverage Diff: not compared"]
+        parts.append(data.get("summary", ""))
+        parts.append("")
+        parts.append(_kv("Current", f"{data.get('current_coverage_percent', 0):.1f}%"))
+        parts.append(analysed_row)
+        warnings = data.get("warnings", [])
+        if warnings:
+            parts.append("")
+            for w in warnings:
+                parts.append(f"> **Warning**: {w}")
+        return "\n".join(parts)
+
     direction = data.get("delta_direction", "unchanged")
     delta = data.get("delta_percent", 0)
     parts = [f"## Coverage Diff: {direction}"]

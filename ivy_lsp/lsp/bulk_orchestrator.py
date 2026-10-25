@@ -300,7 +300,8 @@ class BulkOrchestrationMixin(_BulkBase):
         ``bulk_analysis`` turns it off, and a cached semantic model whose
         protocol indexes are fresh, or whose changed files are all
         hash-clean, lets it skip, until a re-index restarts the pipeline's
-        record: the pass after it analyses every file in a test scope.
+        record: the pass after it gives every covered file Tier 1, and
+        every one in a test scope Tier 2.
         """
         self._start_worker(
             self._start_bulk_compilation_via_pipeline, "ivy-bulk-compile"

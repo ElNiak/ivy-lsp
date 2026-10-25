@@ -233,3 +233,131 @@ def test_both_preconditions_ride_the_envelope_as_data():
     assert out["status"] == oc.PASS
     assert out["freshness"] == {"index": "fresh", "model": "ready"}
     oc.validate(out)
+
+
+def _filling(analysed_files, of, **fields):
+    """A coverage result read while ``analysed_files`` of ``of`` are analysed."""
+    result = {
+        "success": True,
+        "covered": 0,
+        "total": 72,
+        "index_freshness": "fresh",
+        "model_state": "ready",
+    }
+    result.update(fields)
+    result["analysed"] = {"files": analysed_files, "of": of}
+    return result
+
+
+def test_a_reading_over_no_analysed_file_is_still_computing_not_vacuous():
+    """A model that has analysed nothing yet holds no RFC tag to count.
+
+    The zero it reports is a fact about the filling, not about the model's
+    content, so it must never read as "looked and found no evidence".
+    """
+    out = oc.compute_coverage_outcome(_filling(0, 40))
+    assert out["status"] == oc.INCOMPLETE
+    assert out["reason"] == "still_computing"
+    assert out["detail"] == (
+        "0 of 40 files in the scope are analysed; the counts read those files only"
+    )
+    assert out["partial"] is True
+    assert out["freshness"] == {"index": "fresh", "model": "ready"}
+    assert oc.next_action(out["status"]) == "retry_with_budget"
+    oc.validate(out)
+
+
+def test_a_partial_reading_with_coverage_is_incomplete_never_pass():
+    """A count over some of the files is low for want of the rest, not a PASS."""
+    out = oc.compute_coverage_outcome(
+        _filling(1, 40, covered=5, covered_raw=6, trivial_assertions=["x"])
+    )
+    assert out["status"] == oc.INCOMPLETE
+    assert out["reason"] == "still_computing"
+    assert "1 of 40 files" in out["detail"]
+    ev = out["evidence"]
+    assert ev["kind"] == "requirements"
+    assert ev["evaluated"] == 5
+    assert ev["discharged"] == 5
+    assert ev["skipped"] == 67
+    assert ev["witness"] == {
+        "granularity": "requirements",
+        "covered_raw": 6,
+        "trivial_assertions": ["x"],
+        "vacuous_requirements": [],
+    }
+    assert out["freshness"] == {"index": "fresh", "model": "ready"}
+    oc.validate(out)
+
+
+@pytest.mark.parametrize(
+    "fields,status,reason",
+    [
+        ({"covered": 56}, oc.PASS, None),
+        ({"covered": 0}, oc.VACUOUS, "no_evidence"),
+        ({"covered": 0, "total": 0, "empty_scope": True}, oc.VACUOUS, "empty_scope"),
+        ({"index_freshness": "stale_major"}, oc.INCOMPLETE, "index_stale"),
+        ({"index_freshness": "unknown"}, oc.INCOMPLETE, "index_unknown"),
+    ],
+)
+def test_a_fully_analysed_scope_reads_as_before(fields, status, reason):
+    """Every file analysed: the outcome is the one a result without the key gets."""
+    out = oc.compute_coverage_outcome(_filling(40, 40, **fields))
+    without = _filling(40, 40, **fields)
+    del without["analysed"]
+    assert out == oc.compute_coverage_outcome(without)
+    assert out["status"] == status
+    assert out["reason"] == reason
+    oc.validate(out)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"index_freshness": "stale_major"},
+        {"index_freshness": "absent"},
+        {"covered": 0, "total": 0, "empty_scope": True},
+    ],
+)
+def test_the_filling_window_wins_over_staleness_and_an_empty_scope(fields):
+    """Neither a stale index nor an empty scope can be judged on part of a model."""
+    out = oc.compute_coverage_outcome(_filling(3, 40, **fields))
+    assert out["status"] == oc.INCOMPLETE
+    assert out["reason"] == "still_computing"
+    assert out["detail"].startswith("3 of 40 files")
+    oc.validate(out)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"success": False, "model_not_ready": True},
+        {"model_state": "failed"},
+    ],
+)
+def test_a_model_that_is_not_ready_still_wins_over_the_filling_window(fields):
+    """A model that never loaded is an environment fault, not a filling one."""
+    out = oc.compute_coverage_outcome(_filling(0, 40, **fields))
+    assert out["status"] == oc.ERROR
+    assert out["reason"] == "model_not_ready"
+    oc.validate(out)
+
+
+@pytest.mark.parametrize(
+    "fields,status,reason",
+    [
+        ({"covered": 56}, oc.PASS, None),
+        ({"covered": 0}, oc.VACUOUS, "no_evidence"),
+        ({"covered": 0, "total": 0, "empty_scope": True}, oc.VACUOUS, "empty_scope"),
+        ({"index_freshness": "stale_major"}, oc.INCOMPLETE, "index_stale"),
+    ],
+)
+def test_a_result_without_an_analysed_count_reads_as_before(fields, status, reason):
+    """A process whose handlers do not report the count keeps today's outcome."""
+    result = _filling(0, 40, **fields)
+    del result["analysed"]
+    out = oc.compute_coverage_outcome(result)
+    assert out["status"] == status
+    assert out["reason"] == reason
+    assert out["partial"] is False
+    oc.validate(out)

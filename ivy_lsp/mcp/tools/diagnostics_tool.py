@@ -13,7 +13,11 @@ from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
 from ivy_lsp.core.patterns import ACTION_RE, EXPORT_RE, MONITOR_RE
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
-from ivy_lsp.mcp.tools._helpers import mark_includes_unchecked, validated_path_or_error
+from ivy_lsp.mcp.tools._helpers import (
+    mark_includes_unchecked,
+    validated_path_or_error,
+    workspace_members,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -175,7 +179,30 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                             ),
                         }
                     )
-                if model is not None:
+                # A Language Server fills its model one analysed file at a
+                # time; a workspace file it has not analysed has no rows yet,
+                # so a tag scan over them would say nothing true. No pass
+                # analyses a file outside the workspace. The record is read
+                # first: the stdio MCP process's names nothing unanalysed, so
+                # it never walks the workspace.
+                unanalysed = (
+                    model is not None
+                    and bool(ctx.read_analysis_record([abs_path], 1)["unanalysed"])
+                    and bool(workspace_members(ctx, [abs_path]))
+                )
+                if unanalysed:
+                    layer_errors.append(
+                        {
+                            "layer": "semantic",
+                            "error": (
+                                f"{relative_path} is not analysed yet, so its RFC "
+                                "tags were not checked; retry once the server has "
+                                "analysed it (when the file is opened, in its "
+                                "background analysis, or at its next start)"
+                            ),
+                        }
+                    )
+                elif model is not None:
                     from ivy_lsp.core.semantic.nodes import (
                         RfcAnnotation,
                         RfcRequirement,

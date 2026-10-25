@@ -26,7 +26,6 @@ from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, inject_counted_text, preserved, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
     ScopeRead,
-    apply_scope_filter,
     build_viz_params,
     get_model_if_ready,
     get_model_or_error,
@@ -46,12 +45,14 @@ logger = logging.getLogger(__name__)
 class _CoverageBaseline:
     """What a coverage ``diff`` compares against: one ``stats`` run's sets, uncut.
 
-    Every ``stats`` run writes one, an empty scope's included, and no other
-    mode does. It is copied from the run's result before the reply's cuts, so
-    the ``compact`` strip and the ``max_items`` cap never reach it, and a
-    ``gaps`` or ``diff`` call never moves it. ``empty_scope`` marks a run whose
-    scope held no RFC annotations; its two sets are empty, as are those of a
-    run with no manifest loaded, so only the mark tells the two apart.
+    Only ``stats`` writes one, and only once every file of its scope is
+    analysed: such a run, an empty scope's included, replaces its scope's
+    baseline, and a run taken before then writes none and leaves the previous
+    one. It is copied from the run's result before the reply's cuts, so the
+    ``compact`` strip and the ``max_items`` cap never reach it, and a ``gaps``
+    or ``diff`` call never moves it. ``empty_scope`` marks a run whose scope
+    held no RFC annotations; its two sets are empty, as are those of a run with
+    no manifest loaded, so only the mark tells the two apart.
     """
 
     covered_ids: frozenset[str]
@@ -362,10 +363,59 @@ def _model_state(ctx: Any) -> str | None:
         return None
 
 
+def _analysed_reading(ctx: Any, read: ScopeRead) -> tuple[dict[str, int], str | None]:
+    """How many of a reading's workspace files the semantic model has analysed.
+
+    A Language Server's model fills one analysed file at a time, so until Tier 1
+    has run on every workspace file the reading holds, its counts read the
+    analysed files only. Such a reply is in the window: it says so in one
+    warning, chosen by what the server is doing, and the outcome reads
+    ``analysed`` to answer INCOMPLETE.
+
+    Args:
+        ctx: A tool context with ``read_analysis_record``.
+        read: The scope reading the reply answers for.
+
+    Returns:
+        ``(analysed, advice)``. *analysed* is ``{"files", "of"}``: how many of
+        the reading's workspace files are analysed, and how many it holds.
+        *advice* is the warning a reply in the window carries, or None when
+        every file is analysed.
+    """
+    record = ctx.read_analysis_record(read.workspace_files, 1)
+    of = int(record["of"])
+    analysed = {"files": of - len(record["unanalysed"]), "of": of}
+    done = analysed["files"]
+    if done >= of:
+        return analysed, None
+    phase = record["phase"]
+    if phase == "indexing":
+        advice = (
+            "This server is still indexing the workspace, and its analysis "
+            f"pass follows: {done} of {of} files in this scope are analysed, "
+            "and the counts read those only. Retry once the analysis ends."
+        )
+    elif phase == "analysing":
+        bulk_pass = record["bulk_pass"]
+        advice = (
+            "This server is still analysing its files "
+            f"({bulk_pass['completed']} of {bulk_pass['total']} done): {done} of "
+            f"{of} files in this scope are analysed, and the counts read those "
+            "only. Retry once the analysis ends."
+        )
+    else:
+        advice = (
+            f"{of - done} of {of} files in this scope are not analysed, and the "
+            "counts read the analysed files only. The server analyses a file "
+            "when it is opened, or at its next start."
+        )
+    return analysed, advice
+
+
 def register_traceability_tools(mcp: Any, ctx: Any) -> None:
     """Register traceability-related MCP tools."""
     # Coverage baselines: the last stats run's sets per scope, keyed by
-    # _baseline_key.
+    # _baseline_key; a run over some of the scope's files only stores none.
     _coverage_baselines: dict[str, _CoverageBaseline] = {}
 
     def _store_baseline(
@@ -416,7 +466,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         )
 
         requirements = model.get_nodes_by_type(RfcRequirement)
-        annotations = model.get_nodes_by_type(RfcAnnotation)
 
         effective_protocol = resolve_effective_protocol(
             protocol, relative_path, ctx.workspace_context
@@ -433,15 +482,16 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 load_requirements_from_manifests(ctx.root, protocol=effective_protocol)
             )
 
-        filtered = await apply_scope_filter(
-            annotations,
-            relative_path=relative_path,
-            ctx=ctx,
-            tool="ivy_coverage",
-        )
-        if isinstance(filtered, dict):
-            return filtered  # error_response, or the no_test_scope refusal
-        annotations, scope_reading = filtered
+        read = await read_scope(relative_path, ctx=ctx, tool="ivy_coverage")
+        if isinstance(read, dict):
+            return read  # error_response, or the no_test_scope refusal
+        scope_reading = read.reading
+        # The record before the annotations: Tier 1 adds a file's tags to the
+        # model before it records the file, so a file the record names analysed
+        # already has its tags in a snapshot taken after. The other order could
+        # call a reading complete that misses the last file's tags.
+        analysed, analysis_advice = _analysed_reading(ctx, read)
+        annotations = read.keep(model.get_nodes_by_type(RfcAnnotation))
 
         req_ids = {r.id for r in requirements}
         # rfc_id -> assertion records. A record's "exact" flag distinguishes
@@ -491,6 +541,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "RFC annotations found but no requirement manifests loaded. "
                 "Coverage cannot be computed."
             )
+        if analysis_advice is not None:
+            warnings.append(analysis_advice)
 
         # A requirement whose only exact assertions are trivial is not
         # covered. The assertion records stay visible, like coarse matches:
@@ -520,6 +572,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "uncovered": sum(1 for m in matrix if not m["covered"]),
             "matrix": matrix,
             "scope_reading": scope_reading,
+            "analysed": analysed,
             "extraction_tiers": extraction_tiers,
             "trivial_assertions": trivial_sites,
             "vacuous_requirements": vacuous_ids,
@@ -542,7 +595,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         *,
         store_baseline: bool = False,
         read: ScopeRead | None = None,
-    ) -> dict:
+    ) -> tuple[dict, str | None]:
         """RFC requirement coverage statistics by level and layer.
 
         Args:
@@ -550,20 +603,26 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             protocol: Protocol whose manifests to count against; inferred from
                 ``relative_path`` when omitted.
             store_baseline: Keep this result's sets as the scope's coverage
-                baseline, an empty scope's result included. Only the ``stats``
-                mode passes it, so ``gaps`` and ``diff`` compute coverage
-                without moving the baseline.
+                baseline, an empty scope's result included, unless some of
+                the scope's files are not analysed yet: such a reading never
+                replaces the scope's baseline. Only the ``stats`` mode passes
+                it, so ``gaps`` and ``diff`` compute coverage without moving
+                the baseline.
             read: ``relative_path`` as the caller already read it, so the
                 annotations kept and the ``scope_reading`` named are that
                 reading's, and the path is not read again. Only the ``gaps``
                 mode passes it, to count over the files its lists keep.
 
         Returns:
-            The coverage result, an empty-scope result, or an error response.
+            ``(result, advice)``: the coverage result, an empty-scope result,
+            or an error response; and the warning the result carries when some
+            of the scope's files are not analysed yet (see
+            :func:`_analysed_reading`), else None, for ``gaps`` and ``diff``
+            to carry alone.
         """
         model, err = await get_model_or_error(ctx, "ivy_coverage")
         if err:
-            return err
+            return err, None
         model_state = _model_state(ctx)
 
         extraction_tiers = _extraction_tiers(await ctx.get_req_graph())
@@ -574,8 +633,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             exact_manifest_id,
             normalize_tag_to_manifest_ids,
         )
-
-        annotations = model.get_nodes_by_type(RfcAnnotation)
 
         effective_protocol = resolve_effective_protocol(
             protocol, relative_path, ctx.workspace_context
@@ -604,14 +661,20 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 # An error_response, or the no_test_scope refusal: either way it
                 # comes before the empty-scope branch, so a placed test with no
                 # test scope is never reported as a vacuous one-file scope.
-                return read_or_error
+                return read_or_error, None
             read = read_or_error
-        annotations = read.keep(annotations)
         scope_reading = read.reading
+        # The record before the annotations, as in the matrix mode: Tier 1 adds
+        # a file's tags to the model before it records the file, so the other
+        # order could call a reading complete that misses the last file's tags.
+        analysed, analysis_advice = _analysed_reading(ctx, read)
+        annotations = read.keep(model.get_nodes_by_type(RfcAnnotation))
 
         # FX2 fix: when relative_path scoping yields no annotations,
         # return zero coverage instead of counting global requirements.
-        if relative_path and not annotations:
+        # A scope whose files are not all analysed is not known to be empty:
+        # its counts are read over the analysed files below.
+        if relative_path and not annotations and analysis_advice is None:
             empty: dict[str, Any] = {
                 "total": 0,
                 "covered": 0,
@@ -629,6 +692,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "unjudged": 0,
                 "counting_method": "manifest_annotations",
                 "scope_reading": scope_reading,
+                "analysed": analysed,
                 "extraction_tiers": extraction_tiers,
                 "empty_scope": True,
                 "index_freshness": _index_freshness(ctx, effective_protocol),
@@ -641,7 +705,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 _store_baseline(
                     effective_protocol, relative_path, empty, empty_scope=True
                 )
-            return empty
+            return empty, None
 
         req_ids = {r.id for r in requirements}
         covered_tags: set[str] = set()
@@ -738,6 +802,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         )
         if readback_warning:
             coverage_warnings.append(readback_warning)
+        if analysis_advice is not None:
+            coverage_warnings.append(analysis_advice)
 
         result: dict[str, Any] = {
             "total": total,
@@ -752,6 +818,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             **judged,
             "counting_method": "manifest_annotations",
             "scope_reading": scope_reading,
+            "analysed": analysed,
             "extraction_tiers": extraction_tiers,
             "covered_raw": covered_raw,
             "trivial_assertions": trivial_sites,
@@ -775,12 +842,14 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 for m in manifests
             ]
 
-        if store_baseline:
+        # A reading over some of the scope's files only is never a baseline:
+        # the scope's last complete reading stays the one a diff compares with.
+        if store_baseline and analysis_advice is None:
             _store_baseline(
                 effective_protocol, relative_path, result, empty_scope=False
             )
 
-        return result
+        return result, analysis_advice
 
     async def _ivy_coverage_gaps(
         relative_path: str | None = None,
@@ -815,9 +884,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 ``relative_path`` when omitted.
 
         Returns:
-            The gap lists, their summary and ``scope_reading``, or an error
-            response: no model to read, a path that fails validation, or the
-            ``no_test_scope`` refusal.
+            The gap lists, their summary, ``scope_reading`` and ``analysed``,
+            or an error response: no model to read, a path that fails
+            validation, or the ``no_test_scope`` refusal. While some of the
+            scope's files are not analysed, the reply also carries ``stats``'
+            outcome and its warning.
         """
         model, err = await get_model_or_error(ctx, "ivy_coverage")
         if err:
@@ -837,7 +908,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         # The RFC uncovered requirements below come from the same logic as
         # _ivy_requirement_coverage() so stats and gaps agree.
-        stats = await _ivy_requirement_coverage(
+        stats, analysis_advice = await _ivy_requirement_coverage(
             relative_path=relative_path, protocol=effective_protocol, read=read
         )
         if stats.get("success") is False:
@@ -926,6 +997,14 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         result["counting_method"] = "requirement_graph_with_stats_overlay"
 
+        # While some of the scope's files are not analysed, the lists read the
+        # analysed ones only: the reply says so and answers stats' outcome, so
+        # no default PASS is stamped on it.
+        result["analysed"] = stats["analysed"]
+        if analysis_advice is not None:
+            result.setdefault("warnings", []).append(analysis_advice)
+            result["outcome"] = stats["outcome"]
+
         return result
 
     async def _ivy_coverage_diff(
@@ -939,6 +1018,10 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         protocol. Inferring on one side only would send this lookup to a key
         nothing ever stored, and the tool would report "no baseline cached" for
         a baseline sitting one key away.
+
+        A current reading taken while some of the scope's files are not
+        analysed is not compared: the reply carries the current figures, no
+        new gap and no recovery, and the current reading's outcome.
         """
         effective_protocol = resolve_effective_protocol(
             protocol, relative_path, ctx.workspace_context
@@ -948,7 +1031,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         # diffs all compare against the last stats. Pass the same protocol
         # through so "current" is computed under the same effective_protocol
         # used to look up the baseline below.
-        current = await _ivy_requirement_coverage(relative_path, protocol=protocol)
+        current, analysis_advice = await _ivy_requirement_coverage(
+            relative_path, protocol=protocol
+        )
 
         # A refusal -- no model yet, a path that fails validation, or a placed
         # test with no test scope -- is this mode's reply whole, ahead of the
@@ -970,6 +1055,24 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             else:
                 detail = "No requirements manifest in the workspace lists a requirement"
             return _diff_refused("no_requirements", detail)
+
+        # A current reading over some of the scope's files only is not
+        # compared, ahead of the baseline lookup too: every requirement the
+        # unanalysed files credit would read as a new gap.
+        if analysis_advice is not None:
+            analysed = current["analysed"]
+            return {
+                "current_coverage_percent": current["coverage_percent"],
+                "current_scope_reading": current["scope_reading"],
+                "current_extraction_tiers": current["extraction_tiers"],
+                "new_gaps": [],
+                "recovered": [],
+                "analysed": analysed,
+                "summary": f"Coverage not compared: {analysed['files']} of "
+                f"{analysed['of']} files in this scope are analysed",
+                "warnings": [analysis_advice],
+                "outcome": current["outcome"],
+            }
 
         baseline = _coverage_baselines.get(
             _baseline_key(effective_protocol, relative_path)
@@ -1064,6 +1167,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "current_extraction_tiers": current["extraction_tiers"],
             "baseline_scope_reading": dict(baseline_reading),
             "current_scope_reading": current_reading,
+            "analysed": current["analysed"],
         }
         if warnings:
             diff["warnings"] = warnings
@@ -1237,7 +1341,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                         result_dict[f"{key}_total"] = len(items)
             return _tc.finish(result_dict)
         else:  # default: stats
-            result_dict = await _ivy_requirement_coverage(
+            result_dict, _advice = await _ivy_requirement_coverage(
                 relative_path, protocol=protocol, store_baseline=True
             )
             inject_counted_text(result_dict, ctx.counted_text_report())

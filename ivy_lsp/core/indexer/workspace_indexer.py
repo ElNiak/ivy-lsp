@@ -959,7 +959,8 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         file is indexed, and a removed one leaves every table the scan
         rebuilds. The analysis pipeline's running bulk pass is stopped and
         its record of analysed files cleared, so its next pass analyses every
-        file in a test scope. Each test's compile-found actions are carried
+        covered file through Tier 1, and every one in a test scope through
+        Tier 2. Each test's compile-found actions are carried
         into the graph the scan builds.
 
         Returns:

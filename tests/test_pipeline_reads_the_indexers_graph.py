@@ -244,10 +244,13 @@ class TestThePipelineFollowsTheIndexersGraph:
 
         assert ws.pipeline.is_file_analyzed(ws.mod_new)
 
-    def test_the_scope_filter_still_drops_a_module_no_test_includes(self, ws):
+    def test_the_scope_filter_still_keeps_tier_2_from_a_module_no_test_includes(
+        self, ws
+    ):
         ws.pipeline.run_bulk_t1_t2([ws.mod_new])
 
         assert not ws.pipeline.is_file_analyzed(ws.mod_new)
+        assert ws.pipeline.unanalysed_files([ws.mod_new], 1) == []
 
 
 class TestAReindexRestartsTheRecord:

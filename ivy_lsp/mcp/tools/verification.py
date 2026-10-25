@@ -8,6 +8,7 @@ import os
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from enum import Enum
 from typing import Annotated, Any, NamedTuple
 
 from pydantic import Field
@@ -27,6 +28,7 @@ from ivy_lsp.mcp.tools._helpers import (
     identifier_problem,
     resolve_effective_protocol,
     validated_path_or_error,
+    workspace_members,
 )
 from ivy_lsp.mcp.tools.verification_cache import (
     ACTION_FAN_OUT_SLOT,
@@ -468,9 +470,47 @@ def _enrich_counterexample(result: dict) -> None:
     result["counterexample_trace"] = format_counterexample(cex)
 
 
+class IsolatesUnread(Enum):
+    """Why isolate detection read nothing, each cause with its own reply text.
+
+    A fan-out that degrades to a whole-file run says which cause applied in
+    its ``fan_out_skipped_reason``. Only an unbuilt model's degraded run is
+    kept in the fan-out cache slot: the other two causes pass as the server
+    analyses its files, and a kept run would repeat a reason no longer true.
+    ``RECORD_UNREADABLE`` covers a failed analysis-record read and a failed
+    workspace-file discovery alike: either way the server could not tell
+    which of the files it has analysed.
+
+    Attributes:
+        reason: The reply's ``fan_out_skipped_reason``.
+        degraded_run_cacheable: Whether the whole-file run a fan-out degrades
+            to may be stored in the fan-out slot.
+    """
+
+    MODEL_NOT_BUILT = (
+        "the semantic model is not built, so this file's isolates could not be read",
+        True,
+    )
+    NOT_ANALYSED = (
+        "the server has not analysed this file and its includes yet, so this "
+        "file's isolates could not be read",
+        False,
+    )
+    RECORD_UNREADABLE = (
+        "the server could not tell whether it has analysed this file and its "
+        "includes, so this file's isolates could not be read",
+        False,
+    )
+
+    def __init__(self, reason: str, degraded_run_cacheable: bool) -> None:
+        """Keep the member's reply text and whether its degraded run is kept."""
+        self.reason = reason
+        self.degraded_run_cacheable = degraded_run_cacheable
+
+
 async def _detect_isolates(
     ctx: Any, abs_path: str, closure: IncludeClosure
-) -> list[str] | None:
+) -> list[str] | IsolatesUnread:
     """Name the isolates declared by a file and everything it includes.
 
     Ivy's declared ``isolate`` boundary is the model's own unit of independent
@@ -478,10 +518,17 @@ async def _detect_isolates(
     searched too, not just the entry file: an entry point typically declares
     none of its own and includes the stack that does.
 
-    Detection is skipped unless the model is **already built**, which is what
-    ``state == "ready"`` means: on the MCP wiring ``ctx.get_model`` is
-    ``LazyAsyncBuilder.get``, and that performs the full build in the
-    ``not_built`` state -- including the first call after
+    Detection is skipped unless the model is **already built**, and unless the
+    server has analysed the file and every workspace file of its closure
+    through Tier 2, as its analysis record says: a Language Server fills its
+    model one analysed file at a time, so a file it has not analysed reads as
+    declaring nothing. Only workspace files can hold detection off, since no
+    pass analyses the standard library. A failed record read or a failed
+    workspace-file discovery skips detection too.
+
+    "Already built" is what ``state == "ready"`` means: on the MCP wiring
+    ``ctx.get_model`` is ``LazyAsyncBuilder.get``, and that performs the full
+    build in the ``not_built`` state -- including the first call after
     ``invalidate_caches()``, which clears the value and so reports
     ``not_built`` again. A verify is the wrong place to pay for that: the wait
     falls inside ``safe_tool``'s budget but is charged neither to the caller's
@@ -496,30 +543,58 @@ async def _detect_isolates(
     is currently editing.
 
     Args:
-        ctx: The MCP ToolContext, for its semantic model.
+        ctx: The MCP ToolContext, for its semantic model and analysis record.
         abs_path: Absolute path of the entry file.
         closure: The entry file's include closure.
 
     Returns:
         Isolate and extract names in discovery order, deduplicated; ``[]`` when
-        the model was read and this file's closure declares none; or ``None``
-        when the model could not be read at all, so nothing was asked. Both
-        empty answers leave the caller to run the whole file, never to verify
-        nothing -- but they are different facts and the caller says so
-        differently. Collapsing them told the caller "this file declares no
-        isolate" whenever the model happened to be unbuilt, which is a claim
-        about the file that nothing had checked.
+        the model was read and this file's closure declares none; or the
+        `IsolatesUnread` cause when nothing was read:
+        ``MODEL_NOT_BUILT`` when the model is not built or could not be read
+        at all, ``NOT_ANALYSED`` when the file or a workspace file of its
+        closure is not analysed through Tier 2 yet (the model's rows for it
+        are empty), and ``RECORD_UNREADABLE`` when the analysis record could
+        not be read or the workspace files could not be discovered. Every
+        answer but a list of names leaves the caller to run the whole file,
+        never to verify nothing -- but they are different facts and the caller
+        says so differently. Collapsing them told the caller "this file
+        declares no isolate" whenever the model happened to be unbuilt, which
+        is a claim about the file that nothing had checked.
     """
     try:
         if (ctx.get_model_status() or {}).get("state") != "ready":
             logger.debug("[ivy_verify] model not built; skipping isolate detection")
-            return None
+            return IsolatesUnread.MODEL_NOT_BUILT
         model = await ctx.get_model()
     except Exception:  # a model miss must not fail the verification
         logger.debug("[ivy_verify] no semantic model for isolate detection")
-        return None
+        return IsolatesUnread.MODEL_NOT_BUILT
     if model is None or not hasattr(model, "get_nodes_in_file"):
-        return None
+        return IsolatesUnread.MODEL_NOT_BUILT
+    # The record first: the stdio MCP process's names nothing unanalysed, so
+    # it never walks the workspace. Of the files named, only workspace files
+    # hold detection off; no pass analyses the standard library.
+    try:
+        unanalysed = ctx.read_analysis_record([abs_path, *closure.mtimes], 2)[
+            "unanalysed"
+        ]
+        pending = workspace_members(ctx, unanalysed) if unanalysed else ()
+    except Exception:  # an unread record or discovery must not fail the verify
+        logger.warning(
+            "[ivy_verify] the analysis record or the workspace files could not "
+            "be read; skipping isolate detection",
+            exc_info=True,
+        )
+        return IsolatesUnread.RECORD_UNREADABLE
+    if pending:
+        logger.debug(
+            "[ivy_verify] %d file(s) of the closure not analysed through Tier 2 "
+            "yet (%s); skipping isolate detection",
+            len(pending),
+            ", ".join(pending),
+        )
+        return IsolatesUnread.NOT_ANALYSED
 
     paths: list[str] = []
     for path in [abs_path, *sorted(closure.mtimes)]:
@@ -1518,7 +1593,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # out to do: detection happens after the run is claimed. A fan-out
             # that degrades to a whole-file run therefore stores that result in
             # the fan-out slot, where a later fan-out request finds a verdict
-            # over a wider scope than it asked for -- never a narrower one.
+            # over a wider scope than it asked for -- never a narrower one --
+            # unless it degraded for a cause that passes as the server analyses
+            # its files (`IsolatesUnread`), which is never stored.
             #
             # The action and the seed are key parts too (map #9's 33 ruling 3,
             # 67 R5): a per-action run never answers a whole-isolate call or the
@@ -1617,6 +1694,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 fan_out_actions: list[str] = []
                 probe_seconds = 0.0
                 fan_out_skipped_reason: str | None = None
+                # Why detection read nothing, when it did not; decides whether
+                # the degraded whole-file run may take the fan-out slot.
+                unread: IsolatesUnread | None = None
                 if action_fan_out:
                     assert isolate is not None  # action_fan_out says so
                     # The action list is the public-action probe's (67 R1). A
@@ -1667,14 +1747,12 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                     fan_out_actions = list(plan.actions)
                 elif fan_out:
                     detected = await _detect_isolates(ctx, abs_path, closure)
-                    if detected is None:
+                    if isinstance(detected, IsolatesUnread):
                         # Never say "this file declares none" on the
                         # strength of a model nobody read. That is a claim
                         # about the file, and no one checked it.
-                        fan_out_skipped_reason = (
-                            "the semantic model is not built, so this "
-                            "file's isolates could not be read"
-                        )
+                        unread = detected
+                        fan_out_skipped_reason = detected.reason
                     elif not detected:
                         fan_out_skipped_reason = (
                             "no isolate is declared by this file or its includes"
@@ -1823,7 +1901,12 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                         # timeout in another, and a skipped unit has no outcome.
                         cacheable = every_run_cacheable and not skipped
                     else:
-                        cacheable = _outcome.is_cacheable(
+                        # A fan-out degraded for a cause that passes as the
+                        # server analyses its files is run again next time,
+                        # so its reason is never served once untrue.
+                        cacheable = (
+                            unread is None or unread.degraded_run_cacheable
+                        ) and _outcome.is_cacheable(
                             _outcome.compute_verify_outcome(
                                 result,
                                 isolate,
