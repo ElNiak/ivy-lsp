@@ -18,15 +18,16 @@ from ivy_lsp.infra.utils.source_masking import mask_non_code
 
 logger = logging.getLogger(__name__)
 
-_TAG_RE = re.compile(r"^\w+(?:[.:]\w+)*$")  # e.g. "rfc9000", "rfc9000:4.1", "4.1", "4"
-_BRACKET_RE = re.compile(
-    r"#\s*\[([\w:.,\s]+)\]\s*$"
-)  # e.g. "# [rfc9000:4.1, rfc9000:8.1]"
-# Matches [tags] at end of line without requiring '#' prefix.
-# Used for comment lines where the tag follows description text,
-# e.g. "# Description text [rfc4271:8]".
-_COMMENT_TAG_RE = re.compile(r"\[([\w:.,\s]+)\]\s*$")
-_BARE_NUMERIC_RE = re.compile(r"^\d+$")  # e.g. "4", "12" — no dots, no prefix
+# An RFC tag: a document id (lowercase letters then digits), ':', and a section
+# that starts with a digit, e.g. "rfc9000:4.1", "rfc4271:4.2:hold_timer_calc",
+# "minip1:2.1". Any other label is not an RFC tag: a local requirement label
+# such as "8", "1c" or "B:2", or any other shape ("4.1", "frame:ack.sent",
+# "RFC9000:4.1"). ASCII only: a non-ASCII digit or letter never makes an RFC
+# tag.
+_RFC_TAG_RE = re.compile(r"^[a-z]+\d+:\d\w*(?:[.:]\w+)*$", re.ASCII)
+# A bracket and its comma-separated labels, anywhere in the scanned text,
+# e.g. "[rfc9000:4.1, rfc9000:8.1]".
+_LABEL_GROUP_RE = re.compile(r"\[([\w:.,\s]+)\]")
 
 # A comment whose body opens with a bracket tag: "# [rfc4271:6.8.1] close-one:
 # speakers MUST ...". This is the annotation-above-the-code shape, and it is
@@ -35,18 +36,6 @@ _BARE_NUMERIC_RE = re.compile(r"^\d+$")  # e.g. "4", "12" — no dots, no prefix
 # about a requirement, not a claim to implement it. See
 # parse_file_rfc_annotations().
 _TAG_LEADS_COMMENT_RE = re.compile(r"^\s*#+\s*\[")
-
-# Matches a genuinely RFC-shaped tag group ANYWHERE on the line — not
-# anchored to end-of-line like _BRACKET_RE/_COMMENT_TAG_RE — plus any
-# further comma-separated rfc-shaped tags within the same bracket.
-# Requiring the "rfc\d+:" prefix on every element is what makes an
-# unanchored, multi-match search safe to apply unconditionally: a bare
-# word or number ("[chris]", "[8]") never matches, so this can never
-# turn a stray bracketed note into a phantom annotation. See
-# _rfc_shaped_tags() for why this exists and how it is applied.
-_RFC_SHAPED_BRACKET_RE = re.compile(
-    r"\[((?:rfc\d+:[\w.:]+)(?:\s*,\s*rfc\d+:[\w.:]+)*)\]"
-)
 
 
 # ---------------------------------------------------------------------------
@@ -58,39 +47,32 @@ def normalize_tag_to_manifest_ids(
     tag: str,
     manifest_keys: set[str],
 ) -> set[str]:
-    """Expand a bracket tag to matching manifest IDs.
+    """Expand an RFC tag to the manifest IDs it names.
 
     Supports:
     - Exact: 'rfc9000:4.1' -> {'rfc9000:4.1'}
     - Qualified prefix: 'rfc9000:4' -> {'rfc9000:4.1', 'rfc9000:4.6'}
-    - Bare numeric: '4' -> {'rfc9000:4.1', 'rfc9000:4.6'} (all rfc:4.*)
-    - Bare section: '4.1' -> {'rfc9000:4.1'}
+
+    An unqualified tag matches only when it is itself a manifest key.
+
+    Args:
+        tag: A tag as stored, matched as written.
+        manifest_keys: Manifest requirement ids.
+
+    Returns:
+        *tag* itself when it is a manifest key; otherwise, for a qualified
+        tag, every key one or more sections below it; empty when it names
+        none.
     """
     if tag in manifest_keys:
         return {tag}
 
     matches: set[str] = set()
 
-    # Extract RFC prefixes from manifest keys
-    rfc_prefixes: set[str] = set()
-    for key in manifest_keys:
-        if ":" in key:
-            rfc_prefixes.add(key.split(":")[0])
-
     # Qualified with prefix: "rfc9000:4" -> match "rfc9000:4.*"
     if ":" in tag:
         for key in manifest_keys:
-            if key == tag or key.startswith(tag + "."):
-                matches.add(key)
-        return matches
-
-    # Bare numeric/section: "4" or "4.1" -> try all RFC prefixes
-    for prefix in rfc_prefixes:
-        exact = f"{prefix}:{tag}"
-        if exact in manifest_keys:
-            matches.add(exact)
-        for key in manifest_keys:
-            if key.startswith(f"{prefix}:{tag}."):
+            if key.startswith(tag + "."):
                 matches.add(key)
 
     return matches
@@ -106,200 +88,72 @@ def is_tag_covered(tag: str, manifest_keys: set[str]) -> bool:
     return bool(normalize_tag_to_manifest_ids(tag, manifest_keys))
 
 
-def _is_rfc_annotation(line_text: str, tags: List[str]) -> bool:
-    """Determine whether a bracket-tag comment is a genuine RFC annotation.
-
-    Rejects bare numeric tags (e.g. ``# [1]``, ``# [42]``) when they appear
-    on lines that contain code before the bracket comment.  Such tags are
-    typically array indices or struct field markers, not RFC section
-    references.
-
-    Returns ``True`` if the tags should be treated as RFC annotations.
-    """
-    if not tags:
-        return False
-    # If any tag is *not* a bare numeric, keep the annotation
-    if not all(_BARE_NUMERIC_RE.match(t) for t in tags):
-        return True
-    # All tags are bare numerics — check if there is code before the bracket.
-    # Use _COMMENT_TAG_RE for comment lines (matches [tag] without # prefix),
-    # _BRACKET_RE for code lines (matches # [tag]).
-    stripped_line = line_text.strip()
-    if stripped_line.startswith("#"):
-        m = _COMMENT_TAG_RE.search(line_text)
-    else:
-        m = _BRACKET_RE.search(line_text)
-    if m is None:
-        return False  # defensive: shouldn't happen since tags were parsed
-    before_bracket = line_text[: m.start()].rstrip()
-    # Pure comment lines like "# [8]" have only whitespace/# before bracket
-    stripped = before_bracket.lstrip()
-    if stripped == "" or stripped == "#":
-        # Standalone comment with all bare integers (no dots/colons)
-        # → reject as field marker, not RFC annotation
-        return False
-    # For descriptive comments like "# Description [8]", the text before
-    # the bracket is a description, not code — still reject bare numerics
-    # since they're ambiguous in comment context.
-    # For code lines, reject bare numerics as phantom tags.
-    return False
-
-
 def _split_tag_group(raw: str) -> List[str]:
     """Split a bracket's raw comma-separated content into trimmed tags."""
     return [t.strip() for t in raw.split(",") if t.strip()]
 
 
-def _rfc_shaped_tags(text: str, guard_marker: Optional[str]) -> List[str]:
-    """Collect every genuinely RFC-shaped tag group found anywhere in ``text``.
-
-    Unlike ``_BRACKET_RE``/``_COMMENT_TAG_RE``, matches are not anchored
-    to the end of the line and are not limited to the first bracket
-    group: this recovers tags followed by prose (e.g.
-    ``[rfc4271:1.1] "A given BGP speaker..."``) and multiple separate
-    bracket groups on one line (e.g.
-    ``[rfc4271:5:transitive] [rfc4271:5:partial]``, where a single
-    ``.search()`` would silently drop the first).
-
-    When ``guard_marker`` is given (comment lines only: ``"#"`` or
-    ``"//"``), a match is dropped if that same marker recurs between the
-    line's own leading marker and the match — the same commented-out-code
-    rule ``_COMMENT_TAG_RE`` callers apply, generalized to a search that
-    can find more than one match per line, so illustrative commented-out
-    code (e.g. ``#   - require foo   # [rfc4271:5.1.2] ...``) stays
-    excluded regardless of which pass finds its bracket.
-    """
-    tags: List[str] = []
-    for m in _RFC_SHAPED_BRACKET_RE.finditer(text):
-        if guard_marker is not None:
-            before = text[len(guard_marker) : m.start()]
-            if guard_marker in before:
-                continue
-        for t in _split_tag_group(m.group(1)):
-            if _TAG_RE.match(t) and t not in tags:
-                tags.append(t)
-    return tags
-
-
-def _merge_tags(
-    line_text: str, rfc_tags: List[str], legacy_tags: List[str]
-) -> List[str]:
-    """Merge RFC-shaped and legacy tag lists, RFC-shaped first, deduped.
-
-    ``rfc_tags`` already contains every RFC-shaped tag in natural
-    left-to-right document order (including any the legacy pass also
-    found, since the legacy pass never looks past the last bracket).
-    Legacy-only tags — non-RFC-shaped tags like bare numerics or
-    ``frame:ack.sent`` — are appended after, preserving their relative
-    order, so a line with no RFC-shaped tags reproduces the legacy
-    result exactly.
-
-    When ``rfc_tags`` is non-empty, a legacy-only bare-numeric tag must
-    still pass ``_is_rfc_annotation`` on its own before being admitted.
-    Without this, two independent, unrelated bracket groups on one line
-    — a real RFC tag from the new pass, and an ambiguous bare number
-    (an array index, a struct field marker) the legacy pass separately
-    found at end-of-line — would merge into a single annotation and let
-    the bare number ride in on the real tag's credibility. It would then
-    reach ``normalize_tag_to_manifest_ids`` and prefix-expand to every
-    ``rfcNNNN:<N>.*`` requirement in the manifest downstream: a
-    coverage-inflation path in the very tool whose *deflation* this
-    module was fixed for. The bare numeral must earn inclusion the same
-    way it would if it were the line's only tag; a single bracket's own
-    comma-separated mixed list (e.g. ``[8, rfc9000:4.1]``) is unaffected
-    since that never populates ``rfc_tags`` in the first place — the
-    unanchored regex requires every comma-separated element to itself be
-    RFC-shaped.
-    """
-    if not rfc_tags:
-        return legacy_tags
-    if legacy_tags and all(_BARE_NUMERIC_RE.match(t) for t in legacy_tags):
-        if not _is_rfc_annotation(line_text, legacy_tags):
-            legacy_tags = []
-    combined = list(rfc_tags)
-    combined.extend(t for t in legacy_tags if t not in combined)
-    return combined
-
-
 def parse_rfc_tags(line_text: str) -> List[str]:
-    r"""Parse RFC bracket tags from a single line of source.
+    """Parse the RFC tags of a single line of source.
 
-    Supports:
+    Every bracket in the scanned part of the line is read, wherever it sits,
+    and each comma-separated label in it is judged alone: it is kept when it
+    is an RFC tag (``_RFC_TAG_RE``), and a local requirement label such as
+    ``[8]``, ``[1c]`` or ``[B:2]`` is dropped. So all of these keep their tag:
+
     - Inline code annotations: ``require x; # [rfc9000:4.1]``
     - Pure tag comments: ``# [rfc9000:4.1, rfc9000:8.1]``
     - Descriptive comment annotations: ``# Description text [rfc4271:8]``
-    - RFC-shaped tags anywhere on the line: ``# [rfc4271:1.1] "quoted RFC
-      text..."``, multiple bracket groups, and ``//`` comments inside
-      embedded C++ blocks (e.g. ``// note. [rfc4271:4.3]``).
+    - A tag followed by prose (``# [rfc4271:1.1] "quoted RFC text..."``),
+      several brackets on one line, and ``//`` comments inside embedded C++
+      blocks (``// note. [rfc4271:4.3]``).
 
-    Returns list of validated tag strings, in left-to-right document
-    order.
+    Which part of the line is scanned depends on the line's shape, never on
+    the label:
 
-    Lines that are commented-out code (e.g. ``#require foo # [8]``) are
-    skipped to avoid false-positive tag matches.  Pure tag-only comments
-    like ``# [8]`` are still parsed.
+    - A ``#`` comment line is scanned after its leading ``#``. A bracket is
+      dropped when another ``#`` occurs between the two: it is on an inline
+      comment of commented-out code (``#require foo # [rfc9000:8]``).
+      Trade-off: ``## Section [tag]`` markdown headings are dropped too; Ivy
+      files don't use markdown headings, so this is acceptable.
+    - A ``//`` comment line follows the same rule with ``//`` as the marker.
+    - A code line is scanned from its first ``#``, so a bracket in code
+      before any ``#`` is never read.
 
-    ``//`` comment lines only ever contribute RFC-shaped tags, never the
-    permissive ``[\w:.,\s]+`` class ``_COMMENT_TAG_RE`` accepts for
-    ``#`` lines: embedded C++ comments routinely end in an unrelated
-    bracketed remark (an array index, a TODO note), so admitting the
-    permissive class there would manufacture new phantom annotations
-    with no corresponding benefit — every real ``//``-tagged line in the
-    corpus is already RFC-shaped.
+    Args:
+        line_text: One line of an ``.ivy`` file.
+
+    Returns:
+        The line's RFC tags, in left-to-right document order, each once.
     """
     stripped = line_text.strip()
-
+    marker: Optional[str]
     if stripped.startswith("#"):
-        # Comment lines: use _COMMENT_TAG_RE which matches [tag] at end
-        # of line without requiring '#' before it.  This allows descriptive
-        # annotations like "# Description text [rfc4271:8]".
-        legacy_tags: List[str] = []
-        m = _COMMENT_TAG_RE.search(stripped)
-        if m is not None:
-            # Reject commented-out code: if there is a second '#' between
-            # the leading '#' and the bracket, the tag is on an inline
-            # comment of commented-out code (e.g. "#require foo # [8]").
-            # Trade-off: "## Section [tag]" markdown headings are also
-            # rejected. Ivy files don't use markdown headings, so this
-            # is acceptable.
-            before_bracket = stripped[1 : m.start()]
-            if "#" not in before_bracket:
-                legacy_tags = [
-                    t for t in _split_tag_group(m.group(1)) if _TAG_RE.match(t)
-                ]
-        rfc_tags = _rfc_shaped_tags(stripped, guard_marker="#")
-        return _merge_tags(line_text, rfc_tags, legacy_tags)
+        text, marker = stripped, "#"
+    elif stripped.startswith("//"):
+        text, marker = stripped, "//"
+    else:
+        # This is a plain character search, not a lexer: a '#' occurring
+        # inside a string literal before the real comment (e.g.
+        # `x := "# [rfc4271:5]";`) is indistinguishable from a genuine
+        # comment marker here and WILL be scanned -- see
+        # TestHashScopeIsNotALexer in test_rfc_annotations.py. No known
+        # corpus instance of this shape exists; a real fix needs genuine
+        # tokenization and is deliberately deferred rather than bolted on
+        # here.
+        hash_idx = line_text.find("#")
+        if hash_idx == -1:
+            return []
+        text, marker = line_text[hash_idx:], None
 
-    if stripped.startswith("//"):
-        # Embedded-C++ comment lines: RFC-shaped tags only (see docstring).
-        return _rfc_shaped_tags(stripped, guard_marker="//")
-
-    # Code line with a possible inline "# [...]" comment.
-    legacy_tags = []
-    m = _BRACKET_RE.search(line_text)
-    if m is not None:
-        legacy_tags = [t for t in _split_tag_group(m.group(1)) if _TAG_RE.match(t)]
-
-    # Recover RFC-shaped tags anywhere in the inline comment — including
-    # a tag not immediately after '#' (e.g. "# optional attribute [tag]",
-    # which _BRACKET_RE can't match even though the tag itself is at EOL)
-    # and a tag followed by trailing prose. Scoped to text at-or-after the
-    # first '#' character, so a bracket in code before any '#' is never
-    # considered. This is a plain character search, not a lexer: a '#'
-    # occurring inside a string literal before the real comment (e.g.
-    # `x := "# [rfc4271:5]";`) is indistinguishable from a genuine
-    # comment marker here and WILL be scanned -- see
-    # TestHashScopeIsNotALexer in test_rfc_annotations.py. No known
-    # corpus instance of this shape exists; a real fix needs genuine
-    # tokenization and is deliberately deferred rather than bolted on
-    # here.
-    hash_idx = line_text.find("#")
-    rfc_tags = (
-        _rfc_shaped_tags(line_text[hash_idx:], guard_marker=None)
-        if hash_idx != -1
-        else []
-    )
-    return _merge_tags(line_text, rfc_tags, legacy_tags)
+    tags: List[str] = []
+    for m in _LABEL_GROUP_RE.finditer(text):
+        if marker is not None and marker in text[len(marker) : m.start()]:
+            continue
+        for label in _split_tag_group(m.group(1)):
+            if _RFC_TAG_RE.match(label) and label not in tags:
+                tags.append(label)
+    return tags
 
 
 #: Anchored after ``true`` so the pattern matches whole statements only. The
@@ -392,15 +246,25 @@ def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation
     *covering* it. On quic the two requirements reported covered were precisely
     the two a comment recorded as untestable, and a comment-only commit moved
     coverage from 0/111 to 2/111. Under this rule quic and apt credit no
-    requirement, which matches the hand audit: their only annotations are two
-    legacy code-line tags, ``[B:2]`` and ``[1c]``, that resolve to no manifest id.
+    requirement, which matches the hand audit. Neither model holds an
+    annotation at all: their only code-line labels of this kind, ``[B:2]`` and
+    ``[1c]``, are local requirement labels, not RFC tags.
 
     The leading-tag shape is kept deliberately: requiring the tag to sit on the
     code line drops 13 bgp requirements whose annotation is written on the line
     above the check it describes, which understates real coverage.
 
-    Bare numeric tags (array indices like ``payload : frame.arr # [8]``) are
-    filtered separately by ``_is_rfc_annotation()``.
+    A line is an annotation only when it carries an RFC tag
+    (``parse_rfc_tags``); a local requirement label, such as the ``[8]``
+    in ``payload : frame.arr # [8]``, makes none.
+
+    Args:
+        source: The text of one ``.ivy`` file.
+        filepath: The path the annotations name as their file.
+
+    Returns:
+        One ``RfcAnnotation`` per qualifying line, in line order, each holding
+        that line's RFC tags.
     """
     annotations: List[RfcAnnotation] = []
     lines = source.split("\n")
@@ -409,7 +273,7 @@ def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation
     masked_lines = mask_non_code(source).split("\n")
     for i, line in enumerate(lines):
         tags = parse_rfc_tags(line)
-        if not tags or not _is_rfc_annotation(line, tags):
+        if not tags:
             continue
         on_code_line = i < len(masked_lines) and bool(masked_lines[i].strip())
         code = _annotated_code(lines, masked_lines, i)
@@ -632,38 +496,8 @@ def validate_manifest(data: dict) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
-# Tag resolution diagnostics
+# Manifest discovery
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class TagResolution:
-    """Result of resolving a bracket tag against manifest keys, with warnings."""
-
-    matched_ids: set[str] = field(default_factory=set)
-    warnings: List[str] = field(default_factory=list)
-
-
-def normalize_tag_with_diagnostics(tag: str, manifest_keys: set[str]) -> TagResolution:
-    """Resolve a tag to manifest IDs and collect ambiguity warnings.
-
-    Like ``normalize_tag_to_manifest_ids`` but additionally warns when a
-    bare numeric tag (e.g. ``4``) matches multiple RFC prefixes, which
-    indicates potential ambiguity.
-    """
-    matched = normalize_tag_to_manifest_ids(tag, manifest_keys)
-    warnings: List[str] = []
-
-    if _BARE_NUMERIC_RE.match(tag) and matched:
-        # Check if the tag matches keys under multiple RFC prefixes
-        prefixes = {k.split(":")[0] for k in matched if ":" in k}
-        if len(prefixes) > 1:
-            warnings.append(
-                f"Bare tag [{tag}] is ambiguous: matches requirements "
-                f"under {sorted(prefixes)}"
-            )
-
-    return TagResolution(matched_ids=matched, warnings=warnings)
 
 
 def find_manifests(workspace_root: str, protocol: str | None = None) -> List[str]:
@@ -715,47 +549,6 @@ def owning_protocol_dir(path: str, protocol_dirs: Iterable[str]) -> Optional[str
     return None
 
 
-def load_manifests_by_protocol_dir(
-    workspace_root: str,
-) -> tuple[List[RfcRequirement], Dict[str, set[str]]]:
-    """Load every manifest ``find_manifests`` finds, with each protocol's ids.
-
-    A bare RFC tag links only to its own protocol's manifest ids, so the
-    loaders hand the requirement graph's linker this grouping alongside the
-    requirements themselves.
-
-    Args:
-        workspace_root: Workspace root, or a protocol directory with no
-            ``protocol-testing/`` of its own (``find_manifests``' fallback).
-
-    Returns:
-        ``(requirements, keys_by_protocol_dir)``: every requirement of every
-        manifest, in manifest order; and, keyed by the real path of each
-        protocol directory (each directory directly under
-        ``protocol-testing/``, or *workspace_root* itself when it has none),
-        the ids of the manifests inside it. A manifest in no protocol
-        directory adds requirements but joins no protocol's ids.
-    """
-    # Lazy: core.workspace.context imports the indexer's analysis modules.
-    from ivy_lsp.core.workspace.context import protocol_directories
-
-    if os.path.isdir(os.path.join(workspace_root, "protocol-testing")):
-        proto_dirs = protocol_directories(workspace_root)
-    else:
-        proto_dirs = [workspace_root]
-    real_dirs = [os.path.realpath(d) for d in proto_dirs]
-
-    requirements: List[RfcRequirement] = []
-    keys_by_protocol_dir: Dict[str, set[str]] = {}
-    for manifest_path in find_manifests(workspace_root):
-        reqs = load_requirement_manifest(manifest_path)
-        requirements.extend(reqs.values())
-        owner = owning_protocol_dir(manifest_path, real_dirs)
-        if owner is not None:
-            keys_by_protocol_dir.setdefault(owner, set()).update(reqs)
-    return requirements, keys_by_protocol_dir
-
-
 # ---------------------------------------------------------------------------
 # Coverage computation
 # ---------------------------------------------------------------------------
@@ -794,24 +587,22 @@ class CoverageStats:
 
 
 def exact_manifest_id(tag: str, manifest_keys: set[str]) -> Optional[str]:
-    """Return the single manifest ID that ``tag`` exactly identifies, or ``None``.
+    """Return the manifest ID that ``tag`` exactly identifies, or ``None``.
 
-    A tag exactly identifies a requirement when it IS a manifest key, or --
-    for a bare (unqualified) tag such as ``"4.1"`` -- when qualifying it
-    with the single RFC prefix in scope reconstructs a manifest key. This
-    is distinct from prefix/section *expansion*, where a tag matches
-    several deeper keys (e.g. ``"rfc4271:6"`` matching ``"rfc4271:6.1"``,
-    ``"rfc4271:6.2"``, ...): that is a coarse match, not an exact one, and
-    must not be counted as coverage.
+    A tag exactly identifies a requirement when it IS a manifest key, matched
+    as written. This is distinct from prefix/section *expansion*, where a tag
+    matches several deeper keys (e.g. ``"rfc4271:6"`` matching
+    ``"rfc4271:6.1"``, ``"rfc4271:6.2"``, ...): that is a coarse match, not an
+    exact one, and must not be counted as coverage.
+
+    Args:
+        tag: A tag as stored.
+        manifest_keys: Manifest requirement ids.
+
+    Returns:
+        *tag* when it is one of *manifest_keys*, else ``None``.
     """
-    if tag in manifest_keys:
-        return tag
-    if ":" not in tag:
-        rfc_prefixes = {key.split(":", 1)[0] for key in manifest_keys if ":" in key}
-        candidates = {f"{prefix}:{tag}" for prefix in rfc_prefixes} & manifest_keys
-        if len(candidates) == 1:
-            return next(iter(candidates))
-    return None
+    return tag if tag in manifest_keys else None
 
 
 def credit_exact_ids(

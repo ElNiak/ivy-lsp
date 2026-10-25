@@ -191,20 +191,25 @@ class TestMultipleRequirementsLexer:
 
 
 class TestBracketTagParsingLexer:
-    def test_simple_numeric_tag(self):
+    def test_a_bare_number_is_not_kept(self):
         source = "before foo.step {\n    require x > 0; # [4]\n}\n"
         reqs, _ = extract_requirements_lexer(source, FILEPATH)
-        assert reqs[0].bracket_tags == ["4"]
+        assert reqs[0].bracket_tags == []
+
+    def test_simple_rfc_tag(self):
+        source = "before foo.step {\n    require x > 0; # [rfc9000:4.1]\n}\n"
+        reqs, _ = extract_requirements_lexer(source, FILEPATH)
+        assert reqs[0].bracket_tags == ["rfc9000:4.1"]
 
     def test_no_tag_yields_empty_list(self):
         source = "before foo.step {\n    require x > 0;\n}\n"
         reqs, _ = extract_requirements_lexer(source, FILEPATH)
         assert reqs[0].bracket_tags == []
 
-    def test_compound_tag(self):
+    def test_a_label_with_no_document_id_is_not_kept(self):
         source = "before foo.step {\n    require x > 0; # [frame:ack.sent]\n}\n"
         reqs, _ = extract_requirements_lexer(source, FILEPATH)
-        assert reqs[0].bracket_tags == ["frame:ack.sent"]
+        assert reqs[0].bracket_tags == []
 
     def test_multi_tag(self):
         source = (
@@ -214,7 +219,7 @@ class TestBracketTagParsingLexer:
         assert reqs[0].bracket_tags == ["rfc9000:4.1", "rfc9000:8.1"]
 
     def test_tag_with_formula_preserved(self):
-        source = "before foo.step {\n    require x > 0; # [4]\n}\n"
+        source = "before foo.step {\n    require x > 0; # [rfc9000:4.1]\n}\n"
         reqs, _ = extract_requirements_lexer(source, FILEPATH)
         assert reqs[0].formula_text == "x > 0"
 

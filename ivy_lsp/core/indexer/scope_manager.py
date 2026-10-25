@@ -15,7 +15,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 from ivy_lsp.core.analysis.light_mode_extractor import extract_exports_imports_light
 from ivy_lsp.core.analysis.mirror import Mirror, MirrorId, MirrorRole
@@ -668,28 +668,20 @@ class ScopeManagerMixin(_ScopeManagerBase):
         # Wire cross-file propagation edges
         self._requirement_graph.wire_propagation_edges(self._include_graph)
 
-    def _load_requirement_manifests(self) -> Dict[str, Set[str]]:
-        """Load RFC requirement manifests from the workspace and add to the graph.
-
-        Returns:
-            Each protocol directory's manifest ids, for ``_wire_coverage_edges``.
-        """
-        from ivy_lsp.core.semantic.rfc_annotations import load_manifests_by_protocol_dir
-
-        reqs, keys_by_protocol_dir = load_manifests_by_protocol_dir(
-            self._workspace_root
+    def _load_requirement_manifests(self) -> None:
+        """Load RFC requirement manifests from the workspace and add to the graph."""
+        from ivy_lsp.core.semantic.rfc_annotations import (
+            find_manifests,
+            load_requirement_manifest,
         )
-        for req in reqs:
-            self._requirement_graph.add_rfc_requirement(req)
-        return keys_by_protocol_dir
 
-    def _wire_coverage_edges(self, keys_by_protocol_dir: Dict[str, Set[str]]) -> None:
-        """Wire COVERS edges from requirement bracket tags to RFC requirements.
+        for path in find_manifests(self._workspace_root):
+            for req in load_requirement_manifest(path).values():
+                self._requirement_graph.add_rfc_requirement(req)
 
-        Args:
-            keys_by_protocol_dir: What ``_load_requirement_manifests`` returned.
-        """
-        self._requirement_graph.wire_coverage_edges(keys_by_protocol_dir)
+    def _wire_coverage_edges(self) -> None:
+        """Wire COVERS edges from requirement bracket tags to RFC requirements."""
+        self._requirement_graph.wire_coverage_edges()
 
     def holds_export_row(self, filepath: str) -> bool:
         """Return whether the index holds an export/import row for *filepath*.

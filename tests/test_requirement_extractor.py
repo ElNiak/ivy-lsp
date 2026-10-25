@@ -30,17 +30,23 @@ requires_ivy = pytest.mark.skipif(not HAS_IVY, reason="ivy not installed (requir
 class TestExtractBracketTags:
     """Test _extract_bracket_tags with various comment patterns."""
 
-    def test_numeric_tag(self):
+    def test_a_bare_number_is_not_kept(self):
         from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
 
         lines = ["    require x > 0; # [4]"]
-        assert _extract_bracket_tags(lines, 0) == ["4"]
+        assert _extract_bracket_tags(lines, 0) == []
 
     def test_rfc_tag(self):
         from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
 
+        lines = ["    require x > 0; # [rfc9000:4.1]"]
+        assert _extract_bracket_tags(lines, 0) == ["rfc9000:4.1"]
+
+    def test_a_document_id_needs_digits(self):
+        from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
+
         lines = ["    require x > 0; # [rfc:4.1]"]
-        assert _extract_bracket_tags(lines, 0) == ["rfc:4.1"]
+        assert _extract_bracket_tags(lines, 0) == []
 
     def test_no_tag(self):
         from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
@@ -51,13 +57,13 @@ class TestExtractBracketTags:
     def test_line_out_of_range_negative(self):
         from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
 
-        lines = ["    require x > 0; # [4]"]
+        lines = ["    require x > 0; # [rfc9000:4.1]"]
         assert _extract_bracket_tags(lines, -1) == []
 
     def test_line_out_of_range_beyond(self):
         from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
 
-        lines = ["    require x > 0; # [4]"]
+        lines = ["    require x > 0; # [rfc9000:4.1]"]
         assert _extract_bracket_tags(lines, 5) == []
 
     def test_empty_lines(self):
@@ -68,20 +74,20 @@ class TestExtractBracketTags:
     def test_tag_with_trailing_whitespace(self):
         from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
 
-        lines = ["    require x > 0; # [7]   "]
-        assert _extract_bracket_tags(lines, 0) == ["7"]
+        lines = ["    require x > 0; # [rfc9000:7]   "]
+        assert _extract_bracket_tags(lines, 0) == ["rfc9000:7"]
 
     def test_multiple_lines_correct_index(self):
         from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
 
         lines = [
             "    require a;",
-            "    require b; # [10]",
-            "    require c; # [rfc:9.2]",
+            "    require b; # [rfc9000:10]",
+            "    require c; # [rfc9000:9.2]",
         ]
         assert _extract_bracket_tags(lines, 0) == []
-        assert _extract_bracket_tags(lines, 1) == ["10"]
-        assert _extract_bracket_tags(lines, 2) == ["rfc:9.2"]
+        assert _extract_bracket_tags(lines, 1) == ["rfc9000:10"]
+        assert _extract_bracket_tags(lines, 2) == ["rfc9000:9.2"]
 
     def test_multi_tag(self):
         from ivy_lsp.core.analysis.requirement_extractor import _extract_bracket_tags
@@ -379,7 +385,8 @@ object foo = {
 }
 
 before foo.step {
-    require x ~= x; # [42]
+    require x ~= x; # [rfc9000:4.1]
+    require x = x; # [42]
 }
 """
         wrapper = IvyParserWrapper()
@@ -391,11 +398,15 @@ before foo.step {
         require_reqs = [r for r in reqs if r.kind == "require"]
         assert len(require_reqs) >= 1
 
-        # At least one requirement should have the bracket tag
+        # At least one requirement should have the RFC tag; the local
+        # requirement label [42] is kept by none.
         all_tags = []
         for r in require_reqs:
             all_tags.extend(r.bracket_tags)
-        assert "42" in all_tags, f"Expected bracket tag '42' in tags, got {all_tags}"
+        assert (
+            "rfc9000:4.1" in all_tags
+        ), f"Expected RFC tag 'rfc9000:4.1' in tags, got {all_tags}"
+        assert "42" not in all_tags, f"Local label '42' kept in tags: {all_tags}"
 
 
 @requires_ivy

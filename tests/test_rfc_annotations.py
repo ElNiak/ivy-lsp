@@ -4,10 +4,13 @@ import os
 import re
 import tempfile
 
+import pytest
+
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
 from ivy_lsp.core.semantic.rfc_annotations import (
     CoverageStats,
     compute_coverage,
+    exact_manifest_id,
     find_manifests,
     load_requirement_manifest,
     normalize_tag_to_manifest_ids,
@@ -18,8 +21,8 @@ from ivy_lsp.mcp.tools._helpers import infer_protocol_from_path
 
 
 class TestParseRfcTags:
-    def test_single_numeric_tag(self):
-        assert parse_rfc_tags("    require x > 0; # [4]") == ["4"]
+    def test_a_bare_number_is_a_local_requirement_label(self):
+        assert parse_rfc_tags("    require x > 0; # [4]") == []
 
     def test_single_rfc_tag(self):
         assert parse_rfc_tags("    require x > 0; # [rfc9000:4.1]") == ["rfc9000:4.1"]
@@ -35,12 +38,10 @@ class TestParseRfcTags:
         assert parse_rfc_tags("") == []
 
     def test_tag_with_trailing_whitespace(self):
-        assert parse_rfc_tags("    require x > 0; # [7]   ") == ["7"]
+        assert parse_rfc_tags("    require x > 0; # [rfc9000:7]   ") == ["rfc9000:7"]
 
-    def test_compound_dotted_tag(self):
-        assert parse_rfc_tags("    require x > 0; # [frame:ack.sent]") == [
-            "frame:ack.sent"
-        ]
+    def test_a_label_with_no_document_id_is_not_an_rfc_tag(self):
+        assert parse_rfc_tags("    require x > 0; # [frame:ack.sent]") == []
 
     def test_invalid_tag_ignored(self):
         # Tags with special chars fail the outer bracket regex entirely
@@ -50,38 +51,48 @@ class TestParseRfcTags:
 
     def test_mixed_valid_and_empty_tags(self):
         # Empty entries from extra commas are filtered out
-        result = parse_rfc_tags("    require x > 0; # [a, , b]")
-        assert result == ["a", "b"]
+        result = parse_rfc_tags("    require x > 0; # [rfc9000:4.1, , rfc9000:8.1]")
+        assert result == ["rfc9000:4.1", "rfc9000:8.1"]
 
     def test_three_tags(self):
-        result = parse_rfc_tags("    require x; # [a, b, c]")
-        assert result == ["a", "b", "c"]
+        result = parse_rfc_tags("    require x; # [rfc9000:1, rfc9000:2, rfc9000:3]")
+        assert result == ["rfc9000:1", "rfc9000:2", "rfc9000:3"]
 
     # -- C2: commented-out code filtering --
 
     def test_commented_out_code_skipped(self):
         """C2: Tags on commented-out code lines must not be extracted."""
-        assert parse_rfc_tags("#require foo # [11]") == []
+        assert parse_rfc_tags("#require foo # [rfc9000:11]") == []
 
     def test_commented_out_code_with_leading_space(self):
-        assert parse_rfc_tags("    #require foo # [8]") == []
+        assert parse_rfc_tags("    #require foo # [rfc9000:8]") == []
 
     def test_pure_tag_comment_parsed(self):
-        """C2: A standalone tag comment like '# [8]' should still be parsed."""
-        assert parse_rfc_tags("# [8]") == ["8"]
+        """C2: A standalone tag comment like '# [rfc9000:8]' is parsed."""
+        assert parse_rfc_tags("# [rfc9000:8]") == ["rfc9000:8"]
+
+    def test_a_standalone_bare_number_comment_is_dropped(self):
+        assert parse_rfc_tags("# [8]") == []
 
     def test_pure_tag_comment_with_leading_space(self):
         assert parse_rfc_tags("    # [rfc9000:4.1]") == ["rfc9000:4.1"]
 
     def test_pure_tag_comment_multi(self):
-        assert parse_rfc_tags("  # [a, b]") == ["a", "b"]
+        assert parse_rfc_tags("  # [rfc9000:4.1, rfc9000:8.1]") == [
+            "rfc9000:4.1",
+            "rfc9000:8.1",
+        ]
 
-    def test_struct_field_tag_still_parsed(self):
-        """C2: Tags on struct fields are parsed (filtering happens elsewhere)."""
-        assert parse_rfc_tags("payload : frame.arr # [8]") == ["8"]
+    def test_a_bare_number_on_a_struct_field_is_dropped(self):
+        """A bare number on a struct field is not an RFC tag."""
+        assert parse_rfc_tags("payload : frame.arr # [8]") == []
 
-    def test_live_code_tag_still_parsed(self):
-        assert parse_rfc_tags("require foo # [8]") == ["8"]
+    def test_a_local_requirement_label_on_live_code_is_dropped(self):
+        assert parse_rfc_tags("require x; # [8]") == []
+
+    def test_a_repeated_rfc_tag_is_kept_once(self):
+        line = "# [rfc9000:4.1] restated as [rfc9000:4.1]"
+        assert parse_rfc_tags(line) == ["rfc9000:4.1"]
 
     # -- Descriptive comment annotations --
 
@@ -98,21 +109,88 @@ class TestParseRfcTags:
         result = parse_rfc_tags("# Error handling [rfc4271:6.1, rfc4271:6.2]")
         assert result == ["rfc4271:6.1", "rfc4271:6.2"]
 
-    def test_descriptive_comment_bare_numeric_still_extracted(self):
-        """parse_rfc_tags extracts bare numerics; _is_rfc_annotation filters them."""
-        assert parse_rfc_tags("# Some description [8]") == ["8"]
+    def test_a_local_requirement_label_after_a_description_is_dropped(self):
+        assert parse_rfc_tags("# Some description [8]") == []
+
+    def test_a_bracket_in_code_with_no_hash_is_never_read(self):
+        """A code line with no '#' has no comment, so its bracket is no RFC tag."""
+        assert parse_rfc_tags("x := a[rfc9000:1];") == []
+
+    def test_a_bracket_in_code_before_the_hash_is_never_read(self):
+        """Only the text from the first '#' is read for an RFC tag."""
+        line = "require f[rfc9000:1] = 0; # [rfc9000:4.1]"
+        assert parse_rfc_tags(line) == ["rfc9000:4.1"]
 
     def test_markdown_heading_with_tag_rejected(self):
         """## headings have a second '#' which triggers the commented-out code guard."""
         assert parse_rfc_tags("## Section [rfc4271:8]") == []
 
 
-class TestRfcShapedTagAnywhereOnLine:
-    r"""RFC-shaped tags are recognized anywhere on the line, not just at EOL.
+class TestRfcTagShape:
+    """A label is an RFC tag only when it names a document and a section.
 
-    Both regressions were found live in the real BGP corpus:
-    ``_BRACKET_RE``/``_COMMENT_TAG_RE`` anchor on ``\s*$``, so a tag
-    followed by any prose -- a citation, a trailing clause, even a
+    The document id is lowercase letters then digits, and the section starts
+    with a digit. Every other label is not an RFC tag (local requirement
+    labels among them), read from the text alone and kept by neither store.
+    """
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "# [4]",
+            "require x; # [8]",
+            "# [4.1]",
+            "require pkt.src_cid = pkt.src_cid_i; #[B:2]",
+            "require ~x(src);  #[1c]",
+            "require x > 0; # [frame:ack.sent]",
+            "require x > 0; # [RFC9000:4.1]",
+            "require x > 0; # [rfc9000:a1]",
+            "# [rfc4271:hold_timer]",
+        ],
+    )
+    def test_a_local_requirement_label_gives_no_tag(self, line):
+        assert parse_rfc_tags(line) == []
+
+    @pytest.mark.parametrize(
+        "label",
+        ["rfc٩:4", "rfc9000:٤"],
+        ids=["document-id", "section"],
+    )
+    def test_a_non_ascii_digit_is_not_an_rfc_tag(self, label):
+        """An Arabic-Indic digit is a digit to Unicode, never to an RFC tag."""
+        assert parse_rfc_tags(f"require x > 0; # [{label}]") == []
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "require x > 0; # [minip1:2.1]",
+            "# A ping is answered [minip1:2.1]",
+            "# [minip1:2.1] a peer MUST answer every ping",
+        ],
+    )
+    def test_a_document_id_of_letters_then_digits_is_kept_anywhere(self, line):
+        assert parse_rfc_tags(line) == ["minip1:2.1"]
+
+    @pytest.mark.parametrize(
+        "tag", ["rfc4271:4.2:hold_timer_calc", "rfc4271:5.1.2:b:1"]
+    )
+    def test_a_section_may_carry_named_parts(self, tag):
+        assert parse_rfc_tags(f"require x > 0; # [{tag}]") == [tag]
+
+    def test_each_label_of_a_bracket_is_judged_alone(self):
+        assert parse_rfc_tags("require x; # [8, rfc9000:4.1]") == ["rfc9000:4.1"]
+
+    def test_a_mixed_bracket_before_prose_keeps_its_rfc_tag(self):
+        line = "# [8, rfc9000:4.1] an endpoint MUST NOT send data"
+        assert parse_rfc_tags(line) == ["rfc9000:4.1"]
+
+
+class TestRfcShapedTagAnywhereOnLine:
+    r"""RFC tags are recognized anywhere on the line, not just at EOL.
+
+    Both regressions were found live in the real BGP corpus: the old
+    end-anchored patterns matched only a bracket followed by ``\s*$``, so a
+    tag followed by any prose -- a citation, a trailing clause, even a
     single trailing colon -- was silently invisible to every coverage
     number this project publishes. Every case below is copied verbatim
     (or trivially minimized) from real annotations in
@@ -120,11 +198,10 @@ class TestRfcShapedTagAnywhereOnLine:
     ``bgp_utils/bgp_time.ivy``, ``bgp_stack/bgp_path_attribute.ivy``,
     ``bgp_tests/speaker_tests/*.ivy``, and ``bgp_utils/bgp_ser_update.ivy``.
 
-    Recovery is deliberately restricted to the ``rfc\d+:`` prefix shape:
-    a bare word or number (``[chris]``, ``[8]``) never matches, so this
-    cannot turn a stray bracketed note into a phantom annotation -- see
-    ``TestRfcShapedTagSafety`` below for the adversarial cases this is
-    guarding against.
+    Only an RFC tag is ever kept: a bare word or number (``[chris]``,
+    ``[8]``) is never one, so a stray bracketed note cannot become a
+    phantom annotation -- see ``TestRfcShapedTagSafety`` below for the
+    adversarial cases this is guarding against.
     """
 
     # -- Cause 1: tag followed by prose, comment lines --
@@ -170,9 +247,9 @@ class TestRfcShapedTagAnywhereOnLine:
     def test_code_line_inline_comment_descriptive_prefix_before_tag(self):
         """bgp_path_attribute.ivy:487 -- words between '#' and '[', tag at EOL.
 
-        ``_BRACKET_RE`` requires '#' to be followed only by whitespace
-        before '[', so this was invisible even though the tag itself
-        sits at the true end of line.
+        The old code-line pattern required '#' to be followed only by
+        whitespace before '[', so this was invisible even though the tag
+        itself sits at the true end of line.
         """
         line = "        require f.optional;    # optional attribute [rfc4271:5.1.7]"
         assert parse_rfc_tags(line) == ["rfc4271:5.1.7"]
@@ -212,13 +289,18 @@ class TestRfcShapedTagAnywhereOnLine:
         )
         assert parse_rfc_tags(line) == ["rfc4271:5:transitive", "rfc4271:5:partial"]
 
+    def test_cpp_commented_out_code_is_dropped(self):
+        """A second '//' before the bracket marks commented-out code, as '#' does."""
+        assert parse_rfc_tags("// note [rfc4271:4.3]") == ["rfc4271:4.3"]
+        assert parse_rfc_tags("// a // [rfc4271:4.3]") == []
+
     # -- Multi-bracket lines found on '#' comment lines (silent first-tag drop) --
 
     def test_hash_comment_two_bracket_groups_both_recovered(self):
         """bgp_speaker_test_fsm_events.ivy:3.
 
-        Before this fix, ``_COMMENT_TAG_RE`` (single ``.search()``, end
-        anchored) already matched this line -- but only captured the
+        Before this fix, the old comment-line pattern (single ``.search()``,
+        end anchored) already matched this line -- but only captured the
         LAST bracket, silently dropping ``rfc4271:8.1``. The line counted
         as "parsed" in the old 170-annotation total, but the requirement
         was never actually credited.
@@ -242,11 +324,10 @@ class TestRfcShapedTagAnywhereOnLine:
     def test_commented_out_code_with_prose_tag_still_rejected(self):
         """bgp_path_attribute.ivy:515-518 -- illustrative commented-out code.
 
-        These lines carry a genuine ``rfc4271:...``-shaped tag, but are
+        These lines carry a genuine ``rfc4271:...`` RFC tag, but are
         themselves inside a ``#``-commented-out block (a second '#'
-        precedes the bracket). The unanchored RFC-shaped pass must
-        respect the same commented-out-code guard as the legacy regex,
-        applied per bracket-group -- not just once for the whole line.
+        precedes the bracket). The commented-out-code guard applies per
+        bracket -- not just once for the whole line.
         """
         lines = [
             "#   - require as_values.end > 0   # [rfc4271:5.1.2] non-empty AS_SEQUENCE segment",
@@ -263,16 +344,11 @@ class TestRfcShapedTagAnywhereOnLine:
 
 
 class TestRfcShapedTagSafety:
-    r"""Adversarial cases the ``rfc\d+:`` prefix requirement must reject.
+    """Adversarial '//' cases the RFC tag shape must reject.
 
-    These are exactly the shapes that would become new phantom
-    annotations if '//' lines were routed through the *permissive*
-    ``_COMMENT_TAG_RE`` character class (``[\w:.,\s]+``, validated only
-    by the equally permissive ``_TAG_RE``) instead of only the new
-    RFC-shaped-anywhere pass. QUIC already carries annotations of this
-    exact bare-word shape today (e.g. a trailing ``[chris]`` note); nothing
-    about this fix may add to that set for '//' lines specifically, since
-    C++ comments routinely end in an unrelated bracketed remark.
+    Embedded C++ comments routinely end in an unrelated bracketed remark (an
+    array index, a TODO note). None of these names a document and a section,
+    so none is an RFC tag and none becomes a phantom annotation.
     """
 
     def test_cpp_comment_trailing_bracket_not_rfc_shaped_rejected(self):
@@ -286,23 +362,12 @@ class TestRfcShapedTagSafety:
         assert parse_rfc_tags("// still not implemented [chris]") == []
 
 
-class TestMergeDoesNotResurrectAmbiguousBareNumerics:
-    r"""A stray bare-numeric bracket must not ride in on a real RFC tag.
+class TestLocalLabelBesideAnRfcTag:
+    """A local requirement label sharing a line with an RFC tag is still dropped.
 
-    Before this fix: ``# desc [rfc4271:5] more [8]`` -- two independent
-    bracket groups, not one comma-separated list -- would merge into
-    ``['rfc4271:5', '8']``. Because that list is not *all* bare-numeric,
-    ``_is_rfc_annotation`` accepted it via its "any non-bare-numeric tag
-    keeps the whole set" rule, a rule designed for a single bracket's
-    intentional comma list (e.g. ``[8, rfc9000:4.1]``, still covered by
-    ``TestParseRfcTags.test_mixed_valid_and_empty_tags``-adjacent cases
-    in ``TestParseFileRfcAnnotations``), not for two unrelated brackets
-    that happen to share a line. "8" would then reach
-    ``normalize_tag_to_manifest_ids`` and prefix-expand to every
-    ``rfcNNNN:8.*`` requirement in the manifest -- a coverage-inflation
-    path in the very tool whose *deflation* this module was just fixed
-    for. The legacy-only bare numeral must now pass the same
-    ``_is_rfc_annotation`` check it would face standing alone.
+    ``# desc [rfc4271:5] more [8]`` holds two independent brackets. Each label
+    is judged alone, so the RFC tag is kept and ``8`` is not: it never reaches
+    ``normalize_tag_to_manifest_ids`` or any coverage count.
     """
 
     def test_bare_numeric_in_separate_bracket_does_not_ride_along(self):
@@ -326,28 +391,18 @@ class TestMergeDoesNotResurrectAmbiguousBareNumerics:
     def test_bare_numeric_in_separate_bracket_code_line_does_not_ride_along(self):
         """Same shape, code-line branch (inline '#' comment, not a comment line).
 
-        _BRACKET_RE requires '#' immediately followed by '[', so it only
-        reaches a bare-numeric bracket here via a genuinely separate
-        second '#' -- the code-line branch has no "second comment
-        marker" guard at all (unlike the comment-line branch), so this
-        is the shape that actually exercises the shared merge filter on
-        this branch.
+        The code-line branch has no "second comment marker" guard at all
+        (unlike the comment-line branch), so the bracket after the second
+        '#' is read, and only the shape of its label drops it.
         """
         line = "require x; # foo [rfc4271:5] # [8]"
         tags = parse_rfc_tags(line)
         assert tags == ["rfc4271:5"]
         assert "8" not in tags
 
-    def test_single_bracket_comma_list_still_keeps_bare_numeric(self):
-        """Regression guard: unaffected pre-existing single-bracket behavior.
-
-        Same-bracket mixed lists (test_mixed_bare_and_qualified_accepted)
-        are untouched -- only cross-bracket merging is filtered.
-        """
-        assert parse_rfc_tags("require x; # [8, rfc9000:4.1]") == [
-            "8",
-            "rfc9000:4.1",
-        ]
+    def test_single_bracket_comma_list_keeps_only_its_rfc_tag(self):
+        """One bracket's labels are judged alone, as two brackets' are."""
+        assert parse_rfc_tags("require x; # [8, rfc9000:4.1]") == ["rfc9000:4.1"]
 
 
 class TestHashScopeIsNotALexer:
@@ -379,11 +434,22 @@ class TestParseFileRfcAnnotations:
         assert anns[0].tags == ["rfc9000:4.1"]
 
     def test_multi_annotations(self):
-        source = "require x; # [a]\ncode\nrequire y; # [b, c]"
+        source = "require x; # [rfc9000:1]\ncode\nrequire y; # [rfc9000:2, rfc9000:3]"
         anns = parse_file_rfc_annotations(source, "test.ivy")
         assert len(anns) == 2
-        assert anns[0].tags == ["a"]
-        assert anns[1].tags == ["b", "c"]
+        assert anns[0].tags == ["rfc9000:1"]
+        assert anns[1].tags == ["rfc9000:2", "rfc9000:3"]
+
+    def test_local_requirement_labels_make_no_annotation(self):
+        """Local requirement labels make no annotation.
+
+        ``#[B:2]`` and ``#[1c]`` each cite an item of a requirement list written
+        in a comment of the model.
+        """
+        source = (
+            "require pkt.src_cid = pkt.src_cid_i; #[B:2]\n" "require ~x(src);  #[1c]\n"
+        )
+        assert parse_file_rfc_annotations(source, "quic_packet.ivy") == []
 
     def test_annotation_shapes_that_attach_to_code(self):
         """A tag counts when it opens its comment or sits on a code line.
@@ -543,17 +609,11 @@ class TestComputeCoverage:
         assert stats.total == 0
         assert stats.covered == 0
 
-    def test_bare_tag_does_not_count_as_coverage_but_warns(self):
-        """A bare [4] tag does not exactly identify rfc9000:4.1 -- coverage.
+    def test_a_local_label_built_by_hand_credits_nothing_and_is_unresolvable(self):
+        """A hand-built annotation tagged ``4`` names no requirement at all.
 
-        Coverage counts exact tag matches only (Task 4). Superseded
-        ``test_bare_tag_matches_manifest_via_normalization``, which
-        asserted bare-tag prefix expansion counted as coverage: that
-        assertion depended on the fixture happening to hold exactly one
-        candidate under ``rfc9000:4.*``, not on the tag itself being
-        precise -- the same fragility that inflated real coverage numbers.
-        Bare-tag *resolution* (not coverage) is unchanged and still covered
-        by TestNormalizeTagToManifestIds.test_bare_numeric_matches_prefix.
+        The parser never stores such a label; built by hand, it is matched
+        as written, so it is neither an exact id nor a prefix of one.
         """
         reqs = {
             "rfc9000:4.1": RfcRequirement(
@@ -570,11 +630,10 @@ class TestComputeCoverage:
         assert stats.covered == 0
         assert stats.total == 1
         assert len(stats.warnings) == 1
-        assert stats.warnings[0].startswith("Coarse tag [4]")
-        assert "rfc9000:4.1" in stats.warnings[0]
+        assert stats.warnings[0].startswith("Unresolvable tag [4]")
 
-    def test_bare_section_tag_matches(self):
-        """C4: bare [4.1] should match rfc9000:4.1."""
+    def test_a_dotted_local_label_credits_nothing(self):
+        """A hand-built ``4.1`` is not qualified into rfc9000:4.1."""
         reqs = {
             "rfc9000:4.1": RfcRequirement(
                 id="rfc9000:4.1",
@@ -595,7 +654,7 @@ class TestComputeCoverage:
         }
         anns = [RfcAnnotation(id="t:5:0", file="t.ivy", line=5, tags=["4.1"])]
         stats = compute_coverage(anns, reqs)
-        assert stats.covered == 1  # only 4.1, not 4.6
+        assert stats.covered == 0
 
 
 class TestNormalizeTagToManifestIds:
@@ -603,15 +662,18 @@ class TestNormalizeTagToManifestIds:
         keys = {"rfc9000:4.1", "rfc9000:8.1"}
         assert normalize_tag_to_manifest_ids("rfc9000:4.1", keys) == {"rfc9000:4.1"}
 
-    def test_bare_numeric_matches_prefix(self):
-        keys = {"rfc9000:4.1", "rfc9000:4.6", "rfc9000:8.1"}
-        result = normalize_tag_to_manifest_ids("4", keys)
-        assert result == {"rfc9000:4.1", "rfc9000:4.6"}
-
-    def test_bare_section_matches_exact(self):
+    def test_a_bare_number_expands_to_nothing(self):
         keys = {"rfc9000:4.1", "rfc9000:4.6"}
-        result = normalize_tag_to_manifest_ids("4.1", keys)
-        assert result == {"rfc9000:4.1"}
+        assert normalize_tag_to_manifest_ids("4", keys) == set()
+        # The coarse RFC tag naming the same section still expands to both.
+        assert normalize_tag_to_manifest_ids("rfc9000:4", keys) == keys
+
+    def test_a_dotted_number_is_not_qualified(self):
+        keys = {"rfc9000:4.1", "rfc9000:4.6"}
+        assert normalize_tag_to_manifest_ids("4.1", keys) == set()
+
+    def test_an_unqualified_tag_matches_only_itself_as_a_key(self):
+        assert normalize_tag_to_manifest_ids("a", {"a", "b"}) == {"a"}
 
     def test_no_match_returns_empty(self):
         keys = {"rfc9000:4.1"}
@@ -621,6 +683,17 @@ class TestNormalizeTagToManifestIds:
         keys = {"rfc9000:4.1", "rfc9000:4.1.1"}
         result = normalize_tag_to_manifest_ids("rfc9000:4", keys)
         assert result == {"rfc9000:4.1", "rfc9000:4.1.1"}
+
+
+class TestExactManifestId:
+    def test_an_rfc_tag_that_is_a_key_is_exact(self):
+        assert exact_manifest_id("rfc9000:4.1", {"rfc9000:4.1"}) == "rfc9000:4.1"
+
+    def test_a_dotted_number_is_not_qualified_with_the_one_prefix(self):
+        assert exact_manifest_id("4.1", {"rfc9000:4.1"}) is None
+
+    def test_a_bare_number_is_not_qualified_with_the_one_prefix(self):
+        assert exact_manifest_id("6", {"rfc9000:6", "rfc9000:8"}) is None
 
 
 # ---------------------------------------------------------------------------

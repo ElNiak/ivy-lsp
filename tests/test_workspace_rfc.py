@@ -138,7 +138,7 @@ class TestRequirementGraphRfcCoverage:
         graph.add_rfc_requirement(rfc1)
         graph.add_rfc_requirement(rfc2)
 
-        graph.wire_coverage_edges({})
+        graph.wire_coverage_edges()
 
         covers_edges = [(s, t) for s, et, t in graph.edges if et == EdgeType.COVERS]
         assert ("/test/file.ivy:8", "rfc9000:4.1") in covers_edges
@@ -162,7 +162,7 @@ class TestRequirementGraphRfcCoverage:
         )
         graph.add_requirement(req)
 
-        graph.wire_coverage_edges({})
+        graph.wire_coverage_edges()
 
         covers_edges = [e for e in graph.edges if e[1] == EdgeType.COVERS]
         assert len(covers_edges) == 0
@@ -287,9 +287,9 @@ class TestRequirementGraphRfcCoverage:
         graph.add_rfc_requirement(rfc1)
 
         # Call wire_coverage_edges twice
-        graph.wire_coverage_edges({})
+        graph.wire_coverage_edges()
         covers_after_first = [e for e in graph.edges if e[1] == EdgeType.COVERS]
-        graph.wire_coverage_edges({})
+        graph.wire_coverage_edges()
         covers_after_second = [e for e in graph.edges if e[1] == EdgeType.COVERS]
 
         # Should have the same number of COVERS edges (no duplicates)
@@ -467,7 +467,7 @@ class TestWorkspaceRfcIntegration:
 
 
 # ---------------------------------------------------------------------------
-# A bare tag links only to its own protocol's manifest ids
+# A local requirement label links no COVERS edge, in any protocol
 # ---------------------------------------------------------------------------
 
 QUIC_MANIFEST_YAML = """\
@@ -492,17 +492,8 @@ requirements:
     level: MUST
 """
 
-STRAY_MANIFEST_YAML = """\
-rfc: "RFC1"
-requirements:
-  rfc1:4.9:
-    text: "A manifest directly under protocol-testing/."
-    section: "4.9"
-    level: MUST
-"""
 
-
-def _bare_tag_source(obj: str, tag: str) -> str:
+def _tagged_source(obj: str, tag: str) -> str:
     return (
         "#lang ivy1.7\n\ntype cid\n\n"
         f"object {obj} = {{\n    action send(c:cid)\n\n    before send {{\n"
@@ -510,16 +501,22 @@ def _bare_tag_source(obj: str, tag: str) -> str:
     )
 
 
+_TAGGED_FILES = (
+    ("quic", "quic_frame.ivy", "4"),
+    ("quic", "quic_stream.ivy", "rfc9000:4.1"),
+    ("bgp", "bgp_open.ivy", "4"),
+)
+
+
 def _two_protocol_workspace(root: Path) -> Path:
-    """Build quic, bgp (each with a manifest) and coap; one bare-tagged file each."""
+    """Build quic and bgp, each with a manifest, and the files of _TAGGED_FILES."""
     pt = root / "protocol-testing"
-    for proto in ("quic", "bgp", "coap"):
+    for proto in ("quic", "bgp"):
         (pt / proto).mkdir(parents=True)
     (pt / "quic" / "rfc9000_requirements.yaml").write_text(QUIC_MANIFEST_YAML)
     (pt / "bgp" / "rfc4271_requirements.yaml").write_text(BGP_MANIFEST_YAML)
-    (pt / "quic" / "quic_frame.ivy").write_text(_bare_tag_source("quic_frame", "4"))
-    (pt / "bgp" / "bgp_open.ivy").write_text(_bare_tag_source("bgp_open", "4"))
-    (pt / "coap" / "coap_msg.ivy").write_text(_bare_tag_source("coap_msg", "4"))
+    for proto, name, tag in _TAGGED_FILES:
+        (pt / proto / name).write_text(_tagged_source(name[: -len(".ivy")], tag))
     return root
 
 
@@ -532,146 +529,17 @@ def _covers_by_file(graph) -> dict:
     return by_file
 
 
-class TestBareTagLinksOwnProtocol:
-    """A bare tag expands only under its requirement's own protocol's ids."""
+class TestLocalLabelThroughTheBuilders:
+    """A ``# [4]`` links no ``...:4.*`` entry, of its own protocol or another's.
 
-    def _graph(self, tmp_path: Path, files_and_tags: list, keys_by_dir: dict):
-        from ivy_lsp.core.analysis.requirement_graph import RequirementNode
+    Both routes that load manifests and wire COVERS edges, over a root holding
+    two protocol directories with their own manifests: only the RFC tag
+    ``[rfc9000:4.1]`` links.
+    """
 
-        graph = RequirementGraph()
-        for key in ("rfc9000:4.1", "rfc9000:4.6", "rfc4271:4.2"):
-            prefix, section = key.split(":")
-            graph.add_rfc_requirement(
-                RfcRequirement(
-                    id=key, rfc=prefix.upper(), section=section, text="", level="MUST"
-                )
-            )
-        for i, (path, tags) in enumerate(files_and_tags):
-            graph.add_requirement(
-                RequirementNode(
-                    id=f"{path}:{i}",
-                    kind="require",
-                    formula_text="c ~= c",
-                    line=i,
-                    col=0,
-                    file=path,
-                    monitor_action="act",
-                    mixin_kind="before",
-                    bracket_tags=tags,
-                )
-            )
-        graph.wire_coverage_edges(keys_by_dir)
-        return graph
+    _EXPECTED = {"quic_stream.ivy": {"rfc9000:4.1"}}
 
-    def _dirs(self, tmp_path: Path):
-        quic = tmp_path / "protocol-testing" / "quic"
-        bgp = tmp_path / "protocol-testing" / "bgp"
-        quic.mkdir(parents=True)
-        bgp.mkdir(parents=True)
-        keys = {
-            os.path.realpath(quic): {"rfc9000:4.1", "rfc9000:4.6"},
-            os.path.realpath(bgp): {"rfc4271:4.2"},
-        }
-        return quic, bgp, keys
-
-    def test_a_bare_tag_links_no_entry_of_another_protocol(self, tmp_path):
-        quic, bgp, keys = self._dirs(tmp_path)
-        graph = self._graph(
-            tmp_path,
-            [(str(quic / "q.ivy"), ["4"]), (str(bgp / "b.ivy"), ["4"])],
-            keys,
-        )
-        assert _covers_by_file(graph) == {
-            "q.ivy": {"rfc9000:4.1", "rfc9000:4.6"},
-            "b.ivy": {"rfc4271:4.2"},
-        }
-
-    def test_a_bare_tag_still_prefix_expands_inside_its_own_prefix(self, tmp_path):
-        quic, _bgp, keys = self._dirs(tmp_path)
-        graph = self._graph(tmp_path, [(str(quic / "q.ivy"), ["4"])], keys)
-        assert _covers_by_file(graph)["q.ivy"] == {"rfc9000:4.1", "rfc9000:4.6"}
-
-    def test_a_qualified_tag_still_links_across_protocols(self, tmp_path):
-        quic, _bgp, keys = self._dirs(tmp_path)
-        graph = self._graph(tmp_path, [(str(quic / "q.ivy"), ["rfc4271:4.2"])], keys)
-        assert _covers_by_file(graph) == {"q.ivy": {"rfc4271:4.2"}}
-
-    def test_a_protocol_with_no_manifest_links_nothing_through_a_bare_tag(
-        self, tmp_path
-    ):
-        _quic, _bgp, keys = self._dirs(tmp_path)
-        coap = tmp_path / "protocol-testing" / "coap"
-        coap.mkdir()
-        graph = self._graph(tmp_path, [(str(coap / "c.ivy"), ["4"])], keys)
-        assert _covers_by_file(graph) == {}
-
-    def test_a_file_in_no_protocol_directory_links_nothing_through_a_bare_tag(
-        self, tmp_path
-    ):
-        _quic, _bgp, keys = self._dirs(tmp_path)
-        graph = self._graph(tmp_path, [(str(tmp_path / "top.ivy"), ["4"])], keys)
-        assert _covers_by_file(graph) == {}
-
-    def test_a_relative_file_links_nothing_through_a_bare_tag(
-        self, tmp_path, monkeypatch
-    ):
-        _quic, _bgp, keys = self._dirs(tmp_path)
-        # From the workspace root the relative path would name a file inside
-        # quic's directory; it still belongs to no protocol.
-        monkeypatch.chdir(tmp_path)
-        graph = self._graph(
-            tmp_path, [(os.path.join("protocol-testing", "quic", "q.ivy"), ["4"])], keys
-        )
-        assert _covers_by_file(graph) == {}
-
-    def test_a_sibling_directory_sharing_a_name_prefix_is_not_the_protocol(
-        self, tmp_path
-    ):
-        _quic, _bgp, keys = self._dirs(tmp_path)
-        extra = tmp_path / "protocol-testing" / "quic_extra"
-        extra.mkdir()
-        graph = self._graph(tmp_path, [(str(extra / "x.ivy"), ["4"])], keys)
-        assert _covers_by_file(graph) == {}
-
-
-class TestManifestsByProtocolDir:
-    """``load_manifests_by_protocol_dir`` groups manifest ids by protocol directory."""
-
-    def test_each_protocol_directory_holds_its_own_manifests_ids(self, tmp_path):
-        from ivy_lsp.core.semantic.rfc_annotations import load_manifests_by_protocol_dir
-
-        ws = _two_protocol_workspace(tmp_path)
-        (ws / "protocol-testing" / "stray_requirements.yaml").write_text(
-            STRAY_MANIFEST_YAML
-        )
-        reqs, keys = load_manifests_by_protocol_dir(str(ws))
-
-        pt = os.path.realpath(ws / "protocol-testing")
-        assert keys == {
-            os.path.join(pt, "quic"): {"rfc9000:4.1", "rfc9000:4.6"},
-            os.path.join(pt, "bgp"): {"rfc4271:4.2"},
-        }
-        # The stray manifest's requirement is loaded but joins no protocol.
-        assert {r.id for r in reqs} == {
-            "rfc9000:4.1",
-            "rfc9000:4.6",
-            "rfc4271:4.2",
-            "rfc1:4.9",
-        }
-
-    def test_a_root_that_is_a_protocol_directory_is_its_own_protocol(self, tmp_path):
-        from ivy_lsp.core.semantic.rfc_annotations import load_manifests_by_protocol_dir
-
-        ws = _two_protocol_workspace(tmp_path)
-        quic = ws / "protocol-testing" / "quic"
-        _reqs, keys = load_manifests_by_protocol_dir(str(quic))
-        assert keys == {os.path.realpath(quic): {"rfc9000:4.1", "rfc9000:4.6"}}
-
-
-class TestBareTagScopeThroughTheBuilders:
-    """Both routes that load manifests and wire COVERS hand over the grouping."""
-
-    def test_the_workspace_indexer_links_a_bare_tag_to_its_own_protocol(self, tmp_path):
+    def test_the_workspace_indexer(self, tmp_path):
         from ivy_lsp.core.indexer.include_resolver import IncludeResolver
         from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
         from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
@@ -682,25 +550,16 @@ class TestBareTagScopeThroughTheBuilders:
         )
         indexer.index_workspace()
 
-        assert _covers_by_file(indexer.requirement_graph) == {
-            "quic_frame.ivy": {"rfc9000:4.1", "rfc9000:4.6"},
-            "bgp_open.ivy": {"rfc4271:4.2"},
-        }
+        assert _covers_by_file(indexer.requirement_graph) == self._EXPECTED
 
-    def test_the_mcp_graph_build_links_a_bare_tag_to_its_own_protocol(
-        self, tmp_path, monkeypatch
-    ):
+    def test_the_mcp_graph_build(self, tmp_path, monkeypatch):
         from ivy_lsp.mcp import model_builder
 
         monkeypatch.setattr(model_builder, "tier1_available", lambda: False)
         ws = _two_protocol_workspace(tmp_path)
         rels = [
-            os.path.join("protocol-testing", p, f)
-            for p, f in (
-                ("quic", "quic_frame.ivy"),
-                ("bgp", "bgp_open.ivy"),
-                ("coap", "coap_msg.ivy"),
-            )
+            os.path.join("protocol-testing", proto, name)
+            for proto, name, _tag in _TAGGED_FILES
         ]
         graph = model_builder.build_requirement_graph(
             root=str(ws),
@@ -711,7 +570,4 @@ class TestBareTagScopeThroughTheBuilders:
         )
 
         assert graph is not None
-        assert _covers_by_file(graph) == {
-            "quic_frame.ivy": {"rfc9000:4.1", "rfc9000:4.6"},
-            "bgp_open.ivy": {"rfc4271:4.2"},
-        }
+        assert _covers_by_file(graph) == self._EXPECTED

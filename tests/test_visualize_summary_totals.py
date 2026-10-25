@@ -403,13 +403,22 @@ class TestRowCreditsByTheTotalsRule:
         assert rows["act_y"]["rfcTagsCovered"] == ["p:1"]
         assert result["totals"]["rfcTagsCovered"] == 1
 
-    def test_bare_tag_is_reconstructed_from_the_single_prefix(self, tmp_path):
-        """Protocol p alone in scope: the bare tag `2` credits p:2."""
-        _write_manifest(tmp_path, "p", ("p:1", "p:2"))
-        server = _small_server(tmp_path, [("act_x", [(["2"], "require", None)])])
-        row = _rows(handle_model_summary_table(server, _P_PARAMS))["act_x"]
-        assert row["rfcTagsCovered"] == ["p:2"]
-        assert row["rfcCoverageCount"] == 1
+    def test_a_local_requirement_label_credits_nothing(self, tmp_path):
+        """One document in scope: hand-built tags `6` and `8` credit no id."""
+        _write_manifest(tmp_path, "p", ("rfc9000:6", "rfc9000:8"))
+        server = _small_server(
+            tmp_path,
+            [
+                ("act_x", [(["6"], "require", None)]),
+                ("act_y", [(["8"], "require", None)]),
+            ],
+        )
+        result = handle_model_summary_table(server, _P_PARAMS)
+        rows = _rows(result)
+        assert rows["act_x"]["rfcTagsCovered"] == []
+        assert rows["act_y"]["rfcCoverageCount"] == 0
+        assert result["totals"]["rfcTagsCovered"] == 0
+        assert result["totals"]["rfcTagsTotal"] == 2
 
     def test_no_manifest_found_credits_nothing(self, tmp_path):
         """protocol-testing/p/ exists with no *_requirements.yaml: 0 everywhere."""

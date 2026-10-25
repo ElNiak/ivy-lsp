@@ -501,15 +501,15 @@ class TestAnalyzeOrchestration:
         model = SemanticModel()
         pipeline = self._make_pipeline(model)
 
-        pipeline.analyze("require x; # [a]\n", "file_a.ivy", trigger="change")
-        pipeline.analyze("require y; # [b]\n", "file_b.ivy", trigger="change")
+        pipeline.analyze("require x; # [rfc9000:1]\n", "file_a.ivy", trigger="change")
+        pipeline.analyze("require y; # [rfc9000:2]\n", "file_b.ivy", trigger="change")
 
         nodes_a = model.get_nodes_in_file("file_a.ivy")
         nodes_b = model.get_nodes_in_file("file_b.ivy")
         assert len(nodes_a) == 1
         assert len(nodes_b) == 1
-        assert nodes_a[0].tags == ["a"]
-        assert nodes_b[0].tags == ["b"]
+        assert nodes_a[0].tags == ["rfc9000:1"]
+        assert nodes_b[0].tags == ["rfc9000:2"]
 
 
 # ---------------------------------------------------------------------------

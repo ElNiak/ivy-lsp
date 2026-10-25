@@ -256,7 +256,7 @@ class RequirementNode:
     mixin_kind: str  # "before" | "after" | "around" | "implement" | "direct"
     bracket_tags: List[str] = field(
         default_factory=list
-    )  # parsed from "# [4]" or "# [rfc9000:4.1, rfc9000:8.1]"
+    )  # RFC tags only, from "# [rfc9000:4.1]" or "# [rfc9000:4.1, rfc9000:8.1]"
     # An "ast" node and a "lexer" node can describe the same file with
     # different fidelity, so a set of extraction_tier values is only
     # meaningful together with the tier that produced it. "" means
@@ -957,18 +957,13 @@ class RequirementGraph:
                             elif pb.kind == "axiom" and pa.kind != "axiom":
                                 self.add_edge(pid_a, EdgeType.DEPENDS_ON, pid_b)
 
-    def wire_coverage_edges(self, keys_by_protocol_dir: Dict[str, Set[str]]) -> None:
+    def wire_coverage_edges(self) -> None:
         """Match bracket_tags on RequirementNodes to rfc_requirements keys, add COVERS edges.
 
-        Uses tag normalization so bare tags like '4' match 'rfc9000:4.1' etc.
-
-        A bare tag (no ``rfc<N>:`` prefix) expands only under the
-        requirement's own protocol's manifest ids: the entry of
-        *keys_by_protocol_dir* whose directory contains the requirement's
-        file. A requirement in no listed directory (a relative path
-        included), or in a protocol with no manifest, links nothing through
-        a bare tag. A qualified tag names its RFC itself and is matched
-        against every loaded key.
+        Every stored tag is an RFC tag, which names its document itself, so
+        each is matched against every loaded key with
+        ``normalize_tag_to_manifest_ids``: exactly, or by prefix when it is
+        coarse (``rfc9000:4`` links ``rfc9000:4.1`` and ``rfc9000:4.6``).
 
         Deliberately left on prefix/section-expansion semantics, unlike the
         exact-match-only counting in ``get_coverage_stats()`` /
@@ -981,31 +976,15 @@ class RequirementGraph:
         bracket_tags, not by querying COVERS edges). Making this exact
         would silently narrow which RFC entries a coarse annotation can be
         browsed toward, for no coverage-count benefit.
-
-        Args:
-            keys_by_protocol_dir: Real absolute protocol directory -> the
-                manifest ids loaded from that protocol's manifests, as
-                ``load_manifests_by_protocol_dir`` returns it.
         """
-        from ivy_lsp.core.semantic.rfc_annotations import (
-            normalize_tag_to_manifest_ids,
-            owning_protocol_dir,
-        )
+        from ivy_lsp.core.semantic.rfc_annotations import normalize_tag_to_manifest_ids
 
         with self._lock:
             existing = {(s, t) for s, et, t in self.edges if et == EdgeType.COVERS}
             rfc_keys = set(self.rfc_requirements.keys())
-            own_keys_by_file: Dict[str, Set[str]] = {}
             for req in self.requirements.values():
-                if req.file not in own_keys_by_file:
-                    owner = owning_protocol_dir(req.file, keys_by_protocol_dir)
-                    own_keys_by_file[req.file] = (
-                        keys_by_protocol_dir[owner] if owner is not None else set()
-                    )
-                own_keys = own_keys_by_file[req.file]
                 for tag in req.bracket_tags:
-                    scope = rfc_keys if ":" in tag else own_keys
-                    for rfc_id in normalize_tag_to_manifest_ids(tag, scope):
+                    for rfc_id in normalize_tag_to_manifest_ids(tag, rfc_keys):
                         if (req.id, rfc_id) not in existing:
                             self.add_edge(req.id, EdgeType.COVERS, rfc_id)
 

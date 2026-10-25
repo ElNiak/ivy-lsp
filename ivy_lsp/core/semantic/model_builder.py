@@ -325,9 +325,9 @@ def _wire_semantic_edges(
     from ivy_lsp.core.semantic.rfc_annotations import normalize_tag_to_manifest_ids
 
     # 1. COVERS: RfcAnnotation -> RfcRequirement
-    # Use normalize_tag_to_manifest_ids for proper tag resolution:
-    # bare numbers like "4" match "rfc9000:4.*", section refs like
-    # "4.1" match "rfc9000:4.1", and qualified tags match exactly.
+    # Use normalize_tag_to_manifest_ids for proper tag resolution: an RFC
+    # tag matches its manifest id exactly, and a coarse one such as
+    # "rfc9000:4" matches every "rfc9000:4.*" entry.
     req_by_id: dict[str, object] = {
         n.id: n for n in model.get_nodes_by_type(RfcRequirement)
     }

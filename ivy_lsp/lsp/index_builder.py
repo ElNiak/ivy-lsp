@@ -92,7 +92,9 @@ TIER_UNKNOWN = "unknown"
 # 6: a stored test scope's role is the tester's own part, and a BGP speaker
 # test's is peer; a scope stored at 5 holds the implementation's part
 # (client and server swapped) and reads a BGP test as unknown.
-INDEX_FORMAT_VERSION = 6
+# 7: a stored tag is an RFC tag; a local requirement label (``[8]``, ``[1c]``)
+# is kept by neither store.
+INDEX_FORMAT_VERSION = 7
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names

@@ -202,7 +202,8 @@ def populate_from_offline_index(
     )
 
     indexer._wire_requirement_graph()
-    indexer._wire_coverage_edges(indexer._load_requirement_manifests())
+    indexer._load_requirement_manifests()
+    indexer._wire_coverage_edges()
     indexer._compute_test_scopes()
     indexer._last_index_duration = time.time() - prepop_start
     indexer._last_index_time = time.time()

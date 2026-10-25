@@ -219,13 +219,22 @@ class TestMultipleRequirements:
 
 
 class TestBracketTagParsing:
-    """Bracket tags (e.g. ``# [4]``) are parsed into bracket_tags."""
+    """RFC tags (e.g. ``# [rfc9000:4.1]``) are parsed into bracket_tags.
 
-    def test_simple_numeric_tag(self):
+    A local requirement label (``# [4]``) is not an RFC tag and is dropped.
+    """
+
+    def test_a_bare_number_is_not_kept(self):
         source = "before foo.step {\n" "    require x > 0; # [4]\n" "}\n"
         reqs, _ = extract_requirements_light(source, FILEPATH)
         assert len(reqs) == 1
-        assert reqs[0].bracket_tags == ["4"]
+        assert reqs[0].bracket_tags == []
+
+    def test_simple_rfc_tag(self):
+        source = "before foo.step {\n" "    require x > 0; # [rfc9000:4.1]\n" "}\n"
+        reqs, _ = extract_requirements_light(source, FILEPATH)
+        assert len(reqs) == 1
+        assert reqs[0].bracket_tags == ["rfc9000:4.1"]
 
     def test_no_tag_yields_empty_list(self):
         source = "before foo.step {\n" "    require x > 0;\n" "}\n"
@@ -233,12 +242,12 @@ class TestBracketTagParsing:
         assert len(reqs) == 1
         assert reqs[0].bracket_tags == []
 
-    def test_compound_tag(self):
-        """Tags with colons and dots like ``# [frame:ack.sent]``."""
+    def test_a_label_with_no_document_id_is_not_kept(self):
+        """A label with colons and dots like ``# [frame:ack.sent]``."""
         source = "before foo.step {\n" "    require x > 0; # [frame:ack.sent]\n" "}\n"
         reqs, _ = extract_requirements_light(source, FILEPATH)
         assert len(reqs) == 1
-        assert reqs[0].bracket_tags == ["frame:ack.sent"]
+        assert reqs[0].bracket_tags == []
 
     def test_multi_tag(self):
         """Comma-separated tags like ``# [rfc9000:4.1, rfc9000:8.1]``."""
@@ -253,7 +262,7 @@ class TestBracketTagParsing:
 
     def test_tag_with_formula_preserved(self):
         """Bracket tag does not corrupt the formula text."""
-        source = "before foo.step {\n" "    require x > 0; # [4]\n" "}\n"
+        source = "before foo.step {\n" "    require x > 0; # [rfc9000:4.1]\n" "}\n"
         reqs, _ = extract_requirements_light(source, FILEPATH)
         assert reqs[0].formula_text == "x > 0"
 

@@ -364,7 +364,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         from ivy_lsp.core.semantic.rfc_annotations import (
             coarse_or_unresolvable_warning,
             exact_manifest_id,
-            normalize_tag_with_diagnostics,
+            normalize_tag_to_manifest_ids,
         )
 
         requirements = model.get_nodes_by_type(RfcRequirement)
@@ -407,13 +407,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         warnings: list[str] = []
         for ann in annotations:
             for tag in ann.tags:
-                # Ambiguity warning (bare numeric tag spanning multiple RFC
-                # prefixes) is a genuine, independent diagnostic -- kept
-                # unchanged. A tag can trigger this AND the coarse/
-                # unresolvable warning below; they are not collapsed.
-                resolution = normalize_tag_with_diagnostics(tag, req_ids)
-                warnings.extend(resolution.warnings)
-
                 exact_id = exact_manifest_id(tag, req_ids)
                 if exact_id is not None:
                     exact_covered_ids.add(exact_id)
@@ -425,10 +418,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                         }
                     )
                 else:
-                    warnings.append(
-                        coarse_or_unresolvable_warning(tag, resolution.matched_ids)
-                    )
-                    for rfc_id in resolution.matched_ids:
+                    expanded = normalize_tag_to_manifest_ids(tag, req_ids)
+                    warnings.append(coarse_or_unresolvable_warning(tag, expanded))
+                    for rfc_id in expanded:
                         covered_tags.setdefault(rfc_id, []).append(
                             {
                                 "file": ann.file,
@@ -532,7 +524,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         from ivy_lsp.core.semantic.rfc_annotations import (
             coarse_or_unresolvable_warning,
             exact_manifest_id,
-            normalize_tag_with_diagnostics,
+            normalize_tag_to_manifest_ids,
         )
 
         annotations = model.get_nodes_by_type(RfcAnnotation)
@@ -603,28 +595,20 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         coarse_matches = 0
         for ann in annotations:
             for tag in ann.tags:
-                # Keep resolving with diagnostics for the ambiguity warning
-                # (a bare numeric tag spanning multiple RFC prefixes) --
-                # that is a genuine, independent diagnostic. A tag can
-                # trigger both kinds of warning at once; they are not
-                # collapsed.
-                #
                 # This is not a fourth crediting implementation. Both halves
                 # of the rule are shared: resolution is `exact_manifest_id`,
                 # the same function `credit_exact_ids` calls, and demotion
                 # arrives below as the kernel's `vacuous_ids`. What is local
                 # is the per-tag bookkeeping the kernel's ruled signature
                 # cannot return -- the coarse-match count and the warnings.
-                resolution = normalize_tag_with_diagnostics(tag, req_ids)
-                coverage_warnings.extend(resolution.warnings)
-
                 exact_id = exact_manifest_id(tag, req_ids)
                 if exact_id is not None:
                     covered_tags.add(exact_id)
                 else:
                     coarse_matches += 1
+                    expanded = normalize_tag_to_manifest_ids(tag, req_ids)
                     coverage_warnings.append(
-                        coarse_or_unresolvable_warning(tag, resolution.matched_ids)
+                        coarse_or_unresolvable_warning(tag, expanded)
                     )
 
         # Warn when the semantic model has no annotations despite having

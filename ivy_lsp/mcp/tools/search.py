@@ -22,10 +22,10 @@ Two honesty notes about that provenance, so nobody downstream overstates it:
 The description is the RFC sentence a predicate's bracket tag points at,
 reached through the ``COVERS`` edges ``RequirementGraph.wire_coverage_edges``
 already builds. Those edges deliberately use prefix/section-expansion
-semantics: a bare ``[4]`` browses toward every ``rfc9000:4.*`` entry. That is
-a navigational hint, never a coverage claim -- ``ivy_coverage`` computes
-crediting independently and by exact match, and a ``req_ids`` list in a search
-result must never be read as coverage.
+semantics: a coarse RFC tag such as ``[rfc9000:4]`` browses toward every
+``rfc9000:4.*`` entry. That is a navigational hint, never a coverage claim --
+``ivy_coverage`` computes crediting independently and by exact match, and a
+``req_ids`` list in a search result must never be read as coverage.
 """
 
 from __future__ import annotations

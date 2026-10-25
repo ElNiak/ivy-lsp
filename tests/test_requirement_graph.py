@@ -24,6 +24,7 @@ from ivy_lsp.core.analysis.requirement_graph import (
     node_id,
     write_site_file,
 )
+from ivy_lsp.core.semantic.nodes import RfcRequirement
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -194,11 +195,11 @@ def test_create_requirement_node_with_optional_fields():
         file="/f",
         monitor_action="act",
         mixin_kind="after",
-        bracket_tags=["4"],
+        bracket_tags=["rfc9000:4.1"],
         extraction_tier="lexer",
         end_col=42,
     )
-    assert node.bracket_tags == ["4"]
+    assert node.bracket_tags == ["rfc9000:4.1"]
     assert node.extraction_tier == "lexer"
     assert node.end_col == 42
 
@@ -1343,3 +1344,71 @@ class TestRequirementGraphCaching:
         graph.get_active_requirements_for_file("/a.ivy", spy)
         graph.get_active_requirements_for_file("/b.ivy", spy)
         assert spy.call_count == 2  # no additional calls
+
+
+# ---------------------------------------------------------------------------
+# A local requirement label credits nothing and links nothing
+# ---------------------------------------------------------------------------
+
+
+def _tagged_graph(tags_per_req, manifest_ids) -> RequirementGraph:
+    """Return a graph of hand-built requirements tagged *tags_per_req*.
+
+    Args:
+        tags_per_req: One ``bracket_tags`` list per requirement, each
+            requirement a real check (not ``require true``).
+        manifest_ids: The RFC requirement ids the graph loads.
+    """
+    graph = RequirementGraph()
+    for i, tags in enumerate(tags_per_req):
+        req = _make_req("/proto/quic_frame.ivy", 10 + i, "require", "x > 0", "act")
+        req.bracket_tags = list(tags)
+        graph.add_requirement(req)
+    for req_id in manifest_ids:
+        graph.add_rfc_requirement(
+            RfcRequirement(
+                id=req_id,
+                rfc="RFC9000",
+                section=req_id.split(":", 1)[1],
+                text="...",
+                level="MUST",
+            )
+        )
+    return graph
+
+
+def _covers(graph: RequirementGraph) -> set:
+    return {(s, t) for s, et, t in graph.edges if et == EdgeType.COVERS}
+
+
+class TestLocalLabelCreditsNothing:
+    """The crediting kernel reads a hand-built ``6`` as written: no id is ``6``."""
+
+    def test_a_bare_number_credits_no_requirement(self):
+        graph = _tagged_graph([["6"], ["8"]], ["rfc9000:6", "rfc9000:8"])
+        assert graph.get_coverage_stats() == {"total": 2, "covered": 0, "uncovered": 2}
+        assert {r.id for r in graph.get_uncovered_requirements()} == {
+            "rfc9000:6",
+            "rfc9000:8",
+        }
+        assert graph.snapshot().get_coverage_stats()["covered"] == 0
+
+    def test_the_rfc_tag_naming_the_same_id_credits_it(self):
+        graph = _tagged_graph([["rfc9000:6"], ["8"]], ["rfc9000:6", "rfc9000:8"])
+        assert graph.get_coverage_stats()["covered"] == 1
+        assert [r.id for r in graph.get_uncovered_requirements()] == ["rfc9000:8"]
+
+
+class TestCoversEdgesFromRfcTagsOnly:
+    """COVERS edges stay navigational: a coarse RFC tag links by prefix."""
+
+    def test_a_bare_number_links_nothing(self):
+        graph = _tagged_graph([["4"]], ["rfc9000:4.1", "rfc9000:4.6"])
+        graph.wire_coverage_edges()
+        assert _covers(graph) == set()
+
+    def test_a_coarse_rfc_tag_links_every_entry_under_it(self):
+        graph = _tagged_graph([["rfc9000:4"]], ["rfc9000:4.1", "rfc9000:4.6"])
+        graph.wire_coverage_edges()
+        req_id = "/proto/quic_frame.ivy:10"
+        assert _covers(graph) == {(req_id, "rfc9000:4.1"), (req_id, "rfc9000:4.6")}
