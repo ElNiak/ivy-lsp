@@ -198,6 +198,11 @@ item has no location. The Language Server's own requests and the rows the engine
 0, and a requirement or invariant id, a graph key, keeps the 0-based line it was built with.
 _Avoid_: line number (say which count), offset.
 
+**Declaration line**:
+The line on which the keyword declaring a symbol stands (`action`, `method`, `type`, `object`, …); the line its
+outline row, its go-to-definition target and its stored row name.
+_Avoid_: body line, first line.
+
 ### Measuring coverage
 
 **Coverage baseline**:

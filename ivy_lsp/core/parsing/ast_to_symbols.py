@@ -11,11 +11,15 @@ from __future__ import annotations
 import logging
 import os
 import re
+from bisect import bisect_right
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from lsprotocol.types import SymbolKind
 
+from ivy_lsp.core.parsing.fallback_scanner import _read_dotted_name
 from ivy_lsp.core.parsing.symbols import IvySymbol, SymbolReference
+from ivy_lsp.core.parsing.token_stream import tokenize_ivy
+from ivy_lsp.core.patterns import MIXER_NAME_RE
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import ivy_location_to_range
 
@@ -33,7 +37,8 @@ def ast_to_symbols(ivy_obj: Any, filename: str, source: str) -> List[IvySymbol]:
     Args:
         ivy_obj: The result of ``ivy_parser.parse()`` (has ``.decls``).
         filename: The originating file path.
-        source: The full source text (needed for line-length lookups).
+        source: The full source text (needed for line-length lookups, and
+            lexed once for the lines of its ``action``/``method`` keywords).
 
     Returns:
         A list of top-level ``IvySymbol`` instances with nested children.
@@ -43,11 +48,12 @@ def ast_to_symbols(ivy_obj: Any, filename: str, source: str) -> List[IvySymbol]:
 
     flat_symbols: List[IvySymbol] = []
     abs_filename = os.path.abspath(filename) if filename else filename
+    declaration_lines = _ActionDeclarationLines(source, filename)
     for decl in ivy_obj.decls:
         try:
             if is_from_included_file(decl, abs_filename):
                 continue
-            syms = _convert_decl(decl, filename, source)
+            syms = _convert_decl(decl, filename, source, declaration_lines)
             _anchor_unlocated_symbols(syms, decl, abs_filename, source)
             flat_symbols.extend(syms)
         except Exception:
@@ -239,7 +245,12 @@ def _reconstruct_hierarchy(flat_symbols: List[IvySymbol]) -> List[IvySymbol]:
 # ---------------------------------------------------------------------------
 
 
-def _convert_decl(decl: Any, filename: str, source: str) -> List[IvySymbol]:
+def _convert_decl(
+    decl: Any,
+    filename: str,
+    source: str,
+    declaration_lines: Optional[_ActionDeclarationLines] = None,
+) -> List[IvySymbol]:
     """Dispatch a single declaration to the appropriate handler.
 
     Returns a (possibly empty) list of flat ``IvySymbol`` instances.
@@ -249,7 +260,7 @@ def _convert_decl(decl: Any, filename: str, source: str) -> List[IvySymbol]:
     if isinstance(decl, ia.ObjectDecl):
         return _convert_object(decl, filename, source)
     if isinstance(decl, ia.ActionDecl):
-        return _convert_action(decl, filename, source)
+        return _convert_action(decl, filename, source, declaration_lines)
     if isinstance(decl, ia.TypeDecl):
         return _convert_type(decl, filename, source)
     if isinstance(decl, ia.DefinitionDecl):
@@ -395,12 +406,66 @@ def _convert_object(decl: Any, filename: str, source: str) -> List[IvySymbol]:
 # ---------------------------------------------------------------------------
 
 
-def _convert_action(decl: Any, filename: str, source: str) -> List[IvySymbol]:
+_DECLARING_KEYWORDS = frozenset({"ACTION", "METHOD"})
+
+
+class _ActionDeclarationLines:
+    """The lines of one file's ``action``/``method`` keywords, by the leaf each declares.
+
+    Read from one ``tokenize_ivy`` pass, made at the first lookup, so a file
+    with no action to place costs no lexer pass. A lexer error ends the token
+    stream early, and a declaration past it finds no keyword.
+    """
+
+    def __init__(self, source: str, filename: str) -> None:
+        self._source = source
+        self._filename = filename
+        self._by_leaf: Optional[Dict[str, List[int]]] = None
+
+    def nearest_at_or_above(self, leaf_name: str, line: int) -> Optional[int]:
+        """Return the 1-based line of the nearest keyword declaring *leaf_name*.
+
+        Args:
+            leaf_name: The action's name after its last dot.
+            line: A 1-based line inside the declaration.
+
+        Returns:
+            The line of the last such keyword at or above *line*, or None.
+        """
+        if self._by_leaf is None:
+            self._by_leaf = self._read()
+        lines = self._by_leaf.get(leaf_name, [])
+        i = bisect_right(lines, line)
+        return lines[i - 1] if i else None
+
+    def _read(self) -> Dict[str, List[int]]:
+        tokens = tokenize_ivy(self._source, self._filename).tokens
+        by_leaf: Dict[str, List[int]] = {}
+        for i, tok in enumerate(tokens):
+            if tok.type not in _DECLARING_KEYWORDS:
+                continue
+            name, _ = _read_dotted_name(tokens, i + 1)
+            if name is not None:
+                by_leaf.setdefault(get_last_component(name), []).append(tok.lineno)
+        return by_leaf
+
+
+def _convert_action(
+    decl: Any,
+    filename: str,
+    source: str,
+    declaration_lines: Optional[_ActionDeclarationLines] = None,
+) -> List[IvySymbol]:
     """Convert an ActionDecl to SymbolKind.Method with param/return detail.
 
     Actions are stateful procedures that can modify state, unlike pure
     functions/relations.  We use Method to distinguish them in the LSP
     symbol outline.
+
+    The row sits on the action's declaration line: Ivy's parser gives a
+    declaration its body's line whenever the body has one, and gives an object
+    member none, so the line is read from the lexer's tokens instead
+    (:func:`_declaration_line`).
     """
     defs = decl.defines()
     if not defs:
@@ -411,7 +476,14 @@ def _convert_action(decl: Any, filename: str, source: str) -> List[IvySymbol]:
     # Use the leaf name (after last dot) for source scanning, since nested
     # actions have dotted names like "quic_packet_type.next".
     leaf_name = get_last_component(name)
-    rng = _loc_to_tuple(loc, source, name=leaf_name, keyword="action")
+    if declaration_lines is None:
+        declaration_lines = _ActionDeclarationLines(source, filename)
+    line = _declaration_line(decl, loc, name, leaf_name, declaration_lines)
+    if line is None:
+        rng = _loc_to_tuple(loc, source, name=leaf_name, keyword="action")
+    else:
+        text = source.split("\n")[line - 1]
+        rng = (line - 1, 0, line - 1, len(text))
     detail = _extract_action_detail(decl)
 
     return [
@@ -423,6 +495,36 @@ def _convert_action(decl: Any, filename: str, source: str) -> List[IvySymbol]:
             file_path=filename,
         )
     ]
+
+
+def _declaration_line(
+    decl: Any,
+    loc: Any,
+    name: str,
+    leaf_name: str,
+    declaration_lines: _ActionDeclarationLines,
+) -> Optional[int]:
+    """Return the 1-based line of the keyword declaring this action, or None.
+
+    The search starts from the declaration's own line, else its definition's,
+    and takes the nearest ``action``/``method`` keyword at or above it whose
+    name ends in *leaf_name*. None keeps the line :func:`_loc_to_tuple` gives:
+    for a mixer (``a[after1]``), which already sits on its ``before``,
+    ``after`` or ``implement`` line; for an instance expansion, whose location
+    carries Ivy's ``reference`` to the module body and which another module of
+    the same file could otherwise claim; and when no keyword matches.
+    """
+    if MIXER_NAME_RE.search(name):
+        return None
+    lineno = getattr(decl, "lineno", None)
+    if lineno is None:
+        lineno = loc
+    if getattr(lineno, "reference", None) is not None:
+        return None
+    start = getattr(lineno, "line", None)
+    if not isinstance(start, int) or start <= 0:
+        return None
+    return declaration_lines.nearest_at_or_above(leaf_name, start)
 
 
 def _extract_action_detail(decl: Any) -> Optional[str]:

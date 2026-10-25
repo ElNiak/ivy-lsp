@@ -94,7 +94,10 @@ TIER_UNKNOWN = "unknown"
 # (client and server swapped) and reads a BGP test as unknown.
 # 7: a stored tag is an RFC tag; a local requirement label (``[8]``, ``[1c]``)
 # is kept by neither store.
-INDEX_FORMAT_VERSION = 7
+# 8: an action's stored line is its own declaration line, whatever its body or
+# scope; a row stored at 7 could name its body's first statement, its ``{``
+# line, or another object's same-named declaration.
+INDEX_FORMAT_VERSION = 8
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names
