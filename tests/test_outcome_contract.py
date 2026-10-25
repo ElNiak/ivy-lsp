@@ -111,6 +111,8 @@ _NOT_CACHEABLE = frozenset(
         "ivy_install_mismatch",
         "no_files_matched",
         "no_test_scope",
+        "no_requirements",
+        "no_coverage_baseline",
         "internal_error",
     }
 )

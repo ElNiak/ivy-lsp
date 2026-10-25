@@ -111,7 +111,7 @@ def _workspace_with_manifest(tmp_path: Path) -> Path:
     requirement *count* from manifests or the semantic model -- never from
     the requirement graph -- so a non-empty manifest is required to reach
     the success path for "stats"/"matrix"/"diff" (diff needs total > 0 on
-    both sides to avoid the "No requirements found" error branch).
+    both sides to avoid the ERROR ``no_requirements`` refusal).
     """
     manifest = tmp_path / "testproto_requirements.yaml"
     manifest.write_text(

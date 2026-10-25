@@ -33,6 +33,7 @@ from ivy_lsp.mcp.tools._helpers import (
     load_requirements_from_manifests,
     one_based_line,
     read_scope,
+    requirements_manifest_reading,
     resolve_effective_protocol,
     show_entry_line_one_based,
     validated_identifier_or_error,
@@ -74,6 +75,25 @@ def _reading_words(reading: dict[str, Any]) -> str:
     """A scope reading in words: what it was read as, and over how many files."""
     files = reading["files"]
     return f"{reading['read_as']} with {files} {'file' if files == 1 else 'files'}"
+
+
+def _diff_refused(reason: str, detail: str) -> dict:
+    """Refuse a coverage diff for a cause the caller can fix, under its own reason.
+
+    Args:
+        reason: The ERROR reason naming the cause.
+        detail: The refusal's text, which is both its message and its detail.
+
+    Returns:
+        An ``error_response`` carrying an explicit ERROR outcome, so the reply
+        is not typed ``internal_error``, the server's own fault.
+    """
+    response = error_response(detail)
+    response["outcome"] = _outcome.make(
+        "ivy_coverage", _outcome.ERROR, reason=reason, detail=detail
+    )
+    _outcome.validate(response["outcome"])
+    return response
 
 
 def _extraction_tiers(graph: Any) -> list[str] | None:
@@ -941,16 +961,31 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         # stats first" would send the caller to a stats that cannot help. An
         # empty scope is not that case; it is compared like any other reading.
         if not current.get("total") and not current.get("empty_scope"):
-            return error_response("No requirements found")
+            # The protocol's folder is named only when it exists: for a name
+            # with no folder, manifest discovery searched every protocol's.
+            if effective_protocol and os.path.isdir(
+                os.path.join(ctx.root, "protocol-testing", effective_protocol)
+            ):
+                _, detail = requirements_manifest_reading(ctx.root, effective_protocol)
+            else:
+                detail = "No requirements manifest in the workspace lists a requirement"
+            return _diff_refused("no_requirements", detail)
 
         baseline = _coverage_baselines.get(
             _baseline_key(effective_protocol, relative_path)
         )
         if baseline is None:
-            return error_response(
+            # Baselines live in the process that ran stats, so "run stats first"
+            # is false advice after a stats another server process answered.
+            return _diff_refused(
+                "no_coverage_baseline",
                 "No coverage baseline cached"
                 + (f" for scope '{relative_path}'" if relative_path else "")
-                + ". Run ivy_coverage(mode='stats') first."
+                + ". A coverage baseline is held by the server process that "
+                "answered the statistics run, so a stats run that another server "
+                "process answered (another session's Language Server, or one "
+                "since restarted) is not seen here. "
+                "Run ivy_coverage(mode='stats') first.",
             )
 
         current_covered = set(current["_covered_ids"])

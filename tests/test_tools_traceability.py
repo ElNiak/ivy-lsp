@@ -19,6 +19,7 @@ if str(IVY_ROOT) not in sys.path:
     sys.path.insert(0, str(IVY_ROOT))
 
 
+from ivy_lsp.mcp import outcome as _outcome
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
 # ---------------------------------------------------------------------------
@@ -109,20 +110,64 @@ class TestIvyExtractRequirements:
 # ---------------------------------------------------------------------------
 
 
+_PER_PROCESS = (
+    "A coverage baseline is held by the server process that answered the "
+    "statistics run, so a stats run that another server process answered "
+    "(another session's Language Server, or one since restarted) is not seen here."
+)
+_STATS_ADVICE = "Run ivy_coverage(mode='stats') first."
+_NO_MANIFEST_IN_WORKSPACE = (
+    "No requirements manifest in the workspace lists a requirement"
+)
+
+
+def _assert_diff_refused(data: dict, reason: str) -> None:
+    """A diff refusal the caller can fix: its own ERROR reason, never the fault's."""
+    assert data["success"] is False
+    outcome = data["outcome"]
+    assert outcome["status"] == _outcome.ERROR
+    assert outcome["reason"] == reason
+    assert outcome["reason"] != "internal_error"
+    assert outcome["detail"] == data["message"]
+    assert outcome["partial"] is False
+    assert _outcome.is_partial(outcome["reason"]) is False
+    assert _outcome.is_cacheable(outcome) is False
+    assert _outcome.next_action(outcome["status"]) == "fix_environment"
+
+
+async def _diff(mcp, **args) -> dict:
+    return json.loads(
+        extract_text(await mcp.call_tool("ivy_coverage", {"mode": "diff", **args}))
+    )
+
+
 class TestCoverageDiff:
     @pytest.mark.asyncio
     async def test_diff_without_baseline_returns_error(self, annotated_workspace):
         """ivy_coverage(mode='diff') without prior stats returns an error.
 
         The workspace loads a manifest, so the reply is about the missing
-        baseline: with no manifest, diff names that first.
+        baseline: with no manifest, diff names that first. The baseline is
+        kept per server process, so the reply says so before its advice: a
+        stats another process answered is not seen here.
         """
         mcp = get_mcp_app(workspace_root=str(annotated_workspace))
-        result = await mcp.call_tool("ivy_coverage", {"mode": "diff"})
-        text = extract_text(result)
-        data = json.loads(text)
-        assert data["success"] is False
-        assert "baseline" in data["message"].lower()
+        data = await _diff(mcp)
+        _assert_diff_refused(data, "no_coverage_baseline")
+        assert data["message"] == (
+            f"No coverage baseline cached. {_PER_PROCESS} {_STATS_ADVICE}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_diff_without_baseline_names_its_scope(self, annotated_workspace):
+        """With a relative_path, the baseline refusal still names the scope."""
+        mcp = get_mcp_app(workspace_root=str(annotated_workspace))
+        data = await _diff(mcp, relative_path="monitor.ivy")
+        _assert_diff_refused(data, "no_coverage_baseline")
+        assert data["message"] == (
+            "No coverage baseline cached for scope 'monitor.ivy'. "
+            f"{_PER_PROCESS} {_STATS_ADVICE}"
+        )
 
     @pytest.mark.asyncio
     async def test_diff_after_stats_returns_delta(self, annotated_workspace):
@@ -221,18 +266,62 @@ class TestCoverageDiff:
     ):
         """With no requirement manifest, diff says so before it looks for a baseline.
 
-        "Run stats first" would send the caller to a stats that cannot help.
+        "Run stats first" would send the caller to a stats that cannot help. No
+        protocol resolves in any of the three, so the reply names the workspace.
         """
         (annotated_workspace / "test_requirements.yaml").unlink()
         app = get_mcp_app(workspace_root=str(annotated_workspace))
         for mcp, args in ((get_mcp_app(), {}), (app, {}), (app, _MONITOR_SCOPE)):
-            diff = json.loads(
-                extract_text(
-                    await mcp.call_tool("ivy_coverage", {"mode": "diff", **args})
-                )
-            )
-            assert diff["success"] is False
-            assert diff["message"] == "No requirements found"
+            diff = await _diff(mcp, **args)
+            _assert_diff_refused(diff, "no_requirements")
+            assert diff["message"] == _NO_MANIFEST_IN_WORKSPACE
+            assert "baseline" not in diff["message"].lower()
+
+
+class TestCoverageDiffNamesWhereItLookedForRequirements:
+    """A protocol's "no requirements" refusal names the folder it read."""
+
+    @staticmethod
+    def _protocol_dir(root: Path, name: str = "demo") -> Path:
+        proto_dir = root / "protocol-testing" / name
+        proto_dir.mkdir(parents=True)
+        (proto_dir / f"{name}.ivy").write_text("#lang ivy1.7\n\ntype cid\n")
+        return proto_dir
+
+    @pytest.mark.asyncio
+    async def test_a_protocol_folder_with_no_manifest_is_named(self, tmp_path):
+        self._protocol_dir(tmp_path)
+        data = await _diff(get_mcp_app(workspace_root=str(tmp_path)), protocol="demo")
+        _assert_diff_refused(data, "no_requirements")
+        assert (
+            data["message"] == "No requirements manifest under protocol-testing/demo/"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_manifest_that_lists_no_requirement_is_named(self, tmp_path):
+        proto_dir = self._protocol_dir(tmp_path)
+        (proto_dir / "demo_requirements.yaml").write_text(
+            "rfc: RFCD\nrequirements: {}\n"
+        )
+        data = await _diff(get_mcp_app(workspace_root=str(tmp_path)), protocol="demo")
+        _assert_diff_refused(data, "no_requirements")
+        assert data["message"] == (
+            "No requirements manifest under protocol-testing/demo/ lists a "
+            "requirement: protocol-testing/demo/demo_requirements.yaml: no "
+            "requirement listed"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_protocol_with_no_folder_names_the_workspace(self, tmp_path):
+        """A protocol naming no folder is never read as one.
+
+        Manifest discovery then searches every protocol's folder, so the
+        workspace is what was read; the reply names no folder that is not there.
+        """
+        data = await _diff(get_mcp_app(workspace_root=str(tmp_path)), protocol="nosuch")
+        _assert_diff_refused(data, "no_requirements")
+        assert data["message"] == _NO_MANIFEST_IN_WORKSPACE
+        assert "protocol-testing/nosuch/" not in data["message"]
 
 
 # ---------------------------------------------------------------------------

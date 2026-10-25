@@ -210,7 +210,8 @@ The covered and uncovered requirements that the last coverage statistics run lef
 protocol and a path), every one of them, whatever its reply listed. A coverage diff counts from it: a
 requirement covered then and not now is a new gap, one covered now and not then is recovered. Only a
 statistics run sets it; a gaps run or a diff leaves it in place, so successive diffs count from the
-same run.
+same run. It is kept by the server process that answered the statistics run, so a diff answered by
+another server process does not find it.
 _Avoid_: snapshot, last result (the statistics reply is cut; the baseline is not), previous run (any
 coverage run, whatever its mode).
 
