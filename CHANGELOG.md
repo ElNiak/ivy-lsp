@@ -599,6 +599,22 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- The comprehensive quality gate's `manifest_exists` check passes when a requirements
+  manifest of the protocol (a `*_requirements.yaml` anywhere under
+  `protocol-testing/<protocol>/`) lists at least one requirement, read by the loader coverage
+  credits requirements from. Before, it looked for the manifest among the protocol's `.ivy`
+  files, so it never passed and no protocol's comprehensive gate could. Its detail names each
+  manifest by its root-relative path and requirement count, such as `1 requirements manifest:
+  protocol-testing/bgp/rfc4271_requirements.yaml (72 requirements)`, appends the count of
+  validation warnings and the first one with its manifest's path when there are any (a
+  warning does not fail the check), and on a failure says that no manifest is under the
+  protocol's folder, or names each manifest found with why it lists no requirement. The
+  check's name and keys are unchanged. `ivy_patterns(mode="check")` reads `has_manifest` the
+  same way, where it looked only in the protocol's top folder, counted any
+  `*_requirements.yaml` or `.yml` name and loaded none; when it is false, its `traceability`
+  suggestion begins with the same reason. On the corpus, bgp's comprehensive gate passes, 8 of
+  8, for the first time, quic and minip pass check 7, and `has_manifest` reads as before on
+  all five protocols.
 - The requirement graph's actions are declared actions and the targets of monitors and
   `implement` blocks, so `ivy.action.noMonitor` no longer fires on what is not an action. A
   relation, a function, a definition or a derived (each a `Function`-kind symbol) makes no
