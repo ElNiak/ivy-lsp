@@ -174,7 +174,7 @@ class GraphSnapshot:
         return [self.state_vars[v] for v in written if v in self.state_vars]
 
     def get_uncovered_requirements(self) -> List["RfcRequirement"]:
-        """Return RFC requirements not exactly identified by any bracket tag."""
+        """Return RFC requirements not exactly identified by any RFC tag."""
         rfc_keys = set(self.rfc_requirements.keys())
         covered_ids = _covered_exact_ids(self.requirements.values(), rfc_keys)
         return [
@@ -366,7 +366,7 @@ class EdgeType(Enum):
     CONSTRAINS = "constrains"  # requirement -> action (before/after)
     DEPENDS_ON = "depends_on"  # invariant -> axiom (shared state vars)
     PROPAGATED_FROM = "propagated_from"  # cross-file via include chain
-    COVERS = "covers"  # requirement node -> RFC requirement (bracket tag match)
+    COVERS = "covers"  # requirement node -> RFC requirement (RFC tag match)
 
 
 # ---------------------------------------------------------------------------
@@ -1177,7 +1177,7 @@ class RequirementGraph:
             }
 
     def get_uncovered_requirements(self) -> List[RfcRequirement]:
-        """Return RfcRequirement entries not exactly identified by any bracket tag.
+        """Return RfcRequirement entries not exactly identified by any RFC tag.
 
         Note: despite the historical docstring this replaces, this method
         does not query COVERS edges -- it recomputes exact-match coverage

@@ -214,7 +214,7 @@ class TestMultipleRequirements:
 
 
 # ---------------------------------------------------------------------------
-# Test case 6: bracket tag parsing
+# Test case 6: RFC tag parsing
 # ---------------------------------------------------------------------------
 
 
@@ -261,7 +261,7 @@ class TestBracketTagParsing:
         assert reqs[0].bracket_tags == ["rfc9000:4.1", "rfc9000:8.1"]
 
     def test_tag_with_formula_preserved(self):
-        """Bracket tag does not corrupt the formula text."""
+        """An RFC tag does not corrupt the formula text."""
         source = "before foo.step {\n" "    require x > 0; # [rfc9000:4.1]\n" "}\n"
         reqs, _ = extract_requirements_light(source, FILEPATH)
         assert reqs[0].formula_text == "x > 0"
@@ -657,15 +657,15 @@ class TestNativeBlockStringLiterals:
 
 
 # ---------------------------------------------------------------------------
-# H4: Bracket tags match rfc_annotations parser
+# H4: RFC tags match rfc_annotations parser
 # ---------------------------------------------------------------------------
 
 
 class TestBracketTagsMatchRfcAnnotationsParser:
-    """Regex path produces the same bracket tags as rfc_annotations.parse_rfc_tags."""
+    """Regex path produces the same RFC tags as rfc_annotations.parse_rfc_tags."""
 
     def test_bracket_tags_match_rfc_annotations_parser(self):
-        """Bracket tags extracted by the regex path must equal parse_rfc_tags output.
+        """RFC tags extracted by the regex path must equal parse_rfc_tags output.
 
         We rebuild a synthetic ``# [tags]`` line from the RequirementNode's
         bracket_tags and verify it round-trips through parse_rfc_tags.

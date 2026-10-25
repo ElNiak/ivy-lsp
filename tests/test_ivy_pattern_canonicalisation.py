@@ -17,8 +17,8 @@ Charter -- what this lint does and does not cover:
 * **Source declarations only.** Regexes that parse *tool output* (`ivy_check`
   stdout, a `PASS`/`FAIL` result line, a parser error string) are a different
   family and are structurally incompatible: a counterexample line from stdout
-  carries no trailing semicolon while the canonical assertion pattern requires
-  one. Those sites take a marker, not a migration.
+  carries no trailing semicolon while a statement in source ends with one.
+  Those sites take a marker, not a migration.
 * **Declaration keywords only.** `require`, `ensure`, `assume` and `assert` are
   *statements* and are deliberately absent from `_DECLARATION_KEYWORDS`. That
   exclusion is load-bearing rather than cosmetic: the vacuity detector in
@@ -307,3 +307,15 @@ def test_the_lint_machinery_actually_detects_and_exempts(tmp_path, monkeypatch):
     assert "'object'" in findings[0]
     # `require` is a statement keyword and never flagged; `_action_id` embeds the
     # keyword in a longer identifier and is not a declaration match.
+
+
+def test_the_assertion_and_bare_bracket_patterns_are_gone():
+    """No reader looks for a bracket on an assertion line any more.
+
+    The orphaned-tag span still reads ``BRACKET_BLOCK_RE``, so it stays.
+    """
+    from ivy_lsp.core import patterns
+
+    assert not hasattr(patterns, "ASSERTION_RE")
+    assert not hasattr(patterns, "BRACKET_TAG_RE")
+    assert hasattr(patterns, "BRACKET_BLOCK_RE")

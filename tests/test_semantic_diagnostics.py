@@ -1,6 +1,7 @@
 """Tests for semantic diagnostics (Task 11)."""
 
-from lsprotocol import types as lsp
+import os
+from unittest.mock import MagicMock
 
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement, SymbolNode
@@ -90,34 +91,39 @@ class TestComputeSemanticDiagnostics:
         orphan_diags = [d for d in diags if "Orphaned RFC tag" in d.message]
         assert len(orphan_diags) == 0
 
-    def test_missing_tag_hint(self):
-        model = SemanticModel()
-        source = "#lang ivy1.7\n" "before send_pkt {\n" "    require x > 0;\n" "}\n"
-        diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
-        hint_diags = [
-            d
-            for d in diags
-            if d.severity == lsp.DiagnosticSeverity.Hint
-            and "without RFC bracket tag" in d.message
-        ]
-        assert len(hint_diags) == 1
+    def test_an_untagged_assertion_draws_no_hint(self):
+        """An assertion that only relates to a requirement carries no RFC tag.
 
-    def test_no_hint_when_tag_present(self):
+        So a require without one is not a defect to point at. The orphaned
+        RFC tag on the next line shows the semantic checks ran on this source.
+        """
         model = SemanticModel()
+        model.add_node(
+            RfcRequirement(
+                id="rfc9000:4.1",
+                rfc="RFC9000",
+                section="4.1",
+                text="senders MUST NOT...",
+                level="MUST",
+            )
+        )
+        model.add_node(
+            RfcAnnotation(
+                id="/tmp/test.ivy:3:0",
+                file="/tmp/test.ivy",
+                line=3,
+                tags=["rfc9000:99.99"],
+            )
+        )
         source = (
             "#lang ivy1.7\n"
             "before send_pkt {\n"
-            "    require x > 0;  # [rfc9000:4.1]\n"
+            "    require x > 0;\n"
+            "    require y > 0;  # [rfc9000:99.99]\n"
             "}\n"
         )
         diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
-        hint_diags = [
-            d
-            for d in diags
-            if d.severity == lsp.DiagnosticSeverity.Hint
-            and "without RFC bracket tag" in d.message
-        ]
-        assert len(hint_diags) == 0
+        assert [d.code for d in diags] == ["ivy.rfc.orphanedTag"]
 
 
 def test_orphaned_rfc_tag_has_code():
@@ -144,103 +150,117 @@ def test_orphaned_rfc_tag_has_code():
     assert orphan_diags[0].code == "ivy.rfc.orphanedTag"
 
 
-def test_missing_bracket_tag_has_code():
-    model = SemanticModel()
-    req = RfcRequirement(
-        id="rfc9000:4.1",
-        rfc="RFC9000",
-        section="4.1",
-        text="senders MUST NOT...",
-        level="MUST",
-    )
-    model.add_node(req)
-    source = "#lang ivy1.7\nbefore foo {\n  require x > 0;\n}\n"
-    diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
-    hint_diags = [d for d in diags if "bracket tag" in d.message.lower()]
-    assert len(hint_diags) >= 1
-    assert hint_diags[0].code == "ivy.rfc.missingBracketTag"
+def test_repeated_and_integer_ended_rfc_tags_draw_no_duplicate_or_gap():
+    """A repeated RFC tag is legitimate, and RFC tags are not a numbered sequence.
 
-
-def test_rfc_tag_gap_detected():
+    Two assertions may check one requirement, so ``rfc4271:5`` twice is not a
+    defect; and the sections a file cites need not be dense, so ``rfc4271:3``
+    missing among ``1, 2, 4, 5, 6`` is not a gap. The orphaned RFC tag on the
+    last line shows the semantic checks ran on this source.
+    """
     model = SemanticModel()
-    for tag_num in [1, 2, 4, 5, 6, 7]:  # gap at 3, 7 tags total
-        ann = RfcAnnotation(
-            id=f"/tmp/test.ivy:{tag_num}:0",
-            file="/tmp/test.ivy",
-            line=tag_num,
-            tags=[str(tag_num)],
+    for section in ("1", "2", "4", "5", "6"):
+        model.add_node(
+            RfcRequirement(
+                id=f"rfc4271:{section}",
+                rfc="RFC4271",
+                section=section,
+                text="...",
+                level="MUST",
+            )
         )
-        model.add_node(ann)
-    # Need at least one RfcRequirement for the rfc_reqs guard to pass
-    req = RfcRequirement(
-        id="rfc9000:4.1",
-        rfc="RFC9000",
-        section="4.1",
-        text="...",
-        level="MUST",
-    )
-    model.add_node(req)
-    source = "#lang ivy1.7\n" + "require x > 0;\n" * 8
-    diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
-    gaps = [d for d in diags if d.code == "ivy.rfc.tagGap"]
-    assert len(gaps) == 1
-    assert "[3]" in gaps[0].message
-
-
-def test_rfc_tag_gap_not_flagged_when_sparse():
-    model = SemanticModel()
-    # Tags [4], [17], [23] — sparse, not sequential
-    for tag_num in [4, 17, 23]:
-        ann = RfcAnnotation(
-            id=f"/tmp/test.ivy:{tag_num}:0",
-            file="/tmp/test.ivy",
-            line=tag_num,
-            tags=[str(tag_num)],
+    tags = ["rfc4271:5", "rfc4271:5", "rfc4271:1", "rfc4271:2", "rfc4271:4"]
+    tags += ["rfc4271:6", "rfc9000:99.99"]
+    for line, tag in enumerate(tags, start=1):
+        model.add_node(
+            RfcAnnotation(
+                id=f"/tmp/test.ivy:{line}:0",
+                file="/tmp/test.ivy",
+                line=line,
+                tags=[tag],
+            )
         )
-        model.add_node(ann)
-    req = RfcRequirement(
-        id="rfc9000:4.1",
-        rfc="RFC9000",
-        section="4.1",
-        text="...",
-        level="MUST",
-    )
-    model.add_node(req)
-    source = "#lang ivy1.7\n" + "require x > 0;\n" * 24
+    source = "#lang ivy1.7\n" + "".join(f"require x > 0;  # [{t}]\n" for t in tags)
     diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
-    gaps = [d for d in diags if d.code == "ivy.rfc.tagGap"]
-    assert len(gaps) == 0
+    assert [d.code for d in diags] == ["ivy.rfc.orphanedTag"]
+    assert "rfc9000:99.99" in diags[0].message
 
 
-def test_rfc_tag_duplicate_detected():
+class _ReadyModelContext:
+    """The members ``ivy_diagnostics`` reads for its semantic layer, model ready."""
+
+    def __init__(self, root, model):
+        self.root = root
+        self._model = model
+
+    def validate_path(self, relative_path):
+        return os.path.join(self.root, relative_path)
+
+    def make_resolve_callback(self):
+        return None
+
+    def get_model_status(self):
+        return {"state": "ready"}
+
+    async def get_model(self):
+        return self._model
+
+
+async def test_the_mcp_semantic_layer_draws_no_hint_for_an_untagged_assertion(
+    tmp_path,
+):
+    """``ivy_diagnostics`` has its own copy of the semantic checks.
+
+    It too reports no RFC tag an assertion lacks; the orphaned RFC tag on the
+    next line shows its semantic layer ran.
+    """
+    from ivy_lsp.mcp.tools.diagnostics_tool import register_diagnostic_tools
+
+    ivy_file = tmp_path / "x.ivy"
+    ivy_file.write_text(
+        "#lang ivy1.7\n"
+        "before send_pkt {\n"
+        "    require x > 0;\n"
+        "    require y > 0;  # [rfc9000:99.99]\n"
+        "}\n"
+    )
     model = SemanticModel()
-    ann1 = RfcAnnotation(
-        id="/tmp/test.ivy:5:0",
-        file="/tmp/test.ivy",
-        line=5,
-        tags=["4"],
+    model.add_node(
+        RfcRequirement(
+            id="rfc9000:4.1",
+            rfc="RFC9000",
+            section="4.1",
+            text="senders MUST NOT...",
+            level="MUST",
+        )
     )
-    ann2 = RfcAnnotation(
-        id="/tmp/test.ivy:10:0",
-        file="/tmp/test.ivy",
-        line=10,
-        tags=["4"],
+    model.add_node(
+        RfcAnnotation(
+            id=f"{ivy_file}:3:0",
+            file=str(ivy_file),
+            line=3,
+            tags=["rfc9000:99.99"],
+        )
     )
-    model.add_node(ann1)
-    model.add_node(ann2)
-    req = RfcRequirement(
-        id="rfc9000:4.1",
-        rfc="RFC9000",
-        section="4.1",
-        text="...",
-        level="MUST",
+    tools = {}
+    mcp = MagicMock()
+
+    def capture_tool():
+        def decorator(fn):
+            tools[fn.__name__] = fn
+            return fn
+
+        return decorator
+
+    mcp.tool = capture_tool
+    register_diagnostic_tools(mcp, _ReadyModelContext(str(tmp_path), model), dict)
+
+    result = await tools["ivy_diagnostics"].__wrapped__(
+        relative_path="x.ivy", mode="full", layers=["semantic"]
     )
-    model.add_node(req)
-    source = "#lang ivy1.7\n" + "require x > 0;\n" * 11
-    diags = compute_semantic_diagnostics(model, "/tmp/test.ivy", source)
-    dupes = [d for d in diags if d.code == "ivy.rfc.tagDuplicate"]
-    assert len(dupes) >= 1
-    assert "[4]" in dupes[0].message
+
+    assert result["layer_errors"] == []
+    assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]
 
 
 def test_shadow_declaration_detected():

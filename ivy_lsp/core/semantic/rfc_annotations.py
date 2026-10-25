@@ -1,6 +1,6 @@
 """RFC annotation parsing and requirement manifest loading.
 
-Parses bracket-tag comments from Ivy source files and loads YAML
+Parses the RFC tags in Ivy source comments and loads YAML
 requirement manifests to enable RFC traceability and coverage analysis.
 """
 
@@ -29,7 +29,7 @@ _RFC_TAG_RE = re.compile(r"^[a-z]+\d+:\d\w*(?:[.:]\w+)*$", re.ASCII)
 # e.g. "[rfc9000:4.1, rfc9000:8.1]".
 _LABEL_GROUP_RE = re.compile(r"\[([\w:.,\s]+)\]")
 
-# A comment whose body opens with a bracket tag: "# [rfc4271:6.8.1] close-one:
+# A comment whose body opens with an RFC tag: "# [rfc4271:6.8.1] close-one:
 # speakers MUST ...". This is the annotation-above-the-code shape, and it is
 # what separates an annotation from a citation: a tag reached part-way through
 # a sentence ("# connections\" [rfc4271:6.8.3] is exercisable ...") is prose
@@ -82,7 +82,7 @@ def normalize_tag_to_manifest_ids(
 
 
 def is_tag_covered(tag: str, manifest_keys: set[str]) -> bool:
-    """Check whether a bracket tag resolves to at least one manifest requirement.
+    """Check whether an RFC tag resolves to at least one manifest requirement.
 
     Wraps ``normalize_tag_to_manifest_ids`` for use in orphan-detection code
     paths, ensuring consistency between coverage computation and orphan
@@ -230,7 +230,7 @@ def _annotated_code(raw: List[str], masked: List[str], i: int) -> str:
 
 
 def parse_file_rfc_annotations(source: str, filepath: str) -> List[RfcAnnotation]:
-    """Scan all lines for bracket tags and return RfcAnnotation nodes.
+    """Scan all lines for RFC tags and return RfcAnnotation nodes.
 
     An annotation has to annotate something. Two shapes qualify::
 
@@ -650,7 +650,7 @@ def credit_exact_ids(
 
     Args:
         witnesses: ``(tags, is_trivial)`` pairs, one per witness. ``tags`` is
-            that witness's raw bracket tags, unresolved.
+            that witness's raw RFC tags, unresolved.
         manifest_keys: Manifest requirement ids, for exact tag resolution.
         surface: Name used in the demotion log line, so a demotion can be
             traced back to the pipeline that reported it.

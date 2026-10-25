@@ -457,13 +457,12 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                             }
                         )
 
-        # Warn when the semantic model has no annotations despite having
-        # requirements — typically means the analysis pipeline hasn't run yet.
+        # Requirements loaded and no RFC tag read: say what was read, with no
+        # advice. The scope may hold no RFC tag, or the model may still be filling.
         if requirements and not annotations:
             warnings.append(
-                "Semantic model contains no RFC annotations. "
-                "Run ivy_index to build the workspace index and populate "
-                "the model, then retry."
+                "The semantic model holds no RFC tag for this scope, so no "
+                "requirement is credited."
             )
 
         # Warn if annotations exist but no requirements loaded
@@ -646,13 +645,12 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                         coarse_or_unresolvable_warning(tag, expanded)
                     )
 
-        # Warn when the semantic model has no annotations despite having
-        # requirements — typically means the analysis pipeline hasn't run yet.
+        # Requirements loaded and no RFC tag read: say what was read, with no
+        # advice. The scope may hold no RFC tag, or the model may still be filling.
         if requirements and not annotations:
             coverage_warnings.append(
-                "Semantic model contains no RFC annotations. "
-                "Run ivy_index to build the workspace index and populate "
-                "the model, then retry."
+                "The semantic model holds no RFC tag for this scope, so no "
+                "requirement is credited."
             )
 
         # Warn if annotations exist but no requirements loaded

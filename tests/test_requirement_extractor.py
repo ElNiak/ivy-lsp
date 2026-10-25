@@ -367,7 +367,7 @@ before foo.step {
 
 @requires_ivy
 class TestExtractBracketTagFromParsedSource:
-    """Test bracket tag extraction from a source line via full extraction."""
+    """Test RFC tag extraction from a source line via full extraction."""
 
     def test_bracket_tag_extracted(self):
         from ivy_lsp.core.analysis.requirement_extractor import (

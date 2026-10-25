@@ -114,7 +114,7 @@ class ManifestMetadata:
 
 @dataclass
 class RfcAnnotation:
-    """An RFC bracket-tag annotation found in source code."""
+    """A line of source code carrying RFC tags."""
 
     id: str  # "filepath:line:0" (unique per source line)
     file: str

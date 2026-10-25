@@ -259,12 +259,12 @@ def minip_indexer():
 
 @pytest.fixture
 def annotated_workspace(tmp_path):
-    """Workspace with RFC bracket-tag annotations and a requirements manifest.
+    """Workspace with RFC tags and a requirements manifest.
 
     Creates:
       test_requirements.yaml  — manifest with rfc9000:4.1 (MUST) and rfc9000:8.1 (SHOULD)
       types.ivy               — type cid
-      monitor.ivy             — annotated require/ensure with bracket tags
+      monitor.ivy             — annotated require/ensure with RFC tags
     """
     manifest = tmp_path / "test_requirements.yaml"
     manifest.write_text(

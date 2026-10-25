@@ -6,7 +6,8 @@ import logging
 import os
 from typing import Any, Literal
 
-from ivy_lsp.core.patterns import BRACKET_BLOCK_RE, EXPORT_RE, MONITOR_RE
+from ivy_lsp.core.patterns import EXPORT_RE, MONITOR_RE
+from ivy_lsp.core.semantic.rfc_annotations import parse_file_rfc_annotations
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
@@ -179,7 +180,7 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
             )
 
             # 5. Behavior/monitor files exist
-            # Note: the MONITOR_RE / EXPORT_RE / BRACKET_BLOCK_RE counting below
+            # Note: the MONITOR_RE / EXPORT_RE counting below
             # intentionally uses regex for quality-gate counting — not symbol
             # extraction. See ivy_lsp.core.parsing.tiered_extractor for the symbol
             # extraction cascade. The patterns themselves come from
@@ -254,16 +255,17 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
                 }
             )
 
-            # 8. Bracket tag annotations present
-            # Counts via canonical BRACKET_BLOCK_RE, which has no `\]\s*$`
-            # anchor: a tag followed by trailing prose now counts, where the
-            # former local pattern silently skipped it.
+            # 8. RFC tags present
+            # Counts the RFC tags the coverage stores read, through
+            # parse_file_rfc_annotations: a local requirement label, and the tag
+            # of a commented-out assertion, count for nothing.
             tag_count = 0
             for f in prot_files:
                 abs_f = os.path.join(ctx.root, f)
                 try:
                     with open(abs_f, encoding="utf-8", errors="replace") as fh:
-                        tag_count += len(BRACKET_BLOCK_RE.findall(fh.read()))
+                        annotations = parse_file_rfc_annotations(fh.read(), abs_f)
+                    tag_count += sum(len(a.tags) for a in annotations)
                 except OSError as exc:
                     logger.warning("Skipping unreadable file %s: %s", f, exc)
                     skipped_files.append(f)
@@ -276,7 +278,7 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
                     "check": "annotations_exist",
                     "level": "comprehensive",
                     "passed": passed,
-                    "detail": f"{tag_count} bracket-tag annotations found",
+                    "detail": f"{tag_count} RFC tags found",
                 }
             )
 

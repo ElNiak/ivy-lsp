@@ -680,7 +680,7 @@ class ScopeManagerMixin(_ScopeManagerBase):
                 self._requirement_graph.add_rfc_requirement(req)
 
     def _wire_coverage_edges(self) -> None:
-        """Wire COVERS edges from requirement bracket tags to RFC requirements."""
+        """Wire COVERS edges from requirement RFC tags to RFC requirements."""
         self._requirement_graph.wire_coverage_edges()
 
     def holds_export_row(self, filepath: str) -> bool:

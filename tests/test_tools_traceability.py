@@ -963,3 +963,65 @@ class TestCoverageNamesTheFilesItCountsThatTheDiskDoesNotHold:
         text = format_tool_result("ivy_coverage", data)
 
         assert f"> **Warning**: {UNSAVED_WARNING}" in text
+
+
+@pytest.fixture
+def local_label_workspace(tmp_path):
+    """Workspace whose one labelled require carries a local requirement label.
+
+    The manifest holds rfc9000:4.1; the require's only bracket is ``[8]``, which
+    is not an RFC tag, so the model holds requirements and no RFC tag.
+    """
+    (tmp_path / "test_requirements.yaml").write_text(
+        "rfc: RFC9000\n"
+        "requirements:\n"
+        "  rfc9000:4.1:\n"
+        "    text: Senders MUST NOT exceed the limit.\n"
+        "    section: '4.1'\n"
+        "    level: MUST\n"
+        "    layer: transport\n"
+        "    testable: true\n"
+    )
+    (tmp_path / "types.ivy").write_text("#lang ivy1.7\n\ntype cid\n")
+    (tmp_path / "monitor.ivy").write_text(
+        "#lang ivy1.7\n"
+        "\n"
+        "include types\n"
+        "\n"
+        "action send(src:cid, dst:cid)\n"
+        "\n"
+        "before send {\n"
+        "    require src ~= dst; # [8]\n"
+        "}\n"
+    )
+    return tmp_path
+
+
+NO_RFC_TAG_WARNING = (
+    "The semantic model holds no RFC tag for this scope, so no requirement is "
+    "credited."
+)
+
+
+class TestNoRfcTagWarningStatesWhatWasRead:
+    """A scope with requirements and no RFC tag says so, with no advice.
+
+    The index is built and the scope simply holds no RFC tag, so advice to
+    rebuild it would send the reader after nothing.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode,total_key", [("stats", "total"), ("matrix", "total_requirements")]
+    )
+    async def test_the_warning_names_no_rebuild(
+        self, local_label_workspace, mode, total_key
+    ):
+        mcp = get_mcp_app(workspace_root=str(local_label_workspace))
+        result = await mcp.call_tool("ivy_coverage", {"mode": mode})
+        data = json.loads(extract_text(result))
+
+        assert data[total_key] == 1
+        warnings = data.get("warnings", [])
+        assert NO_RFC_TAG_WARNING in warnings
+        assert not any("ivy_index" in w for w in warnings)

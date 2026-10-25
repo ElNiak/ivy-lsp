@@ -19,7 +19,7 @@ Two honesty notes about that provenance, so nobody downstream overstates it:
   caller import someone else's predicate, because there is nowhere to import
   one from.
 
-The description is the RFC sentence a predicate's bracket tag points at,
+The description is the RFC sentence a predicate's RFC tag points at,
 reached through the ``COVERS`` edges ``RequirementGraph.wire_coverage_edges``
 already builds. Those edges deliberately use prefix/section-expansion
 semantics: a coarse RFC tag such as ``[rfc9000:4]`` browses toward every

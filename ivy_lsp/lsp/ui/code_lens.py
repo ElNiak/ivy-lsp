@@ -5,7 +5,7 @@ Provides six lens types:
 2. State variable lenses -- reader counts above relation/function/individual
 3. Property lenses -- shared-state analysis above invariant/axiom/conjecture
 4. Include lenses -- uniquely-scoped requirement counts above include directives
-5. RFC tag lenses -- bracket-tag annotations on annotated source lines
+5. RFC tag lenses -- the RFC tags of annotated source lines
 6. Coverage summary -- workspace-wide RFC coverage at line 0
 """
 
@@ -346,7 +346,7 @@ def _rfc_tag_lenses(
     filepath: str,
     semantic_model: Any,
 ) -> List[lsp.CodeLens]:
-    """Code lenses showing RFC bracket tags on annotated source lines."""
+    """Code lenses showing RFC tags on annotated source lines."""
     lenses = []
     # filepath is already absolute from compute_code_lenses
     annotations = [

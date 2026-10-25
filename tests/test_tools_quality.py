@@ -338,3 +338,47 @@ class TestSuggestionsRefuseAPathNamingNoFile:
         data = await _suggest_at(tmp_path, "p/p_stack/p_conn.ivy")
         assert data.get("success") is not False
         assert "suggestions" in data
+
+
+class TestQualityGateCountsRfcTags:
+    """Check 8 counts the RFC tags the coverage stores read, nothing else."""
+
+    @staticmethod
+    async def _annotations_check(tmp_path, require_line):
+        ws = _create_protocol_workspace(tmp_path)
+        test_file = ws / "protocol-testing" / "minip" / "minip_stack"
+        test_file = test_file / "minip_test_basic.ivy"
+        text = test_file.read_text()
+        test_file.write_text(text.replace("    require src ~= dst;\n", require_line))
+        mcp = get_mcp_app(workspace_root=str(ws))
+        result = await mcp.call_tool(
+            "ivy_quality",
+            {"mode": "gate", "protocol": "minip", "gate_level": "comprehensive"},
+        )
+        data = json.loads(extract_text(result))
+        (check,) = [c for c in data["checks"] if c["check"] == "annotations_exist"]
+        return check
+
+    @pytest.mark.asyncio
+    async def test_a_local_requirement_label_is_no_rfc_tag(self, tmp_path):
+        check = await self._annotations_check(
+            tmp_path, "    require src ~= dst; # [8]\n"
+        )
+        assert check["passed"] is False
+        assert check["detail"] == "0 RFC tags found"
+
+    @pytest.mark.asyncio
+    async def test_an_rfc_tag_counts(self, tmp_path):
+        check = await self._annotations_check(
+            tmp_path, "    require src ~= dst; # [rfc9000:4.1]\n"
+        )
+        assert check["passed"] is True
+        assert check["detail"] == "1 RFC tags found"
+
+    @pytest.mark.asyncio
+    async def test_a_commented_out_assertions_tag_counts_for_nothing(self, tmp_path):
+        check = await self._annotations_check(
+            tmp_path, "    #require src ~= dst; # [rfc9000:4.1]\n"
+        )
+        assert check["passed"] is False
+        assert check["detail"] == "0 RFC tags found"

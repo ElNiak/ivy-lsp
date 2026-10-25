@@ -1,7 +1,7 @@
 """Tests for RFC manifest loading and coverage wiring in the workspace indexer.
 
 Creates a temporary workspace with a YAML requirement manifest and Ivy source
-files containing bracket tags, then verifies that the WorkspaceIndexer correctly
+files containing RFC tags, then verifies that the WorkspaceIndexer correctly
 loads manifests and wires COVERS edges via the RequirementGraph.
 """
 
@@ -384,11 +384,11 @@ class TestWorkspaceRfcIntegration:
         graph = indexer.requirement_graph
         covers_edges = [(s, t) for s, et, t in graph.edges if et == EdgeType.COVERS]
 
-        # The Ivy source has bracket tags [rfc9000:4.1, rfc9000:8.1]
+        # The Ivy source has RFC tags [rfc9000:4.1, rfc9000:8.1]
         covered_targets = {t for _, t in covers_edges}
         assert "rfc9000:4.1" in covered_targets
         assert "rfc9000:8.1" in covered_targets
-        # rfc9000:17.2 has no bracket tag referencing it
+        # rfc9000:17.2 has no RFC tag referencing it
         assert "rfc9000:17.2" not in covered_targets
 
     def test_coverage_stats(self, tmp_path):

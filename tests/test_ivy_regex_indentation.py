@@ -10,7 +10,7 @@ that starts right after ``{`` has the same shape: ``^`` matches at the start of
 the body and the first statement takes the line of the brace.
 
 The indentation of an Ivy-source pattern is spelled ``^[^\S\n]*`` (any
-whitespace but a newline), as ``ASSERTION_RE`` in ``core/patterns.py`` spells
+whitespace but a newline), as ``INCLUDE_RE`` in ``core/patterns.py`` spells
 it. This guard scans every module of ``ivy_lsp`` for a multiline pattern that
 opens ``^\s*`` and fails with the list.
 

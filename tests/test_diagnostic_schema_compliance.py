@@ -85,7 +85,7 @@ def _drive_full_pipeline(filepath: Path) -> List[lsp.Diagnostic]:
     indexer = WorkspaceIndexer(str(workspace), parser, resolver)
     indexer.index_workspace()
 
-    # Seed the SemanticModel with an annotation pointing at the bracket-tagged
+    # Seed the SemanticModel with an annotation pointing at the RFC-tagged
     # require line (orphan tag — the requirement we register has a different ID).
     # The orphan-tag check at compute_semantic_diagnostics filters annotations
     # by file == abs_path, so the file field MUST match the realpath.
@@ -316,7 +316,8 @@ def test_all_clusters_have_lsp_schema_fields(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 # Representative (code, severity, severity-string, source) tuples covering
-# the five Phase 1.5 MCP emit sites. The wire-shape test below uses these
+# four MCP emit sites and a Language Server hint. The wire-shape test below
+# uses these
 # to pin the to_mcp_dict() contract; emit-site coverage is enforced
 # separately in tests/test_diagnostic_registry_completeness.py.
 _MCP_WIRE_SHAPE_CASES: list[tuple[str, lsp.DiagnosticSeverity, str, str]] = [
@@ -328,7 +329,7 @@ _MCP_WIRE_SHAPE_CASES: list[tuple[str, lsp.DiagnosticSeverity, str, str]] = [
         "ivy-lsp-semantic",
     ),
     (
-        "ivy.rfc.missingBracketTag",
+        "ivy.include.shadowDeclaration",
         lsp.DiagnosticSeverity.Hint,
         "hint",
         "ivy-lsp-semantic",

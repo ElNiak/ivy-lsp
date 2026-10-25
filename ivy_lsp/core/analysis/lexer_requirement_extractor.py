@@ -4,7 +4,7 @@ Walks PLY lexer tokens to extract requirements, assignments, and
 export/import declarations.  Replaces regex-based extraction when
 the PLY lexer is available (requires only PLY, not Z3).
 
-Bracket tags remain regex-based since comments are stripped by the lexer.
+RFC tags remain regex-based since comments are stripped by the lexer.
 """
 
 from __future__ import annotations
@@ -231,7 +231,7 @@ def _extract_from_block(
             else:
                 formula_text = ""
 
-            # Bracket tags from source line (comments invisible to lexer)
+            # RFC tags from source line (comments invisible to lexer)
             bracket_tags: List[str] = []
             if 0 <= line_0based < len(lines):
                 bracket_tags = parse_rfc_tags(lines[line_0based])

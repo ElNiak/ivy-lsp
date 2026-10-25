@@ -17,9 +17,7 @@ from lsprotocol import types as lsp
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic, RelatedLocation
 from ivy_lsp.core.patterns import ACTION_RE as _ACTION_RE
-from ivy_lsp.core.patterns import ASSERTION_RE as _ASSERTION_RE
 from ivy_lsp.core.patterns import BRACKET_BLOCK_RE as _BRACKET_BLOCK_RE
-from ivy_lsp.core.patterns import BRACKET_TAG_RE as _TAG_RE
 from ivy_lsp.core.patterns import EXPORT_RE
 from ivy_lsp.core.patterns import INCLUDE_RE as _INCLUDE_RE
 from ivy_lsp.core.patterns import MONITOR_RE
@@ -328,8 +326,7 @@ def compute_semantic_diagnostics(
     """Compute diagnostics from the SemanticModel.
 
     Categories:
-    - Orphaned RFC tags (Warning): bracket tags not matching any manifest
-    - Missing tags on assertions (Hint): require/ensure without bracket tag
+    - Orphaned RFC tags (Warning): RFC tags not matching any manifest
     """
     if model is None:
         return []
@@ -350,7 +347,7 @@ def compute_semantic_diagnostics(
     if rfc_reqs:
         req_ids = {r.id for r in rfc_reqs}
 
-        # Orphaned RFC tags: bracket tags that don't match any manifest requirement
+        # Orphaned RFC tags: RFC tags that don't match any manifest requirement
         for ann in annotations:
             for tag in ann.tags:
                 if not is_tag_covered(tag, req_ids):
@@ -376,79 +373,6 @@ def compute_semantic_diagnostics(
                             end_line=line,
                             end_character=char_end,
                             severity=lsp.DiagnosticSeverity.Warning,
-                            source="ivy-lsp-semantic",
-                        )
-                    )
-
-        # D6 + D7: Parse numeric tags once for both gap and duplicate detection.
-        # D7 note: the spec calls for per-monitor-action grouping to suppress
-        # cross-block duplicates, but that requires the RequirementGraph
-        # (not available here — only SemanticModel). This file-level
-        # version will flag cross-block duplicates as false positives
-        # on files like quic_packet.ivy that repeat tags across handlers.
-        file_tags: list[int] = []
-        tag_to_line: dict[int, int] = {}
-        seen_tags: dict[int, int] = {}
-        for ann in annotations:
-            for tag in ann.tags:
-                parts = tag.split(":")
-                numeric = parts[-1] if parts else tag
-                try:
-                    val = int(numeric)
-                except ValueError:
-                    continue
-                file_tags.append(val)
-                tag_to_line.setdefault(val, ann.line)
-
-                # D7: flag duplicate tags within the file
-                if val in seen_tags:
-                    line_text = lines[ann.line] if ann.line < len(lines) else ""
-                    span = _find_tag_span_in_line(line_text, tag)
-                    if span is not None:
-                        char_start, char_end = span
-                    else:
-                        char_start, char_end = 0, len(line_text)
-                    diags.append(
-                        IvyDiagnostic(
-                            code="ivy.rfc.tagDuplicate",
-                            message=(
-                                f"Duplicate RFC tag [{val}] — also at"
-                                f" line {seen_tags[val] + 1}."
-                            ),
-                            line=ann.line,
-                            character=char_start,
-                            end_line=ann.line,
-                            end_character=char_end,
-                            severity=lsp.DiagnosticSeverity.Warning,
-                            source="ivy-lsp-semantic",
-                        )
-                    )
-                else:
-                    seen_tags[val] = ann.line
-
-        # D6: tag gap detection (needs the fully collected file_tags)
-        if len(set(file_tags)) >= 5:
-            tag_set = sorted(set(file_tags))
-            tag_range = tag_set[-1] - tag_set[0] + 1
-            gap_count = tag_range - len(tag_set)
-            gap_ratio = gap_count / tag_range if tag_range > 0 else 1.0
-            if gap_ratio < 0.3:
-                full_range = set(range(tag_set[0], tag_set[-1] + 1))
-                missing = sorted(full_range - set(tag_set))
-                for m in missing:
-                    nearest_line = 0
-                    for t in tag_set:
-                        if abs(t - m) <= 1 and t in tag_to_line:
-                            nearest_line = tag_to_line[t]
-                            break
-                    diags.append(
-                        IvyDiagnostic(
-                            code="ivy.rfc.tagGap",
-                            message=f"RFC tag gap: [{m}] is missing.",
-                            line=nearest_line,
-                            end_line=nearest_line,
-                            end_character=0,
-                            severity=lsp.DiagnosticSeverity.Information,
                             source="ivy-lsp-semantic",
                         )
                     )
@@ -498,27 +422,6 @@ def compute_semantic_diagnostics(
                                 )
                             )
                             break  # one shadow warning per local symbol
-
-    # Missing tags on assertions (Hint)
-    for m in _ASSERTION_RE.finditer(source):
-        kw_start = offset_to_position(m.start(1), source)
-        line_text = lines[kw_start.line] if kw_start.line < len(lines) else ""
-        if not _TAG_RE.search(line_text):
-            # Span the assertion keyword + body (group 1 start to match end),
-            # excluding leading whitespace.
-            kw_end = offset_to_position(m.end(), source)
-            diags.append(
-                IvyDiagnostic(
-                    code="ivy.rfc.missingBracketTag",
-                    message="Assertion without RFC bracket tag annotation",
-                    line=kw_start.line,
-                    character=kw_start.character,
-                    end_line=kw_start.line,
-                    end_character=kw_end.character,
-                    severity=lsp.DiagnosticSeverity.Hint,
-                    source="ivy-lsp-semantic",
-                )
-            )
 
     return diags
 

@@ -15,12 +15,11 @@ Charter -- what belongs here and what does not
 `PASS`/`FAIL` result line, or a parser error string stay with their consumer.
 The two families are structurally incompatible, not merely differently scoped:
 a counterexample line scraped from stdout carries no trailing semicolon, while
-`ASSERTION_RE` below *requires* one. Merging them would break both.
+a statement in source ends with one. Merging them would break both.
 
-**Grandfathered.** `ASSERTION_RE`, `BRACKET_TAG_RE` and `BRACKET_BLOCK_RE` match
-statements and annotations rather than declarations. They predate this charter
-and keep their importers; the charter governs what is *added*, and is not an
-eviction order.
+**Grandfathered.** `BRACKET_BLOCK_RE` matches an annotation rather than a
+declaration. It predates this charter and keeps its importers; the charter
+governs what is *added*, and is not an eviction order.
 
 Anchors
 -------
@@ -78,19 +77,8 @@ NAVIGABLE_DECL_KW = "action|relation|function|individual|type|module|object|isol
 
 
 # ---------------------------------------------------------------------------
-# Grandfathered: statements and annotations, not declarations (see charter)
+# Grandfathered: an annotation, not a declaration (see charter)
 # ---------------------------------------------------------------------------
-
-# Whitespace other than a line break (`[^\S\n]`), not `\s`: under MULTILINE
-# `\s` also matches a newline, so a match could start on a blank line above
-# the keyword and run past the `;` onto the lines below it, and a range taken
-# from the match would leave the assertion's line. The trailing whitespace is a
-# lookahead, so a match ends right after its `;`.
-ASSERTION_RE = re.compile(
-    r"^[^\S\n]*(require|ensure|assume|assert)[^\S\n]+.+;(?=[^\S\n]*$)", re.MULTILINE
-)
-
-BRACKET_TAG_RE = re.compile(r"#\s*\[")
 
 # Captures the bracket-block contents (group 1) of a tag annotation, e.g.
 # matches `# [rfc9000:4.1, rfc9000:8.1]` and group 1 is `rfc9000:4.1, rfc9000:8.1`.

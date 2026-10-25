@@ -233,71 +233,29 @@ class TestMissingFinalizeQuickFix:
         assert "export action _finalize" in edit.new_text
 
 
-class TestRfcMissingTagQuickFix:
-    def test_appends_template_at_assertion_end(self):
-        """Quickfix appends a bracket-tag template at the assertion's end_character."""
+class TestNoQuickFixForAnUntaggedAssertion:
+    def test_an_untagged_assertion_code_gets_no_action(self):
+        """No diagnostic asks for an RFC tag, so no quick fix appends one.
+
+        The missing-header diagnostic beside it still gets its fix, so the
+        handler ran on both.
+        """
         from ivy_lsp.lsp.code_action import compute_code_actions
 
-        # Source line 2 = "  require x > 0;"; assertion ends at col 16.
-        source = "#lang ivy1.7\n\n  require x > 0;\n"
-        diag = Diagnostic(
-            # diag.range spans the assertion: col 2 = "require" .. col 16 = end of `;`.
-            range=Range(start=Position(2, 2), end=Position(2, 16)),
-            message="Assertion without RFC bracket tag annotation",
+        source = "\n  require x > 0;\n"
+        untagged = Diagnostic(
+            range=Range(start=Position(1, 2), end=Position(1, 16)),
+            message="Assertion without an RFC tag",
             severity=DiagnosticSeverity.Hint,
-            source="ivy-rfc",
+            source="ivy-lsp-semantic",
             code="ivy.rfc.missingBracketTag",
         )
-        actions = compute_code_actions("file:///test.ivy", source, [diag])
-        fix = [a for a in actions if a.kind == CodeActionKind.QuickFix]
-        assert len(fix) == 1
-        assert "rfc" in fix[0].title.lower() or "tag" in fix[0].title.lower()
-        edits = fix[0].edit.changes["file:///test.ivy"]
-        assert len(edits) == 1
-        edit = edits[0]
-        # Insert at end of assertion (zero-width range at line 2 col 16).
-        assert edit.range.start.line == 2
-        assert edit.range.start.character == 16
-        assert edit.range.end == edit.range.start
-        # Template content
-        assert "rfc" in edit.new_text.lower()
-        assert "[" in edit.new_text and "]" in edit.new_text
-
-    def test_template_follows_the_semicolon_when_a_blank_indented_line_follows(self):
-        """The hint the server computes leads the quick fix past the `;`.
-
-        A whitespace-only line after the assertion, indented as deep as the
-        keyword, must not move the insertion point to the keyword's column:
-        the template would then precede `require` and comment it out.
-        """
-        from ivy_lsp.core.semantic.model import SemanticModel
-        from ivy_lsp.lsp.code_action import compute_code_actions
-        from ivy_lsp.lsp.diagnostics.compute import compute_semantic_diagnostics
-
-        source = (
-            "#lang ivy1.7\n"
-            "object a = {\n"
-            "    action f = {\n"
-            "        require src = server.ep;\n"
-            "        \n"
-            "    }\n"
-            "}\n"
+        header = Diagnostic(
+            range=Range(start=Position(0, 0), end=Position(0, 0)),
+            message="Missing #lang header",
+            severity=DiagnosticSeverity.Warning,
+            source="ivy-lsp",
+            code="ivy.syntax.missingLangHeader",
         )
-        hints = [
-            d.to_lsp()
-            for d in compute_semantic_diagnostics(
-                SemanticModel(), "/tmp/test.ivy", source
-            )
-            if d.code == "ivy.rfc.missingBracketTag"
-        ]
-        assert len(hints) == 1
-        actions = compute_code_actions("file:///test.ivy", source, hints)
-        fix = [a for a in actions if a.kind == CodeActionKind.QuickFix]
-        assert len(fix) == 1
-        (edit,) = fix[0].edit.changes["file:///test.ivy"]
-        lines = source.split("\n")
-        line = lines[edit.range.start.line]
-        col = edit.range.start.character
-        fixed = line[:col] + edit.new_text + line[col:]
-        assert fixed.startswith("        require src = server.ep;")
-        assert fixed.rstrip().endswith("]")
+        actions = compute_code_actions("file:///test.ivy", source, [untagged, header])
+        assert [a.title for a in actions] == ["Insert #lang ivy1.7 header"]

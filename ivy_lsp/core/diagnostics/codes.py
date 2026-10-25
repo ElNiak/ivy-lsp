@@ -273,21 +273,11 @@ _reg(
         code="ivy.rfc.orphanedTag",
         title="Orphaned RFC tag: [{tag}]",
         explanation=(
-            "This bracket tag does not match any loaded requirement manifest. "
+            "This RFC tag does not match any loaded requirement manifest. "
             "Check that the RFC number and section are correct."
         ),
         default_severity=lsp.DiagnosticSeverity.Warning,
         source="ivy-lsp-semantic",
-    )
-)
-
-_reg(
-    DiagnosticDescriptor(
-        code="ivy.rfc.tagFormatError",
-        title="Malformed RFC tag",
-        explanation="The bracket tag does not follow the expected format # [rfcNNNN:X.Y].",
-        default_severity=lsp.DiagnosticSeverity.Warning,
-        source="ivy-rfc",
     )
 )
 
@@ -491,30 +481,10 @@ _reg(
     )
 )
 
-# RFC-tag and shadow-declaration emit sites in compute.py use the
-# `lsp.Diagnostic(code=...)` keyword-arg form rather than a raw dict; they
-# were invisible to the original dict-only completeness regex. Registered
-# here with severity/source matching their emit sites.
-
-_reg(
-    DiagnosticDescriptor(
-        code="ivy.rfc.tagDuplicate",
-        title="Duplicate RFC tag in file",
-        explanation="The same RFC bracket tag appears at two annotation sites in the same file; merge or differentiate them.",
-        default_severity=lsp.DiagnosticSeverity.Warning,
-        source="ivy-lsp-semantic",
-    )
-)
-
-_reg(
-    DiagnosticDescriptor(
-        code="ivy.rfc.tagGap",
-        title="Missing RFC tag in numeric sequence",
-        explanation="A numeric RFC tag is missing from an otherwise dense sequence in the file; this may indicate an unintentional skip.",
-        default_severity=lsp.DiagnosticSeverity.Information,
-        source="ivy-lsp-semantic",
-    )
-)
+# The shadow-declaration emit site in compute.py uses the
+# `lsp.Diagnostic(code=...)` keyword-arg form rather than a raw dict; it was
+# invisible to the original dict-only completeness regex. Registered here
+# with severity/source matching its emit site.
 
 _reg(
     DiagnosticDescriptor(
@@ -524,16 +494,5 @@ _reg(
         default_severity=lsp.DiagnosticSeverity.Hint,
         source="ivy-lsp-semantic",
         has_related_info=True,
-    )
-)
-
-_reg(
-    DiagnosticDescriptor(
-        code="ivy.rfc.missingBracketTag",
-        title="Assertion without RFC bracket tag",
-        explanation="An assertion (require / ensure / assume / assert) is not annotated with an RFC bracket tag for traceability.",
-        default_severity=lsp.DiagnosticSeverity.Hint,
-        source="ivy-lsp-semantic",
-        has_quick_fix=True,
     )
 )

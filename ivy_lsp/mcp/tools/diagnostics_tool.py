@@ -10,10 +10,7 @@ from typing import Any, Literal
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
-from ivy_lsp.core.patterns import ACTION_RE
-from ivy_lsp.core.patterns import ASSERTION_RE as _ASSERTION_RE
-from ivy_lsp.core.patterns import BRACKET_TAG_RE as _BRACKET_TAG_RE
-from ivy_lsp.core.patterns import EXPORT_RE, MONITOR_RE
+from ivy_lsp.core.patterns import ACTION_RE, EXPORT_RE, MONITOR_RE
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
 from ivy_lsp.mcp.tools._helpers import mark_includes_unchecked, validated_path_or_error
@@ -151,7 +148,7 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                 logger.warning("Fallback scan failed for %s: %s", relative_path, exc)
                 layer_errors.append({"layer": "lexer", "error": str(exc)})
 
-        # 3. Semantic diagnostics (orphaned RFC tags, untagged assertions)
+        # 3. Semantic diagnostics (orphaned RFC tags)
         if layers is None or "semantic" in layers:
             try:
                 # Check model status — avoid blocking on first-time build
@@ -208,22 +205,6 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                                             source="ivy-lsp-semantic",
                                         ).to_mcp_dict()
                                     )
-
-                    # Missing tags on assertions
-                    lines = source.split("\n")
-                    for m in _ASSERTION_RE.finditer(source):
-                        line_no = source[: m.start()].count("\n")
-                        line_text = lines[line_no] if line_no < len(lines) else ""
-                        if not _BRACKET_TAG_RE.search(line_text):
-                            all_diags.append(
-                                IvyDiagnostic(
-                                    code="ivy.rfc.missingBracketTag",
-                                    message="Assertion without RFC bracket tag annotation",
-                                    line=line_no,
-                                    severity=lsp.DiagnosticSeverity.Hint,
-                                    source="ivy-lsp-semantic",
-                                ).to_mcp_dict()
-                            )
             except Exception as exc:
                 logger.warning(
                     "Semantic diagnostics failed for %s: %s", relative_path, exc

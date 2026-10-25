@@ -23,7 +23,7 @@ class TestBareNumericRejection:
         assert len(anns) == 0
 
     def test_standalone_bare_numeric_comment_rejected(self):
-        """# [8] as a standalone bare numeric is rejected (field marker, not RFC)."""
+        """# [8] alone is rejected: a local requirement label, not an RFC tag."""
         source = "# [8]"
         anns = parse_file_rfc_annotations(source, "test.ivy")
         assert len(anns) == 0

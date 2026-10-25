@@ -35,7 +35,7 @@ def handle_coverage_gaps(
       counts as evidence, whether written or not (``isWritten`` and
       ``severity`` say which)
     - Orphan requirements: monitor_action references a non-existent action
-    - Uncovered RFC requirements: RFC requirements with no matching bracket tag
+    - Uncovered RFC requirements: RFC requirements with no matching RFC tag
 
     The state-variable and orphan lists, and the summary's action,
     requirement and state-variable totals, keep only the items whose own file
