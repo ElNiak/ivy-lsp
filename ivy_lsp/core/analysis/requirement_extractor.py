@@ -15,22 +15,12 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from ivy_lsp.core.analysis.requirement_graph import RequirementNode
 from ivy_lsp.core.parsing.ast_to_symbols import is_from_included_file
+from ivy_lsp.core.patterns import MIXER_NAME_RE
 
 if TYPE_CHECKING:
     from ivy_lsp.core.analysis.test_scope import ExportImportInfo
 
 logger = logging.getLogger(__name__)
-
-# Pattern to detect mangled mixin action names: "foo[before1]", "bar[after2]",
-# "baz[around1]", "qux[implement0]"
-#
-# ivy-pattern-exempt: out of charter (ticket 02 D12). This parses an *internal
-# key format* this module mints itself, not Ivy source — `before` here is a
-# substring of a generated identifier, never a declaration keyword in a file.
-# Do not "fix" this format to drop `implement`: full-mode extraction reads
-# requirements out of `implement` blocks, and 12 requirement lines live in 5 of
-# them, so narrowing the key would delete the AST path's own extraction.
-_MIXIN_NAME_RE = re.compile(r"^([^[]+)\[(before|after|around|implement)(\d+)\]$")
 
 
 def extract_requirements_full(
@@ -220,7 +210,7 @@ def _process_decl(
     action_name = defs[0][0]
 
     # Determine if this is a mixin action
-    m = _MIXIN_NAME_RE.match(action_name)
+    m = MIXER_NAME_RE.match(action_name)
     if m:
         base_name = m.group(1)
         mixin_kind = m.group(2)  # "before", "after", "around", or "implement"
@@ -499,10 +489,15 @@ def _get_line(node: Any) -> int:
 # The Ivy parser attaches a process-global, monotonically increasing label
 # ("[asrt1]", "[asrt2]", ...) to every unlabelled require/assert/ensure --
 # see ivy_parser.py's `label_counter` / `newlabel('asrt')` / `addlabel`.
+# Inside an object the label is qualified by the object's path
+# ("[frame.asrt4618]", and "[vector[tls.extension].spec.asrt12]" in an instance
+# of a parameterised module).
 # `LabeledFormula.__str__` renders it as a literal prefix, so without
 # stripping it here formula_text would depend on how many formulas this
-# process has already parsed rather than on the source file alone.
-_ASRT_LABEL_RE = re.compile(r"^\[asrt\d+\]\s*")
+# process has already parsed rather than on the source file alone. Only that
+# counter label goes: a label the user wrote (`require [my_check] ...`, which
+# the parser qualifies the same way) stays.
+_ASRT_LABEL_RE = re.compile(r"^\[(?:[\w.\[\]]+\.)?asrt\d+\]\s*")
 
 
 def _formula_to_text(node: Any) -> str:

@@ -219,7 +219,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ),
             ("ivy_lsp.core.analysis.light_mode_extractor", "_find_matching_brace"),
             ("ivy_lsp.core.analysis.mirror", "_lock"),
-            ("ivy_lsp.core.analysis.requirement_extractor", "_MIXIN_NAME_RE"),
             ("ivy_lsp.core.analysis.requirement_extractor", "_extract_bracket_tags"),
         }
     ),

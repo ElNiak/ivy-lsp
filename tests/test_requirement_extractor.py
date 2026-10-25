@@ -97,82 +97,100 @@ class TestExtractBracketTags:
 
 
 class TestMixinNameRegex:
-    """Test the _MIXIN_NAME_RE regex pattern."""
+    """Test MIXER_NAME_RE, the name Ivy's ``make_mixin_name`` gives a monitor's action."""
 
     def test_before_match(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("foo[before1]")
+        m = MIXER_NAME_RE.match("foo[before1]")
         assert m is not None
         assert m.group(1) == "foo"
         assert m.group(2) == "before"
         assert m.group(3) == "1"
 
     def test_after_match(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("bar[after2]")
+        m = MIXER_NAME_RE.match("bar[after2]")
         assert m is not None
         assert m.group(1) == "bar"
         assert m.group(2) == "after"
         assert m.group(3) == "2"
 
     def test_plain_name_no_match(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("plain_name")
+        m = MIXER_NAME_RE.match("plain_name")
         assert m is None
 
     def test_dotted_name_before(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("foo.step[before1]")
+        m = MIXER_NAME_RE.match("foo.step[before1]")
         assert m is not None
         assert m.group(1) == "foo.step"
         assert m.group(2) == "before"
         assert m.group(3) == "1"
 
     def test_multi_digit_index(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("action[after12]")
+        m = MIXER_NAME_RE.match("action[after12]")
         assert m is not None
         assert m.group(1) == "action"
         assert m.group(2) == "after"
         assert m.group(3) == "12"
 
     def test_no_brackets(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("action_before1")
+        m = MIXER_NAME_RE.match("action_before1")
         assert m is None
 
     def test_empty_string(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("")
+        m = MIXER_NAME_RE.match("")
         assert m is None
 
     def test_around_mixin(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("some_action[around1]")
+        m = MIXER_NAME_RE.match("some_action[around1]")
         assert m is not None
         assert m.group(2) == "around"
 
     def test_implement_mixin(self):
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("some_action[implement0]")
+        m = MIXER_NAME_RE.match("some_action[implement0]")
         assert m is not None
         assert m.group(2) == "implement"
 
-    def test_nested_bracket_does_not_match(self):
-        """Greedy .+ would incorrectly match past the first bracket."""
-        from ivy_lsp.core.analysis.requirement_extractor import _MIXIN_NAME_RE
+    def test_a_target_with_its_own_brackets_keeps_them(self):
+        """Only the trailing suffix is the parser's: the target is everything before it."""
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
 
-        m = _MIXIN_NAME_RE.match("foo[bar][before1]")
-        assert m is None, "Nested brackets should not be valid mixin names"
+        m = MIXER_NAME_RE.match("foo[bar][before1]")
+        assert m is not None
+        assert m.group(1) == "foo[bar]"
+        assert m.group(2) == "before"
+        assert m.group(3) == "1"
+
+    def test_an_instance_prefixed_target_as_the_corpus_spells_it(self):
+        """A monitor of an instance of a parameterised module, as in quic_packet.ivy."""
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
+
+        m = MIXER_NAME_RE.match("vector[tls.extension].spec.set[after4554]")
+        assert m is not None
+        assert m.group(1) == "vector[tls.extension].spec.set"
+        assert m.group(2) == "after"
+        assert m.group(3) == "4554"
+
+    def test_a_suffix_alone_names_no_target(self):
+        from ivy_lsp.core.patterns import MIXER_NAME_RE
+
+        assert MIXER_NAME_RE.match("[before1]") is None
 
 
 # ===========================================================================
@@ -449,3 +467,143 @@ class TestExtractRequirementsFullNone:
         )
         assert reqs == []
         assert writes == []
+
+
+# ===========================================================================
+# The parser's counter in labels and monitors' action names
+# ===========================================================================
+
+# Ivy's parser names every unlabelled assertion ``asrtN`` and every monitor's
+# action ``<target>[<kind>N]`` from one process-global counter, and qualifies a
+# label with the path of the object it sits in. A stored requirement carries
+# neither number. ``vector[t]`` instantiates ``collections``' vector at its use,
+# which is how ``quic_packet.ivy``'s ``vector[tls.extension]`` gets its monitors.
+
+_VECTOR_SOURCE = """\
+#lang ivy1.7
+
+include collections
+
+type t
+
+action handle(v:vector[t]) = {
+    var i : vector[t].domain := v.begin;
+}
+"""
+
+_LABELS_SOURCE = """\
+#lang ivy1.7
+
+type t
+
+object frame = {
+    action handle(x:t) = {
+        require false;
+    }
+    action check(x:t) = {
+        require [my_check] x = x;
+        require [check2] x = x;
+    }
+}
+
+action top(x:t) = {
+    require false;
+    require [top_check] x = x;
+}
+"""
+
+
+def _extract(source, name):
+    """Parse *source* with Ivy's parser and extract its requirements."""
+    from ivy_lsp.core.analysis.requirement_extractor import extract_requirements_full
+    from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+    result = IvyParserWrapper().parse(source, name)
+    assert result.success, f"Parse failed: {result.errors}"
+    reqs, _writes = extract_requirements_full(result.ast, name, source)
+    return reqs
+
+
+def _vector_requirements():
+    return [
+        r
+        for r in _extract(_VECTOR_SOURCE, "vector_use.ivy")
+        if r.monitor_action.startswith("vector[t].")
+    ]
+
+
+@requires_ivy
+class TestInstancePrefixedMonitorTarget:
+    """A monitor of ``vector[t]``'s spec names its target with the target's brackets."""
+
+    def test_the_target_keeps_its_brackets_and_loses_the_counter(self):
+        assert {r.monitor_action for r in _vector_requirements()} == {
+            "vector[t].domain.spec.next",
+            "vector[t].domain.spec.prev",
+            "vector[t].spec.empty",
+            "vector[t].spec.create",
+            "vector[t].spec.set",
+            "vector[t].spec.get",
+            "vector[t].spec.size",
+            "vector[t].spec.resize",
+            "vector[t].spec.append",
+        }
+
+    def test_each_requirement_carries_its_monitors_kind(self):
+        from collections import Counter
+
+        reqs = _vector_requirements()
+        assert Counter(r.mixin_kind for r in reqs) == {"after": 16, "before": 4}
+        assert {r.monitor_action for r in reqs if r.mixin_kind == "before"} == {
+            "vector[t].domain.spec.prev",
+            "vector[t].spec.create",
+            "vector[t].spec.set",
+            "vector[t].spec.get",
+        }
+
+    def test_their_texts_keep_no_counter_label(self):
+        texts = [r.formula_text for r in _vector_requirements()]
+        assert len(texts) == 20
+        assert [t for t in texts if t.startswith("[")] == []
+
+
+@requires_ivy
+class TestParserMintedLabels:
+    """The extractor strips the parser's counter label, and only that label."""
+
+    def _texts(self, monitor_action):
+        return [
+            r.formula_text
+            for r in _extract(_LABELS_SOURCE, "labels.ivy")
+            if r.monitor_action == monitor_action
+        ]
+
+    def test_an_object_qualified_counter_label_is_stripped(self):
+        assert self._texts("frame.handle") == ["false"]
+
+    def test_a_bare_counter_label_is_still_stripped(self):
+        assert self._texts("top")[0] == "false"
+
+    def test_a_label_the_user_wrote_is_kept(self):
+        checks = self._texts("frame.check")
+        assert len(checks) == 2
+        assert checks[0].startswith("[frame.my_check] ")
+        assert checks[1].startswith("[frame.check2] ")
+        assert self._texts("top")[1].startswith("[top_check] ")
+
+
+@requires_ivy
+class TestDeadGuardOnAnObjectNestedRequire:
+    """``require false`` in an object's action is a dead guard like a top-level one."""
+
+    def test_a_nested_require_false_draws_the_dead_guard_hint(self):
+        from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
+        from ivy_lsp.core.coverage_hints import compute_coverage_hints
+
+        graph = RequirementGraph()
+        for req in _extract(_LABELS_SOURCE, "labels.ivy"):
+            graph.add_requirement(req)
+        hints = compute_coverage_hints(graph, "labels.ivy")
+        lines = sorted(h.line for h in hints if h.code == "ivy.require.deadGuard")
+        # Line 15 is the top-level `require false`, the positive control.
+        assert lines == [6, 15]

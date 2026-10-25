@@ -155,7 +155,15 @@ IMPLEMENT_BLOCK_RE = re.compile(
 # every monitor and ``implement`` block, named by ``make_mixin_name``: the
 # target's name plus ``[beforeN]``, ``[afterN]``, ``[aroundN]`` or
 # ``[implementN]``, where N is the parser's process-global label counter.
-MIXER_NAME_RE = re.compile(r"\[(?:before|after|around|implement)\d+\]$")
+# Groups: the target, the kind, N. The target is everything before the last
+# suffix, so a target with brackets of its own keeps them: a monitor of an
+# instance of a parameterised module is named like
+# ``vector[tls.extension].spec.set[after4554]``.
+#
+# Keep ``implement`` among the kinds: full-mode extraction reads requirements
+# out of ``implement`` blocks, and 12 requirement lines live in 5 of them, so
+# narrowing the pattern would delete the AST path's own extraction.
+MIXER_NAME_RE = re.compile(r"^(.+)\[(before|after|around|implement)(\d+)\]$")
 
 
 # ---------------------------------------------------------------------------
