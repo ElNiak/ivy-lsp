@@ -89,7 +89,8 @@ class RfcRequirement:
     rfc: str  # e.g. "RFC9000"
     section: str  # e.g. "4.1"
     text: str
-    level: Literal["MUST", "SHOULD", "MAY", "MUST NOT", "SHOULD NOT"]
+    # NONE: the requirement's RFC sentence carries no BCP 14 keyword.
+    level: Literal["MUST", "SHOULD", "MAY", "MUST NOT", "SHOULD NOT", "NONE"]
     layer: str = ""  # e.g. "frame", "connection", "transport"
     testable: bool = True
 

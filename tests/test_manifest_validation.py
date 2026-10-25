@@ -65,7 +65,28 @@ class TestValidateManifest:
             },
         }
         warnings = validate_manifest(data)
-        assert any("invalid level" in w.lower() for w in warnings)
+        assert warnings == [
+            "rfc9000:4.1: invalid level 'CRITICAL'. Valid levels: "
+            "['MAY', 'MUST', 'MUST NOT', 'NONE', 'SHOULD', 'SHOULD NOT']"
+        ]
+
+    def test_a_null_level_is_still_invalid(self):
+        """A YAML null (``level:``, ``~``, ``null``) is no level, never ``NONE``."""
+        data = {
+            "rfc": "RFC9000",
+            "requirements": {
+                "rfc9000:4.1": {
+                    "text": "something",
+                    "section": "4.1",
+                    "level": None,
+                },
+            },
+        }
+        warnings = validate_manifest(data)
+        assert warnings == [
+            "rfc9000:4.1: invalid level 'None'. Valid levels: "
+            "['MAY', 'MUST', 'MUST NOT', 'NONE', 'SHOULD', 'SHOULD NOT']"
+        ]
 
     def test_level_synonym_normalized(self):
         data = {
@@ -109,8 +130,8 @@ class TestValidateManifest:
         assert any("not a mapping" in w for w in warnings)
 
     def test_valid_levels_accepted(self):
-        """All standard levels produce no warnings."""
-        for level in ("MUST", "MUST NOT", "SHOULD", "SHOULD NOT", "MAY"):
+        """All six levels produce no warnings, NONE (no BCP 14 keyword) included."""
+        for level in ("MUST", "MUST NOT", "SHOULD", "SHOULD NOT", "MAY", "NONE"):
             data = {
                 "rfc": "RFC9000",
                 "requirements": {

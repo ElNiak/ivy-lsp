@@ -430,7 +430,8 @@ def load_manifest_with_metadata(path: str) -> ManifestLoadResult:
 # Manifest validation
 # ---------------------------------------------------------------------------
 
-_VALID_LEVELS = {"MUST", "MUST NOT", "SHOULD", "SHOULD NOT", "MAY"}
+# NONE: the requirement's RFC sentence carries no BCP 14 keyword.
+_VALID_LEVELS = {"MUST", "MUST NOT", "SHOULD", "SHOULD NOT", "MAY", "NONE"}
 _LEVEL_SYNONYMS: Dict[str, str] = {
     "SHALL": "MUST",
     "SHALL NOT": "MUST NOT",
@@ -483,7 +484,9 @@ def validate_manifest(data: dict) -> List[str]:
         if not req_data.get("section"):
             warnings.append(f"{str_id}: missing or empty 'section' field")
 
-        level = str(req_data.get("level", "")).upper()
+        raw_level = req_data.get("level", "")
+        # A YAML null (``level:``, ``~``) is no level: never upper-case it to NONE.
+        level = raw_level.upper() if isinstance(raw_level, str) else str(raw_level)
         if level in _LEVEL_SYNONYMS:
             warnings.append(
                 f"{str_id}: level '{req_data.get('level')}' will be "

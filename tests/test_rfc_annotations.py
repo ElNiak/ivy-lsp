@@ -12,6 +12,7 @@ from ivy_lsp.core.semantic.rfc_annotations import (
     compute_coverage,
     exact_manifest_id,
     find_manifests,
+    load_manifest_with_metadata,
     load_requirement_manifest,
     normalize_tag_to_manifest_ids,
     parse_file_rfc_annotations,
@@ -536,6 +537,33 @@ requirements:
             assert reqs["rfc9000:8.1"].level == "SHOULD"
         finally:
             os.unlink(path)
+
+    def test_a_sentence_with_no_keyword_loads_as_level_none(self):
+        """``NONE`` is a sixth level: the sentence carries no BCP 14 keyword."""
+        pytest.importorskip("yaml")
+
+        content = """\
+rfc: "RFC4271"
+requirements:
+  rfc4271:4.2:
+    text: "The first message sent by each side is an OPEN message."
+    section: "4.2"
+    level: NONE
+    layer: message
+    testable: true
+"""
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as f:
+            f.write(content)
+            path = f.name
+        try:
+            result = load_manifest_with_metadata(path)
+        finally:
+            os.unlink(path)
+        assert result.warnings == []
+        assert result.requirements["rfc4271:4.2"].level == "NONE"
+        anns = [RfcAnnotation(id="a:0:0", file="a.ivy", line=0, tags=["rfc4271:4.2"])]
+        stats = compute_coverage(anns, result.requirements)
+        assert stats.by_level == {"NONE": {"total": 1, "covered": 1}}
 
     def test_load_nonexistent_returns_empty(self):
         reqs = load_requirement_manifest("/nonexistent/path.yaml")
