@@ -381,8 +381,8 @@ class TestPerFileReadersLeaveThemOut:
         rows = _hint_rows(graph, TEST_A)
 
         assert not any("append" in message for _code, _line, message in rows)
-        assert ("ivy.action.noMonitor", 10, "Action 'own_step' has no monitor "
-                "requirements (before/after)") in rows  # fmt: skip
+        assert ("ivy.action.noMonitor", 10, "Action 'own_step' has no requirement "
+                "constraining it") in rows  # fmt: skip
 
     def test_the_hints_are_those_of_the_parsed_actions_alone(self):
         compiled = _compiled_test_graph()

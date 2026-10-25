@@ -79,7 +79,7 @@ class TestComputeCoverageHints:
         graph = _build_hint_graph()
         result = compute_coverage_hints(graph, "/test/quic.ivy")
         messages = [h.message for h in result]
-        assert any("idle" in m and "no monitor" in m.lower() for m in messages)
+        assert any("idle" in m and "constraining it" in m for m in messages)
 
     def test_detects_unguarded_state_var(self):
         graph = _build_hint_graph()
@@ -99,8 +99,9 @@ class TestComputeCoverageHints:
         """send_pkt has a requirement, so it should not appear as unmonitored."""
         graph = _build_hint_graph()
         result = compute_coverage_hints(graph, "/test/quic.ivy")
-        messages = [h.message for h in result]
-        assert not any("send_pkt" in m and "no monitor" in m.lower() for m in messages)
+        assert not any(
+            h.code == "ivy.action.noMonitor" and "send_pkt" in h.message for h in result
+        )
 
     def test_hint_codes_present(self):
         """Each hint must carry a diagnostic code string."""
@@ -416,4 +417,4 @@ class TestNoMonitorHasOneProducer:
         no_monitor = [
             d for d in self._run() if getattr(d, "code", None) == "ivy.action.noMonitor"
         ]
-        assert "monitor requirements" in no_monitor[0].message
+        assert "constraining it" in no_monitor[0].message

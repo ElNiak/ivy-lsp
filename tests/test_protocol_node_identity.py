@@ -538,6 +538,45 @@ class TestALookupByNameResolvesInTheAskersProtocol:
         assert "ivy.action.noMonitor" not in codes(monitored, quic)
         assert "ivy.action.noMonitor" in codes(bare, bgp)
 
+    def test_an_action_whose_only_monitor_is_around_draws_no_unmonitored_hint(
+        self, tmp_path
+    ):
+        from ivy_lsp.core.coverage_hints import compute_coverage_hints
+        from ivy_lsp.lsp.diagnostics.compute import (
+            compute_diagnostics,
+            compute_requirement_diagnostics,
+        )
+
+        root = _root(tmp_path)
+        around = (
+            "#lang ivy1.7\n\naction poll = {}\n\naround poll {\n"
+            "    require true;\n    ...\n    ensure true\n}\n\nexport poll\n"
+        )
+        bare = "#lang ivy1.7\n\naction poll = {}\n\nexport poll\n"
+        quic = _write(root, "protocol-testing/quic/quic_stack/quic_poll.ivy", around)
+        bgp = _write(root, "protocol-testing/bgp/bgp_stack/bgp_poll.ivy", bare)
+        indexer = _scan(root)
+
+        def producers(text: str, path: str) -> List[List[Any]]:
+            return [
+                [d.code for d in compute_requirement_diagnostics(text, path, indexer)],
+                [
+                    h.code
+                    for h in compute_coverage_hints(indexer.requirement_graph, path)
+                ],
+                [
+                    d.code
+                    for d in compute_diagnostics(
+                        FallbackOnlyParser(), text, path, indexer
+                    )
+                ],
+            ]
+
+        assert all("ivy.action.noMonitor" in codes for codes in producers(bare, bgp))
+        assert not any(
+            "ivy.action.noMonitor" in codes for codes in producers(around, quic)
+        )
+
     def test_completion_offers_the_open_documents_protocols_names(self, tmp_path):
         from lsprotocol import types as lsp
 

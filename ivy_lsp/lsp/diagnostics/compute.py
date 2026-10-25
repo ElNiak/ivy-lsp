@@ -225,7 +225,7 @@ def compute_requirement_diagnostics(
                 )
             )
 
-    # 2. Unmonitored actions (Hint)
+    # 2. Actions no requirement constrains (Hint)
     for match in _ACTION_RE.finditer(source):
         action_name = match.group(1)
         # Span the action name token (group 1 of _ACTION_RE).
@@ -241,8 +241,8 @@ def compute_requirement_diagnostics(
                     IvyDiagnostic(
                         code="ivy.action.noMonitor",
                         message=(
-                            f"Action '{action_name}' has no before/after "
-                            f"monitors in active test scope"
+                            f"Action '{action_name}' has no requirement "
+                            "in active test scope"
                         ),
                         line=name_start.line,
                         character=name_start.character,
@@ -261,10 +261,7 @@ def compute_requirement_diagnostics(
                 diags.append(
                     IvyDiagnostic(
                         code="ivy.action.noMonitor",
-                        message=(
-                            f"Action '{action_name}' has no before/after "
-                            f"monitors in scope"
-                        ),
+                        message=f"Action '{action_name}' has no requirement in scope",
                         line=name_start.line,
                         character=name_start.character,
                         end_line=name_start.line,
@@ -747,7 +744,7 @@ def compute_diagnostics(
             diags.append(
                 IvyDiagnostic(
                     code="ivy.action.noMonitor",
-                    message=f"Exported action '{exp_action}' has no before/after monitor in this file.",
+                    message=f"Exported action '{exp_action}' has no before, after or around monitor in this file.",
                     line=name_start.line,
                     character=name_start.character,
                     end_line=name_start.line,

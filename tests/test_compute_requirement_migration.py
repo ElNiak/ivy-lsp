@@ -192,9 +192,11 @@ class TestCanonicalCodes:
         diags = compute_requirement_diagnostics(
             source=source, filepath=str(tmp_path / "x.ivy"), indexer=indexer
         )
-        action_diags = [d for d in diags if "no before/after" in d.message]
+        action_diags = [d for d in diags if d.code == "ivy.action.noMonitor"]
         assert len(action_diags) >= 1
-        assert action_diags[0].code == "ivy.action.noMonitor"
+        assert action_diags[0].message == (
+            "Action 'unguarded' has no requirement in scope"
+        )
 
     def test_high_impact_code_value(self, tmp_path):
         filepath = str(tmp_path / "x.ivy")

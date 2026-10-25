@@ -345,14 +345,12 @@ class TestUnmonitoredAction:
         source = "#lang ivy1.7\n    action send(src:cid, dst:cid)\n"
         diags = compute_requirement_diagnostics(source, filepath, indexer=indexer)
 
-        action_diags = [
-            d for d in diags if "no before/after monitors" in d.message.lower()
-        ]
+        action_diags = [d for d in diags if d.code == "ivy.action.noMonitor"]
         assert len(action_diags) >= 1
         diag = action_diags[0]
         assert diag.severity == DiagnosticSeverity.Hint
         assert diag.source == "ivy-semantic"
-        assert "send" in diag.message
+        assert diag.message == "Action 'send' has no requirement in scope"
 
     def test_monitored_action_no_hint(self):
         """An action with requirements does not emit a Hint."""
@@ -376,9 +374,7 @@ class TestUnmonitoredAction:
         source = "#lang ivy1.7\n    action send(src:cid, dst:cid)\n"
         diags = compute_requirement_diagnostics(source, filepath, indexer=indexer)
 
-        action_diags = [
-            d for d in diags if "no before/after monitors" in d.message.lower()
-        ]
+        action_diags = [d for d in diags if d.code == "ivy.action.noMonitor"]
         assert len(action_diags) == 0
 
     def test_multiple_unmonitored_actions(self):
@@ -390,9 +386,7 @@ class TestUnmonitoredAction:
         source = "#lang ivy1.7\n" "    action send(x:t)\n" "    action recv(x:t)\n"
         diags = compute_requirement_diagnostics(source, filepath, indexer=indexer)
 
-        action_diags = [
-            d for d in diags if "no before/after monitors" in d.message.lower()
-        ]
+        action_diags = [d for d in diags if d.code == "ivy.action.noMonitor"]
         assert len(action_diags) == 2
         names = {d.message for d in action_diags}
         assert any("send" in m for m in names)
@@ -565,10 +559,9 @@ class TestComputeDiagnosticsIntegration:
             d
             for d in diags
             if d.severity == DiagnosticSeverity.Hint
-            and "no before/after monitors" in d.message.lower()
+            and d.message == "Action 'orphan_action' has no requirement in scope"
         ]
         assert len(action_diags) >= 1
-        assert "orphan_action" in action_diags[0].message
 
     def test_compute_diagnostics_without_parser_still_has_req_diags(self):
         """Even with parser=None, requirement diagnostics are emitted."""
@@ -584,7 +577,7 @@ class TestComputeDiagnosticsIntegration:
             d
             for d in diags
             if d.severity == DiagnosticSeverity.Hint
-            and "no before/after monitors" in d.message.lower()
+            and "has no requirement in scope" in d.message
         ]
         # When parser is None, compute_diagnostics returns structural + req diags
         # Requirement diagnostics should still be present

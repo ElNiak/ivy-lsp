@@ -1,7 +1,7 @@
 """Coverage hint diagnostics for Ivy files.
 
 Generates Hint-severity diagnostics for missing coverage:
-- Actions with no before/after monitors
+- Actions that no requirement constrains
 - State vars written but never guarded by a requirement
 """
 
@@ -68,7 +68,7 @@ def compute_coverage_hints(
     compile_found = graph.compile_found_ids()
 
     # -----------------------------------------------------------------
-    # 1. Actions with no monitors (no before/after requirements)
+    # 1. Actions that no requirement constrains
     # -----------------------------------------------------------------
     for action_id, action_node in graph.actions.items():
         if action_node.file != filepath or action_id in compile_found:
@@ -80,8 +80,8 @@ def compute_coverage_hints(
                 IvyDiagnostic(
                     code="ivy.action.noMonitor",
                     message=(
-                        f"Action '{action_node.name}' has no monitor "
-                        f"requirements (before/after)"
+                        f"Action '{action_node.name}' has no requirement "
+                        "constraining it"
                     ),
                     line=action_node.line,
                     character=char,

@@ -48,7 +48,7 @@ def _make_req(
 
 def _unmonitored_diags(diags):
     """Filter diagnostics to only unmonitored-action hints."""
-    return [d for d in diags if "no before/after" in d.message.lower()]
+    return [d for d in diags if d.code == "ivy.action.noMonitor"]
 
 
 # ---------------------------------------------------------------------------
@@ -175,7 +175,7 @@ class TestActiveScopeFiltersUnmonitored:
         assert len(hints) == 0
 
     def test_exported_action_without_monitors_produces_hint(self):
-        """An exported action with no monitors in scope produces a Hint."""
+        """An exported action no requirement in scope constrains produces a Hint."""
         model = ScopedRequirementModel()
         scope = TestScope(
             test_file=_abs("test_a.ivy"),
@@ -192,7 +192,9 @@ class TestActiveScopeFiltersUnmonitored:
         diags = compute_requirement_diagnostics(source, _abs("f.ivy"), indexer)
         hints = _unmonitored_diags(diags)
         assert len(hints) == 1
-        assert "quic.send" in hints[0].message
+        assert hints[0].message == (
+            "Action 'quic.send' has no requirement in active test scope"
+        )
 
     def test_exported_action_with_monitors_no_hint(self, scoped_graph):
         """An exported action that HAS monitors in scope produces no diagnostic."""

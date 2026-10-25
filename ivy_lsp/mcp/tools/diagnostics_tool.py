@@ -317,7 +317,7 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                                     code="ivy.action.noMonitor",
                                     message=(
                                         f"Exported action '{exp_action}' has no "
-                                        "before/after monitor in this file."
+                                        "before, after or around monitor in this file."
                                     ),
                                     line=max(0, line_num - 1),
                                     severity=lsp.DiagnosticSeverity.Hint,

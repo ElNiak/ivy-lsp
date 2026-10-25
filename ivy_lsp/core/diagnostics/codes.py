@@ -203,8 +203,9 @@ _reg(
         code="ivy.action.noMonitor",
         title="Action '{action}' has no monitor",
         explanation=(
-            "This action has no before/after monitor requirements. "
-            "Add monitors to verify behavior."
+            "Either this file has no before, after or around monitor for this "
+            "action, or no requirement in scope constrains it. Add a monitor "
+            "with a requirement to verify its behavior."
         ),
         default_severity=lsp.DiagnosticSeverity.Hint,
         source="ivy-semantic",

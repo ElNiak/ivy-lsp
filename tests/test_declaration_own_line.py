@@ -302,3 +302,10 @@ async def test_ivy_diagnostics_shows_an_unmonitored_export_on_its_own_line(tmp_p
         d for d in data["diagnostics"] if d["code"] == "ivy.action.noMonitor"
     ]
     assert diagnostic["line"] == 6
+    assert diagnostic["message"] == (
+        "Exported action 'send' has no before, after or around monitor in this file."
+    )
+    assert (
+        diagnostic["explanation"]
+        == "Either this file has no before, after or around monitor for this action, or no requirement in scope constrains it. Add a monitor with a requirement to verify its behavior."
+    )

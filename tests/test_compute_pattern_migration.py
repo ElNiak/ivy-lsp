@@ -21,8 +21,8 @@ pytestmark = pytest.mark.unit
 
 # Source that:
 #  - triggers _finalize check  (file named "test_*", has export action, no _finalize)
-#  - triggers noMonitor check  (action foo defined AND exported, no before/after
-#    monitor)
+#  - triggers noMonitor check  (action foo defined AND exported, no before,
+#    after or around monitor)
 SOURCE_EXPORT_NO_MONITOR_NO_FINALIZE = (
     "#lang ivy1.7\n" "action foo = { }\n" "export action foo\n"
 )
@@ -71,6 +71,12 @@ def test_exported_action_without_monitor_emits_registered_code(tmp_path: Path):
     assert (
         "ivy.action.noMonitor" in codes
     ), f"Expected ivy.action.noMonitor in diagnostic codes, got: {codes}"
+    messages = [
+        d.message for d in diags if getattr(d, "code", None) == "ivy.action.noMonitor"
+    ]
+    assert messages == [
+        "Exported action 'foo' has no before, after or around monitor in this file."
+    ]
 
 
 def test_pattern_diagnostics_use_canonical_source(tmp_path: Path):

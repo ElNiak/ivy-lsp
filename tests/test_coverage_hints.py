@@ -403,11 +403,11 @@ def test_lsp_boundary_preserves_coverage_hint_precise_range():
     )
     # Both coverage_hints and compute_requirement_diagnostics emit
     # ivy.action.noMonitor with different messages; filter to the
-    # coverage_hints one, which carries "monitor requirements".
+    # coverage_hints one, which says "constraining it".
     nm = next(
         d
         for d in diags
-        if d.code == "ivy.action.noMonitor" and "monitor requirements" in d.message
+        if d.code == "ivy.action.noMonitor" and "constraining it" in d.message
     )
     # LSP Range should match IR's character/end_character, NOT full-line.
     assert nm.range.start.line == 1
