@@ -368,6 +368,15 @@ class SemanticModel:
         with self._lock:
             return list(self._nodes_by_name.get(name, []))
 
+    def name_index(self) -> Dict[str, List[Any]]:
+        """Return a copy of the name index: each name with the nodes that carry it.
+
+        The copy is taken under the lock, so a caller iterating it never meets
+        a concurrent write.
+        """
+        with self._lock:
+            return {name: list(nodes) for name, nodes in self._nodes_by_name.items()}
+
     def get_nodes_in_file(self, filepath: str) -> List[Any]:
         """Return all nodes defined in *filepath*."""
         with self._lock:

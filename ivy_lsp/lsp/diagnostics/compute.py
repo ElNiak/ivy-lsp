@@ -384,48 +384,47 @@ def compute_semantic_diagnostics(
     # D8: Shadow declaration detection
     from ivy_lsp.core.semantic.nodes import SymbolNode
 
-    if hasattr(model, "_nodes_by_name"):
-        for name, nodes in model._nodes_by_name.items():
-            sym_nodes = [n for n in nodes if isinstance(n, SymbolNode)]
-            local_nodes = [n for n in sym_nodes if n.file == abs_path]
-            local_proto = _protocol_from_path(abs_path)
-            other_nodes = [
-                n
-                for n in sym_nodes
-                if n.file != abs_path and _protocol_from_path(n.file) == local_proto
-            ]
-            if local_nodes and other_nodes:
-                for local in local_nodes:
-                    for other in other_nodes:
-                        if local.kind == other.kind:
-                            local_line = local.line
-                            line_len = (
-                                len(lines[local_line]) if local_line < len(lines) else 0
+    for name, nodes in model.name_index().items():
+        sym_nodes = [n for n in nodes if isinstance(n, SymbolNode)]
+        local_nodes = [n for n in sym_nodes if n.file == abs_path]
+        local_proto = _protocol_from_path(abs_path)
+        other_nodes = [
+            n
+            for n in sym_nodes
+            if n.file != abs_path and _protocol_from_path(n.file) == local_proto
+        ]
+        if local_nodes and other_nodes:
+            for local in local_nodes:
+                for other in other_nodes:
+                    if local.kind == other.kind:
+                        local_line = local.line
+                        line_len = (
+                            len(lines[local_line]) if local_line < len(lines) else 0
+                        )
+                        other_basename = other.file.rsplit("/", 1)[-1]
+                        diags.append(
+                            IvyDiagnostic(
+                                code="ivy.include.shadowDeclaration",
+                                message=(
+                                    f"'{name}' shadows a declaration in"
+                                    f" '{other_basename}'"
+                                    f" (line {other.line + 1})."
+                                ),
+                                line=local_line,
+                                end_line=local_line,
+                                end_character=line_len,
+                                severity=lsp.DiagnosticSeverity.Hint,
+                                source="ivy-lsp-semantic",
+                                related=[
+                                    RelatedLocation(
+                                        file=other.file,
+                                        line=other.line,
+                                        message=f"original declaration of '{name}'",
+                                    )
+                                ],
                             )
-                            other_basename = other.file.rsplit("/", 1)[-1]
-                            diags.append(
-                                IvyDiagnostic(
-                                    code="ivy.include.shadowDeclaration",
-                                    message=(
-                                        f"'{name}' shadows a declaration in"
-                                        f" '{other_basename}'"
-                                        f" (line {other.line + 1})."
-                                    ),
-                                    line=local_line,
-                                    end_line=local_line,
-                                    end_character=line_len,
-                                    severity=lsp.DiagnosticSeverity.Hint,
-                                    source="ivy-lsp-semantic",
-                                    related=[
-                                        RelatedLocation(
-                                            file=other.file,
-                                            line=other.line,
-                                            message=f"original declaration of '{name}'",
-                                        )
-                                    ],
-                                )
-                            )
-                            break  # one shadow warning per local symbol
+                        )
+                        break  # one shadow warning per local symbol
 
     return diags
 

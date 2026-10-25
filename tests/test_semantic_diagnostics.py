@@ -1,6 +1,7 @@
 """Tests for semantic diagnostics (Task 11)."""
 
 import os
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -512,6 +513,92 @@ def test_no_shadow_when_different_kind():
     diags = compute_semantic_diagnostics(model, "/test/ext.ivy", source)
     shadow = [d for d in diags if d.code == "ivy.include.shadowDeclaration"]
     assert len(shadow) == 0
+
+
+class _SymbolWhoseFileReadCallsBack(SymbolNode):
+    """A symbol whose first ``file`` read, once armed, calls ``on_read``."""
+
+    armed = False
+    fired = False
+    on_read = None
+
+    @property
+    def file(self):
+        if self.armed and not self.fired:
+            self.fired = True
+            self.on_read()
+        return self.stored_file
+
+    @file.setter
+    def file(self, value):
+        self.stored_file = value
+
+
+def test_shadow_pass_survives_a_write_to_the_model_while_it_runs():
+    """A write on another thread mid-pass, as the deep index makes, raises nothing."""
+    model = SemanticModel()
+    hook = _SymbolWhoseFileReadCallsBack(
+        id="/ws/protocol-testing/bgp/bgp_utils/hook.ivy:1:hook_symbol",
+        name="hook_symbol",
+        qualified_name="hook_symbol",
+        kind="action",
+        file="/ws/protocol-testing/bgp/bgp_utils/hook.ivy",
+        line=0,
+    )
+    model.add_node(hook)
+    model.add_node(
+        SymbolNode(
+            id="/ws/protocol-testing/bgp/bgp_shims/bgp_shim.ivy:61:show_connected",
+            name="show_connected",
+            qualified_name="show_connected",
+            kind="action",
+            file="/ws/protocol-testing/bgp/bgp_shims/bgp_shim.ivy",
+            line=60,
+        )
+    )
+    model.add_node(
+        SymbolNode(
+            id="/ws/protocol-testing/bgp/bgp_utils/helpers.ivy:10:show_connected",
+            name="show_connected",
+            qualified_name="show_connected",
+            kind="action",
+            file="/ws/protocol-testing/bgp/bgp_utils/helpers.ivy",
+            line=9,
+        )
+    )
+    intruder = SymbolNode(
+        id="/ws/protocol-testing/bgp/bgp_utils/late.ivy:1:intruder_symbol",
+        name="intruder_symbol",
+        qualified_name="intruder_symbol",
+        kind="action",
+        file="/ws/protocol-testing/bgp/bgp_utils/late.ivy",
+        line=0,
+    )
+    # A new name grows the index; a write under an existing name would not.
+    assert model.get_nodes_by_name("intruder_symbol") == []
+    writers = []
+
+    def write_on_another_thread():
+        writer = threading.Thread(target=model.add_node, args=(intruder,))
+        writers.append(writer)
+        writer.start()
+        writer.join(timeout=10)
+
+    hook.on_read = write_on_another_thread
+    hook.armed = True  # only now: add_node itself reads ``file``
+
+    source = "#lang ivy1.7\n" + "\n" * 60 + "action show_connected\n"
+    diags = compute_semantic_diagnostics(
+        model, "/ws/protocol-testing/bgp/bgp_shims/bgp_shim.ivy", source
+    )
+
+    assert hook.fired
+    assert len(writers) == 1 and not writers[0].is_alive()
+    shadow = [d for d in diags if d.code == "ivy.include.shadowDeclaration"]
+    assert [d.message for d in shadow] == [
+        "'show_connected' shadows a declaration in 'helpers.ivy' (line 10)."
+    ]
+    assert model.get_nodes_by_name("intruder_symbol") == [intruder]
 
 
 class TestComputeDiagnosticsIntegration:

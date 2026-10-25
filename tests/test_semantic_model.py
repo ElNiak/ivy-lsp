@@ -438,6 +438,22 @@ class TestSemanticModelDomainQueries:
         assert stats["uncovered"] == 0
 
 
+class NodeWhoseFileReadBlocks:
+    """A node whose ``file`` read says it has begun, then waits to be released."""
+
+    def __init__(self, node_id, name):
+        self.id = node_id
+        self.name = name
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    @property
+    def file(self):
+        self.entered.set()
+        self.release.wait(timeout=10)
+        return None
+
+
 class TestNodesByNameIndex:
     """Tests for the _nodes_by_name O(1) lookup index."""
 
@@ -508,6 +524,54 @@ class TestNodesByNameIndex:
 
         m1.merge_from(m2)
         assert len(m1.get_nodes_by_name("action_a")) == 1
+
+    def test_name_index_maps_each_name_to_its_nodes_as_a_copy(self):
+        model = SemanticModel()
+        n1 = self._make_node("n1", "send", file="a.ivy")
+        n2 = self._make_node("n2", "recv", file="a.ivy")
+        n3 = self._make_node("n3", "send", file="b.ivy")
+        model.add_node(n1)
+        model.add_node(n2)
+        model.add_node(n3)
+
+        index = model.name_index()
+        assert index == {"send": [n1, n3], "recv": [n2]}
+
+        index["send"].append(n2)
+        del index["recv"]
+        index["extra"] = [n1]
+        assert model.get_nodes_by_name("send") == [n1, n3]
+        assert model.get_nodes_by_name("recv") == [n2]
+        assert model.get_nodes_by_name("extra") == []
+
+    def test_name_index_waits_for_a_writer_that_holds_the_lock(self):
+        """A writer holds the model's lock while it reads a node's file.
+
+        The writer indexes the node's name before that read, so only the
+        reader's wait tells a locked read from an unlocked one.
+        """
+        model = SemanticModel()
+        n1 = self._make_node("n1", "send", file="a.ivy")
+        model.add_node(n1)
+        blocker = NodeWhoseFileReadBlocks("n2", "recv")
+        read_index = model.name_index
+        results = []
+        writer = threading.Thread(target=model.add_node, args=(blocker,))
+        reader = threading.Thread(target=lambda: results.append(read_index()))
+        writer.start()
+        try:
+            assert blocker.entered.wait(timeout=10)
+            reader.start()
+            reader.join(timeout=0.2)
+            assert reader.is_alive(), "name_index() did not wait for the writer"
+        finally:
+            blocker.release.set()
+            writer.join(timeout=10)
+            if reader.ident is not None:
+                reader.join(timeout=10)
+
+        assert not writer.is_alive() and not reader.is_alive()
+        assert results == [{"send": [n1], "recv": [blocker]}]
 
 
 class TestSemanticModelFilesProperty:
