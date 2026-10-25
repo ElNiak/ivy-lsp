@@ -569,6 +569,20 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A section tag whose entries carry names draws the coarse-tag warning that names them: a
+  qualified tag also expands to the manifest entries that continue it with `:` (a section's
+  named entries, such as `rfc4271:8.2.2:active`), as well as those that continue it with `.`.
+  `[rfc4271:8.2.2]`, whose section holds only named entries, is reported as `Coarse tag
+  [rfc4271:8.2.2] … to 5 requirement(s), none credited as covered: […]` where it read
+  `Unresolvable tag [rfc4271:8.2.2] does not match any requirement in the manifest, exactly or
+  by prefix.` Coverage still credits only an exact tag. Orphan detection follows the same
+  expansion, so such a tag no longer draws `ivy.rfc.orphanedTag`, and COVERS edges (with
+  `ivy_search`'s `req_ids`) reach the named entries. A tag that is itself a manifest key, or
+  that names no document, matches as before. The coarse-tag texts now state the present: the
+  warning says `none credited as covered` where it said `previously all credited as covered`,
+  the monitoring `summaryLine` reads `N requirement(s) reached only through coarse-tag prefix
+  expansion are not counted as covered; coverage requires an exact tag per requirement.`, and
+  `CoverageStats.previously_credited_via_prefix` is renamed `reached_only_via_prefix`.
 - A view given a file and no test, as `ivy_visualize(mode="requirements", action_file=…)`
   without `relative_path` is, takes that file's own test scope when the file is a test entry
   point or a verification harness, and is otherwise unscoped: `scopeInfo` reads
