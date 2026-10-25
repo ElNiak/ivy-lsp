@@ -151,6 +151,12 @@ IMPLEMENT_BLOCK_RE = re.compile(
     r"^[^\S\n]*(implement)\s+([\w.]+)\s*(?:\([^)]*\))?\s*\{", re.MULTILINE
 )
 
+# A mixer action's name, not source text. Ivy's parser makes an ActionDecl of
+# every monitor and ``implement`` block, named by ``make_mixin_name``: the
+# target's name plus ``[beforeN]``, ``[afterN]``, ``[aroundN]`` or
+# ``[implementN]``, where N is the parser's process-global label counter.
+MIXER_NAME_RE = re.compile(r"\[(?:before|after|around|implement)\d+\]$")
+
 
 # ---------------------------------------------------------------------------
 # State declarations

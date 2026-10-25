@@ -76,6 +76,11 @@ when the compile results are forgotten (Clear cache) or the test leaves the work
 of the same name, the parse's wins.
 _Avoid_: enrichment (the act of adding them to the requirement graph), compiled action.
 
+**Monitor**:
+A `before`, `after` or `around` block that runs with an action, its target; a requirement in it constrains the
+target, and a monitor declares no action of its own.
+_Avoid_: mixin, mixer.
+
 ### Tests
 
 **Test entry point**:

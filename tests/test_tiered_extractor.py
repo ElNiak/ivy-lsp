@@ -98,7 +98,7 @@ class TestTier3Regex:
         assert result.tier_used == 3
         sym = result.symbols[0]
         assert sym.name == "send"
-        assert sym.kind == SymbolKind.Function
+        assert sym.kind == SymbolKind.Method
 
     def test_relation_extraction(self):
         ext = self._make_extractor()

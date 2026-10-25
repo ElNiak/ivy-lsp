@@ -50,7 +50,9 @@ def compute_coverage_hints(
     """Compute coverage hint diagnostics for a file.
 
     A compile-found action is not the file's own: it is listed in the graph
-    but never put on a line, so no hint names it.
+    but never put on a line, so no hint names it. A ``noMonitor`` hint carries
+    the action's qualified name as ``data["action"]``, which its quick fix
+    inserts, and its ``suggested_fix`` names the action the same way.
 
     Args:
         graph: A RequirementGraph instance (or ``None``).
@@ -90,8 +92,11 @@ def compute_coverage_hints(
                     severity=lsp.DiagnosticSeverity.Hint,
                     source="ivy-semantic",
                     suggested_fix=(
-                        f"after {action_node.name} {{\n" f"    ensure ...\n" f"}}"
+                        f"after {action_node.qualified_name} {{\n"
+                        f"    ensure ...\n"
+                        f"}}"
                     ),
+                    data={"action": action_node.qualified_name},
                     tags=[lsp.DiagnosticTag.Unnecessary],
                 )
             )

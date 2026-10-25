@@ -561,7 +561,8 @@ class TieredExtractor:
             symbols.append(
                 IvySymbol(
                     name=name,
-                    kind=SymbolKind.Function,
+                    # Method, as the parser and the lexer scan kind an action.
+                    kind=SymbolKind.Method,
                     range=rng,
                     detail=" ".join(detail_parts) if detail_parts else "action",
                     file_path=filepath,

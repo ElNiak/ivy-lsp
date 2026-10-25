@@ -853,19 +853,19 @@ def _make_ivy_symbol(name, kind, file_path=None, start_line=0):
 
 
 def test_populate_actions_from_symbols(graph):
-    """ActionNodes are created from Function-kind symbols."""
+    """ActionNodes are created from Method-kind symbols."""
     from lsprotocol.types import SymbolKind
 
     symbols = [
-        _make_ivy_symbol("quic.send", SymbolKind.Function, "/test/actions.ivy", 10),
-        _make_ivy_symbol("quic.recv", SymbolKind.Function, "/test/actions.ivy", 20),
+        _make_ivy_symbol("quic.send", SymbolKind.Method, "/test/actions.ivy", 10),
+        _make_ivy_symbol("quic.recv", SymbolKind.Method, "/test/actions.ivy", 20),
         _make_ivy_symbol("my_var", SymbolKind.Variable, "/test/vars.ivy", 5),
     ]
     graph.populate_actions_from_symbols(symbols)
 
     assert "/quic.send" in graph.actions
     assert "/quic.recv" in graph.actions
-    assert "/my_var" not in graph.actions  # Variable, not Function
+    assert "/my_var" not in graph.actions  # Variable, not Method
     assert graph.actions["/quic.send"].file == "/test/actions.ivy"
     assert graph.actions["/quic.send"].line == 10
     assert graph.actions["/quic.send"].name == "send"
@@ -880,7 +880,7 @@ def test_populate_actions_includes_monitor_action_refs(graph):
 
     # No symbols with that name
     symbols = [
-        _make_ivy_symbol("other.action", SymbolKind.Function, "/test/other.ivy", 5),
+        _make_ivy_symbol("other.action", SymbolKind.Method, "/test/other.ivy", 5),
     ]
     graph.populate_actions_from_symbols(symbols)
 
@@ -904,7 +904,7 @@ def test_populate_actions_replaces_a_node_showing_another_declaration(graph):
     graph.add_action(act)
 
     symbols = [
-        _make_ivy_symbol("quic.send", SymbolKind.Function, "/test/new.ivy", 99),
+        _make_ivy_symbol("quic.send", SymbolKind.Method, "/test/new.ivy", 99),
     ]
     graph.populate_actions_from_symbols(symbols)
 
@@ -917,7 +917,7 @@ def test_populate_actions_keeps_a_node_showing_the_lowest_declaration(graph):
     from lsprotocol.types import SymbolKind
 
     symbols = [
-        _make_ivy_symbol("quic.send", SymbolKind.Function, "/test/new.ivy", 99),
+        _make_ivy_symbol("quic.send", SymbolKind.Method, "/test/new.ivy", 99),
     ]
     graph.populate_actions_from_symbols(symbols)
     node = graph.actions["/quic.send"]

@@ -63,7 +63,7 @@ def _parsed(name: str, file: str = MODULE, line: int = 7) -> ActionNode:
 
 def _symbol(name: str, file: str = MODULE, line: int = 7) -> SimpleNamespace:
     return SimpleNamespace(
-        kind=SymbolKind.Function, name=name, file_path=file, range=(line, 4, line, 9)
+        kind=SymbolKind.Method, name=name, file_path=file, range=(line, 4, line, 9)
     )
 
 

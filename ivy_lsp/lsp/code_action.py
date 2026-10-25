@@ -4,7 +4,8 @@ Provides quick-fix code actions for known diagnostic codes:
 - ``ivy.syntax.missingLangHeader``: Insert ``#lang ivy1.7`` at the top
 - ``ivy.syntax.unmatchedBrace``: Remove offending `}` or append matching `}` at EOF
 - ``ivy.module.unresolvedInclude``: Remove the offending include line
-- ``ivy.action.noMonitor``: Insert a skeleton ``after`` monitor block
+- ``ivy.action.noMonitor``: Insert a skeleton ``after`` monitor block for the
+  action the diagnostic's data names
 - ``ivy.action.unguardedWrite``: Insert a skeleton ``require`` guard
 - ``ivy.action.missingFinalize``: Insert a skeleton ``export action _finalize``
 """
@@ -91,33 +92,36 @@ def compute_code_actions(
                 )
 
         elif code == "ivy.action.noMonitor":
-            # Extract action name from message like "Action 'foo' has no ..."
-            m = re.search(r"Action '(\w+)'", diag.message)
-            action_name = m.group(1) if m else "action_name"
-            insert_line = diag.range.end.line + 1
-            snippet = f"\nafter {action_name} {{\n" f"    ensure ...\n" f"}}\n"
-            actions.append(
-                lsp.CodeAction(
-                    title=f"Add after monitor for '{action_name}'",
-                    kind=lsp.CodeActionKind.QuickFix,
-                    diagnostics=[diag],
-                    edit=lsp.WorkspaceEdit(
-                        changes={
-                            uri: [
-                                lsp.TextEdit(
-                                    range=make_range(
-                                        insert_line,
-                                        0,
-                                        insert_line,
-                                        0,
-                                    ),
-                                    new_text=snippet,
-                                )
-                            ]
-                        }
-                    ),
+            # Each producer the editor receives names the action in data as
+            # {"action": <name>}; a dotted name cannot be read back from the
+            # message. A hint that names no action gets no fix.
+            data = diag.data if isinstance(diag.data, dict) else {}
+            action_name = data.get("action")
+            if action_name:
+                insert_line = diag.range.end.line + 1
+                snippet = f"\nafter {action_name} {{\n" f"    ensure ...\n" f"}}\n"
+                actions.append(
+                    lsp.CodeAction(
+                        title=f"Add after monitor for '{action_name}'",
+                        kind=lsp.CodeActionKind.QuickFix,
+                        diagnostics=[diag],
+                        edit=lsp.WorkspaceEdit(
+                            changes={
+                                uri: [
+                                    lsp.TextEdit(
+                                        range=make_range(
+                                            insert_line,
+                                            0,
+                                            insert_line,
+                                            0,
+                                        ),
+                                        new_text=snippet,
+                                    )
+                                ]
+                            }
+                        ),
+                    )
                 )
-            )
 
         elif code == "ivy.action.unguardedWrite":
             # Extract var name from message like "State var 'foo' is written ..."

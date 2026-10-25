@@ -26,12 +26,33 @@ from typing import (
     Tuple,
 )
 
+from ivy_lsp.core.patterns import MIXER_NAME_RE
 from ivy_lsp.infra.utils.name_utils import get_last_component
 
 if TYPE_CHECKING:
     from ivy_lsp.core.semantic.nodes import RfcRequirement
 
 logger = logging.getLogger(__name__)
+
+# The first word of the detail a monitor's or an ``implement`` block's own symbol
+# carries, named by its target: ``after init`` from Ivy's parser, ``after init {``
+# from the lexer scan (which also writes an ``around`` as ``around``, where the
+# parser's symbol reads ``before``).
+_TARGET_SYMBOL_KEYWORDS = frozenset({"before", "after", "around", "implement"})
+
+
+def _is_target_symbol(sym: Any) -> bool:
+    """Whether *sym* is a monitor's or an ``implement`` block's own symbol.
+
+    Args:
+        sym: A ``Method`` symbol.
+
+    Returns:
+        True when its detail's first word is ``before``, ``after``, ``around``
+        or ``implement``; an action's declaration carries its signature there.
+    """
+    words = (getattr(sym, "detail", None) or "").split(maxsplit=1)
+    return bool(words) and words[0] in _TARGET_SYMBOL_KEYWORDS
 
 
 def _covered_exact_ids(requirements: Any, rfc_keys: Set[str]) -> Set[str]:
@@ -327,7 +348,11 @@ class StateVarNode:
 
 @dataclass
 class ActionNode:
-    """An action declaration in the workspace."""
+    """An action in the workspace: a declared action or a monitor's target.
+
+    Never a mixer action, a relation, a function or a definition
+    (:meth:`RequirementGraph.populate_actions_from_symbols`).
+    """
 
     id: str  # node_id(protocol, qualified_name)
     name: str
@@ -1006,11 +1031,23 @@ class RequirementGraph:
     def populate_actions_from_symbols(self, symbols: List[Any]) -> None:
         """Create ActionNodes from symbol table entries.
 
-        Each Function or Method symbol names an action within its file's
-        protocol. A name several symbols of one protocol declare is one node on
+        A Method symbol names an action within its file's protocol: an
+        action's declaration, or the symbol a monitor (``before``, ``after``,
+        ``around``) or an ``implement`` block gives its target. A Function
+        symbol is state or a pure function (a relation, function, definition
+        or derived) and makes no node, nor does a mixer action, the action
+        Ivy's parser makes of each such block (``patterns.MIXER_NAME_RE``).
+
+        A name several symbols of one protocol declare is one node. A
+        declaration outranks a monitor's or an ``implement`` block's symbol,
+        which places its target's node only when no declaration of the target
+        is among *symbols*: a nested action has no top-level declaration
+        symbol, so its monitor is its only anchor. Within a rank the node is on
         the lowest declaration (:meth:`declaration_key`), whatever order
         *symbols* holds them in, and it replaces a node of that id that shows
-        another declaration, a monitor target's included.
+        another declaration, a monitor target's included. The roles are told
+        apart by each symbol's kind, name and detail, until the symbols carry
+        the keyword that declares them.
 
         Also creates nodes from monitor_action references in existing
         requirements to ensure every CONSTRAINS target has a corresponding
@@ -1021,21 +1058,24 @@ class RequirementGraph:
         from lsprotocol.types import SymbolKind
 
         with self._lock:
-            declared: Dict[str, Tuple[Tuple[str, int, int], ActionNode]] = {}
+            declared: Dict[str, Tuple[Tuple[int, str, int, int], ActionNode]] = {}
             for sym in symbols:
-                if sym.kind not in (SymbolKind.Function, SymbolKind.Method):
+                if sym.kind != SymbolKind.Method or MIXER_NAME_RE.search(sym.name):
                     continue
                 # IvySymbol.range is (start_line, start_col, end_line, end_col).
                 sym_range = sym.range if sym.range else None
                 file = sym.file_path or ""
                 line = sym_range[0] if sym_range else 0
                 start_col = sym_range[1] if sym_range else 0
-                key = self.declaration_key(file, line, start_col)
+                # A declaration (rank 0) outranks a target's symbol (rank 1).
+                ranked = (int(_is_target_symbol(sym)),) + self.declaration_key(
+                    file, line, start_col
+                )
                 aid = self.node_id_for(file, sym.name)
-                if aid in declared and declared[aid][0] <= key:
+                if aid in declared and declared[aid][0] <= ranked:
                     continue
                 declared[aid] = (
-                    key,
+                    ranked,
                     ActionNode(
                         id=aid,
                         name=get_last_component(sym.name),
@@ -1047,7 +1087,7 @@ class RequirementGraph:
                         protocol=self.protocol_of(file),
                     ),
                 )
-            for aid, (_key, node) in declared.items():
+            for aid, (_ranked, node) in declared.items():
                 if aid in self._compile_ids or self.actions.get(aid) != node:
                     self.add_action(node)
 

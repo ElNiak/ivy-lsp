@@ -223,7 +223,9 @@ def compute_requirement_diagnostics(
                 )
             )
 
-    # 2. Actions no requirement constrains (Hint)
+    # 2. Actions no requirement constrains (Hint). Each hint's data names the
+    # action for the quick fix: the name this file declares, which for an
+    # action declared inside an object is its leaf name.
     for match in _ACTION_RE.finditer(source):
         action_name = match.group(1)
         # Span the action name token (group 1 of _ACTION_RE).
@@ -248,6 +250,7 @@ def compute_requirement_diagnostics(
                         end_character=name_end.character,
                         severity=lsp.DiagnosticSeverity.Hint,
                         source="ivy-semantic",
+                        data={"action": action_name},
                     )
                 )
         else:
@@ -266,6 +269,7 @@ def compute_requirement_diagnostics(
                         end_character=name_end.character,
                         severity=lsp.DiagnosticSeverity.Hint,
                         source="ivy-semantic",
+                        data={"action": action_name},
                     )
                 )
 
@@ -654,6 +658,8 @@ def compute_diagnostics(
                     end_character=name_end.character,
                     severity=lsp.DiagnosticSeverity.Hint,
                     source="ivy-semantic",
+                    # The exported name, for the quick fix.
+                    data={"action": exp_action},
                 ).to_lsp()
             )
     except ValueError:

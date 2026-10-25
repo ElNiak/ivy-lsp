@@ -259,3 +259,47 @@ class TestNoQuickFixForAnUntaggedAssertion:
         )
         actions = compute_code_actions("file:///test.ivy", source, [untagged, header])
         assert [a.title for a in actions] == ["Insert #lang ivy1.7 header"]
+
+
+class TestNoMonitorQuickFix:
+    """The fix inserts the action the hint names in its data."""
+
+    SOURCE = "#lang ivy1.7\n\nobject frame = {}\naction frame.ack.handle = {}\n"
+
+    @staticmethod
+    def _hint(data):
+        return Diagnostic(
+            range=Range(start=Position(3, 7), end=Position(3, 23)),
+            message="Action 'frame.ack.handle' has no requirement constraining it",
+            severity=DiagnosticSeverity.Hint,
+            source="ivy-semantic",
+            code="ivy.action.noMonitor",
+            data=data,
+        )
+
+    def test_inserts_a_monitor_for_the_dotted_action_its_data_names(self):
+        from ivy_lsp.lsp.code_action import compute_code_actions
+
+        hint = self._hint({"action": "frame.ack.handle"})
+        actions = compute_code_actions("file:///f.ivy", self.SOURCE, [hint])
+        (fix,) = [a for a in actions if a.kind == CodeActionKind.QuickFix]
+        assert fix.title == "Add after monitor for 'frame.ack.handle'"
+        (edit,) = fix.edit.changes["file:///f.ivy"]
+        assert edit.range.start.line == 4
+        assert edit.new_text.startswith("\nafter frame.ack.handle {\n")
+
+    def test_offers_no_fix_when_its_data_names_no_action(self):
+        """The missing-header diagnostic beside it still gets its fix."""
+        from ivy_lsp.lsp.code_action import compute_code_actions
+
+        header = Diagnostic(
+            range=Range(start=Position(0, 0), end=Position(0, 0)),
+            message="Missing #lang header",
+            severity=DiagnosticSeverity.Warning,
+            source="ivy-lsp",
+            code="ivy.syntax.missingLangHeader",
+        )
+        actions = compute_code_actions(
+            "file:///f.ivy", self.SOURCE, [self._hint(None), header]
+        )
+        assert [a.title for a in actions] == ["Insert #lang ivy1.7 header"]
