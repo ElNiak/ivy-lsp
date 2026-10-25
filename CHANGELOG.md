@@ -576,6 +576,15 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- The `ivy.action.noMonitor` hints say what each of their checks tests. The hints that ask the
+  requirement graph read `Action '<a>' has no requirement in scope` (`in active test scope` under
+  an active test) and `Action '<a>' has no requirement constraining it`: they fire when no
+  `require`, `ensure`, `assume` or `assert` reaches the action, from any monitor or the action's
+  own body. Before, they said the action had no before/after monitors, which was false for a
+  monitor holding no requirement. The fallback hints that look for a monitor in the file, in the
+  editor and in `ivy_diagnostics`, read `Exported action '<a>' has no before, after or around
+  monitor in this file.` where they said `before/after`, although an `around` monitor already
+  satisfied them. The code's explanation now covers both. No check changed.
 - A section tag whose entries carry names draws the coarse-tag warning that names them: a
   qualified tag also expands to the manifest entries that continue it with `:` (a section's
   named entries, such as `rfc4271:8.2.2:active`), as well as those that continue it with `.`.
