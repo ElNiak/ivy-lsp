@@ -33,9 +33,9 @@ UNMONITORED_EXPORT_SOURCE = "#lang ivy1.7\nexport action send\n"
 # A module defined and never instantiated: the second protocol of a comparison.
 UNUSED_MODULE_SOURCE = "#lang ivy1.7\nmodule thing(x) = {\n    action go\n}\n"
 
-# A catalog naming its templates at paths that exist, since the corpus's own
-# catalog names files its patterns folder does not hold. Variants names no layer
-# and no dependencies.
+# A small catalog of its own, naming templates at paths it writes, so the scaffold
+# fixture depends on no corpus; the corpus's catalog is pinned to its own files in
+# test_pattern_catalog_corpus.py. Variants names no layer and no dependencies.
 _CATALOG = """patterns:
   serdes:
     layer: 13

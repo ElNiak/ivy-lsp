@@ -18,8 +18,10 @@ requirements". Add other areas here as they are settled, never in a docstring.
 ### Protocols and models
 
 **Protocol**:
-A directory directly under `protocol-testing/`, the unit a stored index covers; an action or a state
-variable is named within its protocol. apt is a protocol, and its system models belong to it.
+A directory directly under `protocol-testing/` that holds `.ivy` source, the unit a stored index
+covers; an action or a state variable is named within its protocol. apt is a protocol, and its system
+models belong to it. A directory holding no `.ivy` source, such as `patterns/`, is not a protocol: the
+server leaves it out of its stored indexes.
 _Avoid_: workspace group (a selection of layers a session works in), layer (a set of include folders
 in the workspace marker).
 
@@ -28,6 +30,12 @@ A model kept under `apt/apt_protocols/<name>/` for the APT tests, most often rep
 protocol's files under the same names (quic's, minip's); it belongs to the apt protocol.
 _Avoid_: mirror (the endpoint view built from a scope), copy (a staged copy is the staging folder's),
 apt's copy.
+
+**Pattern template**:
+A file under `protocol-testing/patterns/` that `ivy_patterns(mode="scaffold", pattern=<kind>)` fills
+in for a protocol: Ivy source with placeholders such as `{prot}`, named `<name>_template.ivy.template`
+so that the indexer skips it. `pattern_catalog.yaml` in that folder names each pattern's templates.
+_Avoid_: template (it also names panther_ivy's Jinja command templates under `templates/<protocol>/`).
 
 ### Running Ivy
 

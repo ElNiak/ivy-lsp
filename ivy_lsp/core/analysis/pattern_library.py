@@ -1,8 +1,9 @@
 """Pattern Library — detection and cross-reference validation for formal model patterns.
 
 Detects recurring patterns (serdes, variants, monitors, shims, modules) in
-Ivy protocol models, and validates cross-references between them.  Used by
-``ivy_patterns`` MCP tool and ``/nct-add-pattern`` plugin command.
+Ivy protocol models, and validates cross-references between them.  Used by the
+``ivy_patterns`` MCP tool; its ``ivy_patterns(mode="scaffold", pattern=<kind>)``
+call returns a pattern's templates filled in for a protocol, writing no file.
 """
 
 from __future__ import annotations

@@ -328,6 +328,13 @@ _REAL_MINIP_DIR = _REAL_PROTOCOL_TESTING / "minip"
 # same-named directory living elsewhere on the machine.
 _REAL_BGP_DIR = Path(__file__).resolve().parents[3] / "protocol-testing" / "bgp"
 
+# Reached as _REAL_BGP_DIR is, for the same reason: the corpus test pins the
+# pattern catalog co-located with *this* checkout to the template files its
+# patterns folder holds.
+_REAL_PATTERNS_DIR = (
+    Path(__file__).resolve().parents[3] / "protocol-testing" / "patterns"
+)
+
 
 @pytest.fixture(scope="session")
 def minip_protocol_dir():
@@ -354,6 +361,19 @@ def bgp_protocol_dir():
     if _REAL_BGP_DIR.exists():
         return str(_REAL_BGP_DIR)
     pytest.skip(f"Real BGP protocol dir not found at {_REAL_BGP_DIR}")
+
+
+@pytest.fixture(scope="session")
+def patterns_corpus_dir():
+    """Path to the REAL corpus patterns folder: the catalog and its templates.
+
+    Only the corpus can show that the catalog names the files its folder
+    holds; the scaffold fixtures in tests/helpers/pattern_fixtures.py carry a
+    catalog of their own.
+    """
+    if _REAL_PATTERNS_DIR.is_dir():
+        return _REAL_PATTERNS_DIR
+    pytest.skip(f"Corpus patterns folder not found at {_REAL_PATTERNS_DIR}")
 
 
 @pytest.fixture

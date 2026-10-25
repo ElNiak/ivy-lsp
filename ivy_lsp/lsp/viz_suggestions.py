@@ -184,8 +184,9 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                             "type": "pattern_hint",
                             "message": (
                                 "This looks like a variant/message definition file. "
-                                "Consider using /nct-add-pattern to scaffold "
-                                "monitors and serdes."
+                                "Scaffold its monitors and serdes with "
+                                'ivy_patterns(mode="scaffold", pattern="monitors") and '
+                                'ivy_patterns(mode="scaffold", pattern="serdes").'
                             ),
                             "priority": "low",
                         }

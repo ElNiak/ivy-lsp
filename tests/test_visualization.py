@@ -1770,6 +1770,18 @@ class TestHandleSmartSuggestions:
         assert len(hints) >= 1
         assert "variant" in hints[0]["message"].lower()
 
+    def test_the_pattern_hint_names_the_scaffold_call(self):
+        server = _FakeServer(_build_graph())
+        result = handle_smart_suggestions(server, {"filePath": "/test/quic_frame.ivy"})
+        hints = [
+            s["message"] for s in result["suggestions"] if s["type"] == "pattern_hint"
+        ]
+        assert hints == [
+            "This looks like a variant/message definition file. Scaffold its monitors "
+            'and serdes with ivy_patterns(mode="scaffold", pattern="monitors") and '
+            'ivy_patterns(mode="scaffold", pattern="serdes").'
+        ]
+
     def test_a_same_named_file_in_another_directory_brings_no_suggestion(self):
         server = _FakeServer(_same_named_files_graph())
         result = handle_smart_suggestions(server, {"filePath": QUIC_FRAME})
