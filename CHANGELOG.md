@@ -121,8 +121,8 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   enriches it with a compile's actions or filters a bulk pass by test scope, so after the
   editor's Re-index a compile's actions and a module a test started including reach the
   graph the re-index built. A Re-index stops the running bulk Tier 1/Tier 2 pass, waits
-  for it to end and clears the record of analysed files, so the pass after it analyses
-  every file in a test scope, a semantic model started from a stored index included; a
+  for it to end and clears the record of analysed files, so the pass after it gives every
+  covered file Tier 1 and every test-scope file Tier 2, a stored-index start included; a
   bulk pass asked for while another runs cancels it, so two never run at once. A test's
   compile-found actions belong to its latest successful compile: rewriting or removing
   the test's rows (the fast scan, the deep index, an open, a save, an includer pass, a
@@ -599,6 +599,25 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A Language Server's `ivy_coverage` counts only the files its semantic model has analysed, and says
+  so while the model fills. Every reply, in every mode, carries `analysed: {files, of}`: of the
+  scope's workspace files (`of`; standard-library files, which no pass analyses, are not counted),
+  how many are analysed. While some are not, the reply is INCOMPLETE `still_computing`, keeps its
+  counts as a reading of the analysed files, and carries one warning that says whether the server
+  is still indexing, how far its background analysis has gone, or that a file is analysed when it
+  is opened or at the next start; it never advises `ivy_index`, which reloads none of the server's
+  model. A `stats` run then stores no coverage baseline and leaves the previous one in place, a
+  `diff` compares nothing ("Coverage not compared: N of M files in this scope are analysed"), and
+  `gaps` and `matrix` carry the same outcome. Before, an empty model read VACUOUS `no_evidence`
+  with advice to run `ivy_index`, and a partly filled one read PASS on a low count. The background
+  bulk pass now gives Tier 1 to every covered file and keeps its test-scope cut for Tier 2, so a
+  whole-model reply completes once its Tier 1 phase ends; its summary counts Tier 2 against the
+  files that get it, and a file that cannot be read or decoded no longer aborts the pass. A start
+  from stored indexes marks every file its indexes' own manifests list, whether or not it holds a
+  node. `ivy_diagnostics`' semantic layer reports a file not yet analysed as a layer error instead
+  of checking its empty rows, and `ivy_verify(fan_out=True)` runs the whole file, with its own
+  reason and without caching the result, when the file or its includes are not analysed yet,
+  instead of reading them as declaring no isolate. The glossary gains **Analysed file**.
 - `ivy_coverage(mode="diff")`'s two refusals that the caller can fix carry their own ERROR reasons,
   and each one's message, which is also its outcome's detail, names the cause. With no requirement
   loaded, the reply is ERROR `no_requirements` and names where it looked: for a protocol whose folder
