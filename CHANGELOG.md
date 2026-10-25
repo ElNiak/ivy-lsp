@@ -583,6 +583,17 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_coverage`'s `diff` reports a regression on a scope whose files lost their last RFC
+  annotation. Every `stats` run now stores its scope's baseline, an empty scope's included, with
+  the sets its reply shows (none covered, none uncovered, 0 %), so an empty `stats` replaces an
+  older baseline of the scope instead of leaving it in place. `diff` compares an empty reading
+  like any other: a requirement the baseline covered is a new gap, and one covered now is
+  recovered. Each empty side adds one entry to `warnings` ("The baseline's scope held no RFC
+  annotations: it counted no requirement." and "This run's scope holds no RFC annotations: every
+  requirement the baseline covered is a new gap."). `"No requirements found"` now means only that
+  no requirement manifest is loaded, and `diff` answers it before it looks for a baseline. Before,
+  it also answered an empty current reading, so the regression was lost, and with no manifest
+  and no `stats` it said to run a `stats` that could not help.
 - The `ivy.action.noMonitor` hints say what each of their checks tests. The hints that ask the
   requirement graph read `Action '<a>' has no requirement in scope` (`in active test scope` under
   an active test) and `Action '<a>' has no requirement constraining it`: they fire when no
