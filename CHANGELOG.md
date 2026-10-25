@@ -599,6 +599,28 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A declared action's symbol sits on its declaration line, the line of its own `action` or
+  `method` keyword, on the parser tier as on the other two. Ivy's parser gives an action
+  declaration its body's line whenever the body has one, and a body of one statement carries
+  that statement's line, so the parser tier put such an action one to five lines below its
+  keyword (755 of the 2,152 declared action rows in the stored indexes of 2026-10-25); an
+  object or variant member carries no line, and the keyword scan then took the first
+  same-named declaration in the file (163 rows; every QUIC frame variant's `handle` sat on
+  `quic_frame.ivy`'s first `action handle`). The parser tier now reads the line from one lexer
+  pass over the file: the nearest `action` or `method` keyword at or above the declaration's
+  own line whose name ends in the action's last component. A mixer action keeps its
+  `before`, `after` or `implement` line, an instance expansion (its location carries the
+  parser's reference to the module body) keeps the line it had, and a declaration with no
+  matching keyword keeps the keyword scan's line. An `export action` keeps its two rows, both
+  now on the declaration line. Built from a copy of the corpus with this engine and without
+  it, the stored rows are the same but for 356 declared actions' lines in bgp, minip and
+  quic, and no declared action sits off its declaration line; the expansions of a same-file
+  module's action still take the file's first declaration of that name (the 25
+  `trans_params_ops` `set` rows on `quic_transport_parameters.ivy`'s first `action set`).
+  The outline, go-to-definition, the requirement graph's action
+  nodes and the hints drawn on them, and the semantic model's `call` references follow. The
+  stored-index format moves to 8, so an index stored at 7 reads `stale_major` until a build
+  rebuilds it.
 - A stored requirement's text no longer carries the label Ivy's parser numbers an unlabelled
   `require`, `ensure`, `assume` or `assert` with inside an object, and a monitor of a target
   whose name holds brackets of its own is read with its target and kind. The parser labels such
