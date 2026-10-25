@@ -569,6 +569,23 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A bracket label is an RFC tag only when it names a document and a section: a lowercase
+  document id then digits, `:`, and a section that starts with a digit (`rfc9000:4.1`,
+  `rfc4271:4.2:hold_timer_calc`, `minip1:2.1`), each label of a bracket judged alone. Any other
+  label, such as `[8]`, `[4.1]`, `[1c]` or `[B:2]`, is a local requirement label: `parse_rfc_tags`
+  drops it, so neither the semantic model's RFC annotations nor the requirement graph's
+  `bracket_tags` hold one, and it credits nothing. Before, the graph kept every word-shaped
+  label and qualified a bare one with the one RFC prefix in scope, so quic's local labels `[6]` and `[8]`
+  credited `rfc9000:6` and `rfc9000:8`, and `ivy_visualize(mode="summary")` read quic 2 of 111
+  covered where `ivy_coverage` read 0; both now read 0. A bare or dotted number no longer
+  expands to manifest ids (`normalize_tag_to_manifest_ids`) and is no longer qualified
+  (`exact_manifest_id`); the ambiguity warning for a bare tag goes, with
+  `normalize_tag_with_diagnostics` and `TagResolution`. COVERS edges come from RFC tags only, so
+  `ivy_search` shows no RFC sentence for a require whose only label is local (quic's 487 such
+  edges go); `wire_coverage_edges()` takes no argument, and `load_manifests_by_protocol_dir`
+  goes with the per-protocol scope it served. A tag whose document id is not `rfc<N>`, such as
+  `[minip1:2.1]`, is now read before prose as well as at the end of a line. The stored-index
+  format is 7, so an index stored at 6, which can hold local labels, is rebuilt.
 - A test scope's tester role is the tester's own part in the test, as the behavior files the
   test includes name it: a server test includes the client behavior, so its tester reads
   `client`. Before, the role was inverted from the behavior file, so every stored `client` or
