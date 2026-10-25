@@ -569,6 +569,17 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_coverage(mode="diff")` answers a refusal of the current coverage as itself, before it looks
+  for a baseline: whenever the current computation refuses (`success: false`), `diff` returns that
+  refusal unchanged as its whole reply. While the MCP process loads its stored indexes, or while the
+  model build waits behind another build on the build lock, `diff` now answers INCOMPLETE
+  `still_computing` with the words every other model reader gives (`Semantic model build is queued,
+  waiting for the stored-index load`, or `… waiting for the <name> build`), and a `relative_path`
+  that fails validation gets the same message `stats` gives for it. Before, only the `no_test_scope`
+  refusal was returned ahead of the lookup, and any other refusal was answered ERROR `No coverage
+  baseline cached … Run ivy_coverage(mode='stats') first.`: true, since no `stats` had run on a
+  model, but it hid why and gave advice that could not help. A real coverage result never sets
+  `success`, so one whose outcome is INCOMPLETE or VACUOUS still compares against its baseline.
 - A bracket label is an RFC tag only when it names a document and a section: a lowercase
   document id then digits, `:`, and a section that starts with a digit (`rfc9000:4.1`,
   `rfc4271:4.2:hold_timer_calc`, `minip1:2.1`), each label of a bracket judged alone. Any other
