@@ -599,6 +599,26 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A file read below the parser tier gives an `export action` or `import action` the two rows
+  the parser gives, and hover reads an export's row as its statement. The lexer scan took the
+  keyword `action` for the name of such a statement's row, so `export action send(x:t)` gave
+  one export row named `action` and the action no row of its own, and it named a dotted
+  `export frame.ack.handle` by its first part; the regex tier gave no export or import row at
+  all, nor an action row for either form. Over the stored indexes of 2026-10-25, 922 of the
+  2,152 declared actions had no row at either lower tier, every one an `export action` or
+  `import action`. Both tiers now give the action's own row and the export's or import's row,
+  each named by the action, on the line of the name exported, so a two-line `export` /
+  `action f` puts both on the action's line, as the parser does. The lexer scan nests a dotted
+  export under the same-file object its path names, by its last component, whether the object
+  is declared before the export or after it, and otherwise keeps the whole name; the regex tier
+  keeps every row at the root, as it keeps every other. Hover wrote an export's keyword twice
+  (`export send export send`, `export recv import recv`) and a lexer-scan action's name twice
+  (`action f f(x:t) = {`); an export's row now reads as its statement (`export send`,
+  `import recv`, `export frame.ack.handle`) and a lexer-scan action row as the parser's
+  (`action f(x:t)`). The outline, go-to-definition, hover and the requirement graph's action
+  nodes follow, for a file the parser cannot read (mid-edit, or through an include's syntax
+  error, as coap's `coap_shim.ivy` in the stored indexes). The stored-index format moves to 9,
+  so an index stored at 8 reads `stale_major` until a build rebuilds it.
 - A Language Server's `ivy_coverage` counts only the files its semantic model has analysed, and says
   so while the model fills. Every reply, in every mode, carries `analysed: {files, of}`: of the
   scope's workspace files (`of`; standard-library files, which no pass analyses, are not counted),
