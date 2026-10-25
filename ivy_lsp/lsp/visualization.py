@@ -86,28 +86,40 @@ def _get_requirement_graph(server: IvyServerProtocol) -> Optional[RequirementGra
 
 
 def _resolve_scope(graph: Any, params: dict) -> dict:
-    """Determine active scope from params or active test or filePath."""
+    """Return the test scope a view request takes.
+
+    A request naming a test (``testFile``) takes that test's scope, when it
+    has one. A request naming a file (``filePath``) and no test takes the
+    file's own test scope, when the file is a test entry point or a
+    verification harness, and is otherwise unscoped: the tests that hold the
+    file and the active test are never consulted. Only a request naming
+    neither takes the active test's scope.
+
+    Args:
+        graph: The requirement graph. Only a ``ScopedRequirementModel`` holds
+            test scopes; any other graph answers unscoped.
+        params: The request, read for ``testFile`` and ``filePath``.
+
+    Returns:
+        ``testFile`` (the test named, the file whose own scope was taken, the
+        active test, or None), ``scoped`` (whether a scope was taken) and
+        ``_scope`` (that scope, or None).
+    """
     from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 
     test_file = params.get("testFile")
     file_path = params.get("filePath", "")
     scope = None
     if isinstance(graph, ScopedRequirementModel):
-        if test_file is None:
-            # Try to derive scope from filePath
-            if file_path:
-                tests = graph.get_tests_for_file(file_path)
-                if tests:
-                    test_file = next(iter(tests))  # Use first matching endpoint mirror
-                    scope = graph.get_test_scope(test_file)
-            # Fall back to active scope
-            if scope is None:
-                active = graph.get_active_scope()
-                if active:
-                    test_file = active.test_file
-                    scope = active
-        else:
+        if test_file is not None:
             scope = graph.get_test_scope(test_file)
+        elif file_path:
+            scope = graph.get_test_scope(file_path)
+            test_file = file_path if scope is not None else None
+        else:
+            scope = graph.get_active_scope()
+            if scope is not None:
+                test_file = scope.test_file
     return {"testFile": test_file, "scoped": scope is not None, "_scope": scope}
 
 

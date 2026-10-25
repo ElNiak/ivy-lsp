@@ -273,6 +273,48 @@ class TestHandleActionRequirements:
         result = handle_action_requirements(_FakeServer(graph), {"filePath": real_file})
         assert [a["actionName"] for a in result["actions"]] == ["frame_ack"]
 
+    def test_a_stack_file_held_by_tests_of_two_roles_has_no_direction(self):
+        """A file with no test scope of its own is answered unscoped.
+
+        One holder exports the file's action and the other imports it, so any
+        single holder's scope would give the action a direction.
+        """
+        graph = ScopedRequirementModel()
+        graph.add_action(
+            ActionNode(
+                id="/frame_stream",
+                name="frame_stream",
+                qualified_name="frame.stream",
+                file=QUIC_FRAME,
+                line=9,
+                protocol="",
+            )
+        )
+        client = "/ws/protocol-testing/quic/quic_tests/client_tests/client_test.ivy"
+        server = "/ws/protocol-testing/quic/quic_tests/server_tests/server_test.ivy"
+        for test, role, exported, imported in (
+            (client, "client", {"frame.stream"}, set()),
+            (server, "server", set(), {"frame.stream"}),
+        ):
+            graph.register_test_scope(
+                TestScope(
+                    test_file=test,
+                    include_closure=frozenset({test, QUIC_FRAME}),
+                    exported_actions=frozenset(exported),
+                    imported_actions=frozenset(imported),
+                    tester_role=role,
+                    kind="entry_point",
+                )
+            )
+
+        result = handle_action_requirements(
+            _FakeServer(graph), {"filePath": QUIC_FRAME}
+        )
+
+        assert [a["actionName"] for a in result["actions"]] == ["frame_stream"]
+        assert [a["direction"] for a in result["actions"]] == [None]
+        assert result["scopeInfo"] == {"testFile": None, "scoped": False}
+
 
 # ---------------------------------------------------------------------------
 # handle_model_summary_table
