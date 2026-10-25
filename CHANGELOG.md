@@ -599,6 +599,23 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- The requirement graph's actions are declared actions and the targets of monitors and
+  `implement` blocks, so `ivy.action.noMonitor` no longer fires on what is not an action. A
+  relation, a function, a definition or a derived (each a `Function`-kind symbol) makes no
+  action node, nor does a mixer action, the action Ivy's parser makes of each `before`,
+  `after`, `around` or `implement` block and names `<target>[afterN]` and the like, which no
+  requirement ever names. A monitor's or an `implement` block's own symbol places its target's
+  node only when no declaration of the target is seen, so a declared action's node sits at its
+  declaration rather than on a monitor in a file that sorts earlier. The regex parse tier now
+  gives an action declaration the `Method` kind the parser and the lexer scan give it. Rebuilt
+  from today's stored indexes, the coverage `noMonitor` hints fall from 230 to 45 in bgp (277
+  action nodes to 92), from 1188 to 294 in quic, from 1585 to 381 in apt, from 41 to 19 in
+  minip and from 82 to 56 in coap; the orphaned-hook warnings are unchanged. Every count read
+  from the graph's actions falls with them. The `ivy.action.noMonitor` quick fix inserts the
+  action the hint names in its `data` (`{"action": <name>}`): the graph's qualified name for a
+  coverage hint, the declared or exported name for the others. Before, it read the name back
+  from the message, so a dotted name such as `net.connected` got `after action_name {`, and
+  the coverage hint's own suggested fix named only the last component.
 - `ivy_coverage`'s `diff` reports a regression on a scope whose files lost their last RFC
   annotation. Every `stats` run now stores its scope's baseline, an empty scope's included, with
   the sets its reply shows (none covered, none uncovered, 0 %), so an empty `stats` replaces an
