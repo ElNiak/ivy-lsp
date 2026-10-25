@@ -97,7 +97,11 @@ TIER_UNKNOWN = "unknown"
 # 8: an action's stored line is its own declaration line, whatever its body or
 # scope; a row stored at 7 could name its body's first statement, its ``{``
 # line, or another object's same-named declaration.
-INDEX_FORMAT_VERSION = 8
+# 9: a file stored below Tier 1 gives an ``export action`` or ``import action``
+# its declaring row and its export's or import's row, each named by the action,
+# and a dotted export or import its whole or nested name; a row stored at 8
+# could name the keyword ``action`` or a dotted name's first part.
+INDEX_FORMAT_VERSION = 9
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names

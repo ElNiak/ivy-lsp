@@ -117,8 +117,14 @@ CONTAINER_DECL_RE = re.compile(
 # declaration, and a pattern without the prefix silently misses it.
 ACTION_RE = re.compile(r"^[^\S\n]*(?:export\s+)?action\s+([\w.]+)", re.MULTILINE)
 
+# The `export` or `import` prefix matters as ACTION_RE's does: `import action
+# foo(x:t)` declares `foo`. The prefix stays on the action's own line
+# (`[^\S\n]+`), so an `export` alone on the line above leaves the match on the
+# `action` line, where Ivy's parser places the declaration. Non-capturing, so the
+# name, parameters and returns stay groups 1 to 3.
 ACTION_SIG_RE = re.compile(
-    r"^[^\S\n]*action\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*returns\s*\(([^)]*)\))?",
+    r"^[^\S\n]*(?:(?:export|import)[^\S\n]+)?action\s+([\w.]+)"
+    r"\s*(?:\(([^)]*)\))?(?:\s*returns\s*\(([^)]*)\))?",
     re.MULTILINE,
 )
 

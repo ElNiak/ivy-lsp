@@ -81,6 +81,12 @@ A `before`, `after` or `around` block that runs with an action, its target; a re
 target, and a monitor declares no action of its own.
 _Avoid_: mixin, mixer.
 
+**Export**:
+An `export` makes an action one the environment calls; an `import` makes one the model calls in its environment.
+`export action f` and `import action f` declare the action and export or import it in one statement; a bare
+`export f` exports an action declared elsewhere.
+_Avoid_: event (the editor's kind for an export's row).
+
 ### Tests
 
 **Test entry point**:

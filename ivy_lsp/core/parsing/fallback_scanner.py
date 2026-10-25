@@ -9,7 +9,7 @@ is a degraded but useful ``List[IvySymbol]`` with correct nesting for
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 from lsprotocol.types import SymbolKind
 
@@ -69,6 +69,11 @@ _LABEL_KEYWORDS = {"PROPERTY", "AXIOM", "CONJECTURE"}
 # Keywords whose name is a dotted path (e.g. ``before foo.step``,
 # ``attribute stream_pos.cardinality = 4``).
 _DOTTED_NAME_KEYWORDS = {"BEFORE", "AFTER", "IMPLEMENT", "AROUND", "ATTRIBUTE"}
+
+# Keywords that export or import an action: ``export f``, ``export a.b.c``, and
+# ``export action f(...)``, which declares ``f`` too. They give the rows Tier 1
+# gives (see ``fallback_scan``).
+_EXPORT_KEYWORDS = {"EXPORT", "IMPORT"}
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +137,70 @@ def _read_dotted_name(tokens: list, start: int) -> Tuple[Optional[str], int]:
     return ".".join(parts), i
 
 
+def _line_symbol(
+    lines: List[str],
+    filename: str,
+    name: str,
+    kind: SymbolKind,
+    line_no: int,
+    detail_line: Optional[int] = None,
+    fallback: str = "",
+) -> IvySymbol:
+    """Build a row spanning the whole of 1-based *line_no*.
+
+    Its detail is the stripped source line *detail_line* (default *line_no*), or
+    *fallback* when that line is past the end of the source.
+    """
+    line_idx = max(0, line_no - 1)
+    line_len = len(lines[line_idx]) if line_idx < len(lines) else 0
+    detail_idx = max(0, (detail_line or line_no) - 1)
+    return IvySymbol(
+        name=name,
+        kind=kind,
+        range=(line_idx, 0, line_idx, line_len),
+        file_path=filename,
+        detail=lines[detail_idx].strip() if detail_idx < len(lines) else fallback,
+    )
+
+
+def _nest_dotted_exports(
+    symbols: List[IvySymbol],
+    dotted_exports: List[Tuple[IvySymbol, Optional[IvySymbol]]],
+) -> None:
+    """Move a dotted export's row under the object or module its path names.
+
+    Tier 1 nests ``export frame.ack.handle`` under ``frame.ack`` as ``handle``
+    whenever the file declares that object, before the export or after it, so
+    this runs once the scan is done. A path to an object declared elsewhere
+    keeps the row whole at its own scope.
+
+    Args:
+        symbols: The scan's root rows, changed in place.
+        dotted_exports: Each dotted export's row with the row of the scope it
+            was added to (None at the root).
+    """
+    containers: Dict[str, IvySymbol] = {}
+
+    def index(rows: List[IvySymbol], prefix: str) -> None:
+        for row in rows:
+            path = f"{prefix}.{row.name}" if prefix else row.name
+            if row.kind == SymbolKind.Module:
+                containers.setdefault(path, row)
+            index(row.children, path)
+
+    index(symbols, "")
+    for row, parent in dotted_exports:
+        path, leaf = row.name.rsplit(".", 1)
+        target = containers.get(path)
+        if target is None:
+            continue
+        # By identity: two rows can be equal field for field.
+        siblings = parent.children if parent is not None else symbols
+        siblings[:] = [sym for sym in siblings if sym is not row]
+        row.name = leaf
+        target.children.append(row)
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -188,8 +257,18 @@ def fallback_scan(
     symbols: List[IvySymbol] = []
     # Stack of (IvySymbol, brace_depth_when_pushed) for nested scopes.
     scope_stack: List[Tuple[IvySymbol, int]] = []
+    # Each dotted export's row and its scope's row, nested once the scan is done.
+    dotted_exports: List[Tuple[IvySymbol, Optional[IvySymbol]]] = []
     brace_depth = 0
     i = 0
+
+    def attach(sym: IvySymbol) -> Optional[IvySymbol]:
+        """Add *sym* to the current scope and return that scope's row (None at the root)."""
+        if scope_stack:
+            scope_stack[-1][0].children.append(sym)
+            return scope_stack[-1][0]
+        symbols.append(sym)
+        return None
 
     while i < len(tokens):
         tok = tokens[i]
@@ -225,6 +304,45 @@ def fallback_scan(
                 i += 2
             else:
                 i += 1
+            continue
+
+        # -- EXPORT / IMPORT: the rows Tier 1 gives ----------------------
+        # ``export action f(...)`` declares ``f`` as ``action f(...)`` does (a
+        # Method row on the action's line) and exports it (an Event row named
+        # ``f``); ``export a.b.c`` gives one Event row named by its whole path.
+        # An Event row sits on the line of the name it exports, so a two-line
+        # ``export`` / ``action f`` puts both rows on the action's line, as Ivy's
+        # parser does, and its detail is the line its statement starts on.
+        if tok.type in _EXPORT_KEYWORDS:
+            j = i + 1
+            if j < len(tokens) and tokens[j].type == "ACTION":
+                j += 1
+                if j < len(tokens) and _is_name_token(tokens[j]):
+                    attach(
+                        _line_symbol(
+                            lines,
+                            filename,
+                            tokens[j].value,
+                            _KEYWORD_TO_KIND["ACTION"],
+                            tokens[j - 1].lineno,
+                        )
+                    )
+            exported, after = _read_dotted_name(tokens, j)
+            if exported is None:
+                i = j
+                continue
+            event = _line_symbol(
+                lines,
+                filename,
+                exported,
+                SymbolKind.Event,
+                tokens[j].lineno,
+                detail_line=tok.lineno,
+            )
+            parent = attach(event)
+            if "." in exported:
+                dotted_exports.append((event, parent))
+            i = after
             continue
 
         # -- Declaration keywords ---------------------------------------
@@ -290,26 +408,11 @@ def fallback_scan(
             if name is None:
                 continue
 
-            # Build 0-based range spanning the keyword's line.
-            line_idx = max(0, line_no - 1)
-            line_len = len(lines[line_idx]) if line_idx < len(lines) else 0
-            sym_range = (line_idx, 0, line_idx, line_len)
-
-            sym = IvySymbol(
-                name=name,
-                kind=kind,
-                range=sym_range,
-                file_path=filename,
-                detail=(
-                    lines[line_idx].strip() if line_idx < len(lines) else keyword_str
-                ),
+            # A row spanning the keyword's line, in the current scope.
+            sym = _line_symbol(
+                lines, filename, name, kind, line_no, fallback=keyword_str
             )
-
-            # Attach to current scope parent or root list.
-            if scope_stack:
-                scope_stack[-1][0].children.append(sym)
-            else:
-                symbols.append(sym)
+            attach(sym)
 
             # Scope-opening keywords push onto the stack.
             if tok.type in _SCOPE_OPENERS:
@@ -320,4 +423,6 @@ def fallback_scan(
         # -- Unhandled token: skip --------------------------------------
         i += 1
 
+    if dotted_exports:
+        _nest_dotted_exports(symbols, dotted_exports)
     return symbols, error_info

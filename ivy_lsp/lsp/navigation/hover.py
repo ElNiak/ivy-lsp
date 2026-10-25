@@ -10,6 +10,8 @@ from lsprotocol import types as lsp
 from lsprotocol.types import SymbolKind
 
 from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.core.parsing.tiered_extractor import action_signature
+from ivy_lsp.core.patterns import ACTION_SIG_RE, EXPORT_RE, IMPORT_RE
 from ivy_lsp.core.semantic.node_filters import first_node_of_type, nodes_of_type
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.name_utils import get_last_component
@@ -73,6 +75,27 @@ def _relative_path(filepath: str) -> str:
     return os.path.basename(filepath)
 
 
+def _export_statement(name: str, detail: str) -> str:
+    """Read an export's or import's row as its statement: ``export frame.ack.handle``.
+
+    The detail is the statement (``export <name>``; Tier 1 qualifies a name inside
+    an object, ``export o.send``) or, from the lexer scan, the source line the
+    statement starts on (``import action recv(x:t)``). The keyword is its first
+    word and the name is what the export or import pattern reads after it; a
+    detail naming none (an ``export`` alone on its line) gives the row's own name.
+
+    Args:
+        name: The row's name.
+        detail: The row's detail.
+
+    Returns:
+        ``export <name>`` or ``import <name>``.
+    """
+    keyword = "import" if detail.split()[:1] == ["import"] else "export"
+    statement = (IMPORT_RE if keyword == "import" else EXPORT_RE).match(detail)
+    return f"{keyword} {statement.group(1) if statement else name}"
+
+
 def format_hover_content(symbol: Optional[IvySymbol]) -> Optional[str]:
     """Format an IvySymbol as a Markdown hover string."""
     if symbol is None:
@@ -81,13 +104,23 @@ def format_hover_content(symbol: Optional[IvySymbol]) -> Optional[str]:
     keyword = _KIND_TO_KEYWORD.get(symbol.kind, "")
     detail = symbol.detail or ""
 
+    # A lexer-scan action row's detail is its source line (``action f(x:t) = {``,
+    # ``export action f(x:t)``): read it as Tier 1's detail, the parameter and
+    # return lists alone, so the name is not written twice.
+    if symbol.kind == SymbolKind.Method:
+        action = ACTION_SIG_RE.match(detail)
+        if action:
+            detail = action_signature(action.group(2), action.group(3))
+
     # Check if detail itself is a keyword override (fallback scanner pattern)
     if detail and detail.split()[0] in _DETAIL_KEYWORDS:
         keyword = detail.split()[0]
         detail = " ".join(detail.split()[1:])
 
     # Build the signature line
-    if detail.startswith("(") or detail.startswith("returns"):
+    if symbol.kind == SymbolKind.Event:
+        sig = _export_statement(symbol.name, symbol.detail or "")
+    elif detail.startswith("(") or detail.startswith("returns"):
         sig = f"{keyword} {symbol.name}{detail}"
     elif detail.startswith("enum:"):
         variants = detail[len("enum:") :].strip()

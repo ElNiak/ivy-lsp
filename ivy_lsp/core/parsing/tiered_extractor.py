@@ -26,7 +26,9 @@ from ivy_lsp.core.parsing.symbols import IvySymbol, SymbolReference
 from ivy_lsp.core.patterns import (
     ACTION_SIG_RE,
     CONTAINER_DECL_RE,
+    EXPORT_RE,
     FUNCTION_RE,
+    IMPORT_RE,
     INCLUDE_RE,
     INDIVIDUAL_RE,
     RELATION_RE,
@@ -543,31 +545,40 @@ class TieredExtractor:
                 )
             )
 
-        # Action declarations
+        # Action declarations, an export's or import's ``export action f`` among
+        # them
         for m in ACTION_SIG_RE.finditer(source):
             name = m.group(1)
             rng = _line_range(m.start())
-            params_raw = m.group(2)
-            ret_raw = m.group(3)
-            detail_parts = []
-            if params_raw:
-                detail_parts.append(
-                    "("
-                    + ", ".join(p.strip() for p in params_raw.split(",") if p.strip())
-                    + ")"
-                )
-            if ret_raw:
-                detail_parts.append("returns (" + ret_raw.strip() + ")")
             symbols.append(
                 IvySymbol(
                     name=name,
                     # Method, as the parser and the lexer scan kind an action.
                     kind=SymbolKind.Method,
                     range=rng,
-                    detail=" ".join(detail_parts) if detail_parts else "action",
+                    detail=action_signature(m.group(2), m.group(3)) or "action",
                     file_path=filepath,
                 )
             )
+
+        # Exports and imports: the statement's own row, as Tier 1 gives it,
+        # named by the whole path it exports and kept at the root, as every row
+        # of this tier is. It sits on the line of that name: the patterns'
+        # ``\s+`` crosses a newline, so a two-line ``export`` / ``action f``
+        # starts its match on the ``export`` line, while Ivy's parser places
+        # the statement on the action's.
+        for keyword, pattern in (("export", EXPORT_RE), ("import", IMPORT_RE)):
+            for m in pattern.finditer(source):
+                name = m.group(1)
+                symbols.append(
+                    IvySymbol(
+                        name=name,
+                        kind=SymbolKind.Event,
+                        range=_line_range(m.start(1)),
+                        detail=f"{keyword} {name}",
+                        file_path=filepath,
+                    )
+                )
 
         # Relation declarations
         for m in RELATION_RE.finditer(source):
@@ -650,6 +661,28 @@ class TieredExtractor:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def action_signature(params_raw: Optional[str], ret_raw: Optional[str]) -> str:
+    """Write an action's parameter and return lists as Tier 1's detail does.
+
+    Args:
+        params_raw: The text between the parameter list's parentheses, as
+            ``ACTION_SIG_RE`` captures it (group 2), or None.
+        ret_raw: The text between the return list's parentheses (group 3), or None.
+
+    Returns:
+        ``(x:t, z:t) returns (r:t)``, each parameter stripped and joined by
+        ``", "``; the empty string for an action with neither list.
+    """
+    parts = []
+    if params_raw:
+        parts.append(
+            "(" + ", ".join(p.strip() for p in params_raw.split(",") if p.strip()) + ")"
+        )
+    if ret_raw:
+        parts.append("returns (" + ret_raw.strip() + ")")
+    return " ".join(parts)
 
 
 def _count_symbols(symbols: List[IvySymbol]) -> int:
