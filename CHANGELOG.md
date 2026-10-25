@@ -945,6 +945,21 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- The tool wrapper's model readiness check, `_check_model_readiness`, with the reply it built
+  (`_model_not_ready_response`: "Model is still building (~30s remaining). Use
+  ivy_diagnostics(mode='structural') for immediate results, or retry this tool in 30 seconds.",
+  or "Model build is queued, waiting for …", with `retry_after_seconds: 30`), and the
+  `needs_model` key of every `_TOOL_METADATA` entry, which only that check read. The check
+  went on only for a context carrying a `semantic_model` attribute, and the context both
+  servers build (`ToolContext`, in the MCP process and in a Language Server's sidecar) has
+  none, so it never fired and no tool ever sent that reply. A tool that reads the model or the
+  requirement graph answers from its own handler while either is not ready, as before:
+  `ivy_coverage` with INCOMPLETE `still_computing` ("Semantic model is currently building", or
+  "Semantic model build is queued, waiting for …"), `ivy_diagnostics`'s semantic layer with a
+  `layer_errors` entry after a wait of up to 5 s, and the requirement-graph readers with their
+  own not-ready shapes. The tests that drove the check through a hand-built context with that
+  attribute go; a test drives a tool through `safe_tool` with a `ToolContext` while the model
+  builds and reads its handler's own answer.
 - From `ivy_coverage(mode="gaps")`: `patternCoverage` (its `serdesGaps`, `monitorGaps`
   and `shimGaps`, and the `max_items` cut of them), which no reading ever filled; those
   checks are `ivy_patterns(mode="validate")`'s. Its `scopeInfo`, since `scope_reading` is
