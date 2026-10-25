@@ -97,7 +97,7 @@ def fake_sidecar(tmp_path, monkeypatch):
     """
     port_file = tmp_path / "ivy-mcp-fake.port"
 
-    def _fake_start_mcp_http_thread(lsp_server, port=0):
+    def _fake_start_mcp_http_thread(lsp_server):
         port_file.write_text(str(_PORT))
         return threading.Thread(target=lambda: None), _PORT, str(port_file), None
 
@@ -121,7 +121,7 @@ def fake_sidecar_with_owner(tmp_path, monkeypatch):
     port_file = tmp_path / "ivy-mcp-fake.port"
     session_slot = tmp_path / "ivy-sidecar-fake-4242.port"
 
-    def _fake_start_mcp_http_thread(lsp_server, port=0):
+    def _fake_start_mcp_http_thread(lsp_server):
         port_file.write_text(str(_PORT))
         session_slot.write_text(str(_PORT))
         return (
@@ -146,8 +146,8 @@ class TestServerKeepsTheExactPath:
     def test_a_failed_sidecar_start_records_no_port_file(self, monkeypatch):
         from ivy_lsp.lsp.server import IvyLanguageServer
 
-        def _failing_start(lsp_server, port=0):
-            raise RuntimeError("No available port found")
+        def _failing_start(lsp_server):
+            raise OSError("bind failed")
 
         monkeypatch.setattr("ivy_lsp.mcp.sidecar.start_mcp_http_thread", _failing_start)
         server = IvyLanguageServer()
@@ -162,7 +162,7 @@ class TestServerKeepsTheExactPath:
         from ivy_lsp.lsp.server import IvyLanguageServer
         from ivy_lsp.mcp.sidecar import SidecarNotServingError
 
-        def _not_serving(lsp_server, port=0):
+        def _not_serving(lsp_server):
             raise SidecarNotServingError("the sidecar thread ended before serving")
 
         monkeypatch.setattr("ivy_lsp.mcp.sidecar.start_mcp_http_thread", _not_serving)
@@ -235,8 +235,8 @@ class TestServerKeepsTheSessionSlot:
     def test_a_failed_sidecar_start_records_no_session_slot(self, monkeypatch):
         from ivy_lsp.lsp.server import IvyLanguageServer
 
-        def _failing_start(lsp_server, port=0):
-            raise RuntimeError("No available port found")
+        def _failing_start(lsp_server):
+            raise OSError("bind failed")
 
         monkeypatch.setattr("ivy_lsp.mcp.sidecar.start_mcp_http_thread", _failing_start)
         server = IvyLanguageServer()

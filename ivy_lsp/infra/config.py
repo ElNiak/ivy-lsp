@@ -21,9 +21,9 @@ defaults plus the environment.
 
 *Bootstrap keys* locate the file or are read before it (the workspace roots and
 the log setup), so they are environment-only; a file that sets one is warned
-about and the value ignored. *Plumbing* (``IVY_MCP_PORT``, ``IVY_PID_FILE``,
-the session ids, ``Z3DIR``, ...) stays outside the loader, and so does the
-starting workspace, read by :func:`starting_workspace` with its own rule.
+about and the value ignored. *Plumbing* (``IVY_PID_FILE``, the session
+ids, ``Z3DIR``, ...) stays outside the loader, and so does the starting
+workspace, read by :func:`starting_workspace` with its own rule.
 
 Individual modules import and use the singleton :func:`get_config` (reading it
 at use, not at import) rather than reading ``os.environ`` directly.

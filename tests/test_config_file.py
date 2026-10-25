@@ -1071,7 +1071,6 @@ _BOOTSTRAP_READS = {
 }
 # Plumbing (ruling 10): process identity, not settings.
 _PLUMBING_READS = {
-    "IVY_MCP_PORT",
     "IVY_PID_FILE",
     "IVY_SESSION_ID",
     "IVY_WORKSPACE_ROOT",

@@ -64,23 +64,6 @@ def _patch_pygls_converter(server: Any) -> None:
     converter.register_structure_hook(JsonRPCNotification, _fixed_params_hook)
 
 
-def _parse_mcp_port() -> int:
-    """Parse MCP port from --mcp-port arg or IVY_MCP_PORT env var."""
-    for i, arg in enumerate(sys.argv):
-        if arg == "--mcp-port" and i + 1 < len(sys.argv):
-            try:
-                return int(sys.argv[i + 1])
-            except ValueError:
-                pass
-    env_port = os.environ.get("IVY_MCP_PORT", "")
-    if env_port:
-        try:
-            return int(env_port)
-        except ValueError:
-            pass
-    return 0  # use default (19847)
-
-
 def _setup_log_rotation() -> str:
     """Add a rotating file handler for MCP/LSP server logs.
 
@@ -788,8 +771,7 @@ def _main_impl(startup_t0: float) -> None:
 
             # Start MCP HTTP sidecar unless --lsp-only is passed
             if "--lsp-only" not in sys.argv:
-                mcp_port = _parse_mcp_port()
-                server.start_mcp_sidecar(port=mcp_port)
+                server.start_mcp_sidecar()
                 # The sidecar host owns the files it wrote, the port file and
                 # the session slot: remove each exact path on the signal path
                 # and at exit, only while it still names this sidecar's port.

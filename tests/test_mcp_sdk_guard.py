@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import socket
 import subprocess
 import sys
 import types
@@ -41,13 +40,6 @@ UNUSABLE_TEXT = (
 MISSING_TEXT = (
     "MCP mode requires the 'mcp' package. Install with: pip install ivy-lsp[mcp]"
 )
-
-
-def _free_port() -> int:
-    """A port the system picks, clear of the range live sidecars hold."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
 
 
 class _FailsOnAnotherModule:
@@ -314,7 +306,7 @@ class TestSidecarStart:
         """Start a server's sidecar whose start raises *error*; return its lines."""
         from ivy_lsp.lsp.server import IvyLanguageServer
 
-        def _failing_start(lsp_server, port=0):
+        def _failing_start(lsp_server):
             raise error
 
         monkeypatch.setattr("ivy_lsp.mcp.sidecar.start_mcp_http_thread", _failing_start)
@@ -410,7 +402,7 @@ class TestSidecarStart:
         caplog.set_level(logging.ERROR, logger="ivy_lsp.mcp.sidecar")
 
         with pytest.raises(sidecar.SidecarNotServingError):
-            sidecar.start_mcp_http_thread(object(), port=_free_port())
+            sidecar.start_mcp_http_thread(object())
 
         [crash] = [
             r for r in caplog.records if r.getMessage() == "MCP HTTP sidecar crashed"

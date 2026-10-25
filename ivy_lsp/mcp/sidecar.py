@@ -5,9 +5,7 @@ sharing the LSP server's live workspace state (SemanticModel,
 RequirementGraph, WorkspaceIndexer) via ToolContext.from_lsp_server().
 
 Usage (from IvyLanguageServer):
-    thread, port, port_file, session_slot = start_mcp_http_thread(
-        lsp_server, port=19847
-    )
+    thread, port, port_file, session_slot = start_mcp_http_thread(lsp_server)
 """
 
 from __future__ import annotations
@@ -40,8 +38,6 @@ from ivy_lsp.mcp.sdk_requirement import require_mcp_sdk
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_MCP_PORT = 19847
-_PORT_RETRY_RANGE = 10
 #: How long a start waits for its sidecar to serve before giving up on it.
 _READY_TIMEOUT_S = 10.0
 
@@ -213,32 +209,27 @@ class _SidecarStart:
             return self._given_up
 
 
-def _bind_available_port(start: int) -> socket.socket:
-    """Bind 127.0.0.1 on the first free port from *start* to *start* + 10.
+def _bind_loopback_port() -> socket.socket:
+    """Bind 127.0.0.1 on a port the operating system picks.
 
+    Asking for port 0 does not depend on how many other servers hold ports on
+    this machine. Readers learn the port from the slots, never by its number.
     The socket stays bound and is handed to uvicorn, so no other process can
-    take the port between this choice and the sidecar serving on it.
-
-    Args:
-        start: The first port to try.
+    take the port between this bind and the sidecar serving on it.
 
     Returns:
         The bound socket, not yet listening.
 
     Raises:
-        RuntimeError: If every port in the range is taken.
+        OSError: If no loopback socket can be bound at all.
     """
-    for offset in range(_PORT_RETRY_RANGE + 1):
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            sock.bind(("127.0.0.1", start + offset))
-        except OSError:
-            sock.close()
-            continue
-        return sock
-    raise RuntimeError(
-        f"No available port found in range {start}-{start + _PORT_RETRY_RANGE}"
-    )
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+    except OSError:
+        sock.close()
+        raise
+    return sock
 
 
 def _write_port(path: str, port: int) -> OSError | None:
@@ -546,16 +537,16 @@ def _health_middleware_factory(
 
 def start_mcp_http_thread(
     lsp_server: Any,
-    port: int = 0,
     *,
     ready_timeout_s: float = _READY_TIMEOUT_S,
 ) -> tuple[threading.Thread, int, str, str | None]:
     """Start the MCP HTTP sidecar in a daemon thread.
 
+    The sidecar serves on a loopback port the operating system picks; both
+    slots carry it, and every delegator reads it from a slot.
+
     Args:
         lsp_server: The IvyLanguageServer instance to bridge.
-        port: Desired port (0 = use default 19847). Auto-increments
-            on conflict up to +10.
         ready_timeout_s: How long to wait for the sidecar to serve before
             giving up on it.
 
@@ -567,7 +558,8 @@ def start_mcp_http_thread(
         files: ``_remove_port_file(<path>, actual_port)``.
 
     Raises:
-        RuntimeError: If no port is available or dependencies are missing.
+        ImportError: If the mcp package is missing or unusable.
+        OSError: If no loopback socket can be bound.
         SidecarNotServingError: If the sidecar ended before serving, or did
             not serve within *ready_timeout_s*. No slot is written then.
     """
@@ -580,7 +572,6 @@ def start_mcp_http_thread(
         phase="mcp-sidecar",
         name="start_mcp_http_thread",
         channel="mcp",
-        payload={"requested_port": port},
     ):
         ctx = ToolContext.from_lsp_server(lsp_server)
 
@@ -598,9 +589,6 @@ def start_mcp_http_thread(
                 "Sidecar using workspace root from env: %s%s", ctx.root, resolved_from
             )
 
-        if port <= 0:
-            port = _DEFAULT_MCP_PORT
-
         # Where the server class import would fail: an installed mcp the
         # engine cannot use says so; a missing one fails as it always has.
         require_mcp_sdk()
@@ -611,8 +599,8 @@ def start_mcp_http_thread(
         owner_pid = _confirmed_claude_parent()
 
         # Held from here until uvicorn serves on it: no peer can take the
-        # port between the choice and the bind.
-        sock = _bind_available_port(port)
+        # port between this bind and the serve.
+        sock = _bind_loopback_port()
         actual_port = sock.getsockname()[1]
 
         # Slots are written only once uvicorn serves on the port.

@@ -308,13 +308,56 @@ def _bind_errno(port: int) -> int | None:
     return None
 
 
+def _hold_consecutive_ports(count: int) -> list[socket.socket]:
+    """Bind *count* consecutive free ports, as other servers would hold them.
+
+    The run starts at a port the system hands out, so no port another process
+    on this machine expects is ever taken. The caller closes the sockets.
+    """
+    for _ in range(50):
+        first = _free_port()
+        if first + count > 65536:
+            continue
+        held: list[socket.socket] = []
+        try:
+            for port in range(first, first + count):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                held.append(sock)
+                sock.bind(("127.0.0.1", port))
+        except OSError:
+            for sock in held:
+                sock.close()
+            continue
+        return held
+    raise RuntimeError(f"no run of {count} free consecutive ports found")
+
+
+def _record_sidecar_binds(monkeypatch) -> list:
+    """Record every address the sidecar module binds; the record.
+
+    Only the sidecar module's ``socket`` is replaced, so a test's own probes,
+    which bind through the real module, stay out of the record.
+    """
+    bound: list = []
+
+    class _RecordingSocket(socket.socket):
+        def bind(self, address):
+            bound.append(address)
+            super().bind(address)
+
+    spy = types.SimpleNamespace(**vars(socket))
+    spy.socket = _RecordingSocket
+    monkeypatch.setattr(sidecar, "socket", spy)
+    return bound
+
+
 def _fake_start(monkeypatch, serve, seen: dict, root: str = _ROOT) -> None:
     """Fake everything ``start_mcp_http_thread`` reaches but the bind and slots.
 
-    The bind is the real one, from a port no socket holds, so a test sees the
-    socket the start hands its sidecar. The fakes record into *seen*, which
-    also gets the port to request under ``"requested"``. *root* is the root the
-    Language Server hands over; ``""`` is an indexer with no root yet.
+    The bind is the real one, on a port the system picks, so a test sees the
+    socket the start hands its sidecar. The fakes record into *seen*. *root*
+    is the root the Language Server hands over; ``""`` is an indexer with no
+    root yet.
     """
     seen["reaped"] = threading.Event()
 
@@ -333,7 +376,6 @@ def _fake_start(monkeypatch, serve, seen: dict, root: str = _ROOT) -> None:
     monkeypatch.setattr(server_mod, "create_mcp_app", lambda _ctx: object())
     monkeypatch.setattr(sidecar, "_serve_mcp_http", serve)
     monkeypatch.setattr(sidecar, "_reap_session_slots", _fake_reap)
-    seen["requested"] = _free_port()
 
 
 def _started_lines(caplog) -> list[str]:
@@ -372,9 +414,7 @@ class TestStartWritesTheSlots:
     ):
         monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: _PID)
 
-        thread, port, port_file, session_slot = sidecar.start_mcp_http_thread(
-            object(), port=started["requested"]
-        )
+        thread, port, port_file, session_slot = sidecar.start_mcp_http_thread(object())
         thread.join(timeout=10)
 
         assert port == started["port"]
@@ -385,12 +425,37 @@ class TestStartWritesTheSlots:
         assert started["slots_at_bind"] == []
         assert started["owner_pid"] == _PID
 
+    def test_with_eleven_consecutive_ports_held_the_system_picks_the_port(
+        self, started, runtime_dir, monkeypatch
+    ):
+        # However many ports other servers hold, the start asks the system for
+        # one, so it always serves and both slots carry what it bound.
+        monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: _PID)
+        held = _hold_consecutive_ports(11)
+        held_ports = {sock.getsockname()[1] for sock in held}
+        bound = _record_sidecar_binds(monkeypatch)
+        try:
+            thread, port, port_file, session_slot = sidecar.start_mcp_http_thread(
+                object()
+            )
+            thread.join(timeout=10)
+        finally:
+            for sock in held:
+                sock.close()
+
+        assert bound == [("127.0.0.1", 0)]
+        assert port == started["port"]
+        assert port != 0
+        assert port not in held_ports
+        assert open(port_file).read() == str(port)
+        assert open(session_slot).read() == str(port)
+
     def test_no_peer_can_bind_the_port_before_the_sidecar_serves(
         self, started, monkeypatch
     ):
         monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: None)
 
-        thread, *_ = sidecar.start_mcp_http_thread(object(), port=started["requested"])
+        thread, *_ = sidecar.start_mcp_http_thread(object())
         thread.join(timeout=10)
 
         assert started["peer_bind"] == errno.EADDRINUSE
@@ -399,9 +464,7 @@ class TestStartWritesTheSlots:
         monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: None)
         caplog.set_level(logging.INFO, logger=_SIDECAR_LOGGER)
 
-        thread, port, *_ = sidecar.start_mcp_http_thread(
-            object(), port=started["requested"]
-        )
+        thread, port, *_ = sidecar.start_mcp_http_thread(object())
         thread.join(timeout=10)
 
         [line] = [m for m in _started_lines(caplog) if "sidecar started on" in m]
@@ -412,9 +475,7 @@ class TestStartWritesTheSlots:
     ):
         monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: None)
 
-        thread, _port, port_file, session_slot = sidecar.start_mcp_http_thread(
-            object(), port=started["requested"]
-        )
+        thread, _port, port_file, session_slot = sidecar.start_mcp_http_thread(object())
         thread.join(timeout=10)
 
         assert session_slot is None
@@ -428,7 +489,7 @@ class TestStartWritesTheSlots:
         monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: owner)
 
         thread, _port, _port_file, session_slot = sidecar.start_mcp_http_thread(
-            object(), port=started["requested"]
+            object()
         )
         thread.join(timeout=10)
 
@@ -473,9 +534,7 @@ class TestTheSlotsAreNamedByTheResolvedRoot:
 
         _fake_start(monkeypatch, _fake_serve, seen, root=root)
         monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: _PID)
-        thread, _port, port_file, session_slot = sidecar.start_mcp_http_thread(
-            object(), port=seen["requested"]
-        )
+        thread, _port, port_file, session_slot = sidecar.start_mcp_http_thread(object())
         thread.join(timeout=10)
         assert seen["reaped"].wait(timeout=10)
         return seen, port_file, session_slot
@@ -562,7 +621,7 @@ class TestAStartThatDoesNotServeWritesNoSlot:
         with pytest.raises(
             sidecar.SidecarNotServingError, match="ended before serving"
         ):
-            sidecar.start_mcp_http_thread(object(), port=seen["requested"])
+            sidecar.start_mcp_http_thread(object())
 
         assert os.listdir(runtime_dir) == []
         assert _started_lines(caplog) == []
@@ -587,9 +646,7 @@ class TestAStartThatDoesNotServeWritesNoSlot:
         _fake_start(monkeypatch, _fake_serve, seen)
         monkeypatch.setattr(sidecar, "_confirmed_claude_parent", lambda: _PID)
         with pytest.raises(sidecar.SidecarNotServingError, match="not serving within"):
-            sidecar.start_mcp_http_thread(
-                object(), port=seen["requested"], ready_timeout_s=0.2
-            )
+            sidecar.start_mcp_http_thread(object(), ready_timeout_s=0.2)
         seen["gave_up"] = True
 
         assert seen["told"].wait(timeout=10)
@@ -635,7 +692,7 @@ class TestARealStart:
         caplog.set_level(logging.INFO, logger=_SIDECAR_LOGGER)
 
         with pytest.raises(sidecar.SidecarNotServingError):
-            sidecar.start_mcp_http_thread(object(), port=_free_port())
+            sidecar.start_mcp_http_thread(object())
 
         messages = [r.getMessage() for r in caplog.records]
         assert not any("MCP-HTTP-READY" in m or "HTTP ready" in m for m in messages)
@@ -664,9 +721,7 @@ class TestARealStart:
         monkeypatch.setattr(uvicorn, "Server", _Recorded)
         caplog.set_level(logging.INFO, logger=_SIDECAR_LOGGER)
 
-        thread, port, port_file, session_slot = sidecar.start_mcp_http_thread(
-            object(), port=_free_port()
-        )
+        thread, port, port_file, session_slot = sidecar.start_mcp_http_thread(object())
         try:
             url = f"http://127.0.0.1:{port}/health"
             with urllib.request.urlopen(url, timeout=10) as response:

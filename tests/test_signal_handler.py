@@ -82,7 +82,7 @@ def _hold(*_args, **_kwargs):
 import ivy_lsp.mcp.sidecar as sidecar
 
 
-def _fake_start_mcp_http_thread(lsp_server, port=0):
+def _fake_start_mcp_http_thread(lsp_server):
     with open(cfg["port_file"], "w") as fh:
         fh.write(str(cfg["port"]))
     if cfg["session_slot"]:

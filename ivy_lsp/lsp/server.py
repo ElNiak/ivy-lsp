@@ -432,14 +432,12 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
             return None
         return self._mcp_sidecar_session_slot, self._mcp_sidecar_port
 
-    def start_mcp_sidecar(self, port: int = 0) -> None:
+    def start_mcp_sidecar(self) -> None:
         """Start the MCP HTTP sidecar in a daemon thread.
 
         Should be called before ``start_io()`` so the sidecar is ready
-        when the LSP client connects.
-
-        Args:
-            port: Desired port (0 = default 19847). Auto-increments on conflict.
+        when the LSP client connects. The sidecar serves on a port the
+        operating system picks, which its slots carry.
         """
         # Record this process's Ivy install before the port file exists: once
         # it does, delegated tool calls run here and the install gate reads
@@ -452,9 +450,7 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         try:
             from ivy_lsp.mcp.sidecar import start_mcp_http_thread
 
-            thread, actual_port, port_file, session_slot = start_mcp_http_thread(
-                self, port=port
-            )
+            thread, actual_port, port_file, session_slot = start_mcp_http_thread(self)
             self._mcp_sidecar_thread = thread
             self._mcp_sidecar_port = actual_port
             self._mcp_sidecar_port_file = port_file

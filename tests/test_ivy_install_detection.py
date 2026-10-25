@@ -676,7 +676,7 @@ class TestSidecarStartRecords:
         port_file = tmp_path / "mcp-sidecar.port"
         seen = {}
 
-        def fake_start(lsp_server, port=0):
+        def fake_start(lsp_server):
             # The real start_mcp_http_thread writes the port file in here.
             seen["port_file_existed"] = port_file.exists()
             seen["record"] = env.recorded_ivy_install()
