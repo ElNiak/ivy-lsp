@@ -599,6 +599,22 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_coverage(mode="diff")`'s two refusals that the caller can fix carry their own ERROR reasons,
+  and each one's message, which is also its outcome's detail, names the cause. With no requirement
+  loaded, the reply is ERROR `no_requirements` and names where it looked: for a protocol whose folder
+  exists, `No requirements manifest under protocol-testing/<p>/`, or that no manifest there lists a
+  requirement, with each manifest's path and why; with no protocol, or a protocol that names no
+  folder (manifest discovery then searches every protocol's), `No requirements manifest in the
+  workspace lists a requirement`. With no baseline, the reply is ERROR `no_coverage_baseline`; its
+  message still begins `No coverage baseline cached`, names the scope as before, and says, before
+  its advice to run `stats`, that a coverage baseline is held by the server process that answered
+  the statistics run, so a `stats` that another server process answered is not seen here. Before,
+  both were plain errors, typed ERROR `internal_error`, the server's own fault, and the baseline
+  refusal's advice was false right after a `stats` that another session's Language Server had
+  answered. Both reasons join the outcome contract's ERROR set, neither partial nor cacheable, with
+  the next action `fix_environment` as for every ERROR, and the journal's outcome reasons.
+  `CONTEXT.md`'s **Coverage baseline** says it is kept by the server process that answered the
+  statistics run. The message `No requirements found` is gone.
 - A declared action's symbol sits on its declaration line, the line of its own `action` or
   `method` keyword, on the parser tier as on the other two. Ivy's parser gives an action
   declaration its body's line whenever the body has one, and a body of one statement carries
