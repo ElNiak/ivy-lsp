@@ -599,6 +599,29 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A stored requirement's text no longer carries the label Ivy's parser numbers an unlabelled
+  `require`, `ensure`, `assume` or `assert` with inside an object, and a monitor of a target
+  whose name holds brackets of its own is read with its target and kind. The parser labels such
+  a statement `asrtN` from one process-wide counter and, inside an object, qualifies the label
+  with the object's path (`[frame.asrt4618] false`, `[vector[tls.extension].spec.asrt12] …`);
+  only the bare `[asrtN]` was stripped, so most stored texts kept a number that depended on how
+  many formulas the process had parsed, a `require false` inside an object drew no dead-guard
+  hint, and a label's object path could wire a READS edge to a name the predicate never reads.
+  A label the user wrote (`require [my_check] …`, qualified the same way) stays. The parser
+  names the action it makes of a monitor `<target>[afterN]` and the like, and a target such as
+  `vector[tls.extension].spec.set` (the monitors of an instance of a parameterised module) was
+  not recognised, so its requirements kept the numbered name as their monitored action, with
+  kind `direct`. On a fresh extraction of the corpus no stored text keeps a counter label (bgp
+  171, quic 1510, apt 2090, minip 145 and coap 109 before) and no monitored action a counter
+  suffix (quic 20 and apt 20 before); 29 `ivy.require.deadGuard` hints appear (bgp 2, quic 1,
+  apt 25, minip 1); the 40 vector requirements read `after` (16) or `before` (4) and stay
+  guarantees; READS edges fall from 2156 to 2150 in quic and from 3039 to 3025 in apt, each lost
+  edge wired from a label's path; requirement classes, trivial formulas, covered requirements
+  and the `ivy.monitor.orphanedHook` and `ivy.action.noMonitor` counts are unchanged, the one
+  orphaned hook on each vector line now naming `vector[tls.extension].spec.append`. A stored
+  index keeps the old texts until its next rebuild; the index format is unchanged.
+  `patterns.MIXER_NAME_RE` carries the target, the kind and the counter as groups and is now
+  the extractor's pattern for the name, in place of its own `_MIXIN_NAME_RE`.
 - The comprehensive quality gate's `manifest_exists` check passes when a requirements
   manifest of the protocol (a `*_requirements.yaml` anywhere under
   `protocol-testing/<protocol>/`) lists at least one requirement, read by the loader coverage
