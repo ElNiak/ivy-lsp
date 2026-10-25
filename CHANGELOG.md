@@ -16,6 +16,13 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- A Language Server's sidecar binds a loopback port the operating system picks, instead of
+  searching 19847 to 19857, so it starts however many servers already hold ports on the
+  machine. Before, a server that found those eleven ports taken logged "No available port
+  found in range 19847-19857", wrote no slot and served no MCP tools for the rest of its
+  life, which left its session with no route of its own. Both slots, the workspace slot and
+  the session slot, carry the bound port, and every reader already takes the port from a
+  slot.
 - A model or graph build the standalone MCP process starts now waits for the stored-index
   load to end, success or failure, with no bound of its own, then reads what the load left.
   Before, a tool call that arrived while the process's background thread was still loading
@@ -1001,6 +1008,10 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Removed
 
+- `IVY_MCP_PORT` and `--mcp-port` are gone, with the fixed 19847-19857 port range and the
+  `port` parameter of `start_mcp_sidecar` and `start_mcp_http_thread`. A `--mcp-port` left
+  on a command line is ignored, as any unknown flag is. A client finds the sidecar's port
+  in the workspace slot (`ivy-mcp-<workspace hash>.port`) or in its session slot.
 - The tool wrapper's model readiness check, `_check_model_readiness`, with the reply it built
   (`_model_not_ready_response`: "Model is still building (~30s remaining). Use
   ivy_diagnostics(mode='structural') for immediate results, or retry this tool in 30 seconds.",
