@@ -16,6 +16,18 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- A Language Server in a layered workspace whose session selected no workspace no longer
+  compiles at start: its active test entry points are every layer's, so the start-up bulk
+  compile would build every test of the workspace. It records the run skipped instead: the
+  session's `run_bulk_tier3` phase row ends with status `skipped`, `files` 0 and the reason
+  "no workspace selected", one milestone line says why and how to get a compile (start the
+  session with a starting workspace, the plugin's `starting_workspace` option or
+  `IVY_STARTING_WORKSPACE` for one launch, or send `ivy/recompileAll` from an editor that
+  offers it), and no `ivy/compilationProgress` is sent. The analysis pipeline's state gains
+  `bulkCompileSkipped`, and the compilation-progress reply `skipped`: the reason, or null, and
+  null again once a bulk compile runs. An unlayered workspace, a selected workspace,
+  `ivy/recompileAll`, the on-save compile and `IVY_LSP_BULK_COMPILE=0`, which is read first
+  and records no skip, are unchanged.
 - `ivy_coverage`'s tool description names `analysed` in every mode's return shape and says what a
   reply in the analysis window answers: `analysed.files < analysed.of` (a Language Server still
   analysing) answers INCOMPLETE `still_computing` over the analysed files only. It no longer
