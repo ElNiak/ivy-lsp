@@ -479,6 +479,26 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Added
 
+- The session's `events.jsonl` records where a request, a call, a phase and a process
+  spend their time and memory. Every row carries its writer's `pid`. A Language Server
+  request writes `request_start` at dispatch and `request_end` when its response is sent
+  (ok, error or cancelled), with the time to the answer and its waits; the dispatch-time
+  `request` row is gone. A notification names its document, and a push delivered to the
+  client writes a `publish` row timed from that document's latest open, change or save.
+  `call_start`/`call_end` and the delegation rows are written whatever `debug_log` says,
+  each early exit (a refused `timeout`, the install gate, a queue timeout) writes both
+  call rows, and `call_end` carries `queue_ms`, `executor_ms` and `parser_lock_ms`; a
+  delegated call names its caller (`caller_call_id`, `caller_session`) through `_meta`.
+  The tool executor, every event loop's default executor, pygls's pool and the bulk
+  pass's pool run each job in its submitter's context, so a call id and its waits reach
+  every thread. A timed phase restores the id it set and ends with its fields, peak
+  memory and parser-lock wait; the deep index (complete or interrupted, with files done
+  and total, its log line agreeing), the bulk Tier 3 compile, the model and graph builds
+  and each server's start-up workspace selection are phases, and a bulk pass's Tier 2
+  row carries its parse's `parse_ms` and `parse_lock_ms`. Each engine process writes a
+  `footprint` row every 60 s and one at exit, before its children are killed: current
+  and peak memory, CPU seconds and its living descendants. psutil joins the
+  dependencies (`>=5.9.0,<6.0`); without it a footprint row says what it lacks.
 - A profiled run's switch, `IVY_LSP_PROFILE`, read only from the environment: `yappi`
   (the wall clock), `yappi-cpu`, `memray` or `memray-native` starts that tool in the MCP
   process (`--mcp`) and the Language Server, every thread included, and in their spawn
