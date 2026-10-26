@@ -113,6 +113,7 @@ _NOT_CACHEABLE = frozenset(
         "no_test_scope",
         "no_requirements",
         "no_coverage_baseline",
+        "no_stored_index",
         "internal_error",
     }
 )
@@ -132,3 +133,14 @@ def test_a_pass_is_cacheable():
         "ivy_verify", oc.PASS, evidence_=oc.evidence("checks", evaluated=1)
     )
     assert oc.is_cacheable(outcome) is True
+
+
+def test_no_stored_index_is_an_error_neither_partial_nor_cacheable():
+    """Nothing ran and was cut off, and a missing stored index is no fact of the bytes."""
+    assert "no_stored_index" in oc.REASONS_BY_STATUS[oc.ERROR]
+    outcome = oc.make("ivy_readback", oc.ERROR, reason="no_stored_index")
+    oc.validate(outcome)
+
+    assert outcome["partial"] is False
+    assert oc.is_partial("no_stored_index") is False
+    assert oc.is_cacheable(outcome) is False

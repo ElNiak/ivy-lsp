@@ -42,7 +42,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "6190c06fa825c553d3395a9001e169850855aa6d2b192605d4f6bf2843cbc367"
+    "b40f0c665a740e226935f6fe6e6710b8ab41342665b9f2683b7f4a5c204aba98"
 )
 
 PASS = "PASS"
@@ -107,6 +107,9 @@ REASONS_BY_STATUS: dict[str, frozenset[str]] = {
             # A coverage diff found no baseline in this process: only a stats run
             # this same server process answered leaves one.
             "no_coverage_baseline",
+            # No read-back index could be consulted: the tool context holds no
+            # stored-index context, or none for the protocol; it names the cause.
+            "no_stored_index",
             # ``action=X`` named no public action: the run ended with Ivy's own
             # "X is not an exported action of any isolate" (ivy_check.py:949-950).
             # compute_verify_outcome derives this reason from that message, so

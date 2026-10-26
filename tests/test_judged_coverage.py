@@ -1,6 +1,7 @@
 """Judged coverage is reported beside tag coverage, never instead of it."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -119,6 +120,59 @@ def test_an_unresolvable_index_leaves_coverage_standing_and_says_so():
     assert req_ids == set()
     assert warning is not None
     assert "run ivy_index first" in warning
+
+
+def _judged_warning(cause):
+    return (
+        f"Judged coverage was not computed: {cause} Tag coverage above is "
+        "unaffected; 'judged' reads 0 because no read-back index was consulted, "
+        "not because nothing is judged."
+    )
+
+
+@pytest.mark.unit
+def test_a_sidecar_context_says_its_tools_do_not_read_the_stored_indexes():
+    """A sidecar's tool context holds no stored-index context and is never rebound.
+
+    The warning names that cause after its usual prefix, and advises nothing:
+    ``ivy_index`` reloads only a context that exists.
+    """
+    ctx = SimpleNamespace(
+        workspace_context=None,
+        workspace_context_error=None,
+        _lsp_server_ref=object(),
+        get_stored_index_load=lambda: {"state": "not_started"},
+    )
+
+    req_ids, warning = _stored_readback_req_ids(ctx, "bgp")
+
+    assert req_ids == set()
+    assert warning == _judged_warning(
+        "This Language Server's tools do not read its stored indexes, so no "
+        "read-back index can be consulted on this route."
+    )
+    assert "ivy_index" not in warning
+
+
+@pytest.mark.unit
+def test_a_failed_load_says_so_with_its_error_and_the_restart():
+    ctx = SimpleNamespace(
+        workspace_context=None,
+        workspace_context_error="RuntimeError: boom",
+        get_stored_index_load=lambda: {
+            "state": "failed",
+            "error": "RuntimeError: boom",
+        },
+    )
+
+    _, warning = _stored_readback_req_ids(ctx, "bgp")
+
+    assert warning == _judged_warning(
+        "This server's stored-index load failed (RuntimeError: boom), so no "
+        "read-back index can be consulted. Restart the MCP server to load the "
+        "stored indexes again."
+    )
+    assert "ivy_index" not in warning
 
 
 @pytest.mark.unit

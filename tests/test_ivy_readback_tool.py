@@ -3,11 +3,16 @@
 import json
 import os
 from pathlib import Path
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from ivy_lsp.core.semantic.readback import load_readbacks, witness_hash
+from ivy_lsp.core.workspace.context import WorkspaceContext
+from ivy_lsp.mcp.context import ToolContext
+from ivy_lsp.mcp.outcome import default_outcome
+from ivy_lsp.mcp.server import create_mcp_app
 from ivy_lsp.mcp.tools.readback import (
     _resolve_index_dir,
     prepare_readback,
@@ -15,6 +20,7 @@ from ivy_lsp.mcp.tools.readback import (
     register_readback_tools,
     report_readbacks,
 )
+from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
 SOURCE = """#lang ivy1.7
 action open_msg(h: hold_time) = {
@@ -254,6 +260,10 @@ def test_unindexed_protocol_is_an_error_rather_than_a_guessed_path():
 
     assert result["success"] is False
     assert "run ivy_index first" in result["message"]
+    # A loaded context lacking the protocol has no stored index for it, and
+    # ivy_index is its remedy: it rebuilds one and this context reloads.
+    assert result["outcome"]["reason"] == "no_stored_index"
+    assert result["outcome"]["detail"] == result["message"]
 
 
 @pytest.mark.mcp
@@ -269,6 +279,8 @@ def test_ambiguous_protocol_is_an_error():
 
     assert result["success"] is False
     assert "pass protocol=" in result["message"]
+    # An argument error: the resolver types it no reason of its own.
+    assert "outcome" not in result
 
 
 def _register_and_capture(ctx):
@@ -502,3 +514,161 @@ async def test_every_mode_stamps_its_dispatch_key(tmp_path):
     assert reported["mode"] == "report"
     # Error branches are stamped too -- they route through the same formatter.
     assert rejected["mode"] == "record"
+
+
+# ---------------------------------------------------------------------------
+# A tool context that holds no stored-index context says why it consulted none
+# ---------------------------------------------------------------------------
+
+SIDECAR_TEXT = (
+    "This Language Server's tools do not read its stored indexes, so no "
+    "read-back index can be consulted on this route."
+)
+NOT_STARTED_TEXT = (
+    "No stored-index load was started for this server's tools, so no read-back "
+    "index can be consulted."
+)
+
+
+def _failed_load_text(error):
+    return (
+        f"This server's stored-index load failed ({error}), so no read-back index "
+        "can be consulted. Restart the MCP server to load the stored indexes again."
+    )
+
+
+def _sidecar_context_before_the_handshake(root):
+    """A Language Server's sidecar context, built when the server builds it.
+
+    The server starts its sidecar before the LSP handshake gives it an indexer
+    or a workspace context, so the context sees no root, loads no stored index
+    and holds ``workspace_context`` None for the server's whole life; the
+    indexer arrives later, and the sidecar takes its root from the launcher.
+    A context built with the indexer's root already set loads an empty
+    workspace context instead, which is the loaded-context case, not this one.
+    """
+    server = MagicMock()
+    server._indexer = None
+    server._workspace_context = None
+    ctx = ToolContext.from_lsp_server(server)
+    server._indexer = SimpleNamespace(_workspace_root=str(root), resolver=None)
+    ctx.root = str(root)
+    assert ctx.workspace_context is None
+    assert ctx._lsp_server_ref is server
+    return ctx
+
+
+def _failed_load_app(root):
+    """An MCP process whose stored-index load failed: no context, the error kept."""
+    from ivy_lsp.mcp.startup import start_mcp
+
+    with patch.object(WorkspaceContext, "load", side_effect=RuntimeError("boom")):
+        return start_mcp(workspace_root=str(root), _return_app=True)
+
+
+async def _readback(app, **args):
+    return json.loads(extract_text(await app.call_tool("ivy_readback", args)))
+
+
+def _assert_no_stored_index(data, text):
+    assert data["success"] is False
+    assert data["message"] == text
+    outcome = data.get("outcome") or {}
+    assert (outcome.get("status"), outcome.get("reason")) == (
+        "ERROR",
+        "no_stored_index",
+    )
+    assert outcome["detail"] == text
+    assert outcome["partial"] is False
+    # ivy_index reloads only a context that exists, so it would change nothing.
+    assert "ivy_index" not in json.dumps(data)
+
+
+_RECORD = {"formula_text": "h = 0", "rendering": "Asserts h is zero.", "model": "m"}
+
+
+@pytest.mark.mcp
+@pytest.mark.parametrize("mode", ["record", "report"])
+@pytest.mark.parametrize("protocol", [None, "bgp"], ids=["inferred", "named"])
+async def test_a_sidecar_refuses_with_no_stored_index_whatever_protocol_says(
+    tmp_path, mode, protocol
+):
+    """A sidecar's tools never read the stored indexes its server loaded.
+
+    The refusal says so before any protocol is resolved: with none named it
+    used to answer "No protocol resolved", and with one named "run ivy_index
+    first", which on this route reloads nothing.
+    """
+    app = create_mcp_app(_sidecar_context_before_the_handshake(tmp_path))
+    args = {"mode": mode, **_RECORD}
+    if protocol is not None:
+        args["protocol"] = protocol
+
+    _assert_no_stored_index(await _readback(app, **args), SIDECAR_TEXT)
+
+
+@pytest.mark.mcp
+@pytest.mark.parametrize("mode", ["record", "report"])
+async def test_an_mcp_process_whose_load_failed_names_the_error_and_the_restart(
+    tmp_path, mode
+):
+    app = _failed_load_app(tmp_path)
+
+    data = await _readback(app, mode=mode, protocol="bgp", **_RECORD)
+
+    _assert_no_stored_index(data, _failed_load_text("RuntimeError: boom"))
+
+
+@pytest.mark.mcp
+def test_a_failed_load_known_only_to_its_record_names_that_records_error():
+    """A pre-warm thread that stops mid-load leaves its error on the record alone."""
+    error = "the pre-warm thread stopped before the stored-index load ended"
+    ctx = SimpleNamespace(
+        workspace_context=None,
+        workspace_context_error=None,
+        get_stored_index_load=lambda: {"state": "failed", "error": error},
+    )
+
+    result = _resolve_index_dir(ctx, "bgp")
+
+    assert result["message"] == _failed_load_text(error)
+    assert result["outcome"]["reason"] == "no_stored_index"
+
+
+@pytest.mark.mcp
+async def test_a_context_no_load_was_asked_for_says_so(tmp_path):
+    app = create_mcp_app(ToolContext(root=str(tmp_path)))
+
+    data = await _readback(app, mode="report", protocol="bgp")
+
+    _assert_no_stored_index(data, NOT_STARTED_TEXT)
+
+
+@pytest.mark.mcp
+async def test_a_loaded_context_lacking_the_protocol_keeps_its_advice(tmp_path):
+    """There ivy_index rebuilds the protocol's stored index and the context reloads."""
+    app = get_mcp_app(workspace_root=str(tmp_path))
+
+    data = await _readback(app, mode="report", protocol="bgp")
+
+    text = "No loaded index for protocol 'bgp'; run ivy_index first."
+    outcome = data.get("outcome") or {}
+    assert data["message"] == text
+    assert (outcome.get("status"), outcome.get("reason")) == (
+        "ERROR",
+        "no_stored_index",
+    )
+    assert outcome["detail"] == text
+
+
+@pytest.mark.mcp
+async def test_a_loaded_context_where_no_protocol_resolves_is_unchanged(tmp_path):
+    """A loaded context holding no protocol is the argument error, not an absent one."""
+    app = get_mcp_app(workspace_root=str(tmp_path))
+
+    data = await _readback(app, mode="report")
+
+    assert data["message"].startswith("No protocol resolved; pass protocol=")
+    # The handler attaches no outcome of its own; the server's default types it.
+    assert "outcome" not in data
+    assert default_outcome("ivy_readback", data)["reason"] == "internal_error"

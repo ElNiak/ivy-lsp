@@ -273,6 +273,7 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
                 "no_test_scope",
                 "no_requirements",
                 "no_coverage_baseline",
+                "no_stored_index",
                 "unknown_action",
                 "model_unavailable",
                 "internal_error",

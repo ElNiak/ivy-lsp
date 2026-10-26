@@ -241,6 +241,18 @@ open, a change, a save, the bulk pass, the deep index on a test entry point) or 
 that vouches for it. A coverage reply counts only analysed files and says when its scope holds others.
 _Avoid_: ready, loaded, filled.
 
+**Read-back**:
+An auditor's rendering, in prose, of what one tagged predicate literally asserts, made from the
+predicate with its comments masked and without seeing the requirement its tag names, for a human to
+compare with that requirement. A read-back is a rendering, never a verdict.
+_Avoid_: verdict, review (the human's comparison is the judgement, not the read-back).
+
+**Judged coverage**:
+The covered requirements that have a read-back, reported beside tag coverage and never instead of
+it: a judged requirement is one a human can now compare with what its assertion says, not one that
+comparison found faithful.
+_Avoid_: verified coverage, faithful coverage.
+
 ### Tagging requirements
 
 **RFC tag**:

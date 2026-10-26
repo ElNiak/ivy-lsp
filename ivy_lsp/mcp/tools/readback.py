@@ -198,6 +198,46 @@ def report_readbacks(index_dir: str, root: str, protocol: str | None) -> dict[st
     }
 
 
+def _no_stored_index_text(ctx: Any, load: dict) -> str:
+    """Say why a tool context that holds no stored-index context consulted none.
+
+    None of the texts advises ``ivy_index``: its rebuild reloads only a
+    stored-index context that exists, so it would change nothing here.
+
+    Args:
+        ctx: MCP ToolContext whose ``workspace_context`` is None.
+        load: The context's stored-index load, as ``get_stored_index_load``
+            reports it.
+
+    Returns:
+        The sidecar's text when the context holds its Language Server (its
+        tool context is built before the server's own and never rebound); the
+        failed load's, with its error, when the load failed; else the text for
+        a context no load was asked for.
+    """
+    from ivy_lsp.mcp.server import StoredIndexLoad
+
+    if getattr(ctx, "_lsp_server_ref", None) is not None:
+        return (
+            "This Language Server's tools do not read its stored indexes, so no "
+            "read-back index can be consulted on this route."
+        )
+    # A pre-warm thread that stops mid-load leaves its error on the record alone.
+    error = getattr(ctx, "workspace_context_error", None)
+    if not error and load.get("state") == StoredIndexLoad.FAILED:
+        error = load.get("error")
+    if error:
+        return (
+            f"This server's stored-index load failed ({error}), so no read-back "
+            "index can be consulted. Restart the MCP server to load the stored "
+            "indexes again."
+        )
+    return (
+        "No stored-index load was started for this server's tools, so no "
+        "read-back index can be consulted."
+    )
+
+
 def _resolve_index_dir(ctx: Any, protocol: str | None) -> tuple[str, str] | dict:
     """Resolve the ``.ivy-index/`` directory holding a protocol's read-backs.
 
@@ -207,7 +247,9 @@ def _resolve_index_dir(ctx: Any, protocol: str | None) -> tuple[str, str] | dict
     here would drift.
 
     While the stored indexes are still loading nothing is resolved yet, so the
-    answer says so rather than that no index is loaded.
+    answer says so rather than that no index is loaded. A context that holds
+    no stored-index context at all is refused before any protocol is
+    resolved, whatever ``protocol`` says, with the reason it holds none.
 
     Args:
         ctx: MCP ToolContext.
@@ -215,14 +257,18 @@ def _resolve_index_dir(ctx: Any, protocol: str | None) -> tuple[str, str] | dict
 
     Returns:
         ``(index_dir, effective_protocol)`` on success, or an
-        ``error_response`` dict naming why no index directory was resolved
-        (typed INCOMPLETE ``still_computing`` while the stored indexes load).
+        ``error_response`` dict naming why no index directory was resolved:
+        typed INCOMPLETE ``still_computing`` while the stored indexes load,
+        ERROR ``no_stored_index`` when the context holds no stored-index
+        context or none for the protocol, and untyped when no protocol
+        resolves.
     """
     # Imported here: the tools package does not import the server module at load.
     from ivy_lsp.mcp.server import StoredIndexLoad
 
     read_load = getattr(ctx, "get_stored_index_load", None)
-    if read_load is not None and read_load().get("state") == StoredIndexLoad.LOADING:
+    load = read_load() if read_load is not None else {}
+    if load.get("state") == StoredIndexLoad.LOADING:
         return _typed(
             error_response("The stored indexes are still loading; try again shortly."),
             "ivy_readback",
@@ -230,6 +276,13 @@ def _resolve_index_dir(ctx: Any, protocol: str | None) -> tuple[str, str] | dict
             "still_computing",
         )
     workspace_ctx = getattr(ctx, "workspace_context", None)
+    if workspace_ctx is None:
+        return _typed(
+            error_response(_no_stored_index_text(ctx, load)),
+            "ivy_readback",
+            _outcome.ERROR,
+            "no_stored_index",
+        )
     effective = resolve_effective_protocol(protocol, None, workspace_ctx)
     if not effective:
         return error_response(
@@ -238,8 +291,13 @@ def _resolve_index_dir(ctx: Any, protocol: str | None) -> tuple[str, str] | dict
         )
     index = getattr(workspace_ctx, "protocol_indexes", {}).get(effective)
     if index is None:
-        return error_response(
-            f"No loaded index for protocol '{effective}'; run ivy_index first."
+        return _typed(
+            error_response(
+                f"No loaded index for protocol '{effective}'; run ivy_index first."
+            ),
+            "ivy_readback",
+            _outcome.ERROR,
+            "no_stored_index",
         )
     return index.index_dir, effective
 

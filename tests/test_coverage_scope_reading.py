@@ -1375,3 +1375,97 @@ class TestEdgesOfTheWindow:
         assert data["scope_reading"]["read_as"] == "file"
         assert data["empty_scope"] is True
         _assert_complete(data, 0)
+
+
+# ---------------------------------------------------------------------------
+# Judged coverage where no stored index is read
+# ---------------------------------------------------------------------------
+
+_NOT_CONSULTED = (
+    " Tag coverage above is unaffected; 'judged' reads 0 because no read-back "
+    "index was consulted, not because nothing is judged."
+)
+
+
+def _sidecar_app_before_the_handshake(root, graph):
+    """:func:`_sidecar_app`, its tool context built before the server had an indexer.
+
+    That is when a Language Server builds it: the context sees no root, loads no
+    stored index, and holds no stored-index context for the server's whole life.
+    :func:`_sidecar_context` sets the indexer first, so its context loads an empty
+    workspace context instead.
+    """
+    from unittest.mock import MagicMock
+
+    from ivy_lsp.mcp.context import ToolContext
+    from ivy_lsp.mcp.server import create_mcp_app
+
+    server = MagicMock()
+    server._indexer = None
+    server._initializing = False
+    server._workspace_context = None
+    _empty_model(server)
+    ctx = ToolContext.from_lsp_server(server)
+    server._indexer = SimpleNamespace(
+        resolver=IncludeResolver(str(root)),
+        _workspace_root=str(root),
+        requirement_graph=graph,
+        get_deep_index_progress=lambda: dict(_DEEP_INDEX_FINISHED),
+    )
+    ctx.root = str(root)
+    assert ctx.workspace_context is None
+    assert ctx._lsp_server_ref is server
+    return create_mcp_app(ctx), server
+
+
+class TestJudgedCoverageWhereNoStoredIndexIsRead:
+    """The judged warning says why no read-back index was consulted, and advises nothing."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("protocol", [None, "quic"], ids=["inferred", "named"])
+    async def test_a_sidecar_says_its_tools_do_not_read_the_stored_indexes(
+        self, quic_workspace, protocol
+    ):
+        app, server = _sidecar_app_before_the_handshake(
+            quic_workspace, _held_graph(quic_workspace)
+        )
+        _analyse(server, quic_workspace, *WORKSPACE)
+        whole, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        args = {"mode": "stats"}
+        if protocol is not None:
+            args["protocol"] = protocol
+
+        data = await _call(app, **args)
+        built_whole = await _call(whole, **args)
+
+        warning = (
+            "Judged coverage was not computed: This Language Server's tools do not "
+            "read its stored indexes, so no read-back index can be consulted on "
+            "this route." + _NOT_CONSULTED
+        )
+        assert data["warnings"].count(warning) == 1, data["warnings"]
+        assert (data["covered"], data["judged"], data["unjudged"]) == (2, 0, 2)
+        assert not any("ivy_index" in w for w in data["warnings"]), data["warnings"]
+        # Judged coverage sits beside the tag figures: the outcome is theirs.
+        assert data["outcome"] == built_whole["outcome"]
+        _assert_complete(data, 4)
+
+    @pytest.mark.asyncio
+    async def test_an_mcp_process_whose_load_failed_names_the_error_and_the_restart(
+        self, quic_workspace
+    ):
+        from ivy_lsp.core.workspace.context import WorkspaceContext
+
+        with patch.object(WorkspaceContext, "load", side_effect=RuntimeError("boom")):
+            app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+
+        data = await _call(app, mode="stats")
+
+        warning = (
+            "Judged coverage was not computed: This server's stored-index load "
+            "failed (RuntimeError: boom), so no read-back index can be consulted. "
+            "Restart the MCP server to load the stored indexes again." + _NOT_CONSULTED
+        )
+        assert data["warnings"].count(warning) == 1, data["warnings"]
+        assert not any("ivy_index" in w for w in data["warnings"]), data["warnings"]
+        assert (data["judged"], data["unjudged"]) == (0, data["covered"])
