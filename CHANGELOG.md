@@ -666,6 +666,25 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A requirement inside a `before`, `after`, `around` or `implement` block names the action it
+  constrains by that action's declared, fully qualified name, as Ivy resolves it from the
+  block's scope outward. Ivy's parser gives each such block a mixer action named after its
+  target with every `.` turned into `_` (`path_attr_origin_handle[before145]`), and a
+  declaration whose `mixee()` names the target; the requirement extractor read `mixer` and
+  `mixee` as attributes, where Ivy has methods, so it never matched a mixer and every such
+  requirement on a file the parser reads named its target by the mixer's own name:
+  `path_attr_origin_handle` for `before path_attr.origin.handle`, `a.other_x` for
+  `before other.x` written inside `object a` (an action nothing declares), and
+  `vector[t].spec.set` for the vector library's monitor of `vector[t].set`. On bgp's
+  `bgp_entities/ivy_bgp_speaker_behavior.ivy` that served a false `ivy.action.noMonitor` on
+  each `before path_attr.….handle` block and a false `ivy.monitor.orphanedHook` on its first
+  `require`, and the requirement graph gained action nodes named by those spellings. Each
+  requirement now names the declared target (`path_attr.origin.handle`, `other.x`,
+  `vector[t].set`), so the parser tier agrees with the lexer and regex tiers on a top-level
+  dotted target; a target written inside an object is still named as written on those two
+  tiers. The compile-info reply's `mixins` list carried the text of a bound method as each
+  `mixee`; it carries the target's name. The stored-index format moves to 10, so a stored
+  index built before reads `stale_major` and is rebuilt whole.
 - `ivy_verify(fan_out=True)` on a Language Server no longer says that a file declares no isolate
   when the server's semantic model simply holds none. A Language Server's analysis writes action,
   type and RFC-tag rows but no isolate row, so on that route a file analysed through Tier 2 read as
