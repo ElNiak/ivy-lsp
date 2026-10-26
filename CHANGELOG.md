@@ -488,9 +488,12 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   at a normal end; a yappi-profiled child also saves every 30 s, through a temporary file,
   because the server kills its children at exit. A value the server does not know, or a
   tool it cannot import or start, stops the server at its start with one CRITICAL line; a
-  child that cannot start the tool warns once and runs unprofiled. Neither tool is
-  installed: the new `profile` extra records their pins (`yappi==1.7.6`,
-  `memray==1.20.0`) for a lab folder put on `PYTHONPATH`.
+  child that cannot start the tool warns once and runs unprofiled. Under yappi, ply's two
+  `NullLogger` classes answer only the names they lack: their `__getattribute__` answered
+  `__class__` with the logger itself, which yappi took for a type, so every process that
+  built the Ivy lexer under yappi died by SIGSEGV. Neither tool is installed: the new
+  `profile` extra records their pins (`yappi==1.7.6`, `memray==1.20.0`) for a lab folder
+  put on `PYTHONPATH`.
 - A requirement manifest entry whose RFC sentence carries no BCP 14 keyword stores
   `level: NONE`, which the manifest validator accepts as a sixth level beside `MUST`,
   `MUST NOT`, `SHOULD`, `SHOULD NOT` and `MAY`: such an entry loads with no warning, and
