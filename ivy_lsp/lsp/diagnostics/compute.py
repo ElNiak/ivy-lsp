@@ -608,6 +608,13 @@ def compute_diagnostics(
         # line, so that single-line spelling was silently exempt from the
         # monitor check altogether -- no diagnostic at all, rather than a
         # mis-anchored one (ticket 02 F2).
+        # These three patterns read names as written, so an action declared
+        # inside an object is its leaf name here, while a top-level export or
+        # monitor names it dotted; the two never meet. That is harmless: over
+        # the five protocols this block fires no hint (measured again
+        # 2026-10-25), none on a nested declaration, and the quick fix places
+        # and spells its monitor from the declaration it finds, not from the
+        # form of this name.
         defined = set(_ACTION_RE.findall(source))
 
         for exp_action, match in export_matches.items():

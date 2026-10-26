@@ -300,6 +300,90 @@ _SCOPE_HEADER_TOKENS = frozenset(
 )
 
 
+@dataclass(frozen=True, eq=False)
+class Scope:
+    """An ``object``-like or ``module`` body around a token.
+
+    Two bodies are two scopes even when they share a name, as a re-opened
+    ``object frame`` does: a scope compares and hashes by identity.
+
+    Attributes:
+        kind: ``"object"`` for an ``object``, ``isolate``, ``class`` or
+            ``extract`` body; ``"module"`` for a ``module`` body.
+        name: The name its header gives, dotted as written; ``None`` when the
+            header names none.
+    """
+
+    kind: str
+    name: Optional[str]
+
+
+def token_scopes(tokens: list) -> List[Tuple[Scope, ...]]:
+    """Give each token the object-like and module bodies it is inside.
+
+    A body is the ``{ ... }`` after a scope header: ``object``, ``isolate``,
+    ``class`` or ``extract`` and its name, or ``module`` (``module object`` and
+    ``module isolate`` included) and its name, with any parameters, ``of``,
+    ``with`` and ``=`` before the brace. Any other brace (an action's body, a
+    ``struct``) opens no scope. The braces that open and close a body are
+    outside it.
+
+    Args:
+        tokens: A file's tokens, as ``tokenize_ivy`` gives them.
+
+    Returns:
+        One tuple per token, in token order: the scopes around it, outermost
+        first. The tokens of one body share its ``Scope`` object.
+    """
+    result: List[Tuple[Scope, ...]] = []
+    # One entry per open brace: the scope it opened, or None for a plain block.
+    opened: List[Optional[Scope]] = []
+    current: Tuple[Scope, ...] = ()
+    # The header being read: its scope's kind and the name after its keyword.
+    pending: Optional[Tuple[str, Optional[str]]] = None
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok.type == "LCB":
+            result.append(current)
+            scope = Scope(*pending) if pending is not None else None
+            opened.append(scope)
+            if scope is not None:
+                current = current + (scope,)
+            pending = None
+            i += 1
+            continue
+        if tok.type == "RCB":
+            pending = None
+            if opened and opened.pop() is not None:
+                current = current[:-1]
+            result.append(current)
+            i += 1
+            continue
+        if tok.type == "MODULE" or tok.type in _PREFIX_SCOPE_TOKENS:
+            kind = "module" if tok.type == "MODULE" else "object"
+            start = i + 1
+            if (
+                kind == "module"
+                and start < len(tokens)
+                and tokens[start].type in ("OBJECT", "ISOLATE")
+            ):
+                # ``module object NAME`` / ``module isolate NAME``: the category.
+                start += 1
+            name, after = _read_dotted_name(tokens, start)
+            pending = (kind, name)
+            result.extend([current] * (after - i))
+            i = after
+            continue
+        if tok.type not in _SCOPE_HEADER_TOKENS:
+            pending = None
+        result.append(current)
+        i += 1
+
+    return result
+
+
 @dataclass
 class _ExportImportRow:
     """One export or import line, its name relative to the body it is in."""
@@ -312,24 +396,25 @@ class _ExportImportRow:
 
 
 @dataclass
-class _Block:
-    """One ``{ ... }`` block around the token being read."""
+class _ScopeRows:
+    """What an object-like body holds until it closes: its rows and its names."""
 
-    kind: str  # "prefix", "module" or "plain"
-    name: Optional[str] = None
     declared: Set[str] = field(default_factory=set)
     held: List[_ExportImportRow] = field(default_factory=list)
 
 
-def _innermost_prefix_block(blocks: List[_Block]) -> Optional[_Block]:
-    for block in reversed(blocks):
-        if block.kind == "prefix":
-            return block
+def _innermost_object(scopes: Tuple[Scope, ...]) -> Optional[Scope]:
+    for scope in reversed(scopes):
+        if scope.kind == "object":
+            return scope
     return None
 
 
-def _close_block(
-    block: _Block, outer: List[_Block], rows: List[_ExportImportRow]
+def _close_scope(
+    scope: Scope,
+    outer: Tuple[Scope, ...],
+    bodies: Dict[Scope, _ScopeRows],
+    rows: List[_ExportImportRow],
 ) -> None:
     """Prefix the rows a closing scope holds and hand them to the next scope out.
 
@@ -338,20 +423,24 @@ def _close_block(
     qualifies a name it instantiates. The scope's declarations reach the next
     scope out under the same prefix.
     """
-    if block.kind != "prefix":
+    if scope.kind != "object":
         return
-    if block.name:
-        for row in block.held:
-            if row.prefixed or row.name in block.declared:
-                row.name = f"{block.name}.{row.name}"
+    body = bodies.pop(scope, None)
+    if body is None:
+        return
+    if scope.name:
+        for row in body.held:
+            if row.prefixed or row.name in body.declared:
+                row.name = f"{scope.name}.{row.name}"
                 row.prefixed = True
-    parent = _innermost_prefix_block(outer)
+    parent = _innermost_object(outer)
     if parent is None:
-        rows.extend(block.held)
+        rows.extend(body.held)
         return
-    parent.held.extend(block.held)
-    if block.name:
-        parent.declared.update(f"{block.name}.{name}" for name in block.declared)
+    parent_body = bodies.setdefault(parent, _ScopeRows())
+    parent_body.held.extend(body.held)
+    if scope.name:
+        parent_body.declared.update(f"{scope.name}.{name}" for name in body.declared)
 
 
 def extract_exports_imports_lexer(
@@ -385,48 +474,22 @@ def extract_exports_imports_lexer(
         token_stream = tokenize_ivy(source, filepath)
 
     tokens = token_stream.tokens
+    scopes_at = token_scopes(tokens)
     rows: List[_ExportImportRow] = []
-    blocks: List[_Block] = []
-    # The scope keyword whose header is being read, with the name after it.
-    pending: Optional[Tuple[str, Optional[str]]] = None
+    bodies: Dict[Scope, _ScopeRows] = {}
+    # The scopes around the last token read; a scope closes when it leaves them.
+    open_scopes: Tuple[Scope, ...] = ()
     order = 0
 
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok.type == "LCB":
-            if pending is None:
-                blocks.append(_Block("plain"))
-            else:
-                kind = "module" if pending[0] == "MODULE" else "prefix"
-                blocks.append(_Block(kind, pending[1]))
-            pending = None
-            i += 1
-            continue
-        if tok.type == "RCB":
-            pending = None
-            if blocks:
-                _close_block(blocks.pop(), blocks, rows)
-            i += 1
-            continue
-        if (
-            pending is not None
-            and pending[0] == "MODULE"
-            and tok.type in ("OBJECT", "ISOLATE")
-        ):
-            # ``module object NAME`` / ``module isolate NAME``: the category.
-            i += 1
-            continue
-        if tok.type == "MODULE" or tok.type in _PREFIX_SCOPE_TOKENS:
-            nxt = tokens[i + 1] if i + 1 < len(tokens) else None
-            name = nxt.value if nxt is not None and nxt.type == "PRESYMBOL" else None
-            pending = (tok.type, name)
-            i += 1
-            continue
-        if tok.type not in _SCOPE_HEADER_TOKENS:
-            pending = None
+        scopes = scopes_at[i]
+        if len(scopes) < len(open_scopes):
+            _close_scope(open_scopes[-1], scopes, bodies, rows)
+        open_scopes = scopes
 
-        in_module = any(block.kind == "module" for block in blocks)
+        in_module = any(scope.kind == "module" for scope in scopes)
         if tok.type in ("EXPORT", "IMPORT"):
             # `export action NAME` declares and exports NAME: read the name
             # after `action`, never the keyword itself.
@@ -439,24 +502,25 @@ def extract_exports_imports_lexer(
                 if not in_module:
                     row = _ExportImportRow(order, tok.type, name, tok.lineno - 1)
                     order += 1
-                    owner = _innermost_prefix_block(blocks)
+                    owner = _innermost_object(scopes)
                     if owner is None:
                         rows.append(row)
                     else:
-                        owner.held.append(row)
+                        body = bodies.setdefault(owner, _ScopeRows())
+                        body.held.append(row)
                         if declares:
-                            owner.declared.add(name)
+                            body.declared.add(name)
                 i = next_i
                 continue
         if tok.type == "ACTION" and not in_module:
             name, _ = _read_dotted_name(tokens, i + 1)
-            owner = _innermost_prefix_block(blocks)
+            owner = _innermost_object(scopes)
             if name and owner is not None:
-                owner.declared.add(name)
+                bodies.setdefault(owner, _ScopeRows()).declared.add(name)
         i += 1
 
-    while blocks:
-        _close_block(blocks.pop(), blocks, rows)
+    for depth in range(len(open_scopes), 0, -1):
+        _close_scope(open_scopes[depth - 1], open_scopes[: depth - 1], bodies, rows)
 
     exports: List[str] = []
     imports: List[str] = []
