@@ -16,6 +16,14 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- `ivy_coverage`'s tool description names `analysed` in every mode's return shape and says what a
+  reply in the analysis window answers: `analysed.files < analysed.of` (a Language Server still
+  analysing) answers INCOMPLETE `still_computing` over the analysed files only. It no longer
+  advises running `ivy_index` first: `ivy_index` rewrites a protocol's stored index and never
+  reloads a Language Server's model. The test-scope paragraph drops its restatement of how a
+  directory and a file are read, which the `relative_path` parameter already gives, and the note
+  that a protocol inferred from `relative_path` names no preserved-output home moves into the
+  `protocol` parameter's description.
 - `ivy_patterns(mode="scaffold")` names, for each file it generates, the template placeholders
   its call left unfilled. Each `files` entry gains `unfilled_placeholders`, always present: the
   `{name}` tokens the template uses, comments included, that the call does not fill, in first-use
