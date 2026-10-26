@@ -763,6 +763,15 @@ def _format_patterns_scaffold(data: dict) -> str:
         parts.append("")
         parts.append(_section(f"`{generated.get('target', '?')}`"))
         parts.append(_kv("Template", f"`{generated.get('template', '?')}`"))
+        unfilled = generated.get("unfilled_placeholders") or []
+        if not unfilled:
+            parts.append(_kv("Unfilled placeholders", "none"))
+        else:
+            parts.append("**Unfilled placeholders**:")
+            for placeholder in unfilled:
+                line = f"- `{placeholder.get('name', '?')}`"
+                description = placeholder.get("description")
+                parts.append(f"{line}: {description}" if description else line)
         parts.append(_code_block(content.rstrip("\n"), "ivy"))
 
     return "\n".join(parts)

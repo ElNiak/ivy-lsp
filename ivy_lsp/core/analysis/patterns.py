@@ -10,12 +10,18 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
 # Maximum response size (2 MB)
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
+# A template placeholder, `{name}`, and a template header line declaring one,
+# `#   {name}  - <description>`. Ivy comments are not told apart from code.
+_PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_DECLARATION_LINE = re.compile(r"^#\s+\{([A-Za-z_][A-Za-z0-9_]*)\}\s+-\s+(.*)$")
 
 
 def _cap_list(response: dict, list_key: str) -> dict:
@@ -180,18 +186,21 @@ def handle_pattern_scaffold(
             - pattern (str): Pattern kind (serdes, variants, etc.)
             - wire_format (str, optional): "binary" or "json" (for serdes)
             - role_type (str, optional): "asymmetric" or "symmetric" (for entity)
-            - variant_names (list, optional): Variant names for variants pattern
-            - roles (list, optional): Role names for entity pattern
+            - variant_names (list, optional): Only the first fills
+              {variant_name}; omitted, it stays unfilled
+            - roles (list, optional): Only the first fills {role}; omitted, it
+              stays unfilled
 
     Returns:
-        Dict with generated source code and target file paths.
+        Dict with generated source code, target file paths, and the
+        placeholders each file leaves unfilled.
     """
     protocol = params.get("protocol", "")
     pattern = params.get("pattern", "")
     wire_format = params.get("wire_format", "binary")
     role_type = params.get("role_type", "asymmetric")
-    variant_names = params.get("variant_names", ["type_a", "type_b"])
-    roles = params.get("roles", ["client", "server"])
+    variant_names = params.get("variant_names")
+    roles = params.get("roles")
 
     if not protocol or not pattern:
         return {"success": False, "message": "protocol and pattern required"}
@@ -238,121 +247,69 @@ def handle_pattern_scaffold(
     templates = pattern_info.get("templates", {})
     files_to_generate: List[Dict[str, Any]] = []
 
+    # The placeholders this call fills; every other one stays as written.
+    fills = {"prot": protocol, "PROT": protocol.upper()}
+    if roles:
+        fills["role"] = roles[0]
+    if variant_names:
+        fills["variant_name"] = variant_names[0]
+
     if pattern == "serdes":
         ser_key = f"{wire_format}_ser"
         deser_key = f"{wire_format}_deser"
         for key in [ser_key, deser_key]:
             tpl_path = templates.get(key)
             if tpl_path:
-                content = _load_and_substitute(
-                    os.path.join(patterns_dir, tpl_path),
-                    protocol,
-                    variant_names,
-                    roles,
+                target = (
+                    f"{protocol}/{protocol}_stack/{protocol}_{key.split('_', 1)[1]}.ivy"
                 )
-                if content:
-                    target = f"{protocol}/{protocol}_stack/{protocol}_{key.split('_', 1)[1]}.ivy"
-                    files_to_generate.append(
-                        {
-                            "template": tpl_path,
-                            "target": target,
-                            "content": content,
-                        }
-                    )
+                entry = _scaffold_file(patterns_dir, tpl_path, target, fills)
+                if entry:
+                    files_to_generate.append(entry)
 
     elif pattern == "variants":
         tpl_path = templates.get("frame")
         if tpl_path:
-            content = _load_and_substitute(
-                os.path.join(patterns_dir, tpl_path),
-                protocol,
-                variant_names,
-                roles,
-            )
-            if content:
-                files_to_generate.append(
-                    {
-                        "template": tpl_path,
-                        "target": f"{protocol}/{protocol}_stack/{protocol}_message.ivy",
-                        "content": content,
-                    }
-                )
+            target = f"{protocol}/{protocol}_stack/{protocol}_message.ivy"
+            entry = _scaffold_file(patterns_dir, tpl_path, target, fills)
+            if entry:
+                files_to_generate.append(entry)
 
     elif pattern == "monitors":
         for key in ["before_after", "finalize", "export_weight"]:
             tpl_path = templates.get(key)
             if tpl_path:
-                content = _load_and_substitute(
-                    os.path.join(patterns_dir, tpl_path),
-                    protocol,
-                    variant_names,
-                    roles,
-                )
-                if content:
-                    suffix = key.replace("_", "_")
-                    files_to_generate.append(
-                        {
-                            "template": tpl_path,
-                            "target": f"{protocol}/{protocol}_entities/{protocol}_{suffix}.ivy",
-                            "content": content,
-                        }
-                    )
+                suffix = key.replace("_", "_")
+                target = f"{protocol}/{protocol}_entities/{protocol}_{suffix}.ivy"
+                entry = _scaffold_file(patterns_dir, tpl_path, target, fills)
+                if entry:
+                    files_to_generate.append(entry)
 
     elif pattern == "shim":
         transport = wire_format if wire_format in ("udp", "tcp") else "udp"
         tpl_path = templates.get(transport)
         if tpl_path:
-            content = _load_and_substitute(
-                os.path.join(patterns_dir, tpl_path),
-                protocol,
-                variant_names,
-                roles,
-            )
-            if content:
-                files_to_generate.append(
-                    {
-                        "template": tpl_path,
-                        "target": f"{protocol}/{protocol}_shims/{protocol}_shim.ivy",
-                        "content": content,
-                    }
-                )
+            target = f"{protocol}/{protocol}_shims/{protocol}_shim.ivy"
+            entry = _scaffold_file(patterns_dir, tpl_path, target, fills)
+            if entry:
+                files_to_generate.append(entry)
 
     elif pattern == "module":
         tpl_path = templates.get("parameterized")
         if tpl_path:
-            content = _load_and_substitute(
-                os.path.join(patterns_dir, tpl_path),
-                protocol,
-                variant_names,
-                roles,
-            )
-            if content:
-                files_to_generate.append(
-                    {
-                        "template": tpl_path,
-                        "target": f"{protocol}/{protocol}_stack/{protocol}_module.ivy",
-                        "content": content,
-                    }
-                )
+            target = f"{protocol}/{protocol}_stack/{protocol}_module.ivy"
+            entry = _scaffold_file(patterns_dir, tpl_path, target, fills)
+            if entry:
+                files_to_generate.append(entry)
 
     elif pattern == "entity":
         key = role_type
         tpl_path = templates.get(key)
         if tpl_path:
-            content = _load_and_substitute(
-                os.path.join(patterns_dir, tpl_path),
-                protocol,
-                variant_names,
-                roles,
-            )
-            if content:
-                files_to_generate.append(
-                    {
-                        "template": tpl_path,
-                        "target": f"{protocol}/{protocol}_stack/{protocol}_endpoint.ivy",
-                        "content": content,
-                    }
-                )
+            target = f"{protocol}/{protocol}_stack/{protocol}_endpoint.ivy"
+            entry = _scaffold_file(patterns_dir, tpl_path, target, fills)
+            if entry:
+                files_to_generate.append(entry)
 
     if not files_to_generate:
         return {
@@ -414,35 +371,74 @@ def _load_catalog(patterns_dir: str) -> Optional[dict]:
         return None
 
 
-def _load_and_substitute(
-    template_path: str,
-    protocol: str,
-    variant_names: List[str],
-    roles: List[str],
-) -> Optional[str]:
-    """Load a template file and perform placeholder substitution."""
+def _declared_placeholder(line: str) -> Optional[Tuple[str, str]]:
+    """Return the placeholder a template header line declares, and its text.
+
+    A declaration line reads ``#   {name}  - <description>``.
+    """
+    match = _DECLARATION_LINE.match(line)
+    if not match:
+        return None
+    return "{" + match.group(1) + "}", match.group(2).strip()
+
+
+def _substitute(text: str, fills: Dict[str, str]) -> str:
+    """Fill each placeholder *fills* names, leaving declaration lines as written."""
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if _declared_placeholder(line) is None:
+            lines[i] = _PLACEHOLDER.sub(
+                lambda m: fills.get(m.group(1), m.group(0)), line
+            )
+    return "\n".join(lines)
+
+
+def _unfilled_placeholders(text: str, fills: Dict[str, str]) -> List[Dict[str, Any]]:
+    """List the placeholders a template uses that *fills* does not name.
+
+    A use is a placeholder on any line but a declaration line. Each name comes
+    once, in first-use order, with the text of the first line declaring it, or
+    None when no line does.
+    """
+    declared: Dict[str, str] = {}
+    used: List[str] = []
+    for line in text.split("\n"):
+        declaration = _declared_placeholder(line)
+        if declaration is not None:
+            declared.setdefault(*declaration)
+            continue
+        for match in _PLACEHOLDER.finditer(line):
+            if match.group(1) not in fills and match.group(0) not in used:
+                used.append(match.group(0))
+    return [{"name": name, "description": declared.get(name)} for name in used]
+
+
+def _scaffold_file(
+    patterns_dir: str,
+    tpl_path: str,
+    target: str,
+    fills: Dict[str, str],
+) -> Optional[Dict[str, Any]]:
+    """Fill one template for a ``files`` entry; None when it is unreadable or empty.
+
+    The placeholders left unfilled are read from the template, not from the
+    filled content, where a filled ``{{role}}`` reads as a placeholder.
+    """
+    template_path = os.path.join(patterns_dir, tpl_path)
     if not os.path.isfile(template_path):
         return None
     try:
         with open(template_path, encoding="utf-8") as f:
-            content = f.read()
+            text = f.read()
     except OSError:
         return None
 
-    # Perform substitutions
-    content = content.replace("{prot}", protocol)
-    content = content.replace("{PROT}", protocol.upper())
-
-    if roles:
-        content = content.replace("{role}", roles[0])
-        content = content.replace("{role_a}", roles[0])
-        if len(roles) > 1:
-            content = content.replace("{role_b}", roles[1])
-
-    if variant_names:
-        content = content.replace("{variant_name}", variant_names[0])
-        # Replace variant list placeholders
-        for i, vn in enumerate(variant_names):
-            content = content.replace(f"{{variant_{i}}}", vn)
-
-    return content
+    content = _substitute(text, fills)
+    if not content:
+        return None
+    return {
+        "template": tpl_path,
+        "target": target,
+        "content": content,
+        "unfilled_placeholders": _unfilled_placeholders(text, fills),
+    }

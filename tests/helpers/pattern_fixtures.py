@@ -46,6 +46,29 @@ _CATALOG = """patterns:
   variants:
     templates:
       frame: variants/frame.ivy
+  entity:
+    templates:
+      symmetric: entities/symmetric.ivy
+"""
+
+# Its header declares five placeholders: {msg_type} is used nowhere, and the body
+# uses {role_b}, {variant_1} and {net_module}, which no line declares.
+# `{{role}}` is an enum of one element once {role} is filled.
+_SYMMETRIC_ENTITY_TEMPLATE = """#lang ivy1.7
+# Placeholders:
+#   {prot}          - protocol name
+#   {role}          - this endpoint's role
+#   {variant_name}  - the frame's name
+#   {id_type}       - identifier type for endpoints
+#   {msg_type}      - declared, used nowhere
+object {prot}_endpoint = {
+    type this = {{role}}
+    individual peer : {id_type}
+    individual other : {role_b}
+    action on_{variant_name}
+    action on_{variant_1}
+    action send(dst:{net_module})
+}
 """
 
 _TEMPLATES = {
@@ -56,6 +79,7 @@ _TEMPLATES = {
         "#lang ivy1.7\nobject {prot}_deser = {\n    action read\n}\n"
     ),
     "variants/frame.ivy": "#lang ivy1.7\nobject {prot}_frame = {}\n",
+    "entities/symmetric.ivy": _SYMMETRIC_ENTITY_TEMPLATE,
 }
 
 
@@ -128,6 +152,38 @@ def pattern_call(root: Path, mode: str) -> dict:
     if mode == "compare":
         write_protocol_file(root, "otherp", "otherp_mod.ivy", UNUSED_MODULE_SOURCE)
         args["reference_protocol"] = "otherp"
+    return args
+
+
+def entity_scaffold_call(
+    root: Path,
+    *,
+    roles: list[str] | None = None,
+    variant_names: list[str] | None = None,
+) -> dict:
+    """Write the fixture catalog for a scaffold call on its symmetric entity.
+
+    Args:
+        root: The workspace root.
+        roles: The call's ``roles``, left out when None; only the first fills
+            the template's ``{role}``.
+        variant_names: The call's ``variant_names``, left out when None; only
+            the first fills the template's ``{variant_name}``.
+
+    Returns:
+        The tool's arguments for that call.
+    """
+    write_pattern_templates(root)
+    args = {
+        "protocol": "linep",
+        "mode": "scaffold",
+        "pattern": "entity",
+        "role_type": "symmetric",
+    }
+    if roles is not None:
+        args["roles"] = roles
+    if variant_names is not None:
+        args["variant_names"] = variant_names
     return args
 
 

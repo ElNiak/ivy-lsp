@@ -13,6 +13,7 @@ from ivy_lsp.mcp.tools.formatters import (
 )
 from tests.helpers.mcp_helpers import get_mcp_app
 from tests.helpers.pattern_fixtures import (
+    entity_scaffold_call,
     pattern_call,
     rendered_text,
     write_protocol_file,
@@ -1621,3 +1622,37 @@ class TestPatternScaffoldFormatter:
         assert "**Dependencies**: none" in md
         assert "### `linep/linep_stack/linep_message.ivy`" in md
         assert "**Template**: `variants/frame.ivy`" in md
+
+    @pytest.mark.asyncio
+    async def test_each_file_names_its_unfilled_placeholders(self, tmp_path, caplog):
+        """Under the template line and before the code: a description where one is."""
+        md, _ = await _render_patterns(
+            tmp_path,
+            caplog,
+            entity_scaffold_call(tmp_path, roles=["peer"], variant_names=["hello"]),
+        )
+
+        assert (
+            "**Template**: `entities/symmetric.ivy`\n"
+            "**Unfilled placeholders**:\n"
+            "- `{id_type}`: identifier type for endpoints\n"
+            "- `{role_b}`\n"
+            "- `{variant_1}`\n"
+            "- `{net_module}`\n"
+            "```ivy\n"
+        ) in md
+
+    @pytest.mark.asyncio
+    async def test_a_file_with_every_placeholder_filled_says_none(
+        self, tmp_path, caplog
+    ):
+        md, _ = await _render_patterns(
+            tmp_path, caplog, pattern_call(tmp_path, "scaffold")
+        )
+
+        for template in ("serdes/binary_ser.ivy", "serdes/binary_deser.ivy"):
+            assert (
+                f"**Template**: `{template}`\n"
+                "**Unfilled placeholders**: none\n"
+                "```ivy\n"
+            ) in md

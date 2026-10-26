@@ -8,6 +8,7 @@ Covers:
 - Mode "check" routes to scaffold
 - Scaffold check: has_manifest reads the protocol's requirements manifests
 - Each mode's reply keys, and the description naming them
+- Scaffold: the template placeholders each file leaves unfilled
 """
 
 import json
@@ -16,7 +17,11 @@ import re
 import pytest
 
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
-from tests.helpers.pattern_fixtures import pattern_call, write_linep
+from tests.helpers.pattern_fixtures import (
+    entity_scaffold_call,
+    pattern_call,
+    write_linep,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -371,7 +376,7 @@ _REPLY_SHAPES = {
     ),
     "scaffold": (
         {"success", "protocol", "mode", "pattern", "files", "dependencies", "layer"},
-        {"files": {"template", "target", "content"}},
+        {"files": {"template", "target", "content", "unfilled_placeholders"}},
     ),
 }
 
@@ -481,3 +486,91 @@ class TestValidateMonitorMessage:
         assert messages == [
             "Exported action 'send' has no before, after or around monitor"
         ]
+
+
+# ---------------------------------------------------------------------------
+# Tests: scaffold names the template placeholders each file leaves unfilled
+# ---------------------------------------------------------------------------
+
+
+# tests.helpers.pattern_fixtures holds the template. Call A fills {role} and
+# {variant_name}; call C also passes a second role and a second variant name, which
+# fill nothing more; call B passes neither.
+_CALL_A = {"roles": ["peer"], "variant_names": ["hello"]}
+_CALL_C = {"roles": ["peer", "other"], "variant_names": ["hello", "bye"]}
+
+
+async def _scaffold_entity(tmp_path, **call) -> dict:
+    mcp = get_mcp_app(workspace_root=str(tmp_path))
+    result = await mcp.call_tool("ivy_patterns", entity_scaffold_call(tmp_path, **call))
+    data = json.loads(extract_text(result))
+    assert data["success"] is True, data
+    (generated,) = data["files"]
+    return generated
+
+
+class TestScaffoldUnfilledPlaceholders:
+    @pytest.mark.asyncio
+    async def test_a_filled_call_lists_the_rest_in_first_use_order(self, tmp_path):
+        generated = await _scaffold_entity(tmp_path, **_CALL_A)
+
+        assert generated["unfilled_placeholders"] == [
+            {"name": "{id_type}", "description": "identifier type for endpoints"},
+            {"name": "{role_b}", "description": None},
+            {"name": "{variant_1}", "description": None},
+            {"name": "{net_module}", "description": None},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_filled_role_inside_braces_is_not_listed(self, tmp_path):
+        # The filled `{{role}}` reads as the placeholder `{peer}`: the list comes
+        # from the template, not from the filled content.
+        generated = await _scaffold_entity(tmp_path, **_CALL_A)
+        names = [p["name"] for p in generated["unfilled_placeholders"]]
+
+        assert "type this = {peer}" in generated["content"]
+        assert "{peer}" not in names
+        assert names
+
+    @pytest.mark.asyncio
+    async def test_an_unfilled_call_lists_role_and_variant_name(self, tmp_path):
+        generated = await _scaffold_entity(tmp_path)
+
+        assert "type this = {{role}}" in generated["content"]
+        assert "action on_{variant_name}" in generated["content"]
+        assert generated["unfilled_placeholders"] == [
+            {"name": "{role}", "description": "this endpoint's role"},
+            {"name": "{id_type}", "description": "identifier type for endpoints"},
+            {"name": "{role_b}", "description": None},
+            {"name": "{variant_name}", "description": "the frame's name"},
+            {"name": "{variant_1}", "description": None},
+            {"name": "{net_module}", "description": None},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_only_the_first_role_and_variant_name_are_filled(self, tmp_path):
+        generated = await _scaffold_entity(tmp_path, **_CALL_C)
+        unfilled = generated["unfilled_placeholders"]
+
+        assert "individual other : {role_b}" in generated["content"]
+        assert "action on_{variant_1}" in generated["content"]
+        assert "action on_hello" in generated["content"]
+        assert {"name": "{role_b}", "description": None} in unfilled
+        assert {"name": "{variant_1}", "description": None} in unfilled
+
+    @pytest.mark.asyncio
+    async def test_declaration_lines_come_back_as_written(self, tmp_path):
+        generated = await _scaffold_entity(tmp_path, **_CALL_A)
+        declarations = [
+            "#   {prot}          - protocol name",
+            "#   {role}          - this endpoint's role",
+            "#   {variant_name}  - the frame's name",
+            "#   {id_type}       - identifier type for endpoints",
+            "#   {msg_type}      - declared, used nowhere",
+        ]
+
+        lines = generated["content"].splitlines()
+        assert [line for line in declarations if line not in lines] == []
+        names = [p["name"] for p in generated["unfilled_placeholders"]]
+        assert "{msg_type}" not in names
+        assert names

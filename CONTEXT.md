@@ -37,6 +37,12 @@ in for a protocol: Ivy source with placeholders such as `{prot}`, named `<name>_
 so that the indexer skips it. `pattern_catalog.yaml` in that folder names each pattern's templates.
 _Avoid_: template (it also names panther_ivy's Jinja command templates under `templates/<protocol>/`).
 
+**Template placeholder**:
+A `{name}` that a pattern template declares in its header, such as `{id_type}`; scaffold fills it from its call or
+leaves it in place and names it in its reply.
+_Avoid_: bare "placeholder" (it also names a non-numeric variant tag and panther_ivy's `@{service_name:ip:decimal}`
+network placeholders), "variable", "parameter" (scaffold's parameters fill placeholders; they are not placeholders).
+
 ### Running Ivy
 
 **Ivy run**:

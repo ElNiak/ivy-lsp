@@ -243,7 +243,7 @@ def register_pattern_tools(mcp: Any, ctx: Any) -> None:
         - validate: four checks on the detected patterns -> {success, protocol, summary, issues: [{severity, pattern, message, file, line, related}], issue_count}
         - compare: two protocols' counts (needs reference_protocol) -> {success, protocol_a, protocol_b, patterns: {<kind>: {count_a, count_b, delta, present_in_a, present_in_b}}}
         - check: 14-layer completeness -> {protocol, completeness_score (0-100), total_layers, present, missing, total_ivy_files, has_manifest, layers_present: [{layer, files}], layers_missing, suggestions: [{layer, priority, suggestion}]}
-        - scaffold: Ivy source from a pattern template -> {success, protocol, pattern, files: [{template, target, content}], dependencies, layer}
+        - scaffold: Ivy source from a pattern template -> {success, protocol, pattern, files: [{template, target, content, unfilled_placeholders: [{name, description}]}], dependencies, layer}
 
         summary counts the detected patterns by kind. A completed validate run is PASS; its issues carry the findings, by severity.
 
@@ -256,14 +256,13 @@ def register_pattern_tools(mcp: Any, ctx: Any) -> None:
                 "variants"). Required for mode="scaffold".
             reference_protocol: Protocol to compare against. Required for
                 mode="compare".
-            wire_format: Wire format for scaffold serdes: "binary" (default)
-                or "json". For shim pattern, use "udp" or "tcp".
-            role_type: Role type for scaffold entity: "asymmetric" (default)
-                or "symmetric".
-            variant_names: Optional list of variant/message type names
-                (scaffold mode).
-            roles: Optional list of role names, e.g., ["client", "server"]
-                (scaffold mode).
+            wire_format: Scaffold serdes: "binary" (default) or "json"; shim:
+                "udp" or "tcp".
+            role_type: Scaffold entity: "asymmetric" (default) or "symmetric".
+            variant_names: Scaffold: only the first fills {variant_name};
+                omitted, it stays unfilled.
+            roles: Scaffold: only the first fills {role}; omitted, it stays
+                unfilled.
         """
         logger.debug(
             "[ivy_patterns] workspace=%s, args=%r",
