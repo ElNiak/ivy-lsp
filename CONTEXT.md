@@ -273,6 +273,12 @@ open, a change, a save, the bulk pass, the deep index on a test entry point) or 
 that vouches for it. A coverage reply counts only analysed files and says when its scope holds others.
 _Avoid_: ready, loaded, filled.
 
+**Analysis tier**:
+One of an analysis's two steps on a file: Tier 1 reads the file's RFC tags from its comments, Tier 2 parses
+the file. A file is analysed through a tier once that step has run on the text the server last read.
+_Avoid_: tier as an index build counts it (parser 1, lexer 2, regular expressions 3, the order in which it
+reads a file's symbols).
+
 **Read-back**:
 An auditor's rendering, in prose, of what one tagged predicate literally asserts, made from the
 predicate with its comments masked and without seeing the requirement its tag names, for a human to

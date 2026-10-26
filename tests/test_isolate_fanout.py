@@ -59,6 +59,10 @@ class _FakeModel:
     def get_nodes_in_file(self, filepath: str) -> list:
         return self._nodes_by_file.get(filepath, [])
 
+    def get_nodes_by_type(self, node_type: type) -> list:
+        """Every file's nodes: each ``_Node`` stands in for a SymbolNode."""
+        return [node for nodes in self._nodes_by_file.values() for node in nodes]
+
 
 class _FakeMcp:
     """Captures the handlers ``register_verification_tools`` registers."""
@@ -319,12 +323,18 @@ _DEEP_INDEX_FINISHED = {
 }
 
 
-def _language_server_closure(tmp_path, isolates_by_file):
+def _language_server_closure(tmp_path, isolates_by_file, model_type=None):
     """A Language Server's sidecar context over an entry and the stack it includes.
 
     The server's semantic model declares *isolates_by_file* (keyed ``entry`` and
-    ``stack``); its analysis pipeline starts with nothing on record, and its
-    resolver discovers the two files under *tmp_path*.
+    ``stack``, and ``elsewhere``: a workspace file the entry does not include,
+    written only when that key is given); its analysis pipeline starts with
+    nothing on record, and its resolver discovers the files under *tmp_path*.
+
+    Args:
+        tmp_path: The workspace root.
+        isolates_by_file: Isolate names per file key.
+        model_type: The semantic model's class, ``_FakeModel`` by default.
 
     Returns:
         ``(ctx, pipeline, entry, stack)``, the paths as strings.
@@ -333,8 +343,13 @@ def _language_server_closure(tmp_path, isolates_by_file):
     stack = tmp_path / "stack.ivy"
     entry.write_text("#lang ivy1.7\ninclude stack\n")
     stack.write_text("#lang ivy1.7\n")
+    files = [("entry", entry), ("stack", stack)]
+    if "elsewhere" in isolates_by_file:
+        elsewhere = tmp_path / "elsewhere.ivy"
+        elsewhere.write_text("#lang ivy1.7\n")
+        files.append(("elsewhere", elsewhere))
     nodes_by_file = {}
-    for key, path in (("entry", entry), ("stack", stack)):
+    for key, path in files:
         nodes = [_Node(name, "isolate") for name in isolates_by_file.get(key, [])]
         nodes_by_file[str(path)] = nodes
         nodes_by_file[os.path.realpath(path)] = nodes
@@ -350,7 +365,7 @@ def _language_server_closure(tmp_path, isolates_by_file):
         _workspace_root=str(tmp_path),
         get_deep_index_progress=lambda: dict(_DEEP_INDEX_FINISHED),
     )
-    server._semantic_model = _FakeModel(nodes_by_file)
+    server._semantic_model = (model_type or _FakeModel)(nodes_by_file)
     server._workspace_context = None
     server.analysis_pipeline = pipeline
     ctx = ToolContext.from_lsp_server(server)
@@ -387,7 +402,14 @@ async def test_a_closure_member_not_analysed_through_tier_2_is_not_read(
 
 
 async def test_an_analysed_closure_that_declares_no_isolate_reads_empty(tmp_path):
-    ctx, pipeline, entry, stack = _language_server_closure(tmp_path, {})
+    """The model holds an isolate, in a file the entry does not include.
+
+    So the model is one whose rows can say "none here", and the closure's
+    empty rows are the answer: no isolate is declared by it.
+    """
+    ctx, pipeline, entry, stack = _language_server_closure(
+        tmp_path, {"elsewhere": ["iso_far"]}
+    )
     pipeline.mark_files_analyzed({entry, stack})
 
     names = await verification._detect_isolates(
@@ -509,20 +531,26 @@ _RECORD_UNREADABLE_REASON = (
     "the server could not tell whether it has analysed this file and its "
     "includes, so this file's isolates could not be read"
 )
+_NO_ISOLATE_ROW_REASON = (
+    "the server's semantic model holds no isolate of any file, so this "
+    "file's isolates could not be read"
+)
 
 
-async def _two_fan_outs(tmp_path, prepare):
+async def _two_fan_outs(tmp_path, prepare, isolates_by_file=None):
     """Run two cached fan-outs of the entry over a Language Server's context.
 
     *prepare* receives ``(ctx, pipeline, entry, stack)`` before the calls, to
     set what the server has analysed and how its model and record read.
+    The server's model declares *isolates_by_file*, as
+    ``_language_server_closure`` reads it: ``iso_a`` in the stack by default.
 
     Returns:
         ``(first, second, stub)``: the two replies and the ``ivy_check`` stub.
     """
-    ctx, pipeline, entry, stack = _language_server_closure(
-        tmp_path, {"stack": ["iso_a"]}
-    )
+    if isolates_by_file is None:
+        isolates_by_file = {"stack": ["iso_a"]}
+    ctx, pipeline, entry, stack = _language_server_closure(tmp_path, isolates_by_file)
     prepare(ctx, pipeline, entry, stack)
     mcp = _FakeMcp()
     verification.register_verification_tools(mcp, ctx)
@@ -573,10 +601,27 @@ async def test_a_fan_out_whose_record_cannot_be_read_says_so_and_is_not_kept(
     assert second["cached"] is False
 
 
+async def test_a_fan_out_over_a_model_with_no_isolate_row_says_so_and_is_not_kept(
+    tmp_path,
+):
+    """The cause passes once the model holds isolate rows, so no cache keeps it."""
+
+    def prepare(_ctx, pipeline, entry, stack):
+        pipeline.mark_files_analyzed({entry, stack})
+
+    first, second, stub = await _two_fan_outs(tmp_path, prepare, {})
+
+    assert first["fan_out"] is False
+    assert first["fan_out_skipped_reason"] == _NO_ISOLATE_ROW_REASON
+    assert stub.await_count == 2, "the degraded run was served from the cache"
+    assert second["cached"] is False
+    assert second["fan_out_skipped_reason"] == _NO_ISOLATE_ROW_REASON
+
+
 async def test_a_fan_out_over_an_unbuilt_model_says_so_and_is_kept(tmp_path):
     """An unbuilt model reads and caches as it always has.
 
-    This also shows the closure here is cacheable, so the two tests above
+    This also shows the closure here is cacheable, so the three tests above
     that see no cached reply are not vacuous.
     """
 
@@ -591,6 +636,115 @@ async def test_a_fan_out_over_an_unbuilt_model_says_so_and_is_kept(tmp_path):
     assert stub.await_count == 1
     assert second["cached"] is True
     assert second["fan_out_skipped_reason"] == _NOT_BUILT_REASON
+
+
+# ---------------------------------------------------------------------------
+# A Language Server whose semantic model holds no isolate row of any file
+# ---------------------------------------------------------------------------
+
+
+async def test_a_real_tier_2_analysis_writes_no_isolate_row_so_detection_says_so(
+    bgp_protocol_dir,
+):
+    """The tripwire: a Language Server's own analysis of a real module.
+
+    ``bgp_stack/bgp_header_message.ivy`` declares ``trusted isolate iso = this``.
+    The server's Tier 2 parses it with the Ivy parser and writes its action and
+    type rows, and no isolate row. So the server's model holds none, and
+    detection must say so rather than that the file declares none.
+
+    Once Tier 2 writes isolate rows this test goes red: the file is on Tier 2's
+    record, so detection reads its rows and finds ``iso``. The change that makes
+    Tier 2 write them removes the cause asserted here, its catalog rows and this
+    test.
+    """
+    # Imported here, so a missing Ivy parser fails this test rather than skip it.
+    from ivy_lsp.core.adapters.ast_enrichment_adapter import AstEnrichmentAdapter
+    from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+    path = os.path.join(bgp_protocol_dir, "bgp_stack", "bgp_header_message.ivy")
+    source = Path(path).read_text()
+    assert "isolate iso = this" in source
+    resolver = IncludeResolver(bgp_protocol_dir)
+    model = SemanticModel()
+    pipeline = AnalysisPipeline(
+        model=model,
+        parser_adapter=IvyParserWrapper(
+            resolve_callback=resolver.resolve,
+            stdlib_resolve_callback=resolver.resolve_stdlib,
+        ),
+        enrichment_adapter=AstEnrichmentAdapter(),
+        compiler_adapter=NullCompilerAdapter(),
+    )
+    pipeline.run_tier1(source, path)
+    pipeline.run_tier2(source, path)
+    server = MagicMock()
+    server._indexer = SimpleNamespace(
+        resolver=resolver,
+        _workspace_root=bgp_protocol_dir,
+        get_deep_index_progress=lambda: dict(_DEEP_INDEX_FINISHED),
+    )
+    server._semantic_model = model
+    server._workspace_context = None
+    server.analysis_pipeline = pipeline
+    ctx = ToolContext.from_lsp_server(server)
+
+    # The premise: Tier 2 ran on the file and wrote its rows.
+    assert ctx.read_analysis_record([path], 2)["unanalysed"] == []
+    assert any(
+        getattr(node, "kind", None) == "action"
+        for node in model.get_nodes_in_file(path)
+    )
+
+    detected = await verification._detect_isolates(ctx, path, IncludeClosure(mtimes={}))
+
+    assert getattr(detected, "reason", detected) == _NO_ISOLATE_ROW_REASON
+
+
+async def test_a_model_with_no_isolate_row_says_so_before_reading_the_record(
+    tmp_path,
+):
+    """No analysis would find an isolate in such a model, so none is promised.
+
+    The stack is not analysed through Tier 2, which used to answer the
+    not-analysed reason: a reason that says an analysis would help.
+    """
+    ctx, pipeline, entry, stack = _language_server_closure(tmp_path, {})
+    pipeline.mark_files_analyzed({entry})
+
+    detected = await verification._detect_isolates(
+        ctx, entry, IncludeClosure(mtimes={stack: 0.0})
+    )
+
+    assert getattr(detected, "reason", detected) == _NO_ISOLATE_ROW_REASON
+    assert detected is verification.IsolatesUnread.MODEL_HOLDS_NO_ISOLATE
+
+
+class _ModelWhoseKindsCannotBeRead(_FakeModel):
+    def get_nodes_by_type(self, node_type: type) -> list:
+        raise RuntimeError("kinds unreadable")
+
+
+async def test_a_model_whose_kinds_cannot_be_read_is_read_as_before(tmp_path, caplog):
+    """A failed probe claims nothing about the model, so detection goes on.
+
+    Here it reaches the analysis record, which names the stack unanalysed.
+    """
+    ctx, pipeline, entry, stack = _language_server_closure(
+        tmp_path, {}, model_type=_ModelWhoseKindsCannotBeRead
+    )
+    pipeline.mark_files_analyzed({entry})
+
+    with caplog.at_level(logging.WARNING, logger=verification.logger.name):
+        detected = await verification._detect_isolates(
+            ctx, entry, IncludeClosure(mtimes={stack: 0.0})
+        )
+
+    assert detected is verification.IsolatesUnread.NOT_ANALYSED
+    assert any(
+        rec.name == verification.logger.name and rec.levelno == logging.WARNING
+        for rec in caplog.records
+    ), [rec.getMessage() for rec in caplog.records]
 
 
 async def test_an_explicit_isolate_with_fan_out_runs_its_public_actions(tmp_path):

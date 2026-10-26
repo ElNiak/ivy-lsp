@@ -14,6 +14,7 @@ from typing import Annotated, Any, NamedTuple
 from pydantic import Field
 
 from ivy_lsp.core.environment import ivy_entry_importable
+from ivy_lsp.core.semantic.nodes import SymbolNode
 from ivy_lsp.core.verification import detect_isolates_for_file
 from ivy_lsp.core.verification import run_ivy_check as shared_ivy_check
 from ivy_lsp.core.verification import run_ivy_compile as shared_ivy_compile
@@ -476,8 +477,11 @@ class IsolatesUnread(Enum):
 
     A fan-out that degrades to a whole-file run says which cause applied in
     its ``fan_out_skipped_reason``. Only an unbuilt model's degraded run is
-    kept in the fan-out cache slot: the other two causes pass as the server
-    analyses its files, and a kept run would repeat a reason no longer true.
+    kept in the fan-out cache slot: the other three causes pass as the server
+    analyses its files or its model gains isolate rows, and a kept run would
+    repeat a reason no longer true. ``MODEL_HOLDS_NO_ISOLATE`` is a Language
+    Server's alone: while its semantic model holds no isolate row of any file,
+    a file's rows would read as declaring none whatever the file declares.
     ``RECORD_UNREADABLE`` covers a failed analysis-record read and a failed
     workspace-file discovery alike: either way the server could not tell
     which of the files it has analysed.
@@ -491,6 +495,11 @@ class IsolatesUnread(Enum):
     MODEL_NOT_BUILT = (
         "the semantic model is not built, so this file's isolates could not be read",
         True,
+    )
+    MODEL_HOLDS_NO_ISOLATE = (
+        "the server's semantic model holds no isolate of any file, so this "
+        "file's isolates could not be read",
+        False,
     )
     NOT_ANALYSED = (
         "the server has not analysed this file and its includes yet, so this "
@@ -507,6 +516,32 @@ class IsolatesUnread(Enum):
         """Keep the member's reply text and whether its degraded run is kept."""
         self.reason = reason
         self.degraded_run_cacheable = degraded_run_cacheable
+
+
+def _holds_an_isolate(model: Any) -> bool:
+    """Say whether the semantic model holds an isolate row of any file.
+
+    A model whose rows cannot be read this way is taken to hold one, so
+    detection goes on as it would without the question and claims nothing
+    from it.
+
+    Args:
+        model: The semantic model.
+
+    Returns:
+        True when any of its symbol rows is of kind ``isolate``, or when its
+        symbol rows could not be read.
+    """
+    try:
+        nodes = model.get_nodes_by_type(SymbolNode)
+    except Exception:  # an unread model must not fail the verify
+        logger.warning(
+            "[ivy_verify] the semantic model's symbol rows could not be read; "
+            "detecting isolates as if it held some",
+            exc_info=True,
+        )
+        return True
+    return any(getattr(node, "kind", None) == "isolate" for node in nodes)
 
 
 async def _detect_isolates(
@@ -526,6 +561,13 @@ async def _detect_isolates(
     declaring nothing. Only workspace files can hold detection off, since no
     pass analyses the standard library. A failed record read or a failed
     workspace-file discovery skips detection too.
+
+    On a Language Server, detection is also skipped while the server's model
+    holds no isolate row of any file: its analysis writes none yet, so a
+    file's rows would read as declaring no isolate whatever the file declares.
+    That check comes before the record's, since analysing more files would not
+    change its answer. The stdio MCP process, whose model is built whole, is
+    never asked it.
 
     "Already built" is what ``state == "ready"`` means: on the MCP wiring
     ``ctx.get_model`` is ``LazyAsyncBuilder.get``, and that performs the full
@@ -553,15 +595,16 @@ async def _detect_isolates(
         the model was read and this file's closure declares none; or the
         `IsolatesUnread` cause when nothing was read:
         ``MODEL_NOT_BUILT`` when the model is not built or could not be read
-        at all, ``NOT_ANALYSED`` when the file or a workspace file of its
-        closure is not analysed through Tier 2 yet (the model's rows for it
-        are empty), and ``RECORD_UNREADABLE`` when the analysis record could
-        not be read or the workspace files could not be discovered. Every
-        answer but a list of names leaves the caller to run the whole file,
-        never to verify nothing -- but they are different facts and the caller
-        says so differently. Collapsing them told the caller "this file
-        declares no isolate" whenever the model happened to be unbuilt, which
-        is a claim about the file that nothing had checked.
+        at all, ``MODEL_HOLDS_NO_ISOLATE`` when, on a Language Server, the
+        model holds no isolate row of any file, ``NOT_ANALYSED`` when the file
+        or a workspace file of its closure is not analysed through Tier 2 yet
+        (the model's rows for it are empty), and ``RECORD_UNREADABLE`` when the
+        analysis record could not be read or the workspace files could not be
+        discovered. Every answer but a list of names leaves the caller to run
+        the whole file, never to verify nothing -- but they are different
+        facts and the caller says so differently. Collapsing them told the
+        caller "this file declares no isolate" whenever the model happened to
+        be unbuilt, which is a claim about the file that nothing had checked.
     """
     try:
         if (ctx.get_model_status() or {}).get("state") != "ready":
@@ -573,6 +616,16 @@ async def _detect_isolates(
         return IsolatesUnread.MODEL_NOT_BUILT
     if model is None or not hasattr(model, "get_nodes_in_file"):
         return IsolatesUnread.MODEL_NOT_BUILT
+    # A context that holds its Language Server is the sidecar's; the stdio MCP
+    # process builds its model whole, so it is never asked.
+    if getattr(ctx, "_lsp_server_ref", None) is not None and not _holds_an_isolate(
+        model
+    ):
+        logger.debug(
+            "[ivy_verify] the semantic model holds no isolate row of any file; "
+            "skipping isolate detection"
+        )
+        return IsolatesUnread.MODEL_HOLDS_NO_ISOLATE
     # The record first: the stdio MCP process's names nothing unanalysed, so
     # it never walks the workspace. Of the files named, only workspace files
     # hold detection off; no pass analyses the standard library.
