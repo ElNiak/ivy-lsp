@@ -621,6 +621,27 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A live re-index of a file keeps the edges other files' rows start into the nodes it declares,
+  and re-wires the file's own requirements' `COVERS` edges. `RequirementGraph.remove_file` kept
+  an edge only when its source and its destination both survived, so an open, a save, the set-up
+  replay or an includer pass of a file dropped every other file's `CONSTRAINS` edge into an
+  action the file declares and every cross-file `WRITES` edge into its state variables, until
+  that other file was re-indexed: a `noMonitor` hint then fired on an action another file's
+  monitor constrains (bgp's `manual_stop` after a save of `bgp_fsm.ivy`), and the "written but
+  never guarded" warning went silent. No re-add wired `COVERS` edges either, so the file's own
+  requirements, and every test entry point the deep pass re-added, lost theirs, which
+  `ivy_search`'s RFC descriptions read on the sidecar route. An edge now goes with its source:
+  `remove_file` drops one only when its source is among the rows it removes, and the wiring
+  places a removed node again under its id. `add_file_requirements` wires the file's own
+  requirements' `COVERS` edges once manifests are loaded, and no other requirement's
+  (`wire_coverage_edges` takes the requirements to wire, every requirement when none are given);
+  during the scan no manifest is loaded yet, so it wires none there. No stored index changes: its
+  graph is built from requirements and test scopes alone. Tests: graph cases for another file's
+  `CONSTRAINS` and `WRITES` edges, a node two files declare, and the file's own `COVERS` edges and
+  their scope; an indexer invariant that a live re-index of unchanged content, through the file's
+  own pass and through the includer pass, on the lexer scan and after the deep pass, leaves the
+  edge set as it was; the removal test that pinned the old rule rewritten to the new one
+  (engine-landing 262).
 - The `noMonitor` quick fix writes its `after` monitor where the action's declaration ends, and
   names the action as the declaration's own scope writes it. It inserted the monitor on the line
   after the hint, which for an action whose body opens on its declaration line is inside that
