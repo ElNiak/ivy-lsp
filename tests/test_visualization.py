@@ -1778,8 +1778,9 @@ class TestHandleSmartSuggestions:
         ]
         assert hints == [
             "This looks like a variant/message definition file. Scaffold its monitors "
-            'and serdes with ivy_patterns(mode="scaffold", pattern="monitors") and '
-            'ivy_patterns(mode="scaffold", pattern="serdes").'
+            "and serdes with "
+            'ivy_patterns(mode="scaffold", protocol="<protocol>", pattern="monitors") '
+            'and ivy_patterns(mode="scaffold", protocol="<protocol>", pattern="serdes").'
         ]
 
     def test_a_same_named_file_in_another_directory_brings_no_suggestion(self):

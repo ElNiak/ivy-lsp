@@ -185,8 +185,9 @@ def handle_smart_suggestions(server: IvyServerProtocol, params: dict) -> dict:
                             "message": (
                                 "This looks like a variant/message definition file. "
                                 "Scaffold its monitors and serdes with "
-                                'ivy_patterns(mode="scaffold", pattern="monitors") and '
-                                'ivy_patterns(mode="scaffold", pattern="serdes").'
+                                'ivy_patterns(mode="scaffold", protocol="<protocol>", '
+                                'pattern="monitors") and ivy_patterns(mode="scaffold", '
+                                'protocol="<protocol>", pattern="serdes").'
                             ),
                             "priority": "low",
                         }
