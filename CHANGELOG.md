@@ -666,6 +666,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_verify(fan_out=True)` on a Language Server no longer says that a file declares no isolate
+  when the server's semantic model simply holds none. A Language Server's analysis writes action,
+  type and RFC-tag rows but no isolate row, so on that route a file analysed through Tier 2 read as
+  declaring nothing: `fan_out_skipped_reason` was "no isolate is declared by this file or its
+  includes" for a file that declares one (`bgp_stack/bgp_header_message.ivy`'s `iso`, for
+  example), and that whole-file run was cached and served again; a closure with a file not yet
+  analysed answered the not-analysed reason, promising an analysis that would find nothing. Now,
+  on a Language Server only, a semantic model that holds no isolate row of any file answers
+  "the server's semantic model holds no isolate of any file, so this file's isolates could not be
+  read", after the not-built check and before the analysis record is read, and its whole-file run
+  is not cached. The stdio MCP process, whose model is built whole, never answers it. A model
+  whose symbol rows cannot be read is logged and detection goes on as before. `CONTEXT.md` gains
+  **Analysis tier**.
 - Hover reads a declaration's statement once, whichever reading made its row. The lexer scan
   gives every row the source line its declaration starts on as its detail, and hover wrote a
   keyword and the row's name before that line, so the name came twice: `type c c = {red, blue}`,
