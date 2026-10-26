@@ -658,6 +658,30 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_coverage` answers a protocol none of whose requirements manifests lists a requirement as
+  having none to cover. On such a protocol (it resolves, its folder exists under
+  `protocol-testing/`, and it has no manifest or its manifests list none), `stats` answered
+  VACUOUS `no_evidence`, "no requirement has a non-trivial assertion", or INCOMPLETE
+  `index_unknown`, though there was no requirement at all; it warned that coverage "cannot be
+  computed", looked up a read-back index that could not help, and stored a zero baseline that
+  `diff` never reads. `matrix` read the semantic model's requirement nodes, which in a model merged
+  over several protocol folders are every protocol's, so the stdio process listed 175 rows (bgp's,
+  quic's and minip's) whatever `protocol` named; and `gaps` fell back to the whole requirement
+  graph, listing other protocols' requirements as the protocol's gaps. Now `stats`, for the whole
+  model or a scope whose files carry RFC tags, answers VACUOUS `no_obligations` with the detail
+  "<the folder's requirements-manifest reading>, so there is no requirement to cover: this is a
+  fact about the protocol, not about coverage", ahead of the analysis window and the index's
+  freshness, with no "cannot be computed" warning, no judged-coverage lookup (`judged` and
+  `unjudged` 0) and no baseline; an analysed scope with no RFC tag is still VACUOUS `empty_scope`,
+  and a scope in the window with no tag analysed yet still INCOMPLETE `still_computing`. `matrix`
+  counts the resolved protocol's own manifests on every protocol and, on such a protocol, answers
+  the outcome `stats` answers for the same call over an empty matrix. `gaps` never falls back to the
+  requirement graph for a resolved protocol: on such a protocol it lists no RFC requirement,
+  carries the detail as a warning and keeps its own outcome, INCOMPLETE `still_computing` in the
+  window. `compute_coverage_outcome` gains the `no_obligations` branch, read from a
+  `no_requirement_detail` its callers pass, and `outcome.py`'s self-hash moves with it. A
+  `protocol` that names no folder is unchanged. `CONTEXT.md`'s **Coverage baseline** says such a
+  run sets none.
 - A tool call that needs the semantic model or the requirement graph waits at most 5 s for its
   build after the stored-index load, as it already did during the load, then answers not ready
   while the build runs on. After the load, the call that started a model or graph build waited
