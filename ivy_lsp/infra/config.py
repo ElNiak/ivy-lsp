@@ -76,6 +76,7 @@ _BOOTSTRAP_ENV = {
     "workspace_root": "IVY_WORKSPACE_ROOT",
     "workspace_hint": "IVY_LSP_WORKSPACE_HINT",
     "log_level": "IVY_LSP_LOG_LEVEL",
+    "profile": "IVY_LSP_PROFILE",
     "log_file": "IVY_LSP_LOG_FILE",
     "log_max_bytes": "IVY_LSP_LOG_MAX_BYTES",
     "log_backup_count": "IVY_LSP_LOG_BACKUP_COUNT",
@@ -192,6 +193,8 @@ _KEYS: tuple[_Key, ...] = (
     _Key("debug_log", "bool", "IVY_LSP_DEBUG_LOG", False),
     _Key("debug_log_path", "opt_str", "IVY_LSP_DEBUG_LOG_PATH"),
     _Key("trace_all_functions", "bool", "IVY_LSP_TRACE_ALL_FUNCTIONS", False),
+    # A profiled run's tool; see ``ivy_lsp.infra.observability.profile``.
+    _Key("profile", "opt_str", "IVY_LSP_PROFILE", bootstrap=True),
     # Parsing tier override (0 = auto, 1/2/3 = force specific tier)
     _Key("force_tier", "int", "IVY_LSP_FORCE_TIER", 0),
     # Session observability
@@ -446,6 +449,11 @@ class ServerConfig:
     debug_log: bool = False
     debug_log_path: str | None = None
     trace_all_functions: bool = False
+    # The tool a profiled run starts in every engine process (``yappi``,
+    # ``yappi-cpu``, ``memray`` or ``memray-native``); None is off. Read only
+    # from the environment, as the spawn children read it (ivy-lsp-performance
+    # ticket 13, ruling P2); a server refuses to start on a value it cannot run.
+    profile: str | None = None
 
     # Parsing tier override (0 = auto, 1/2/3 = force specific tier)
     force_tier: int = 0

@@ -35,6 +35,12 @@ full = []
 # mcp 2 removed mcp.server.fastmcp, which the engine imports. Keep the upper
 # bound until the engine uses mcp 2's interface.
 mcp = ["mcp>=1.26.0,<2", "anyio>=4.13.0", "docker>=7.0", "pyyaml>=6.0", "uvicorn>=0.30"]
+# The tools IVY_LSP_PROFILE starts in a profiled run (ivy-lsp-performance
+# tickets 05 and 13): the record of the pins. Lab-only: never installed into
+# .venv-3.11; a lab run installs these with --no-deps into a folder it puts on
+# PYTHONPATH, with the three packages memray imports when it loads and
+# .venv-3.11 lacks: rich==15.0.0, markdown-it-py==4.2.0 and mdurl==0.1.2.
+profile = ["yappi==1.7.6", "memray==1.20.0"]
 dev = [
     "pytest",
     "pytest-asyncio",

@@ -28,6 +28,12 @@ from ivy_lsp.infra.observability import (
     enable_package_instrumentation,
     log_phase,
 )
+from ivy_lsp.infra.observability.profile import (
+    PROFILE_ENV,
+    ProfileRefused,
+    save_active,
+    start_server_profile,
+)
 from ivy_lsp.infra.utils.async_subprocess import (
     kill_all_registered,
     kill_multiprocessing_children,
@@ -229,6 +235,10 @@ def _cleanup_and_exit(actions: list[Callable[[], Any]], exit_code: int) -> None:
     (``end_cleanly``) ends through here too, with that list followed by its
     own actions; only its last one logs.
 
+    A profiled run's profile is saved in that ``finally``, after everything it
+    should cover and just before ``os._exit``, which it can never prevent
+    (ivy-lsp-performance ticket 13).
+
     Args:
         actions: Zero-argument callables run in order: the removals of the
             PID file and the sidecar's port files, which ``_main_impl`` keeps
@@ -242,7 +252,10 @@ def _cleanup_and_exit(actions: list[Callable[[], Any]], exit_code: int) -> None:
         for action in actions:
             action()
     finally:
-        os._exit(exit_code)
+        try:
+            save_active()
+        finally:
+            os._exit(exit_code)
 
 
 # The longest the clean end waits for one logging handler's lock. Nothing is
@@ -600,6 +613,27 @@ def _main_impl(startup_t0: float) -> None:
                 "modules_scanned": summary.get("modules", 0),
                 "wrapped_callables": summary.get("wrapped", 0),
             },
+            level=logging.INFO,
+        )
+
+    # A profiled run's tool (ivy-lsp-performance ticket 13), started before the
+    # watchdog, the sidecar and every worker, so it covers them; a value this
+    # server cannot run stops it here (ticket 05, ruling R12).
+    try:
+        profile_path = start_server_profile(cfg.profile, resolved_log_path)
+    except ProfileRefused as exc:
+        log.critical("[PROFILE] %s The server does not start.", exc)
+        sys.exit(1)
+    if profile_path is not None:
+        log_phase(
+            log,
+            category=LogCategory.MILESTONE,
+            phase="startup",
+            message=(
+                f"Profiling with {os.environ[PROFILE_ENV]}; the profile goes to "
+                f"{profile_path}"
+            ),
+            data={"profile": os.environ[PROFILE_ENV], "path": profile_path},
             level=logging.INFO,
         )
 

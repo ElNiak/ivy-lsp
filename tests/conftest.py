@@ -9,6 +9,7 @@ import pytest
 
 from ivy_lsp.core import environment as ivy_environment
 from ivy_lsp.infra.config import reset_config
+from ivy_lsp.infra.observability import profile
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +34,28 @@ def _reset_ivy_install_record(monkeypatch):
     next.
     """
     monkeypatch.setattr(ivy_environment, "_recorded_install", None)
+
+
+@pytest.fixture(autouse=True)
+def _no_profile_switch():
+    """Start every test with no running profile and no profile variables.
+
+    A server start exports ``IVY_LSP_PROFILE_STEM`` into ``os.environ`` and
+    keeps its profile in a process-global (ivy-lsp-performance ticket 13).
+    ``monkeypatch.delenv`` records nothing for an absent variable, so it would
+    not undo a later write: the variables are removed here before and after
+    the test, and a value the shell had is put back.
+    """
+    names = (profile.PROFILE_ENV, profile.STEM_ENV)
+    inherited = {name: os.environ.pop(name, None) for name in names}
+    profile.reset_active()
+    yield
+    profile.reset_active()
+    for name in names:
+        os.environ.pop(name, None)
+        value = inherited[name]
+        if value is not None:
+            os.environ[name] = value
 
 
 @pytest.fixture(autouse=True)

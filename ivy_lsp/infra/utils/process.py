@@ -31,6 +31,17 @@ def _wait_for_parent_exit() -> bool:
     return True
 
 
+def _save_profile() -> None:
+    """Save this worker's profile, if a profiled run started one, before ``os._exit``.
+
+    ``save_active`` never raises; it is imported here, not at module top, for
+    the reason ``worker_init`` gives (ivy-lsp-performance ticket 13).
+    """
+    from ivy_lsp.infra.observability.profile import save_active
+
+    save_active()
+
+
 def exit_when_parent_dies(
     wait_for_parent_exit: Callable[[], bool] = _wait_for_parent_exit,
     exit_: Callable[[int], None] = os._exit,
@@ -60,6 +71,7 @@ def exit_when_parent_dies(
 
     def _watch() -> None:
         if wait_for_parent_exit():
+            _save_profile()
             exit_(0)
 
     thread = threading.Thread(
@@ -115,6 +127,19 @@ def worker_init(parent_sys_path: list[str], canonical_root: str | None = None) -
             "Index worker could not record its Ivy install (canonical_root=%s): "
             "%s: %s",
             canonical_root,
+            type(exc).__name__,
+            exc,
+        )
+
+    try:
+        # A profiled server's tool, in this worker too (ivy-lsp-performance
+        # ticket 13); imported here for the reason above.
+        from ivy_lsp.infra.observability.profile import start_child_profile
+
+        start_child_profile()
+    except Exception as exc:
+        logger.warning(
+            "Index worker could not start its profile: %s: %s",
             type(exc).__name__,
             exc,
         )

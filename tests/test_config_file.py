@@ -310,6 +310,9 @@ _BOOTSTRAP = [
     ("log_file", "IVY_LSP_LOG_FILE", "/elsewhere/ivy.log"),
     ("log_max_bytes", "IVY_LSP_LOG_MAX_BYTES", "12345"),
     ("log_backup_count", "IVY_LSP_LOG_BACKUP_COUNT", "9"),
+    # A profiled run's switch (ivy-lsp-performance ticket 13, ruling P2): a
+    # file line would profile, or under R12 refuse, every server it reaches.
+    ("profile", "IVY_LSP_PROFILE", "yappi"),
 ]
 
 

@@ -1338,7 +1338,15 @@ def _worker_entry(
     *canonical_root* defaults to None because the spawned child imports this
     function from the working tree while a running parent, loaded before the
     parameter existed, passes only the five arguments before it.
+
+    A profiled server's tool runs in this compile's process too, and its
+    profile is saved when the compile ends (ivy-lsp-performance ticket 13).
     """
     from ivy_lsp.core.compilation.worker import compiler_worker
+    from ivy_lsp.infra.observability.profile import save_active, start_child_profile
 
-    compiler_worker(source, filename, result_conn, cwd, scratch_dir, canonical_root)
+    start_child_profile()
+    try:
+        compiler_worker(source, filename, result_conn, cwd, scratch_dir, canonical_root)
+    finally:
+        save_active()
