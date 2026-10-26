@@ -16,6 +16,14 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- `ivy_index`'s refusal of a fast build over a full-parse (`ast`) index names no override. It
+  ended "or pass allow_tier_downgrade to overwrite", a parameter the MCP tool does not take and
+  one the plugin tells an agent never to reach for; on the command line the flag is
+  `--allow-tier-downgrade`, and it stays in `--help`. The refusal and its log line now say what
+  the fast build would replace, that nothing was written (the refusal), and to re-run without
+  `fast`. Through the MCP tool, each refused protocol's error, and so the outcome's detail, then
+  names the full build in a shell, which no call timeout limits: the server's own interpreter
+  running `-m ivy_lsp index` on the protocol's absolute directory, quoted so it runs as written.
 - The readers of RFC tags speak only of RFC tags. `ivy_coverage`'s `stats` and `matrix` warn "The
   semantic model holds no RFC tag for this scope, so no requirement is credited." where they said
   "Semantic model contains no RFC annotations. Run ivy_index to build the workspace index and
