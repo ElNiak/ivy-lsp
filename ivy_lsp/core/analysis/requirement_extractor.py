@@ -214,6 +214,8 @@ def _process_decl(
     if m:
         base_name = m.group(1)
         mixin_kind = m.group(2)  # "before", "after", "around", or "implement"
+        # The mixer's own name serves only when no MixinDecl maps it: Ivy
+        # writes it with the target's dots turned to underscores.
         monitor_action = mixin_map.get(action_name, base_name)
     else:
         mixin_kind = "direct"
@@ -527,8 +529,10 @@ def _build_mixin_map(ast_obj: Any, filepath: Optional[str] = None) -> Dict[str, 
     """Map mangled mixer names to mixee (monitored action) names.
 
     Scans ``MixinDecl`` entries in ``ast.decls``.  Each ``MixinDecl``
-    contains a ``MixinBeforeDef`` or ``MixinAfterDef`` linking the
-    mixer action to the mixee action.
+    contains a ``MixinBeforeDef``, ``MixinAfterDef`` or
+    ``MixinImplementDef`` linking the mixer action to the mixee action.
+    Ivy's ``mixer()`` and ``mixee()`` are methods; ``mixee()`` is the
+    target's fully qualified declared name, resolved as Ivy resolves it.
 
     Declarations originating from included files are skipped so that
     mixin mappings from library files do not leak into the test file's
@@ -546,18 +550,9 @@ def _build_mixin_map(ast_obj: Any, filepath: Optional[str] = None) -> Dict[str, 
             continue
 
         try:
-            mixin_def = decl.args[0]  # MixinBeforeDef or MixinAfterDef
-            mixer = getattr(mixin_def, "mixer", None)
-            mixee = getattr(mixin_def, "mixee", None)
-
-            if mixer is None or mixee is None:
-                # Try args: args[0] = mixer, args[1] = mixee
-                if hasattr(mixin_def, "args") and len(mixin_def.args) >= 2:
-                    mixer = mixin_def.args[0]
-                    mixee = mixin_def.args[1]
-
-            mixer_name = _atom_to_name(mixer)
-            mixee_name = _atom_to_name(mixee)
+            mixin_def = decl.args[0]
+            mixer_name = mixin_def.mixer()
+            mixee_name = mixin_def.mixee()
 
             if mixer_name and mixee_name:
                 mixin_map[mixer_name] = mixee_name

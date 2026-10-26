@@ -227,7 +227,7 @@ class TestExtractRequirementsFullBeforeBlock:
         assert req.kind == "require"
         assert req.file == "mixin_test.ivy"
         assert req.mixin_kind == "before"
-        assert "foo.step" in req.monitor_action or "foo" in req.monitor_action
+        assert req.monitor_action == "foo.step"
 
 
 @requires_ivy
@@ -258,6 +258,7 @@ class TestExtractRequirementsFullAfterBlock:
         assert ens.kind == "ensure"
         assert ens.file == "mixin_test.ivy"
         assert ens.mixin_kind == "after"
+        assert ens.monitor_action == "foo.step"
 
 
 @requires_ivy
@@ -478,6 +479,9 @@ class TestExtractRequirementsFullNone:
 # label with the path of the object it sits in. A stored requirement carries
 # neither number. ``vector[t]`` instantiates ``collections``' vector at its use,
 # which is how ``quic_packet.ivy``'s ``vector[tls.extension]`` gets its monitors.
+# Those monitors sit in the vector's ``spec`` object and name the vector's own
+# actions, so a requirement's target is the declared action (``vector[t].set``),
+# never the monitor's own path (``vector[t].spec.set``).
 
 _VECTOR_SOURCE = """\
 #lang ivy1.7
@@ -534,19 +538,19 @@ def _vector_requirements():
 
 @requires_ivy
 class TestInstancePrefixedMonitorTarget:
-    """A monitor of ``vector[t]``'s spec names its target with the target's brackets."""
+    """A monitor in ``vector[t]``'s spec names the declared action, brackets kept."""
 
     def test_the_target_keeps_its_brackets_and_loses_the_counter(self):
         assert {r.monitor_action for r in _vector_requirements()} == {
-            "vector[t].domain.spec.next",
-            "vector[t].domain.spec.prev",
-            "vector[t].spec.empty",
-            "vector[t].spec.create",
-            "vector[t].spec.set",
-            "vector[t].spec.get",
-            "vector[t].spec.size",
-            "vector[t].spec.resize",
-            "vector[t].spec.append",
+            "vector[t].domain.next",
+            "vector[t].domain.prev",
+            "vector[t].empty",
+            "vector[t].create",
+            "vector[t].set",
+            "vector[t].get",
+            "vector[t].size",
+            "vector[t].resize",
+            "vector[t].append",
         }
 
     def test_each_requirement_carries_its_monitors_kind(self):
@@ -555,10 +559,10 @@ class TestInstancePrefixedMonitorTarget:
         reqs = _vector_requirements()
         assert Counter(r.mixin_kind for r in reqs) == {"after": 16, "before": 4}
         assert {r.monitor_action for r in reqs if r.mixin_kind == "before"} == {
-            "vector[t].domain.spec.prev",
-            "vector[t].spec.create",
-            "vector[t].spec.set",
-            "vector[t].spec.get",
+            "vector[t].domain.prev",
+            "vector[t].create",
+            "vector[t].set",
+            "vector[t].get",
         }
 
     def test_their_texts_keep_no_counter_label(self):

@@ -150,11 +150,20 @@ def _make_requirement_action(kind: str, formula: str = "true") -> Any:
 
 
 class _MockMixin:
-    """Mimics an Ivy mixin (generic / around)."""
+    """Mimics an Ivy mixin (generic / around).
+
+    As on Ivy's ``MixinDef``, ``args`` holds the mixer's and the mixee's atoms,
+    and ``mixer()`` and ``mixee()`` are methods returning their names.
+    """
 
     def __init__(self, mixer: str, mixee: str):
-        self.args = [_ns(relname=mixer)]
-        self.mixee = _ns(relname=mixee)
+        self.args = [_ns(relname=mixer), _ns(relname=mixee)]
+
+    def mixer(self) -> str:
+        return self.args[0].relname
+
+    def mixee(self) -> str:
+        return self.args[1].relname
 
 
 class MixinBeforeDef(_MockMixin):
@@ -670,6 +679,35 @@ class TestExtractMixins:
         mixins = ir.mixins["server.step"]
         assert len(mixins) == 1
         assert mixins[0].kind == "around"
+
+    def test_a_real_ivy_mixin_names_its_target(self):
+        """Ivy's own MixinDef gives the target's declared name, not a method's repr."""
+        ia = pytest.importorskip("ivy.ivy_ast")
+        from ivy_lsp.core.compilation.extractor import extract_compiled_module_ir
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+        source = (
+            "#lang ivy1.7\n\ntype t\n\nobject foo = {\n    action step(x:t)\n}\n\n"
+            "before foo.step {\n    require x ~= x;\n}\n\n"
+            "after foo.step {\n    ensure true;\n}\n"
+        )
+        result = IvyParserWrapper().parse(source, "real_mixin.ivy")
+        assert result.success, f"Parse failed: {result.errors}"
+        # Ivy's compiler files each mixin under its mixee atom's name.
+        filed: Dict[str, List[Any]] = {}
+        for decl in result.ast.decls:
+            if isinstance(decl, ia.MixinDecl):
+                mixin = decl.args[0]
+                filed.setdefault(mixin.args[1].relname, []).append(mixin)
+        sig = _make_mock_sig()
+        mod = _make_mock_module(sig=sig, mixins=filed)
+
+        ir = extract_compiled_module_ir(mod, sig, "real_mixin.ivy", 0.1)
+
+        assert [(m.mixee, m.kind) for m in ir.mixins["foo.step"]] == [
+            ("foo.step", "before"),
+            ("foo.step", "after"),
+        ]
 
 
 class TestExtractIsolates:

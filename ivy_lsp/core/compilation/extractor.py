@@ -441,7 +441,7 @@ def _extract_mixins(
         ir_list: List[MixinIR] = []
         for mixin_obj in mixin_list or []:
             try:
-                ir_list.append(_mixin_to_ir(str(mixee_name), mixin_obj))
+                ir_list.append(_mixin_to_ir(mixin_obj))
             except Exception:
                 logger.debug(
                     "Failed to extract mixin for %s", mixee_name, exc_info=True
@@ -452,7 +452,7 @@ def _extract_mixins(
     return result
 
 
-def _mixin_to_ir(mixee_name: str, mixin_obj: Any) -> MixinIR:
+def _mixin_to_ir(mixin_obj: Any) -> MixinIR:
     """Convert a single Ivy mixin object to ``MixinIR``."""
     # mixer name: args[0].relname
     args = getattr(mixin_obj, "args", []) or []
@@ -461,12 +461,9 @@ def _mixin_to_ir(mixee_name: str, mixin_obj: Any) -> MixinIR:
     else:
         mixer = ""
 
-    # mixee name: from the mixin_obj.mixee.relname or use the dict key
-    mixee_obj = getattr(mixin_obj, "mixee", None)
-    if mixee_obj is not None:
-        mixee = str(getattr(mixee_obj, "relname", mixee_obj))
-    else:
-        mixee = mixee_name
+    # mixee name: Ivy's MixinDef.mixee() is a method returning the target's
+    # fully qualified declared name (the key Ivy's compiler files it under).
+    mixee = mixin_obj.mixee()
 
     # Detect kind from the Ivy AST class type (MixinAfterDef, MixinBeforeDef).
     type_name = type(mixin_obj).__name__

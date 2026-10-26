@@ -101,7 +101,12 @@ TIER_UNKNOWN = "unknown"
 # its declaring row and its export's or import's row, each named by the action,
 # and a dotted export or import its whole or nested name; a row stored at 8
 # could name the keyword ``action`` or a dotted name's first part.
-INDEX_FORMAT_VERSION = 9
+# 10: a monitor's requirement names the action it constrains by that action's
+# declared, fully qualified name; a requirement stored at 9 by the parser could
+# name a dotted target with its dots turned to underscores, or a monitor
+# written inside an object by the monitor's own path (``x.spec.next`` for
+# ``x.next``).
+INDEX_FORMAT_VERSION = 10
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names
