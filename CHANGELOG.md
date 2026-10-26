@@ -621,6 +621,27 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A tool call that needs the semantic model or the requirement graph waits at most 5 s for its
+  build after the stored-index load, as it already did during the load, then answers not ready
+  while the build runs on. After the load, the call that started a model or graph build waited
+  for it to land or for the tool's timeout: on quic and apt, whose rebuild from source files
+  takes ten minutes or more, `ivy_coverage`'s starter held one of the four tool slots for its
+  whole 120 s budget and answered INCOMPLETE `timeout`, which does not say the build goes on.
+  Now `ivy_coverage` (its model and its graph reads), `ivy_search`, `ivy_analysis`,
+  `ivy_model_info`'s redirect, `ivy_diagnostics`' coverage layer and the visualization proxy
+  behind `ivy_visualize`, `ivy_quality` and `ivy_coverage`'s gaps each request the build, wait at
+  most `STORED_INDEX_LOAD_WAIT_SECONDS` for the build they start or find running, and answer
+  through their existing not-ready reply, `ivy_coverage` with INCOMPLETE `still_computing`; a
+  build that lands inside the bound is answered in the same call. `ivy_coverage` that finds a
+  model build already running still answers at once; a graph reader that finds a graph build
+  running now waits on it up to the bound, where it answered at once before, and the proxy's
+  further 15 s wait is gone. The start-up pre-warm still waits for its builds. A Language Server's
+  sidecar answers at once with the server's own model and graph, and its tool context now answers
+  `get_model_or_none`, which it never wired. The tool context's unbounded `get_req_graph` is
+  replaced by `get_req_graph_or_none`, and tools read the graph through
+  `get_req_graph_within_build_wait`. The building note no longer says "2-4 minutes on first use":
+  a protocol without a usable stored index is rebuilt from its source files, in seconds for a
+  small protocol and in more than ten minutes for the largest.
 - A live re-index of a file keeps the edges other files' rows start into the nodes it declares,
   and re-wires the file's own requirements' `COVERS` edges. `RequirementGraph.remove_file` kept
   an edge only when its source and its destination both survived, so an open, a save, the set-up
