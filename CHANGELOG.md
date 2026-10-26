@@ -666,6 +666,26 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- Hover reads a declaration's statement once, whichever reading made its row. The lexer scan
+  gives every row the source line its declaration starts on as its detail, and hover wrote a
+  keyword and the row's name before that line, so the name came twice: `type c c = {red, blue}`,
+  `object o o = {`, `instance i i : m`, `action o.c after o.c {`; Ivy's parser's monitor,
+  `implement` and attribute rows read `action c after o.c` and `attribute n attribute n = v`. Now
+  a row whose detail states its declaration (past `trusted`, `explicit`, `temporal` and
+  `unprovable`, a keyword followed by the row's name, a dotted path ending in it, or its
+  `[label]`) reads that statement: `type c = {red, blue}`, `object o`, `instance i : m`,
+  `after o.c`, `implement o.c`, `attribute n = v`, `trusted isolate iso = this`. The statement
+  ends before a `#` comment; an object's, module's, isolate's, action's, monitor's or
+  `implement`'s statement ends before its body's `{` (`object quic_frame = { ...` reads
+  `object quic_frame`, `object fildes = {}` reads `object fildes`), and any other kind drops only
+  a trailing `{` or `= {`, so an enum keeps its braces and `type s = struct {` reads
+  `type s = struct`; a declaration that continues on the next line reads its first line followed
+  by ` …`, and a continued action reads from its name on (`action show(src:t, …`, never `export`
+  or `import`). Ivy's parser reads an `around` as a `before` half and an `after` half, so its two
+  rows read `before o.c` and `after o.c`. A one-line action, an export or import, every other row
+  of Ivy's parser and every row of the regular-expression scan read as before. The lexer scan's
+  details, the stored index and every other reader of a detail are unchanged. `CONTEXT.md` gains
+  **Lexer scan**.
 - The RFC parser reads a section heading only at column 0, makes an appendix a section, and ends a
   section at the back-matter heading after it. It matched each heading on the stripped line, so an
   indented numbered list item or a table-of-contents line became a section, and a filter that kept
