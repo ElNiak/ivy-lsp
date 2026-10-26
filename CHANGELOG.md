@@ -479,6 +479,18 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Added
 
+- A profiled run's switch, `IVY_LSP_PROFILE`, read only from the environment: `yappi`
+  (the wall clock), `yappi-cpu`, `memray` or `memray-native` starts that tool in the MCP
+  process (`--mcp`) and the Language Server, every thread included, and in their spawn
+  children (the index pools' workers and each compile worker). A profile is written beside
+  its process's log and named after it (`<log stem>.yappi-wall.pstat`, `.yappi-cpu.pstat`
+  or `.memray.bin`; a child adds `.child-<pid>`), just before the server's `os._exit` and
+  at a normal end; a yappi-profiled child also saves every 30 s, through a temporary file,
+  because the server kills its children at exit. A value the server does not know, or a
+  tool it cannot import or start, stops the server at its start with one CRITICAL line; a
+  child that cannot start the tool warns once and runs unprofiled. Neither tool is
+  installed: the new `profile` extra records their pins (`yappi==1.7.6`,
+  `memray==1.20.0`) for a lab folder put on `PYTHONPATH`.
 - A requirement manifest entry whose RFC sentence carries no BCP 14 keyword stores
   `level: NONE`, which the manifest validator accepts as a sixth level beside `MUST`,
   `MUST NOT`, `SHOULD`, `SHOULD NOT` and `MAY`: such an entry loads with no warning, and
