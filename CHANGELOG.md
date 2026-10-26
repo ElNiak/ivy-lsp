@@ -666,6 +666,24 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- The RFC parser reads a section heading only at column 0, makes an appendix a section, and ends a
+  section at the back-matter heading after it. It matched each heading on the stripped line, so an
+  indented numbered list item or a table-of-contents line became a section, and a filter that kept
+  only rising section numbers then dropped every real heading numbered below a false one: RFC 6455
+  lost 69 of its 88 numbered headings, RFC 7252 119 of 154, and RFCs 9000, 9001, 9002 and 7606
+  their real section 1. An appendix heading or an unnumbered heading such as "Security
+  Considerations" was never a boundary, so the last numbered section ran to the end of the RFC
+  (`ivy_rfc` served RFC 4271's section 10 as 31,506 characters, not its 2,800), and a heading with
+  one space after its number ("1. Purpose", as RFC 1350 writes it) was not read. Now a numbered
+  heading is a column-0 line after a blank line, with one or more spaces after the number's dot
+  and a title that is not too short and not a figure or table reference; "Appendix A.",
+  "Appendix F.1." and "A.1." make the sections `A`, `F.1` and `A.1`; a column-0 line between
+  blank lines that is no such heading, no page footer or header and no ASCII art ends the section
+  before it and starts none, so back matter is in no section, as front matter is; and the filter is
+  gone. `ivy_rfc`'s `get` and `section` modes, `get_section_text` and requirement extraction
+  therefore read each RFC's real sections and its appendices. `ivy_rfc`'s `section` argument names
+  an appendix id, the page footer and header patterns move from the analyzer to the parser, which
+  both read them from, and `CONTEXT.md` gains **RFC section**.
 - On a Language Server, the analysis-window advice of an `ivy_coverage` reply and the
   semantic-layer error of `ivy_diagnostics` say why no analysis pass will reach a file, and advise
   only what will work. They promised an analysis that never comes ("Retry once the analysis ends",
