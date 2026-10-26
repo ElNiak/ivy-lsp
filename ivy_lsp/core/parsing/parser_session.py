@@ -9,6 +9,7 @@ from typing import Any, Callable, List, Optional, Tuple
 
 from ivy_lsp.core.environment import ivy_stdlib_dir
 from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.observability.core import add_wait
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +148,9 @@ class ParserSession:
     def __enter__(self):
         """Acquire the parser lock and save all Ivy parser globals."""
         global _parser_lock_holder
+        asked = time.perf_counter()
         self._lock_acquired = _ivy_state_lock.acquire(timeout=self._timeout)
+        add_wait("parser_lock_ms", (time.perf_counter() - asked) * 1000)
         if not self._lock_acquired:
             current = parser_lock_holder()
             holder, held_s = current if current is not None else ("unknown", 0.0)

@@ -28,6 +28,10 @@ from ivy_lsp.infra.observability import (
     enable_package_instrumentation,
     log_phase,
 )
+from ivy_lsp.infra.observability.footprint import (
+    start_footprint_sampler,
+    write_exit_footprint,
+)
 from ivy_lsp.infra.observability.profile import (
     PROFILE_ENV,
     ProfileRefused,
@@ -239,6 +243,10 @@ def _cleanup_and_exit(actions: list[Callable[[], Any]], exit_code: int) -> None:
     should cover and just before ``os._exit``, which it can never prevent
     (ivy-lsp-performance ticket 13).
 
+    The process's exit footprint row is written first, before the kills, so
+    it counts the living children (ivy-lsp-performance 14, constraint 1); it
+    takes no lock and does not log.
+
     Args:
         actions: Zero-argument callables run in order: the removals of the
             PID file and the sidecar's port files, which ``_main_impl`` keeps
@@ -247,6 +255,7 @@ def _cleanup_and_exit(actions: list[Callable[[], Any]], exit_code: int) -> None:
         exit_code: The process exit status.
     """
     try:
+        write_exit_footprint()
         kill_all_registered()
         kill_multiprocessing_children()
         for action in actions:
@@ -636,6 +645,15 @@ def _main_impl(startup_t0: float) -> None:
             data={"profile": os.environ[PROFILE_ENV], "path": profile_path},
             level=logging.INFO,
         )
+
+    # This process's footprint row every minute, and once at exit, in both
+    # modes (ivy-lsp-performance 04, R3 and R14). Never stops the server.
+    try:
+        from ivy_lsp.infra.observability import get_session_logger
+
+        start_footprint_sampler(get_session_logger())
+    except Exception:
+        log.warning("[FOOTPRINT] The footprint sampler did not start", exc_info=True)
 
     # Cleanup actions populated after discovery; the signal handler, the
     # parent watchdog and the clean end all exit through this list.

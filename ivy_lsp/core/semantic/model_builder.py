@@ -20,6 +20,7 @@ from ivy_lsp.core.semantic.summaries import (
     classify_degradation,
     emit_build_summary,
 )
+from ivy_lsp.infra.observability.core import timed_calls
 from ivy_lsp.infra.utils.name_utils import get_last_component
 
 # The tier a file is built at when nothing degraded it (the parser).
@@ -88,6 +89,7 @@ def _extraction_record(
     return FileRecord(rel_path, tier, "parse_error", detail)
 
 
+@timed_calls("build_semantic_model", phase="model", channel="core")
 def build_semantic_model(
     root: str,
     find_files_fn: Callable[[str], list[str]],

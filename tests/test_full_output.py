@@ -35,7 +35,12 @@ from ivy_lsp.infra.observability.session import (
     reset_session_pin,
 )
 from ivy_lsp.mcp import client as sidecar_client
-from ivy_lsp.mcp.tools import _try_sidecar_delegation, full_output, safe_tool
+from ivy_lsp.mcp.tools import (
+    _try_sidecar_delegation,
+    caller_meta,
+    full_output,
+    safe_tool,
+)
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
 pytestmark = pytest.mark.unit
@@ -503,15 +508,17 @@ async def test_the_delegator_asks_for_the_whole_output_in_meta(caller):
     run[full_output.WHOLE_MARK] = {"part": False}
     _result, stub = await _delegate(_host_reply(run))
     meta = stub.await_args.kwargs["meta"]
-    assert meta == {full_output.META_KEY: {"max_file_bytes": 1_000_000}}
+    assert meta[full_output.META_KEY] == {"max_file_bytes": 1_000_000}
+    assert set(meta) == {full_output.META_KEY, caller_meta.META_KEY}
 
 
-async def test_another_tool_is_sent_with_no_meta(caller):
+async def test_another_tool_is_sent_with_only_its_caller_in_meta(caller):
+    # ivy-lsp-performance 04, R5: every delegated call names its caller.
     _hold_host()
     stub = AsyncMock(return_value=_host_reply({"success": True}))
     with patch("ivy_lsp.mcp.tools.call_sidecar_once", stub):
         await _try_sidecar_delegation("ivy_compile", {}, 60.0)
-    assert stub.await_args.kwargs["meta"] is None
+    assert set(stub.await_args.kwargs["meta"]) == {caller_meta.META_KEY}
 
 
 @pytest.mark.parametrize("compact", [True, False])

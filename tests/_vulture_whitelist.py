@@ -30,6 +30,7 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("ivy_lsp/core/compilation/worker.py", "attribute", "with_args"),
         ("ivy_lsp/core/indexer/file_cache.py", "attribute", "row_factory"),
         ("ivy_lsp/core/public_action_probe.py", "attribute", "test_bottom"),
+        ("ivy_lsp/lsp/server.py", "attribute", "_thread_pool"),
         ("ivy_lsp/lsp/workspace_symbols.py", "attribute", "container_name"),
         ("ivy_lsp/mcp/sidecar.py", "attribute", "should_exit"),
         ("tests/test_session_slot.py", "attribute", "should_exit"),
@@ -142,6 +143,5 @@ WHITELISTED: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("tests/helpers/lsp_helpers.py", "function", "parse_to_symbols"),
         ("tests/test_compile_queue_manager.py", "variable", "lvl"),
         ("tests/test_rfc_annotations.py", "variable", "excluded_but_still_missing"),
-        ("tests/test_workspace_indexer_scoping.py", "import", "ExitStack"),
     ),
 }

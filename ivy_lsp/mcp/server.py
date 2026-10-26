@@ -12,7 +12,6 @@ Usage:
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 import logging
 import os
 import threading
@@ -26,6 +25,7 @@ from ivy_lsp.core.parsing.parser_session import ivy_build_gate
 # continue to work after tool handlers moved to ``ivy_lsp.mcp.tools.*``.
 from ivy_lsp.core.verification import run_ivy_check as shared_ivy_check  # noqa: F401
 from ivy_lsp.infra.config import get_config
+from ivy_lsp.infra.observability.core import ContextCopyingExecutor
 from ivy_lsp.infra.observability.session import (
     CLAUDE_CONFIRMED,
     claude_process_state,
@@ -526,7 +526,9 @@ class McpServerState:
         # Dedicated thread pool for MCP tool handlers — isolates tool
         # execution from the builders' own threads (LazyAsyncBuilder starts one
         # per build), preventing starvation during heavy background compilation.
-        self._tool_executor = concurrent.futures.ThreadPoolExecutor(
+        # Each job runs in its tool call's context, so the call id and its
+        # waits reach the thread (ivy-lsp-performance 04, R6).
+        self._tool_executor = ContextCopyingExecutor(
             max_workers=get_config().tool_pool_size,
             thread_name_prefix="ivy-tool",
         )

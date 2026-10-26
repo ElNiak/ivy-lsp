@@ -485,6 +485,11 @@ class SessionEventLogger:
         self._drop_count: int = 0
 
     @property
+    def session_id(self) -> str | None:
+        """The session id this logger's rows carry, or ``None`` when unresolved."""
+        return self._session_id
+
+    @property
     def events_file(self) -> Path | None:
         """The JSONL events file, or ``None`` for an unresolved session."""
         if self._log_dir is None:
@@ -521,6 +526,7 @@ class SessionEventLogger:
                 "name": name,
                 "status": status,
                 "cwd": os.environ.get("PWD", os.getcwd()),
+                "pid": os.getpid(),
             }
             if duration_ms is not None:
                 event["duration_ms"] = round(duration_ms, 2)

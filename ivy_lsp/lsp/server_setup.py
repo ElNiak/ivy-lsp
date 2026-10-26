@@ -14,7 +14,10 @@ from typing import TYPE_CHECKING, Optional, Tuple
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.environment import record_ivy_install
-from ivy_lsp.core.workspace.active_workspace import selection_at_start
+from ivy_lsp.core.workspace.active_workspace import (
+    selection_at_start,
+    selection_summary,
+)
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import (
     LogCategory,
@@ -214,47 +217,60 @@ class ServerSetupMixin(_SetupBase):
         was restored from. One that matches no file is applied all the same:
         the passes then cover nothing, and a warning says why.
 
+        The step is a start-up phase whose end row names the selection
+        (ivy-lsp-performance 04, R4's G16).
+
         Args:
             resolver: The include resolver the indexer will be built on.
         """
         context = getattr(self, "_workspace_context", None)
-        if context is None:
-            return
-        selection = context.active_workspace
-        if not selection.is_set():
-            return
-        resolver.set_active_workspace(selection.active_layers)
-        selected = len(resolver.find_all_ivy_files(filter_active=True))
-        total = len(resolver.find_all_ivy_files())
-        layers = sorted(selection.active_layers)
-        if selected == 0:
-            logger.warning(
-                "Active workspace %s (layers %s) matches no .ivy file under %s; "
-                "the start-up passes cover nothing until the selection is changed",
+        with timed_phase(
+            logger,
+            category=LogCategory.MILESTONE,
+            phase="setup",
+            name="apply_restored_workspace",
+            channel="lsp",
+        ) as phase:
+            phase.fields["active_workspace"] = selection_summary(
+                getattr(context, "active_workspace", None)
+            )
+            if context is None:
+                return
+            selection = context.active_workspace
+            if not selection.is_set():
+                return
+            resolver.set_active_workspace(selection.active_layers)
+            selected = len(resolver.find_all_ivy_files(filter_active=True))
+            total = len(resolver.find_all_ivy_files())
+            layers = sorted(selection.active_layers)
+            if selected == 0:
+                logger.warning(
+                    "Active workspace %s (layers %s) matches no .ivy file under %s; "
+                    "the start-up passes cover nothing until the selection is changed",
+                    selection.active_group,
+                    layers,
+                    context.workspace_root,
+                )
+                return
+            slog.info(
+                "Active workspace at start: %s (layers %s), %d of %d workspace files",
                 selection.active_group,
                 layers,
-                context.workspace_root,
+                selected,
+                total,
+                extra={
+                    "event": LogEvent(
+                        LogCategory.MILESTONE,
+                        "active_workspace",
+                        {
+                            "group": selection.active_group,
+                            "layers": layers,
+                            "files": selected,
+                            "workspace_files": total,
+                        },
+                    )
+                },
             )
-            return
-        slog.info(
-            "Active workspace at start: %s (layers %s), %d of %d workspace files",
-            selection.active_group,
-            layers,
-            selected,
-            total,
-            extra={
-                "event": LogEvent(
-                    LogCategory.MILESTONE,
-                    "active_workspace",
-                    {
-                        "group": selection.active_group,
-                        "layers": layers,
-                        "files": selected,
-                        "workspace_files": total,
-                    },
-                )
-            },
-        )
 
     def _load_offline_indexes_background(self) -> None:
         """Load offline protocol indexes in a background thread."""

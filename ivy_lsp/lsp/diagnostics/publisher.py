@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import contextvars
 import enum
 import functools
 import hashlib
@@ -385,14 +384,14 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
     def _run_in_worker(
         loop: asyncio.AbstractEventLoop, fn: Callable[..., Any], *args: Any
     ) -> "asyncio.Future[Any]":
-        """Run *fn* in the default executor under a copy of the caller's context.
+        """Run *fn* in the loop's default executor under a copy of the caller's context.
 
-        The copy carries the event's call id into the worker thread, so the
-        records a job writes there can be joined to the notification that
-        caused them.
+        The server gives its loop a context-copying default executor at
+        ``initialize`` (``use_context_copying_default_executor``), so the
+        event's call id reaches the worker thread and the records a job writes
+        there can be joined to the notification that caused them.
         """
-        context = contextvars.copy_context()
-        return loop.run_in_executor(None, functools.partial(context.run, fn, *args))
+        return loop.run_in_executor(None, fn, *args)
 
     def _record_superseded(filepath: str, generation: Optional[int], step: str) -> None:
         """Record that an event or one of its passes stopped at *step*."""

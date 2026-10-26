@@ -38,7 +38,11 @@ from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.workspace.unsaved_overlay import UnsavedOverlay
 from ivy_lsp.infra.config import get_config
-from ivy_lsp.infra.observability.core import call_context, get_call_id
+from ivy_lsp.infra.observability.core import (
+    call_context,
+    get_call_id,
+    use_context_copying_default_executor,
+)
 from ivy_lsp.lsp import commands_helpers
 from ivy_lsp.lsp.diagnostics import publisher as pub_module
 from ivy_lsp.mcp.context import ToolContext
@@ -666,6 +670,9 @@ class TestTheEventsRecords:
     async def test_a_worker_job_runs_under_the_events_call_id(self):
         indexer, script = _make_indexer(includers=("/ws/includer.ivy",))
         _server, handlers = _server_with(indexer)
+        # What the server's ``initialize`` gives its loop: the publisher's
+        # worker jobs take the event's context from the default executor.
+        use_context_copying_default_executor(asyncio.get_running_loop())
 
         with call_context("notif-test-open"):
             await _open(handlers)

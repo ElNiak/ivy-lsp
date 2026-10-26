@@ -13,6 +13,7 @@ from typing import Any
 from ivy_lsp.core.environment import record_ivy_install
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
+from ivy_lsp.infra.observability.core import use_context_copying_default_executor
 from ivy_lsp.mcp.sdk_requirement import require_mcp_sdk
 from ivy_lsp.mcp.server import McpServerState, _sidecar_monitor, create_mcp_app
 
@@ -25,29 +26,41 @@ def _restore_workspace_at_boot(ctx: Any, root: str) -> None:
     The session's own selection file, else the starting workspace, so the
     model build sees the filtered resolver scope. Without this, prewarm
     iterates the full global scope (e.g. 643 .ivy files) and times out.
+    The step is a start-up phase whose end row names the selection taken
+    (ivy-lsp-performance 04, R4's G16).
     """
     from ivy_lsp.core.workspace.active_workspace import (
         restore_session_selection,
         selection_at_start,
+        selection_summary,
     )
     from ivy_lsp.infra.observability.session import pinned_session_id
 
     session_id = pinned_session_id()
-    try:
-        ws = restore_session_selection(root, ctx.workspace_groups, session_id)
-    except Exception:
-        logger.warning(
-            "Failed to restore the workspace selection at boot", exc_info=True
-        )
-        return
-    ctx.active_workspace = ws
-    if (
-        ws.is_set()
-        and ctx.include_resolver is not None
-        and hasattr(ctx.include_resolver, "set_active_workspace")
-    ):
-        ctx.include_resolver.set_active_workspace(ws.active_layers)
-    logger.info("[MCP-WORKSPACE] %s", selection_at_start(ws, session_id))
+    with timed_phase(
+        logger,
+        category=LogCategory.MILESTONE,
+        phase="mcp",
+        name="restore_workspace",
+        channel="mcp",
+    ) as phase:
+        phase.fields["active_workspace"] = selection_summary(None)
+        try:
+            ws = restore_session_selection(root, ctx.workspace_groups, session_id)
+        except Exception:
+            logger.warning(
+                "Failed to restore the workspace selection at boot", exc_info=True
+            )
+            return
+        ctx.active_workspace = ws
+        phase.fields["active_workspace"] = selection_summary(ws)
+        if (
+            ws.is_set()
+            and ctx.include_resolver is not None
+            and hasattr(ctx.include_resolver, "set_active_workspace")
+        ):
+            ctx.include_resolver.set_active_workspace(ws.active_layers)
+        logger.info("[MCP-WORKSPACE] %s", selection_at_start(ws, session_id))
 
 
 async def _serve_stdio(app: Any) -> None:
@@ -69,6 +82,9 @@ async def _serve_stdio(app: Any) -> None:
 
     from ivy_lsp.mcp.cancelled_reply_filter import CancelledReplyFilter
 
+    # The standalone MCP process's loop: its ``run_in_executor(None, …)`` jobs
+    # run in their tool call's context (ivy-lsp-performance 04, R13).
+    use_context_copying_default_executor(asyncio.get_running_loop())
     server = app._mcp_server
     async with stdio_server() as (read_stream, write_stream):
         server_read, server_write = CancelledReplyFilter().wrap(

@@ -22,6 +22,7 @@ from ivy_lsp.core.semantic.summaries import (
     classify_degradation,
     emit_build_summary,
 )
+from ivy_lsp.infra.observability.core import timed_calls
 from ivy_lsp.infra.utils.name_utils import get_last_component
 
 logger = logging.getLogger(__name__)
@@ -314,6 +315,7 @@ def _merge_protocol_models(
     return merged
 
 
+@timed_calls("build_mcp_model", phase="model", channel="mcp")
 def build_mcp_model(
     workspace_context: Any,
     root: str,
@@ -426,6 +428,7 @@ def _offline_graph_is_acceptable(
     return built_at_tier1 or not tier1_here
 
 
+@timed_calls("build_requirement_graph", phase="graph", channel="mcp")
 def build_requirement_graph(
     root: str,
     ivy_files: list[str],

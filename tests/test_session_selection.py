@@ -23,6 +23,7 @@ from ivy_lsp.core.workspace.active_workspace import (
     selection_file_path,
 )
 from ivy_lsp.infra.config import starting_workspace
+from tests.helpers.session_rows import enable_session_rows, read_rows, rows_of
 
 pytestmark = pytest.mark.unit
 
@@ -276,6 +277,29 @@ def test_the_mcp_start_restores_the_sessions_file(tmp_path, monkeypatch, caplog)
         "[MCP-WORKSPACE] Workspace selection at start: apt, this session's own choice"
         in caplog.text
     )
+
+
+def test_the_mcp_start_names_the_selection_it_took_on_a_phase_row(
+    tmp_path, monkeypatch, caplog
+):
+    # ivy-lsp-performance 04, R4's G16: a start-up row names the selection.
+    enable_session_rows(monkeypatch, tmp_path / "rows")
+    monkeypatch.setenv(OPTION, "bgp")
+    _saved(tmp_path, "s1", _explicit("apt"))
+
+    _boot(tmp_path, monkeypatch, "s1", caplog)
+
+    rows = [
+        row
+        for events in (tmp_path / "rows" / "obs" / "sessions").glob("*/events.jsonl")
+        for row in read_rows(events)
+    ]
+    ends = [
+        r for r in rows_of(rows, "phase", "restore_workspace") if r["status"] != "start"
+    ]
+    assert [r["payload"]["active_workspace"] for r in ends] == [
+        {"group": "apt", "layers": ["apt_stack"]}
+    ]
 
 
 def test_the_mcp_start_takes_the_starting_workspace(tmp_path, monkeypatch, caplog):

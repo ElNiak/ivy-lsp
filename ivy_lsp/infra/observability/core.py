@@ -7,6 +7,8 @@ logger factory for per-subsystem verbosity control.
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import contextvars
 import importlib
 import inspect
@@ -31,6 +33,8 @@ from typing import (
     TypeVar,
     cast,
 )
+
+from ivy_lsp.infra.observability.footprint import peak_rss_bytes
 
 # ---------------------------------------------------------------------------
 # 1. Correlation context
@@ -68,6 +72,83 @@ def call_context(
         yield resolved
     finally:
         _call_id_var.reset(token)
+
+
+@dataclass
+class Waits:
+    """The time a call, a request or a phase spent waiting, summed over its threads.
+
+    A wait added to a scope is added to every scope around it as well, so a
+    parser-lock wait inside a phase counts for the phase and for its call.
+    """
+
+    executor_ms: float = 0.0
+    parser_lock_ms: float = 0.0
+    parent: Optional["Waits"] = field(default=None, repr=False)
+    _add_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def add(self, kind: str, ms: float) -> None:
+        """Add ``ms`` to the ``kind`` total of this scope and every enclosing one."""
+        scope: Optional[Waits] = self
+        while scope is not None:
+            with scope._add_lock:
+                setattr(scope, kind, getattr(scope, kind) + ms)
+            scope = scope.parent
+
+
+_waits_var: contextvars.ContextVar[Waits | None] = contextvars.ContextVar(
+    "ivy_lsp_waits",
+    default=None,
+)
+
+
+@contextmanager
+def waits_scope() -> Generator[Waits, None, None]:
+    """Collect the waits of the work run inside the block, on any thread its context reaches."""
+    waits = Waits(parent=_waits_var.get())
+    token = _waits_var.set(waits)
+    try:
+        yield waits
+    finally:
+        _waits_var.reset(token)
+
+
+def add_wait(kind: str, ms: float) -> None:
+    """Add a wait of ``ms`` to the current scope, if the running context has one."""
+    waits = _waits_var.get()
+    if waits is not None:
+        waits.add(kind, ms)
+
+
+class ContextCopyingExecutor(concurrent.futures.ThreadPoolExecutor):
+    """A thread pool whose jobs run in their submitter's context.
+
+    The copy carries the call id and the waits scope into the worker thread,
+    and each job adds the time it waited in the queue to ``executor_ms``.
+    """
+
+    def submit(
+        self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any
+    ) -> "concurrent.futures.Future[Any]":
+        """Schedule ``fn(*args, **kwargs)`` in a copy of the caller's context."""
+        context = contextvars.copy_context()
+        queued = time.perf_counter()
+
+        def run() -> Any:
+            add_wait("executor_ms", (time.perf_counter() - queued) * 1000)
+            return fn(*args, **kwargs)
+
+        return super().submit(context.run, run)
+
+
+def use_context_copying_default_executor(loop: asyncio.AbstractEventLoop) -> None:
+    """Give ``loop`` a default executor that runs each job in its submitter's context.
+
+    asyncio's own default pool copies no context, so a call id and its waits
+    scope would not reach ``run_in_executor(None, …)`` work. The size and the
+    thread names are asyncio's own.
+    """
+    loop.set_default_executor(ContextCopyingExecutor(thread_name_prefix="asyncio"))
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +259,19 @@ def log_phase(
     )
 
 
+@dataclass
+class PhaseEnd:
+    """What a timed phase's end row says beyond its duration.
+
+    The block adds ``fields`` to the end row's payload and may set
+    ``status`` in place of ``ok`` (the deep index's ``interrupted``).
+    """
+
+    call_id: str
+    fields: Dict[str, Any] = field(default_factory=dict)
+    status: str | None = None
+
+
 @contextmanager
 def timed_phase(
     logger: logging.Logger,
@@ -187,79 +281,179 @@ def timed_phase(
     name: str,
     channel: str = "core",
     payload: dict[str, Any] | None = None,
-) -> Generator[str, None, None]:
-    """Time a code block and emit start/success/failure events."""
-    call_id = ensure_call_id("phase")
+) -> Generator[PhaseEnd, None, None]:
+    """Time a code block and emit start/success/failure events.
+
+    A phase outside any call gets its own ``phase-…`` id and resets it on
+    exit, as ``call_context`` does; a phase inside a call keeps the call's id.
+    The end row, whether ok or error, carries the yielded ``PhaseEnd``'s
+    fields, the process's peak resident memory and the block's parser-lock
+    wait (its own waits scope, nested in any around it).
+    """
+    call_id = _call_id_var.get()
+    token = None
+    if not call_id:
+        call_id = f"phase-{uuid.uuid4().hex[:12]}"
+        token = _call_id_var.set(call_id)
+    waits = Waits(parent=_waits_var.get())
+    waits_token = _waits_var.set(waits)
+    end = PhaseEnd(call_id)
     start = time.perf_counter()
     base_payload = dict(payload or {})
     base_payload["call_id"] = call_id
-
-    log_phase(
-        logger,
-        category=category,
-        phase=phase,
-        message=f"{name} started",
-        data=base_payload,
-        level=logging.DEBUG,
-    )
-    _log_session_event(
-        channel=channel,
-        event_type="phase",
-        name=name,
-        status="start",
-        payload=base_payload,
-        call_id=call_id,
-    )
-
     try:
-        yield call_id
-    except Exception as exc:
-        elapsed = (time.perf_counter() - start) * 1000
-        err_payload = dict(base_payload)
-        err_payload.update(
-            {
-                "duration_ms": round(elapsed, 2),
-                "error": type(exc).__name__,
-            }
-        )
         log_phase(
             logger,
             category=category,
             phase=phase,
-            message=f"{name} failed",
-            data=err_payload,
-            level=logging.WARNING,
+            message=f"{name} started",
+            data=base_payload,
+            level=logging.DEBUG,
         )
         _log_session_event(
             channel=channel,
             event_type="phase",
             name=name,
-            status="error",
-            duration_ms=elapsed,
-            payload={"error": type(exc).__name__},
+            status="start",
+            payload=base_payload,
             call_id=call_id,
         )
-        raise
 
-    elapsed = (time.perf_counter() - start) * 1000
-    done_payload = dict(base_payload)
-    done_payload["duration_ms"] = round(elapsed, 2)
-    log_phase(
-        logger,
-        category=category,
-        phase=phase,
-        message=f"{name} completed",
-        data=done_payload,
-        level=logging.INFO,
-    )
-    _log_session_event(
-        channel=channel,
-        event_type="phase",
-        name=name,
-        status="ok",
-        duration_ms=elapsed,
-        call_id=call_id,
-    )
+        try:
+            yield end
+        except Exception as exc:
+            elapsed = (time.perf_counter() - start) * 1000
+            err_payload = dict(base_payload)
+            err_payload.update(
+                {
+                    "duration_ms": round(elapsed, 2),
+                    "error": type(exc).__name__,
+                }
+            )
+            log_phase(
+                logger,
+                category=category,
+                phase=phase,
+                message=f"{name} failed",
+                data=err_payload,
+                level=logging.WARNING,
+            )
+            _log_session_event(
+                channel=channel,
+                event_type="phase",
+                name=name,
+                status="error",
+                duration_ms=elapsed,
+                payload={
+                    **end.fields,
+                    "error": type(exc).__name__,
+                    "peak_rss_bytes": peak_rss_bytes(),
+                    "parser_lock_ms": round(waits.parser_lock_ms, 2),
+                },
+                call_id=call_id,
+            )
+            raise
+
+        elapsed = (time.perf_counter() - start) * 1000
+        done_payload = dict(base_payload)
+        done_payload["duration_ms"] = round(elapsed, 2)
+        log_phase(
+            logger,
+            category=category,
+            phase=phase,
+            message=f"{name} completed",
+            data=done_payload,
+            level=logging.INFO,
+        )
+        _log_session_event(
+            channel=channel,
+            event_type="phase",
+            name=name,
+            status=end.status or "ok",
+            duration_ms=elapsed,
+            payload={
+                **end.fields,
+                "peak_rss_bytes": peak_rss_bytes(),
+                "parser_lock_ms": round(waits.parser_lock_ms, 2),
+            },
+            call_id=call_id,
+        )
+    finally:
+        _waits_var.reset(waits_token)
+        if token is not None:
+            _call_id_var.reset(token)
+
+
+def timed_calls(name: str, *, phase: str, channel: str) -> Callable[[F], F]:
+    """Make every call of the decorated function a timed phase named *name*.
+
+    Unlike :func:`instrument_function`, the deep-trace mode's decorator, it
+    times nested calls too and names the phase by *name* alone.
+
+    Args:
+        name: The phase rows' name.
+        phase: The structured log lines' phase.
+        channel: The phase rows' channel.
+
+    Returns:
+        The decorator.
+    """
+
+    def _decorator(func: F) -> F:
+        module_logger = logging.getLogger(func.__module__)
+
+        @wraps(func)
+        def _wrapper(*args: Any, **kwargs: Any) -> Any:
+            with timed_phase(
+                module_logger,
+                category=LogCategory.PERFORMANCE,
+                phase=phase,
+                name=name,
+                channel=channel,
+            ):
+                return func(*args, **kwargs)
+
+        return cast(F, _wrapper)
+
+    return _decorator
+
+
+class OpenPhase:
+    """A phase whose end row is written by whoever finishes its run, on any thread.
+
+    ``timed_phase`` times a block; a run that submits work and finishes in a
+    completion callback (the bulk Tier 3 compile) opens one of these at its
+    start and ends it once, where it finishes.
+    """
+
+    def __init__(
+        self, name: str, *, channel: str, payload: dict[str, Any] | None = None
+    ) -> None:
+        """Write the phase's start row under the running call id, or a new phase id."""
+        self.name = name
+        self.channel = channel
+        self.call_id = get_call_id() or f"phase-{uuid.uuid4().hex[:12]}"
+        self._started = time.perf_counter()
+        _log_session_event(
+            channel=channel,
+            event_type="phase",
+            name=name,
+            status="start",
+            payload={**(payload or {}), "call_id": self.call_id},
+            call_id=self.call_id,
+        )
+
+    def end(self, status: str = "ok", **fields: Any) -> None:
+        """Write the end row: its status, its duration, *fields* and peak memory."""
+        _log_session_event(
+            channel=self.channel,
+            event_type="phase",
+            name=self.name,
+            status=status,
+            duration_ms=(time.perf_counter() - self._started) * 1000,
+            payload={**fields, "peak_rss_bytes": peak_rss_bytes()},
+            call_id=self.call_id,
+        )
 
 
 _instrument_tls = threading.local()

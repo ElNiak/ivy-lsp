@@ -8,6 +8,7 @@ Each sub-module registers a logical group of ``@mcp.tool()`` handlers.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import inspect
@@ -388,7 +389,9 @@ async def _cleanup_sidecar(client: Any) -> None:
         logger.warning("[SIDECAR-CLEANUP] Cleanup failed (non-fatal): %s", exc)
 
 
+from ivy_lsp.infra.observability.core import call_context, waits_scope
 from ivy_lsp.mcp.tools import full_output, preserved
+from ivy_lsp.mcp.tools.caller_meta import caller_fields, meta_for_caller
 from ivy_lsp.mcp.tools.formatters import format_error, format_tool_result, has_formatter
 from ivy_lsp.mcp.tools.formatters.primitives import _format_context_banner
 
@@ -704,11 +707,11 @@ async def _try_sidecar_delegation(
         margin,
     )
     record = _DelegationRecord.open(cfg, tool_name, kwargs, port, rule)
-    meta = None
+    # The host writes these ids on its call rows, so the two records of one
+    # delegated call join even when the reply is lost (ivy-lsp-performance 04, R5).
+    meta = meta_for_caller(record.call_id, record.session.session_id)
     if tool_name == "ivy_verify":
-        meta = {
-            full_output.META_KEY: {"max_file_bytes": cfg.full_output_max_file_bytes}
-        }
+        meta[full_output.META_KEY] = {"max_file_bytes": cfg.full_output_max_file_bytes}
     try:
         result = await call_sidecar_once(port, tool_name, kwargs, deadline, meta=meta)
     except asyncio.CancelledError:
@@ -985,7 +988,10 @@ class _DelegationRecord:
             ``None``.
         call_id: Pairs the start row with the end row.
         started: ``time.monotonic()`` at the send.
-        session: The session event logger, or ``None`` when the switch is off.
+        session: The session event logger; the rows are written whatever
+            ``debug_log`` says (ivy-lsp-performance 04, R2).
+        trace: Whether ``debug_log`` is on, which writes the ``[TOOL-ROUTE]``
+            trace line too.
     """
 
     tool_name: str
@@ -995,6 +1001,7 @@ class _DelegationRecord:
     call_id: str
     started: float
     session: Any
+    trace: bool
 
     @classmethod
     def open(
@@ -1003,7 +1010,7 @@ class _DelegationRecord:
         """Write the ``delegation_start`` row and return the open record.
 
         Args:
-            cfg: The engine config; ``debug_log`` is the switch.
+            cfg: The engine config; ``debug_log`` turns the trace line on.
             tool_name: The delegated tool.
             kwargs: The call's arguments, summarised as a local run's are.
             port: The host's port.
@@ -1019,22 +1026,20 @@ class _DelegationRecord:
             port=port,
             route=route,
             host_session_id=sidecar_host_session(port),
-            call_id=(
-                f"{tool_name}-{int(time.time() * 1000)}-{id(asyncio.current_task())}"
-            ),
+            call_id=_new_call_id(tool_name),
             started=time.monotonic(),
-            session=get_session_logger() if cfg.debug_log else None,
+            session=get_session_logger(),
+            trace=cfg.debug_log,
         )
-        if record.session is not None:
-            kw_summary = {k: _summarize_for_log(v) for k, v in list(kwargs.items())[:8]}
-            record.session.log_event(
-                channel="mcp",
-                event_type="delegation_start",
-                name=tool_name,
-                status="started",
-                payload={"kwargs": kw_summary, **record._host()},
-                call_id=record.call_id,
-            )
+        kw_summary = {k: _summarize_for_log(v) for k, v in list(kwargs.items())[:8]}
+        record.session.log_event(
+            channel="mcp",
+            event_type="delegation_start",
+            name=tool_name,
+            status="started",
+            payload={"kwargs": kw_summary, **record._host()},
+            call_id=record.call_id,
+        )
         return record
 
     def _host(self) -> dict:
@@ -1056,19 +1061,18 @@ class _DelegationRecord:
                 carried its own ``_context``) and, for a verify result,
                 ``full_output``; on a call not sent, ``reason`` alone.
         """
-        if self.session is None:
-            return
         elapsed_ms = (time.monotonic() - self.started) * 1000
-        logger.debug(
-            "[TOOL-ROUTE] %s -> sidecar %s (port %s, host session %s) "
-            "call_id=%s duration_ms=%.0f",
-            self.tool_name,
-            status,
-            self.port,
-            self.host_session_id or "not named",
-            self.call_id,
-            elapsed_ms,
-        )
+        if self.trace:
+            logger.debug(
+                "[TOOL-ROUTE] %s -> sidecar %s (port %s, host session %s) "
+                "call_id=%s duration_ms=%.0f",
+                self.tool_name,
+                status,
+                self.port,
+                self.host_session_id or "not named",
+                self.call_id,
+                elapsed_ms,
+            )
         self.session.log_event(
             channel="mcp",
             event_type="delegation_end",
@@ -1076,6 +1080,109 @@ class _DelegationRecord:
             status=status,
             duration_ms=elapsed_ms,
             payload={**self._host(), **fields},
+            call_id=self.call_id,
+        )
+
+
+def _new_call_id(tool_name: str) -> str:
+    """Return a fresh id for one call of *tool_name* in this process."""
+    return f"{tool_name}-{int(time.time() * 1000)}-{id(asyncio.current_task())}"
+
+
+@dataclass
+class _CallRecord:
+    """This process's record of one tool call it runs, or refuses to run.
+
+    ``call_start`` and ``call_end`` are written whatever ``debug_log`` says
+    (ivy-lsp-performance 04, R2), every way the call ends included (R8). A
+    call a delegator sent carries the delegator's ids on both rows (R5).
+
+    Attributes:
+        tool_name: The called tool.
+        call_id: Pairs the start row with the end row.
+        started: ``time.monotonic()`` at the start row.
+        caller: ``caller_call_id`` and ``caller_session``, or nothing for a
+            call this process's own client made.
+        session: The session event logger.
+    """
+
+    tool_name: str
+    call_id: str
+    started: float
+    caller: dict
+    session: Any
+
+    @classmethod
+    def open(
+        cls, tool_name: str, args: tuple, kwargs: dict, caller: dict
+    ) -> "_CallRecord":
+        """Write the ``call_start`` row and return the open record.
+
+        Args:
+            tool_name: The called tool.
+            args: The call's positional arguments, summarised.
+            kwargs: The call's keyword arguments, summarised.
+            caller: The delegator's ids, from :func:`caller_fields`.
+
+        Returns:
+            The record, whose :meth:`close` writes the end row.
+        """
+        from ivy_lsp.infra.observability import get_session_logger
+
+        record = cls(
+            tool_name=tool_name,
+            call_id=_new_call_id(tool_name),
+            started=time.monotonic(),
+            caller=caller,
+            session=get_session_logger(),
+        )
+        record.session.log_event(
+            channel="mcp",
+            event_type="call_start",
+            name=tool_name,
+            status="started",
+            payload={
+                "args": [_summarize_for_log(arg) for arg in list(args)[:4]],
+                "kwargs": {
+                    k: _summarize_for_log(v) for k, v in list(kwargs.items())[:8]
+                },
+                **caller,
+            },
+            call_id=record.call_id,
+        )
+        return record
+
+    def close(
+        self,
+        status: str,
+        *,
+        queue_ms: float | None = None,
+        waits: Any = None,
+        **fields: Any,
+    ) -> None:
+        """Write the ``call_end`` row.
+
+        Args:
+            status: How the call ended: ``ok``, ``error``, ``timeout``,
+                ``cancelled``, ``incomplete`` or ``refused``.
+            queue_ms: The wait for a concurrency slot, when the call reached it.
+            waits: The call's waits scope, whose executor and parser-lock waits
+                the row carries (R6).
+            **fields: Further payload fields, such as ``reason``.
+        """
+        payload: dict = {**fields, **self.caller}
+        if queue_ms is not None:
+            payload["queue_ms"] = round(queue_ms, 2)
+        if waits is not None:
+            payload["executor_ms"] = round(waits.executor_ms, 2)
+            payload["parser_lock_ms"] = round(waits.parser_lock_ms, 2)
+        self.session.log_event(
+            channel="mcp",
+            event_type="call_end",
+            name=self.tool_name,
+            status=status,
+            duration_ms=(time.monotonic() - self.started) * 1000,
+            payload=payload or None,
             call_id=self.call_id,
         )
 
@@ -1489,6 +1596,7 @@ def safe_tool(_fn=None, *, ctx=None):
             # the kwargs dict handed to the sidecar, which would otherwise ship
             # a junk ``"mcp_ctx": {}`` key over HTTP on every delegated call.
             mcp_ctx = kwargs.pop("mcp_ctx", None)
+            caller = caller_fields(mcp_ctx)
             _hb_started = time.monotonic()
             # Before any heartbeat task exists: create_task snapshots the
             # context, so a cell installed later would never reach the beat.
@@ -1508,6 +1616,9 @@ def safe_tool(_fn=None, *, ctx=None):
                     tool_name,
                     user_timeout,
                     base_timeout,
+                )
+                _CallRecord.open(tool_name, args, kwargs, caller).close(
+                    "refused", reason="timeout_refused"
                 )
                 return _error_result(
                     {
@@ -1544,22 +1655,25 @@ def safe_tool(_fn=None, *, ctx=None):
                 return sidecar_result
 
             from ivy_lsp.infra.config import get_config
-            from ivy_lsp.infra.observability import get_session_logger
 
             # --- Ivy install gate (after delegation: this process's record) ---
             install_refusal, install_warning = _check_ivy_install(tool_name)
             if install_refusal is not None:
+                _CallRecord.open(tool_name, args, kwargs, caller).close(
+                    "refused", reason="install_gate"
+                )
                 return install_refusal
 
             sem = _ensure_semaphore()
             cfg = get_config()
-            call_id = (
-                f"{tool_name}-{int(time.time() * 1000)}-{id(asyncio.current_task())}"
-            )
-            logger_session = get_session_logger()
-
-            arg_summary = [_summarize_for_log(arg) for arg in list(args)[:4]]
-            kw_summary = {k: _summarize_for_log(v) for k, v in list(kwargs.items())[:8]}
+            record = _CallRecord.open(tool_name, args, kwargs, caller)
+            call_id = record.call_id
+            # The call's id and waits reach every thread its work runs in:
+            # the executors copy this context (ivy-lsp-performance 04, R6).
+            scope = contextlib.ExitStack()
+            scope.enter_context(call_context(call_id))
+            waits = scope.enter_context(waits_scope())
+            queue_ms: float | None = None
 
             # Ensure per-tool metrics bucket exists.
             if tool_name not in _tool_metrics:
@@ -1580,16 +1694,9 @@ def safe_tool(_fn=None, *, ctx=None):
                         call_id,
                         timeout,
                     )
-                    logger_session.log_event(
-                        channel="mcp",
-                        event_type="call_start",
-                        name=tool_name,
-                        status="started",
-                        payload={"args": arg_summary, "kwargs": kw_summary},
-                        call_id=call_id,
-                    )
 
                 sem_timeout = timeout * 0.5
+                queued = time.monotonic()
                 try:
                     # The wait nobody can currently see. A call can sit here for
                     # half its budget -- 450s on ivy_verify -- and to anyone
@@ -1602,12 +1709,19 @@ def safe_tool(_fn=None, *, ctx=None):
                     ):
                         await asyncio.wait_for(sem.acquire(), timeout=sem_timeout)
                 except asyncio.TimeoutError:
+                    queue_ms = (time.monotonic() - queued) * 1000
                     metrics.timeout_count += 1
                     metrics.error_count += 1
                     logger.error(
                         "MCP tool %s timed out waiting for concurrency slot (%.1fs)",
                         tool_name,
                         sem_timeout,
+                    )
+                    record.close(
+                        "incomplete",
+                        queue_ms=queue_ms,
+                        waits=waits,
+                        reason="queue_timeout",
                     )
                     return _error_result(
                         _with_install_warning(
@@ -1622,6 +1736,7 @@ def safe_tool(_fn=None, *, ctx=None):
                         status=_outcome.INCOMPLETE,
                         reason="queue_timeout",
                     )
+                queue_ms = (time.monotonic() - queued) * 1000
                 try:
                     # The one path where a tool body can name its own phase:
                     # it runs in this process, so `tool_phase` reaches the beat.
@@ -1661,25 +1776,19 @@ def safe_tool(_fn=None, *, ctx=None):
                 result = _format_result(tool_name, result)
 
                 if cfg.debug_log:
-                    elapsed_ms = (time.monotonic() - start) * 1000
                     logger.debug(
                         "[TOOL-END] %s call_id=%s duration_ms=%.0f",
                         tool_name,
                         call_id,
-                        elapsed_ms,
+                        (time.monotonic() - start) * 1000,
                     )
-                    logger_session.log_event(
-                        channel="mcp",
-                        event_type="call_end",
-                        name=tool_name,
-                        status="ok",
-                        duration_ms=elapsed_ms,
-                        payload={
-                            "result_type": type(result).__name__,
-                            "result": _summarize_for_log(result),
-                        },
-                        call_id=call_id,
-                    )
+                record.close(
+                    "ok",
+                    queue_ms=queue_ms,
+                    waits=waits,
+                    result_type=type(result).__name__,
+                    result=_summarize_for_log(result),
+                )
 
                 # Return CallToolResult with both formatted content AND
                 # structuredContent so Claude Code can display the output.
@@ -1708,15 +1817,7 @@ def safe_tool(_fn=None, *, ctx=None):
                     tool_name,
                     elapsed,
                 )
-                if cfg.debug_log:
-                    logger_session.log_event(
-                        channel="mcp",
-                        event_type="call_end",
-                        name=tool_name,
-                        status="cancelled",
-                        duration_ms=elapsed * 1000,
-                        call_id=call_id,
-                    )
+                record.close("cancelled", queue_ms=queue_ms, waits=waits)
                 return _error_result(
                     _with_install_warning(
                         {
@@ -1740,16 +1841,9 @@ def safe_tool(_fn=None, *, ctx=None):
                     elapsed,
                     timeout,
                 )
-                if cfg.debug_log:
-                    logger_session.log_event(
-                        channel="mcp",
-                        event_type="call_end",
-                        name=tool_name,
-                        status="timeout",
-                        duration_ms=elapsed * 1000,
-                        payload={"timeout_s": timeout},
-                        call_id=call_id,
-                    )
+                record.close(
+                    "timeout", queue_ms=queue_ms, waits=waits, timeout_s=timeout
+                )
                 return _error_result(
                     _with_install_warning(
                         {
@@ -1773,6 +1867,9 @@ def safe_tool(_fn=None, *, ctx=None):
                         tool_name,
                         exc,
                     )
+                    record.close(
+                        "incomplete", queue_ms=queue_ms, waits=waits, reason="aborted"
+                    )
                     return _error_result(
                         _with_install_warning(
                             {
@@ -1794,19 +1891,13 @@ def safe_tool(_fn=None, *, ctx=None):
                     exc,
                     exc_info=True,
                 )
-                if cfg.debug_log:
-                    logger_session.log_event(
-                        channel="mcp",
-                        event_type="call_end",
-                        name=tool_name,
-                        status="error",
-                        duration_ms=(time.monotonic() - start) * 1000,
-                        payload={
-                            "error_type": type(exc).__name__,
-                            "message": str(exc),
-                        },
-                        call_id=call_id,
-                    )
+                record.close(
+                    "error",
+                    queue_ms=queue_ms,
+                    waits=waits,
+                    error_type=type(exc).__name__,
+                    message=str(exc),
+                )
                 return _error_result(
                     _with_install_warning(
                         {
@@ -1821,6 +1912,7 @@ def safe_tool(_fn=None, *, ctx=None):
                 )
             finally:
                 in_flight.exit(call_id)
+                scope.close()
                 elapsed = time.monotonic() - start
                 metrics.call_count += 1
                 metrics.total_duration += elapsed
@@ -1867,6 +1959,11 @@ def safe_tool(_fn=None, *, ctx=None):
             "_preserve_local_verify": _preserve_local_verify,
             "_shape_local_verify": _shape_local_verify,
             "_context_for": _context_for,
+            "_CallRecord": _CallRecord,
+            "caller_fields": caller_fields,
+            "call_context": call_context,
+            "waits_scope": waits_scope,
+            "contextlib": contextlib,
             "json": json,
             "CallToolResult": CallToolResult,
             "TextContent": TextContent,

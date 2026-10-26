@@ -61,7 +61,7 @@ def requested_max_file_bytes(mcp_ctx: Any) -> int | None:
         ``None`` when the call carries no such key (a local call, or a
         delegator that does not keep full outputs).
     """
-    meta = getattr(_request_context(mcp_ctx), "meta", None)
+    meta = getattr(request_context(mcp_ctx), "meta", None)
     if meta is None:
         return None
     extra = getattr(meta, "model_extra", None) or {}
@@ -87,10 +87,10 @@ def arrived_from_another_process(mcp_ctx: Any) -> bool:
     Returns:
         True when the call's request context carries an HTTP request.
     """
-    return getattr(_request_context(mcp_ctx), "request", None) is not None
+    return getattr(request_context(mcp_ctx), "request", None) is not None
 
 
-def _request_context(mcp_ctx: Any) -> Any:
+def request_context(mcp_ctx: Any) -> Any:
     """The call's request context, or ``None`` outside a request."""
     if mcp_ctx is None:
         return None

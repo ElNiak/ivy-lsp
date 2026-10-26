@@ -26,6 +26,7 @@ from ivy_lsp.infra.observability import (
     timed_phase,
     workspace_hash,
 )
+from ivy_lsp.infra.observability.core import use_context_copying_default_executor
 from ivy_lsp.infra.observability.session import (
     CLAUDE_ABSENT,
     CLAUDE_CONFIRMED,
@@ -610,6 +611,7 @@ def start_mcp_http_thread(
             """Entry point for the daemon thread — runs its own event loop."""
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+            use_context_copying_default_executor(loop)
             try:
                 loop.run_until_complete(
                     _serve_mcp_http(

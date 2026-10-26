@@ -283,7 +283,8 @@ async def test_no_rows_for_a_tool_that_always_runs_locally(delegator):
 
 
 @pytest.mark.asyncio
-async def test_nothing_is_written_with_debug_logging_off(delegator, monkeypatch):
+async def test_the_pair_is_written_with_debug_logging_off_too(delegator, monkeypatch):
+    # ivy-lsp-performance 04, R2: the rows are written whatever debug_log says.
     monkeypatch.setenv("IVY_LSP_DEBUG_LOG", "0")
     reset_config()
     reset_session_logger()
@@ -291,7 +292,9 @@ async def test_nothing_is_written_with_debug_logging_off(delegator, monkeypatch)
 
     await _delegate(_reply())
 
-    assert _of(_rows(delegator), "delegation_start", "delegation_end") == []
+    rows = _rows(delegator)
+    assert [r["status"] for r in _of(rows, "delegation_start")] == ["started"]
+    assert [r["status"] for r in _of(rows, "delegation_end")] == ["returned"]
 
 
 # ---------------------------------------------------------------------------

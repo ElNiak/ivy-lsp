@@ -16,7 +16,7 @@ import re
 import threading
 import time
 from collections import Counter, OrderedDict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 from dataclasses import dataclass, field
 from statistics import fmean
 from typing import (
@@ -52,6 +52,11 @@ from ivy_lsp.core.semantic.summaries import (
 )
 from ivy_lsp.infra.config import get_config
 from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
+from ivy_lsp.infra.observability.core import (
+    ContextCopyingExecutor,
+    OpenPhase,
+    waits_scope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -597,6 +602,7 @@ class AnalysisPipeline:
         *,
         parse_result: Any = None,
         rfc_annotations: Optional[List[Any]] = None,
+        handed_parse: Optional[Dict[str, float]] = None,
     ) -> Any:
         """AST-enriched analysis (<200ms, ivy parser).
 
@@ -609,7 +615,9 @@ class AnalysisPipeline:
           re-parsed if not provided)
         - Feed into model.update_file at tier2
 
-        The timed record says whether the parse was handed or Tier 2's own.
+        The timed record says whether the parse was handed or Tier 2's own,
+        and carries *handed_parse* (a handed parse's ``parse_ms`` and
+        ``parse_lock_ms``, measured by the caller that parsed).
 
         Returns the ParseResult so callers can reuse it (avoiding double parse).
         """
@@ -622,6 +630,7 @@ class AnalysisPipeline:
             payload={
                 "filepath": filepath,
                 "parse": "own" if parse_result is None else "handed",
+                **(handed_parse or {}),
             },
         ):
             nodes: List[Any] = []
@@ -1057,8 +1066,17 @@ class AnalysisPipeline:
         """
         parse_result = None
         parse_ok = True
+        handed_parse = None
+        # Each file's parse time with its parser-lock wait kept apart, on the
+        # file's Tier 2 row (ivy-lsp-performance 14, plan-time ruling P2).
+        parse_started = time.perf_counter()
         try:
-            parse_result = self._parser.parse(source, filepath)
+            with waits_scope() as parse_waits:
+                parse_result = self._parser.parse(source, filepath)
+            handed_parse = {
+                "parse_ms": round((time.perf_counter() - parse_started) * 1000, 2),
+                "parse_lock_ms": round(parse_waits.parser_lock_ms, 2),
+            }
         except Exception as exc:
             parse_ok = False
             logger.debug(
@@ -1082,6 +1100,7 @@ class AnalysisPipeline:
                 filepath,
                 parse_result=parse_result,
                 rfc_annotations=t1_annotations,
+                handed_parse=handed_parse,
             )
         except Exception as exc:
             parse_ok = False
@@ -1139,7 +1158,9 @@ class AnalysisPipeline:
             return
 
         completed = 0
-        with ThreadPoolExecutor(max_workers=num_workers) as pool:
+        # Each Tier 1 job runs in the pass's context, so its rows carry the
+        # pass's call id (ivy-lsp-performance 04, R13's rule).
+        with ContextCopyingExecutor(max_workers=num_workers) as pool:
             futures: Dict[Any, str] = {}
             for fp in remaining:
                 if cancel_event is not None and cancel_event.is_set():
@@ -1255,6 +1276,11 @@ class AnalysisPipeline:
             return
 
         run = _BulkCompileRun(total=len(test_files), started=time.monotonic())
+        # The run is one phase, ended in ``_finish`` where it finishes, after
+        # its last compile (ivy-lsp-performance 04, R4).
+        bulk_phase = OpenPhase(
+            "run_bulk_tier3", channel="analysis", payload={"files": len(test_files)}
+        )
         # Typed Optional only until ServerConfig derives it (2 x compile_workers).
         window = get_config().compile_bulk_window or 1
         # Every completion notifies it, under the lock the counters share.
@@ -1321,6 +1347,17 @@ class AnalysisPipeline:
                     message=render_bulk_t3_summary(data),
                     data=data,
                     level=summary_level(data["failed"]),
+                )
+                bulk_phase.end(
+                    (
+                        "aborted"
+                        if data["aborted"]
+                        else "cancelled" if data["cancelled"] else "ok"
+                    ),
+                    **{
+                        k: data[k]
+                        for k in ("attempted", "succeeded", "failed", "cache_hits")
+                    },
                 )
                 final_counts = {
                     k: data[k] for k in ("attempted", "succeeded", "failed")

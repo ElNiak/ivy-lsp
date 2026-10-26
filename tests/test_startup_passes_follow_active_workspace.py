@@ -38,6 +38,7 @@ from ivy_lsp.infra.config import reset_config
 from ivy_lsp.lsp.commands_extended import register_extended_commands
 from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
 from ivy_lsp.lsp.server import IvyLanguageServer
+from tests.helpers.session_rows import enable_session_rows, read_rows, rows_of
 
 _GROUPS = {"apt": {"apt", "apt_tests"}, "bgp": {"bgp"}}
 
@@ -660,6 +661,26 @@ def test_the_restored_selection_reaches_the_resolver(layered):
     assert layered.resolver.find_all_ivy_files(filter_active=True) == layered.paths(
         "bgp_fsm", "bgp_test"
     )
+
+
+def test_the_restored_selection_is_named_on_a_start_up_phase_row(
+    layered, monkeypatch, tmp_path
+):
+    # ivy-lsp-performance 04, R4's G16: a start-up row names the selection.
+    events = enable_session_rows(monkeypatch, tmp_path)
+    server = _bare_server()
+    server._workspace_context = _context(layered.root, _selection("bgp", {"bgp"}))
+
+    server._apply_restored_workspace(layered.resolver)
+
+    ends = [
+        r
+        for r in rows_of(read_rows(events), "phase", "apply_restored_workspace")
+        if r["status"] != "start"
+    ]
+    assert [r["payload"]["active_workspace"] for r in ends] == [
+        {"group": "bgp", "layers": ["bgp"]}
+    ]
 
 
 def test_with_nothing_restored_the_resolver_is_left_unfiltered(layered):

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, List, Optional
 
 from ivy_lsp.core.parsing.symbols import IvySymbol, SymbolTable
 from ivy_lsp.infra.config import get_config
-from ivy_lsp.infra.observability import LogCategory, LogEvent
+from ivy_lsp.infra.observability import LogCategory, LogEvent, timed_phase
 
 if TYPE_CHECKING:
     from ivy_lsp.core.indexer._protocols import WorkspaceIndexerHost
@@ -100,6 +100,38 @@ class DeepIndexMixin(_DeepIndexBase):
             },
         )
 
+        # One phase row for the whole index, complete or interrupted, with its
+        # files done and total (ivy-lsp-performance 04, R4).
+        with timed_phase(
+            logger,
+            category=LogCategory.PERFORMANCE,
+            phase="deep_index",
+            name="deep_index",
+            channel="index",
+        ) as phase:
+            try:
+                reached_end = self._deep_index_scopes(test_files, slog)
+            finally:
+                done = self._deep_index_progress.completed_test_files
+                phase.fields["files_done"] = done
+                phase.fields["files_total"] = len(test_files)
+                phase.status = "complete" if done >= len(test_files) else "interrupted"
+        if not reached_end:
+            return
+
+        if self._done_callback is not None:
+            try:
+                self._done_callback()
+            except Exception:
+                logger.warning("Deep index done callback failed", exc_info=True)
+
+    def _deep_index_scopes(self, test_files: List[str], slog: Any) -> bool:
+        """Deep-index *test_files*, then re-wire the graphs and log the end.
+
+        Returns:
+            Whether the run reached its end; ``False`` when a stop before the
+            start or an interpreter shutdown ended it first.
+        """
         with self._progress_lock:
             self._deep_index_progress.total_test_files = len(test_files)
             self._deep_index_progress.started_at = time.time()
@@ -111,17 +143,17 @@ class DeepIndexMixin(_DeepIndexBase):
         use_parallel = num_workers != 1 and len(test_files) > 3
 
         if self._stop_requested.is_set():
-            return
+            return False
 
         if use_parallel:
             if self._stop_requested.is_set():
-                return
+                return False
             try:
                 self._deep_index_parallel(test_files, num_workers)
             except RuntimeError as e:
                 if "shutdown" in str(e).lower():
                     logger.debug("Parallel indexer interrupted by interpreter shutdown")
-                    return
+                    return False
                 raise
         else:
             self._deep_index_serial(test_files)
@@ -140,26 +172,32 @@ class DeepIndexMixin(_DeepIndexBase):
         # Signal progress end (total/total)
         self._notify_progress()
         deep_duration = time.time() - (self._deep_index_progress.started_at or 0.0)
-        slog.info(
-            "Deep index complete for %d test files",
-            len(test_files),
-            extra={
-                "event": LogEvent(
-                    LogCategory.PERFORMANCE,
-                    "deep_index",
-                    {
-                        "test_files": len(test_files),
-                        "duration_s": round(deep_duration, 3),
-                    },
-                )
+        done = self._deep_index_progress.completed_test_files
+        event = LogEvent(
+            LogCategory.PERFORMANCE,
+            "deep_index",
+            {
+                "test_files": len(test_files),
+                "files_done": done,
+                "duration_s": round(deep_duration, 3),
             },
         )
-
-        if self._done_callback is not None:
-            try:
-                self._done_callback()
-            except Exception:
-                logger.warning("Deep index done callback failed", exc_info=True)
+        # The line agrees with the phase row: an interrupted index never
+        # reports itself complete (ivy-lsp-performance 14, constraint 2).
+        if done < len(test_files):
+            slog.info(
+                "Deep index interrupted after %d of %d test files",
+                done,
+                len(test_files),
+                extra={"event": event},
+            )
+        else:
+            slog.info(
+                "Deep index complete for %d test files",
+                len(test_files),
+                extra={"event": event},
+            )
+        return True
 
     def _deep_index_serial(self, test_files: List[str]) -> None:
         """Serial deep indexing of test files."""

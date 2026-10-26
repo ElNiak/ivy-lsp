@@ -28,6 +28,9 @@ dependencies = [
     # pin only after re-running Ivy's checks on the new release.
     "z3-solver==5.1.0.0",
     "pyyaml>=6.0",
+    # A process's footprint rows: current memory and its descendants
+    # (ivy-lsp-performance 04, R3 and R14). PANTHER's own pin.
+    "psutil>=5.9.0,<6.0",
 ]
 
 [project.optional-dependencies]

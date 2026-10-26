@@ -30,6 +30,7 @@ from ivy_lsp.core.analysis.test_scope import (
     scope_kind,
 )
 from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.infra.observability.core import timed_calls
 
 if TYPE_CHECKING:
     from ivy_lsp.core.indexer._protocols import WorkspaceIndexerHost
@@ -633,6 +634,7 @@ class ScopeManagerMixin(_ScopeManagerBase):
                 exc_info=True,
             )
 
+    @timed_calls("wire_requirement_graph", phase="graph", channel="index")
     def _wire_requirement_graph(self) -> None:
         """Wire requirement graph: populate nodes, wire edges."""
         from lsprotocol.types import SymbolKind

@@ -25,6 +25,12 @@ from ivy_lsp.infra.observability import (
     get_call_id,
     get_session_logger,
 )
+from ivy_lsp.infra.observability.core import (
+    ContextCopyingExecutor,
+    Waits,
+    use_context_copying_default_executor,
+    waits_scope,
+)
 from ivy_lsp.lsp.bulk_orchestrator import BulkOrchestrationMixin
 from ivy_lsp.lsp.server_setup import ServerSetupMixin
 from ivy_lsp.lsp.ui.status import ServerStateTracker
@@ -43,6 +49,61 @@ logger = logging.getLogger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 _PULL_REFRESH = "workspace/diagnostic/refresh"
+
+
+_DOCUMENT_EDITS = frozenset(
+    {"textDocument/didOpen", "textDocument/didChange", "textDocument/didSave"}
+)
+_REQUEST_CANCELLED = -32800
+
+
+def _document_uri(params: Any) -> Optional[str]:
+    """Return the URI of the document a request or notification names, if any."""
+    document = getattr(params, "text_document", None)
+    uri = getattr(document, "uri", None)
+    return uri if isinstance(uri, str) else None
+
+
+class _OpenRequest:
+    """A request dispatched and not yet answered: what its end row needs."""
+
+    def __init__(
+        self,
+        call_id: str,
+        method: str,
+        uri: Optional[str],
+        started: float,
+        waits: Waits,
+    ) -> None:
+        self.call_id = call_id
+        self.method = method
+        self.uri = uri
+        self.started = started
+        self.waits = waits
+
+    def end(self, error: Any) -> None:
+        """Write the ``request_end`` row for an answer carrying ``error`` (or none)."""
+        if error is None:
+            status = "ok"
+        elif getattr(error, "code", None) == _REQUEST_CANCELLED:
+            status = "cancelled"
+        else:
+            status = "error"
+        payload: dict[str, Any] = {
+            "parser_lock_ms": round(self.waits.parser_lock_ms, 2),
+            "executor_ms": round(self.waits.executor_ms, 2),
+        }
+        if self.uri:
+            payload["uri"] = self.uri
+        get_session_logger().log_event(
+            channel="lsp",
+            event_type="request_end",
+            name=self.method,
+            status=status,
+            duration_ms=(time.perf_counter() - self.started) * 1000,
+            payload=payload,
+            call_id=self.call_id,
+        )
 
 
 def _log_refused_refresh(future: "concurrent.futures.Future[None]") -> None:
@@ -67,6 +128,9 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
             name="ivy-language-server",
             version=__version__,
         )
+        # pygls runs threaded handlers in this pool; each job runs in the
+        # context of the request that submitted it (ivy-lsp-performance 04, R13).
+        self._thread_pool = ContextCopyingExecutor(max_workers=self._max_workers)
         self._install_audit_logging()
         self._indexer: "Optional[WorkspaceIndexer]" = None
         self._parser: "Optional[Any]" = None
@@ -110,6 +174,9 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         self._request_counts: dict = {}
         self._diagnostics_published_count: int = 0
         self._diagnostic_pull_count: int = 0
+        # When each document was last opened, changed or saved, by URI
+        # (``time.perf_counter()``): a publish row's delay starts there.
+        self._document_touched_at: dict[str, float] = {}
 
         protocol = self.protocol
         _original_handle_request = protocol._handle_request
@@ -117,72 +184,59 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
 
         server_ref = self
 
+        # A request's start row is written at dispatch and its end row when
+        # its response is sent: pygls answers every request, whatever kind of
+        # handler serves it, through ``_send_response`` (ivy-lsp-performance 04, R1).
+        _original_send_response = protocol._send_response
+        open_requests: dict = {}
+
         def _audited_handle_request(msg_id, method_name, params):
             base_call_id = (
                 f"req-{method_name.replace('/', '_')}-{uuid.uuid4().hex[:10]}"
             )
-            with call_context(base_call_id):
+            uri = _document_uri(params)
+            with call_context(base_call_id), waits_scope() as waits:
                 server_ref._request_counts[method_name] = (
                     server_ref._request_counts.get(method_name, 0) + 1
                 )
-                t0 = time.time()
-                try:
-                    result = _original_handle_request(msg_id, method_name, params)
-                    duration_ms = round((time.time() - t0) * 1000, 1)
-                    get_session_logger().log_event(
-                        channel="lsp",
-                        event_type="request",
-                        name=method_name,
-                        status="ok",
-                        duration_ms=duration_ms,
-                        call_id=get_call_id(),
-                    )
-                    slog.info(
-                        "LSP request",
-                        extra={
-                            "event": LogEvent(
-                                LogCategory.ACTIVITY,
-                                "audit",
-                                {
-                                    "call_id": get_call_id(),
-                                    "method": method_name,
-                                    "duration_ms": duration_ms,
-                                },
-                            )
-                        },
-                    )
-                    if method_name == "textDocument/diagnostic":
-                        server_ref._diagnostic_pull_count += 1
-                    return result
-                except Exception:
-                    duration_ms = round((time.time() - t0) * 1000, 1)
-                    get_session_logger().log_event(
-                        channel="lsp",
-                        event_type="request",
-                        name=method_name,
-                        status="error",
-                        duration_ms=duration_ms,
-                        call_id=get_call_id(),
-                    )
-                    slog.warning(
-                        "LSP request failed",
-                        extra={
-                            "event": LogEvent(
-                                LogCategory.ACTIVITY,
-                                "audit",
-                                {
-                                    "call_id": get_call_id(),
-                                    "method": method_name,
-                                    "duration_ms": duration_ms,
-                                    "error": True,
-                                },
-                            )
-                        },
-                    )
-                    raise
+                open_requests[msg_id] = _OpenRequest(
+                    base_call_id, method_name, uri, time.perf_counter(), waits
+                )
+                get_session_logger().log_event(
+                    channel="lsp",
+                    event_type="request_start",
+                    name=method_name,
+                    status="started",
+                    payload={"uri": uri} if uri else None,
+                    call_id=base_call_id,
+                )
+                slog.info(
+                    "LSP request",
+                    extra={
+                        "event": LogEvent(
+                            LogCategory.ACTIVITY,
+                            "audit",
+                            {"call_id": base_call_id, "method": method_name},
+                        )
+                    },
+                )
+                if method_name == "textDocument/diagnostic":
+                    server_ref._diagnostic_pull_count += 1
+                return _original_handle_request(msg_id, method_name, params)
+
+        def _audited_send_response(msg_id, result=None, error=None):
+            try:
+                return _original_send_response(msg_id, result, error)
+            finally:
+                request = open_requests.pop(msg_id, None)
+                if request is not None:
+                    request.end(error)
 
         def _audited_handle_notification(method_name, params):
             call_id = f"notif-{method_name.replace('/', '_')}-{uuid.uuid4().hex[:10]}"
+            uri = _document_uri(params)
+            if uri is not None and method_name in _DOCUMENT_EDITS:
+                server_ref._document_touched_at[uri] = time.perf_counter()
             with call_context(call_id):
                 server_ref._request_counts[method_name] = (
                     server_ref._request_counts.get(method_name, 0) + 1
@@ -205,11 +259,13 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
                     event_type="notification",
                     name=method_name,
                     status="ok",
+                    payload={"uri": uri} if uri else None,
                     call_id=get_call_id(),
                 )
                 return _original_handle_notification(method_name, params)
 
         protocol._handle_request = _audited_handle_request  # type: ignore[assignment]
+        protocol._send_response = _audited_send_response  # type: ignore[assignment]
         protocol._handle_notification = _audited_handle_notification  # type: ignore[assignment]
 
         # Wrap diagnostic publishing: withhold pushes from a client that pulls,
@@ -255,6 +311,28 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
             try:
                 result = _original_publish(params)
                 logger.debug("publishDiagnostics delivered successfully")
+                touched = server_ref._document_touched_at.get(params.uri)
+                get_session_logger().log_event(
+                    channel="lsp",
+                    event_type="publish",
+                    name="textDocument/publishDiagnostics",
+                    status="ok",
+                    duration_ms=(
+                        (time.perf_counter() - touched) * 1000
+                        if touched is not None
+                        else None
+                    ),
+                    payload={
+                        "uri": params.uri,
+                        "diagnostics": diag_count,
+                        "errors": sum(
+                            1
+                            for d in params.diagnostics or ()
+                            if d.severity == lsp.DiagnosticSeverity.Error
+                        ),
+                    },
+                    call_id=get_call_id(),
+                )
                 return result
             except Exception:
                 logger.warning(
@@ -553,6 +631,9 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         @self.feature(lsp.INITIALIZE)
         def on_initialize(params: lsp.InitializeParams) -> None:
             logger.info("initialize request received (process startup complete)")
+            # The first handler on pygls's loop: from here its default
+            # executor runs each job in its submitter's context (R13).
+            use_context_copying_default_executor(asyncio.get_running_loop())
             opts = params.initialization_options or {}
             if isinstance(opts, dict):
                 code_lens_opts = opts.get("codeLens", {})
