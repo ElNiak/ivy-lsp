@@ -16,6 +16,20 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- `ivy_patterns(mode="scaffold")` names, for each file it generates, the template placeholders
+  its call left unfilled. Each `files` entry gains `unfilled_placeholders`, always present: the
+  `{name}` tokens the template uses, comments included, that the call does not fill, in first-use
+  order, each with the description its template's header gives (`null` when no header line names
+  it). They are read from the template before substitution, so a one-element enum such as
+  `{{role}}` filled to `{speaker}` is never listed. The markdown reply says
+  `**Unfilled placeholders**: none`, or lists them, under each file's template line. Scaffold no
+  longer invents names: `variant_names` and `roles` fill only `{variant_name}` and `{role}`, from
+  their first element, and when omitted those placeholders stay in the text and are listed, where
+  they were filled with `type_a` and `client`; `{role_a}`, `{role_b}` and `{variant_N}`, which no
+  template uses, are no longer filled. A template's `# Placeholders:` lines come back as written.
+  The tool's description names the new field and the first-element rule. A corpus test pins each
+  pattern template's header to declare exactly the placeholders it uses, and the glossary gains
+  **Template placeholder**.
 - `ivy_index`'s refusal of a fast build over a full-parse (`ast`) index names no override. It
   ended "or pass allow_tier_downgrade to overwrite", a parameter the MCP tool does not take and
   one the plugin tells an agent never to reach for; on the command line the flag is
