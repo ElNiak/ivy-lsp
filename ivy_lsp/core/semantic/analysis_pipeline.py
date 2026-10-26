@@ -423,6 +423,11 @@ class AnalysisPipeline:
         # Set once a re-index has restarted the record: from then on no file
         # is on record as a stored index's, whatever the server started from.
         self._record_restarted = False
+        # The latest bulk pass's failures of the files it could not give Tier 1,
+        # by real path: (cause, detail). A pass replaces it whole as it ends; a
+        # file leaves it once any analysis gives it Tier 1, and reset_tracking
+        # clears it.
+        self._failures: Dict[str, Tuple[str, str]] = {}
 
     def _current_graph(self) -> Optional[ScopedRequirementModel]:
         """Return the requirement graph the indexer holds now, or None."""
@@ -430,9 +435,13 @@ class AnalysisPipeline:
 
     def mark_files_analyzed(self, filepaths: Set[str]) -> None:
         """Mark files as already analyzed (e.g. from offline cache)."""
+        # Resolving touches the disk, so it runs outside the lock.
+        real = {os.path.realpath(path) for path in filepaths} if self._failures else ()
         with self._state_lock:
             self._tier1_files.update(filepaths)
             self._tier2_files.update(filepaths)
+            for path in real:
+                self._failures.pop(path, None)
 
     def invalidate_files(self, filepaths: Set[str]) -> None:
         """Remove files from tracking sets so they are re-analyzed."""
@@ -441,10 +450,11 @@ class AnalysisPipeline:
             self._tier2_files -= filepaths
 
     def reset_tracking(self) -> None:
-        """Clear all tracking sets (full re-analysis fallback)."""
+        """Clear all tracking sets and the latest pass's failures (full re-analysis fallback)."""
         with self._state_lock:
             self._tier1_files.clear()
             self._tier2_files.clear()
+            self._failures.clear()
 
     def restart_tracking(self) -> None:
         """Stop the running bulk Tier 1/Tier 2 pass, then clear the record.
@@ -509,6 +519,31 @@ class AnalysisPipeline:
         # Resolving touches the disk, so it runs outside the lock.
         analysed = {os.path.realpath(path) for path in recorded}
         return [path for path in filepaths if os.path.realpath(path) not in analysed]
+
+    def failed_files(self, filepaths: Iterable[str]) -> Dict[str, str]:
+        """Return the given files whose Tier 1 the latest bulk pass failed.
+
+        A file is named until an analysis gives it Tier 1 or a re-index clears
+        the record: the next start would fail it the same way unless it changes.
+        Both sides are compared by real path, as :meth:`unanalysed_files` does.
+
+        Args:
+            filepaths: The files to look up, in any path form.
+
+        Returns:
+            Each such file, as given, mapped to its cause (one of
+            :data:`DEGRADATION_CAUSES`), in the given order.
+        """
+        with self._state_lock:
+            failures = dict(self._failures)
+        if not failures:
+            return {}
+        failed = {}
+        for path in filepaths:
+            failure = failures.get(os.path.realpath(path))
+            if failure is not None:
+                failed[path] = failure[0]
+        return failed
 
     def counted_text_off_disk(self) -> List[str]:
         """Return the files whose rows were made from text the disk no longer holds.
@@ -580,8 +615,10 @@ class AnalysisPipeline:
                 "tier1",
                 text_digest=_text_digest(source),
             )
+        real = os.path.realpath(filepath)
         with self._state_lock:
             self._tier1_files.add(filepath)
+            self._failures.pop(real, None)
         log_phase(
             logger,
             category=LogCategory.MILESTONE,
@@ -873,7 +910,9 @@ class AnalysisPipeline:
                 given file.
 
         Returns:
-            A :class:`BulkAnalysisResult` summarising outcomes.
+            A :class:`BulkAnalysisResult` summarising outcomes. Its failures
+            of the files it could not give Tier 1 stay on record after the
+            pass (:meth:`failed_files`), replacing the previous pass's.
         """
         own_cancel = threading.Event()
         left = threading.Event()
@@ -969,6 +1008,7 @@ class AnalysisPipeline:
             finally:
                 with self._state_lock:
                     self._bulk.running = False
+        self._keep_failures(result)
 
         data: Dict[str, Any] = {
             **result.stage_counts(),
@@ -990,6 +1030,27 @@ class AnalysisPipeline:
             level=summary_level(result.failed),
         )
         return result
+
+    def _keep_failures(self, result: BulkAnalysisResult) -> None:
+        """Make *result*'s failures the record :meth:`failed_files` reads.
+
+        Only the files still without Tier 1 are kept: a file whose Tier 1
+        passed and whose Tier 2 failed is analysed, and no start fails it again.
+        The pass's own Tier 1 marks carry the paths it was given, so they are
+        compared as given. It runs before the pass is known to have left its
+        loop, so a :meth:`restart_tracking` clear always comes after it.
+        """
+        # Resolving touches the disk, so it runs outside the lock.
+        failures = {
+            os.path.realpath(path): (path, failure)
+            for path, failure in result.failures.items()
+        }
+        with self._state_lock:
+            self._failures = {
+                real: failure
+                for real, (path, failure) in failures.items()
+                if path not in self._tier1_files
+            }
 
     def _bulk_progress_tick(
         self,

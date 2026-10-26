@@ -1288,6 +1288,247 @@ class TestTheAdviceNamesWhatTheServerIsDoing:
         assert [w for w in data["warnings"] if w in every_advice] == [advice]
 
 
+# Where no analysis pass will reach some of a scope's unanalysed files, the
+# advice says why for each cause and promises only what will work.
+
+
+def _pass_off_advice(n, m):
+    return (
+        "This server's analysis pass is turned off (IVY_LSP_BULK_ANALYSIS=0): "
+        f"{n} of {m} files in this scope are analysed, and the counts read those "
+        "only. The server analyses a file when it is opened."
+    )
+
+
+def _count_lead(n, m):
+    return (
+        f"{m - n} of {m} files in this scope are not analysed, and the counts "
+        "read the analysed files only."
+    )
+
+
+def _outside_clause(k, where="the active workspace 'quic'"):
+    return (
+        f"{k} of them lie outside {where}, which no analysis pass covers: the "
+        "server analyses such a file when it is opened, or at a start with a "
+        "workspace that covers it."
+    )
+
+
+def _failed_clause(f, names):
+    return (
+        f"{f} of them failed their analysis ({names}): the next start fails the "
+        "same way unless the file changes."
+    )
+
+
+def _record_naming_why(root, analysed, phase="idle", bulk_pass=None, **why):
+    """A :func:`_stub_record` that also names why, its paths relative to *root*.
+
+    *why* takes ``pass_off``, ``outside`` (relative paths), ``workspace`` and
+    ``failed`` (relative path to cause), as a Language Server's record gives them.
+    """
+    read_analysed = _stub_record(
+        {str(root / rel) for rel in analysed}, phase, bulk_pass
+    )
+    named = dict(why)
+    if "outside" in named:
+        named["outside"] = [str(root / rel) for rel in named["outside"]]
+    if "failed" in named:
+        named["failed"] = {str(root / rel): c for rel, c in named["failed"].items()}
+
+    def read(files, tier):
+        return {**read_analysed(files, tier), **named}
+
+    return read
+
+
+async def _stats_naming_why(root, analysed, **why) -> dict:
+    app, ctx = _app_with_graph(root, _held_graph(root))
+    ctx.read_analysis_record = _record_naming_why(root, analysed, **why)
+    return await _call(app, mode="stats")
+
+
+class TestTheAdviceNamesWhyNoPassReachesAFile:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "phase, bulk_pass",
+        [
+            ("indexing", None),
+            ("analysing", {"completed": 7, "total": 9}),
+            ("idle", None),
+        ],
+        ids=["indexing", "analysing", "idle"],
+    )
+    async def test_a_pass_turned_off_replaces_the_advice_in_every_phase(
+        self, quic_workspace, phase, bulk_pass
+    ):
+        data = await _stats_naming_why(
+            quic_workspace, [FRAME], phase=phase, bulk_pass=bulk_pass, pass_off=True
+        )
+
+        _assert_in_the_window(data, 1, 4, _pass_off_advice(1, 4))
+        assert not any("Retry" in w or "next start" in w for w in data["warnings"])
+
+    @pytest.mark.asyncio
+    async def test_files_outside_the_active_workspace_follow_the_idle_lead(
+        self, quic_workspace
+    ):
+        data = await _stats_naming_why(
+            quic_workspace, [FRAME], outside=[TYPES, UNHELD], workspace="quic"
+        )
+
+        _assert_in_the_window(data, 1, 4, f"{_idle_advice(1, 4)} {_outside_clause(2)}")
+
+    @pytest.mark.asyncio
+    async def test_a_workspace_with_no_group_name_is_the_active_workspace(
+        self, quic_workspace
+    ):
+        data = await _stats_naming_why(
+            quic_workspace, [FRAME], outside=[TYPES, UNHELD], workspace=None
+        )
+
+        clause = _outside_clause(2, "the active workspace")
+        _assert_in_the_window(data, 1, 4, f"{_idle_advice(1, 4)} {clause}")
+
+    @pytest.mark.asyncio
+    async def test_the_analysing_lead_keeps_its_counts_before_the_clause(
+        self, quic_workspace
+    ):
+        data = await _stats_naming_why(
+            quic_workspace,
+            [FRAME],
+            phase="analysing",
+            bulk_pass={"completed": 7, "total": 9},
+            outside=[TYPES],
+            workspace="quic",
+        )
+
+        lead = _analysing_advice(7, 9, 1, 4)
+        _assert_in_the_window(data, 1, 4, f"{lead} {_outside_clause(1)}")
+
+    @pytest.mark.asyncio
+    async def test_one_failed_file_is_named_with_its_cause(self, quic_workspace):
+        data = await _stats_naming_why(
+            quic_workspace, [FRAME], failed={HELD: "unreadable"}
+        )
+
+        clause = _failed_clause(1, f"unreadable: {HELD}")
+        _assert_in_the_window(data, 1, 4, f"{_idle_advice(1, 4)} {clause}")
+
+    @pytest.mark.asyncio
+    async def test_more_than_three_failed_files_name_the_first_three_and_count_the_rest(
+        self, quic_workspace
+    ):
+        extra = [f"{STACK}/x{i}.ivy" for i in range(1, 5)]
+        for rel in extra:
+            (quic_workspace / rel).write_text("#lang ivy1.7\n")
+        failed = [UNHELD, HELD, extra[1], TYPES, extra[0]]
+
+        data = await _stats_naming_why(
+            quic_workspace, [FRAME], failed={rel: "unreadable" for rel in failed}
+        )
+
+        names = f"unreadable: {TYPES}, {extra[0]}, {extra[1]} and 2 more"
+        lead = _idle_advice(1, 8)
+        _assert_in_the_window(data, 1, 8, f"{lead} {_failed_clause(5, names)}")
+
+    @pytest.mark.asyncio
+    async def test_named_files_are_grouped_by_cause(self, quic_workspace):
+        data = await _stats_naming_why(
+            quic_workspace,
+            [FRAME],
+            failed={UNHELD: "unreadable", TYPES: "parse_error", HELD: "unreadable"},
+        )
+
+        names = f"parse_error: {TYPES}; unreadable: {HELD}, {UNHELD}"
+        _assert_in_the_window(
+            data, 1, 4, f"{_count_lead(1, 4)} {_failed_clause(3, names)}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_with_every_unanalysed_file_under_a_clause_the_lead_promises_nothing(
+        self, quic_workspace
+    ):
+        """No file is left for a pass to reach, so the lead is the count alone."""
+        data = await _stats_naming_why(
+            quic_workspace,
+            [FRAME],
+            phase="analysing",
+            bulk_pass={"completed": 7, "total": 9},
+            outside=[TYPES, UNHELD],
+            workspace="quic",
+            failed={HELD: "unreadable"},
+        )
+
+        advice = " ".join(
+            [
+                _count_lead(1, 4),
+                _outside_clause(2),
+                _failed_clause(1, f"unreadable: {HELD}"),
+            ]
+        )
+        _assert_in_the_window(data, 1, 4, advice)
+
+
+def _sidecar_in_a_workspace(root, covered, group="quic"):
+    """:func:`_sidecar_context` for a server started with workspace *group*.
+
+    Its passes cover *covered* (paths relative to *root*).
+    """
+    from ivy_lsp.mcp.server import create_mcp_app
+
+    ctx, server = _sidecar_context(root, _held_graph(root))
+    server._indexer.covered_files = lambda: [str(root / rel) for rel in covered]
+    server._workspace_context = SimpleNamespace(
+        active_workspace=SimpleNamespace(active_group=group)
+    )
+    ctx.discovery_filtered_to_active = lambda: True
+    return create_mcp_app(ctx), server
+
+
+class TestTheSidecarNamesWhyNoPassReachesAFile:
+    @pytest.mark.asyncio
+    async def test_files_outside_the_covered_set_are_named_by_the_live_record(
+        self, quic_workspace
+    ):
+        app, server = _sidecar_in_a_workspace(quic_workspace, [FRAME, HELD])
+        _analyse(server, quic_workspace, FRAME)
+
+        data = await _call(app, mode="stats")
+
+        _assert_in_the_window(data, 1, 4, f"{_idle_advice(1, 4)} {_outside_clause(2)}")
+
+    @pytest.mark.asyncio
+    async def test_while_the_deep_index_runs_no_file_is_called_outside(
+        self, quic_workspace
+    ):
+        """The test scopes are not computed yet, so the indexing lead stands alone."""
+        app, server = _sidecar_in_a_workspace(quic_workspace, [FRAME, HELD])
+        server._indexer.get_deep_index_progress = lambda: {
+            **_DEEP_INDEX_FINISHED,
+            "running": True,
+        }
+        _analyse(server, quic_workspace, FRAME)
+
+        data = await _call(app, mode="stats")
+
+        _assert_in_the_window(data, 1, 4, _indexing_advice(1, 4))
+
+    @pytest.mark.asyncio
+    async def test_a_file_a_real_bulk_pass_failed_is_named(self, quic_workspace):
+        app, server = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+        (quic_workspace / UNHELD).write_bytes(b"\xff\xfe\x00bad")
+
+        server.analysis_pipeline.run_bulk_t1_t2(
+            [str(quic_workspace / rel) for rel in WORKSPACE]
+        )
+        data = await _call(app, mode="stats")
+
+        clause = _failed_clause(1, f"unreadable: {UNHELD}")
+        _assert_in_the_window(data, 3, 4, f"{_count_lead(3, 4)} {clause}")
+
+
 class TestGapsInTheWindow:
     @pytest.mark.asyncio
     async def test_gaps_keeps_its_lists_and_answers_stats_outcome(self, quic_workspace):

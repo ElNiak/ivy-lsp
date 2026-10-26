@@ -23,6 +23,47 @@ from ivy_lsp.mcp.tools._helpers import (
 logger = logging.getLogger(__name__)
 
 
+def _not_analysed_error(relative_path: str, record: dict) -> str:
+    """The semantic layer's error for a workspace file the server has not analysed.
+
+    Where no analysis pass will reach the file, it says why and promises only
+    what will work; otherwise it promises the analysis that is coming.
+
+    Args:
+        relative_path: The file as the call named it.
+        record: The tool context's analysis record for that one file.
+
+    Returns:
+        The error text.
+    """
+    if record.get("pass_off"):
+        return (
+            f"{relative_path} is not analysed, and this server's analysis pass is "
+            "turned off (IVY_LSP_BULK_ANALYSIS=0), so its RFC tags were not "
+            "checked; the server analyses it when it is opened"
+        )
+    if record.get("outside"):
+        group = record.get("workspace")
+        where = f"the active workspace '{group}'" if group else "the active workspace"
+        return (
+            f"{relative_path} lies outside {where}, which no analysis pass covers, "
+            "so its RFC tags were not checked; the server analyses it when it is "
+            "opened, or at a start with a workspace that covers it"
+        )
+    failed = record.get("failed")
+    if failed:
+        (cause,) = failed.values()
+        return (
+            f"{relative_path} failed its analysis ({cause}), so its RFC tags were "
+            "not checked; the next start fails the same way unless the file changes"
+        )
+    return (
+        f"{relative_path} is not analysed yet, so its RFC tags were not checked; "
+        "retry once the server has analysed it (when the file is opened, in its "
+        "background analysis, or at its next start)"
+    )
+
+
 def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
     """Register diagnostic and verification dashboard MCP tools.
 
@@ -186,21 +227,20 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                 # analyses a file outside the workspace. The record is read
                 # first: the stdio MCP process's names nothing unanalysed, so
                 # it never walks the workspace.
-                unanalysed = (
-                    model is not None
-                    and bool(ctx.read_analysis_record([abs_path], 1)["unanalysed"])
-                    and bool(workspace_members(ctx, [abs_path]))
+                record = (
+                    ctx.read_analysis_record([abs_path], 1)
+                    if model is not None
+                    else None
                 )
-                if unanalysed:
+                if (
+                    record is not None
+                    and record["unanalysed"]
+                    and workspace_members(ctx, [abs_path])
+                ):
                     layer_errors.append(
                         {
                             "layer": "semantic",
-                            "error": (
-                                f"{relative_path} is not analysed yet, so its RFC "
-                                "tags were not checked; retry once the server has "
-                                "analysed it (when the file is opened, in its "
-                                "background analysis, or at its next start)"
-                            ),
+                            "error": _not_analysed_error(relative_path, record),
                         }
                     )
                 elif model is not None:

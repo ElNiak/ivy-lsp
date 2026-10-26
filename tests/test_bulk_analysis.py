@@ -18,6 +18,7 @@ from ivy_lsp.core.parsing.parser_session import ParseResult
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline, BulkAnalysisResult
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.infra.config import reset_config
+from tests.helpers.null_parser import NullParserAdapter
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -395,6 +396,100 @@ class TestEveryFileGetsTier1:
         assert list(result.failures) == [bad]
         assert result.failures[bad][0] == "unreadable"
         assert (result.total, result.t1_completed, result.t2_completed) == (6, 5, 3)
+
+
+# ---------------------------------------------------------------------------
+# The latest pass's failures outlive it, until an analysis gives the file Tier 1
+# ---------------------------------------------------------------------------
+
+
+def _unreadable(path: str) -> None:
+    """Make *path* a file Tier 1 cannot read: it is not valid UTF-8."""
+    with open(path, "wb") as f:
+        f.write(b"\xff\xfe\x00bad")
+
+
+class TestThePassKeepsItsFailures:
+    """A file whose Tier 1 failed in the latest bulk pass stays on record.
+
+    The next start would fail it the same way, so a reply can say so. It leaves
+    the record once any analysis gives it Tier 1, and a re-index clears it.
+    """
+
+    def test_a_file_whose_tier_1_failed_stays_on_record_after_the_pass(
+        self, bulk_workers, tmp_path
+    ):
+        ws = _Scoped(str(tmp_path))
+        bad = ws.unscoped[1]
+        _unreadable(bad)
+
+        ws.pipeline.run_bulk_t1_t2(ws.files)
+
+        assert ws.pipeline.failed_files(ws.files) == {bad: "unreadable"}
+
+    def test_a_file_whose_tier_2_failed_is_not_on_record(self, tmp_path):
+        """Its Tier 1 passed, so it is analysed: no start would fail it again."""
+        ws = _Scoped(str(tmp_path))
+        graph = _scoped_graph(ws.scoped)
+        pipeline = AnalysisPipeline(
+            model=SemanticModel(),
+            parser_adapter=NullParserAdapter(),
+            enrichment_adapter=NullAstEnrichmentAdapter(),
+            compiler_adapter=NullCompilerAdapter(),
+            graph_provider=lambda: graph,
+        )
+
+        result = pipeline.run_bulk_t1_t2(ws.files)
+
+        assert sorted(result.failures) == sorted(ws.scoped)
+        assert pipeline.failed_files(ws.files) == {}
+
+    def test_a_file_analysed_since_leaves_the_record(self, tmp_path):
+        ws = _Scoped(str(tmp_path))
+        bad = ws.unscoped[1]
+        _unreadable(bad)
+        ws.pipeline.run_bulk_t1_t2(ws.files)
+
+        ws.pipeline.run_tier1("type pkt\n", bad)
+        ws.pipeline.invalidate_files({bad})
+
+        assert ws.pipeline.unanalysed_files(ws.files, 1) == [bad]
+        assert ws.pipeline.failed_files(ws.files) == {}
+
+    @pytest.mark.parametrize("reset", ["reset_tracking", "restart_tracking"])
+    def test_a_reset_clears_the_record(self, tmp_path, reset):
+        ws = _Scoped(str(tmp_path))
+        bad = ws.unscoped[1]
+        _unreadable(bad)
+        ws.pipeline.run_bulk_t1_t2(ws.files)
+
+        getattr(ws.pipeline, reset)()
+
+        assert ws.pipeline.failed_files(ws.files) == {}
+
+    def test_a_newer_pass_replaces_the_record(self, tmp_path):
+        ws = _Scoped(str(tmp_path))
+        first, second = ws.unscoped[0], ws.unscoped[1]
+        _unreadable(first)
+        ws.pipeline.run_bulk_t1_t2(ws.files)
+        _unreadable(second)
+        ws.pipeline.invalidate_files({second})
+
+        ws.pipeline.run_bulk_t1_t2([second])
+
+        assert ws.pipeline.failed_files(ws.files) == {second: "unreadable"}
+
+    def test_a_file_named_through_a_symlink_is_found(self, tmp_path):
+        (tmp_path / "real").mkdir()
+        ws = _Scoped(str(tmp_path / "real"))
+        bad = ws.unscoped[1]
+        _unreadable(bad)
+        ws.pipeline.run_bulk_t1_t2(ws.files)
+        link = tmp_path / "link"
+        link.symlink_to(tmp_path / "real")
+        through_link = str(link / os.path.basename(bad))
+
+        assert ws.pipeline.failed_files([through_link]) == {through_link: "unreadable"}
 
 
 # ---------------------------------------------------------------------------

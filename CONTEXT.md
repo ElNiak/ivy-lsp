@@ -218,6 +218,14 @@ record of the sources).
 
 ### Serving the tools
 
+**Active workspace**:
+The part of the workspace a server or a session works in: a named group of layers (a protocol, or one
+role of it), or the layers of one test. A Language Server takes it at its start and keeps it; its analysis
+passes cover the active workspace's files and the files its tests include, and it analyses any other file
+only when that file is opened. With none set, every file is in it.
+_Avoid_: workspace (every file the server lists, whatever is active), group (the name an active workspace
+may carry), scope (a test's or a reading's).
+
 **Sidecar**:
 The MCP server a Language Server runs inside its own process, so an editor and an agent share one
 index.

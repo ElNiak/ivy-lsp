@@ -29,6 +29,7 @@ from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
+from ivy_lsp.infra.config import reset_config
 from ivy_lsp.mcp.context import ToolContext
 from tests.helpers.null_parser import NullParserAdapter
 
@@ -278,3 +279,146 @@ class TestAReadThatRaises:
         assert record["unanalysed"] == files
         assert record["phase"] == "indexing"
         assert len(_context_warnings(caplog)) == 1
+
+
+# ---------------------------------------------------------------------------
+# The record names why no analysis pass will reach a file
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def pass_off(monkeypatch):
+    """A server started with its bulk analysis pass turned off."""
+    monkeypatch.setenv("IVY_LSP_BULK_ANALYSIS", "0")
+    reset_config()
+    yield
+    reset_config()
+
+
+def _workspace_indexer(state: dict, covered) -> SimpleNamespace:
+    """A stand-in indexer in deep-index *state* whose passes cover *covered*."""
+    return SimpleNamespace(
+        resolver=None,
+        get_deep_index_progress=lambda: _progress(state),
+        covered_files=lambda: list(covered),
+    )
+
+
+def _with_workspace(server: MagicMock, group) -> ToolContext:
+    """The sidecar of *server*, its server started with workspace *group* active."""
+    server._workspace_context = SimpleNamespace(
+        active_workspace=SimpleNamespace(active_group=group)
+    )
+    ctx = _sidecar(server)
+    ctx.discovery_filtered_to_active = lambda: True
+    return ctx
+
+
+def _failing_pass(pipeline: AnalysisPipeline, files, bad) -> None:
+    """Run a bulk pass over *files* in which *bad* is not valid UTF-8."""
+    with open(bad, "wb") as f:
+        f.write(b"\xff\xfe\x00bad")
+    pipeline.run_bulk_t1_t2(files)
+
+
+class TestTheRecordNamesWhyNoPassReachesAFile:
+    @pytest.mark.usefixtures("pass_off")
+    def test_a_pass_turned_off_is_named(self, files, caplog):
+        ctx = _with_workspace(
+            _server(_workspace_indexer(FINISHED, []), _pipeline()), "quic"
+        )
+
+        record = ctx.read_analysis_record(files, 1)
+
+        assert record["pass_off"] is True
+        assert "outside" not in record and "failed" not in record
+        assert _context_warnings(caplog) == []
+
+    @pytest.mark.parametrize(
+        "state, running, named",
+        [
+            (FINISHED, False, True),
+            (FINISHED, True, True),
+            (NOT_STARTED, False, False),
+            (RUNNING, False, False),
+        ],
+        ids=["idle", "analysing", "not-started", "indexing"],
+    )
+    def test_files_outside_the_covered_set_are_named_once_the_deep_index_ends(
+        self, files, caplog, state, running, named
+    ):
+        """Before then the test scopes are not computed, so no read tells them apart."""
+        pipeline = _pipeline()
+        ctx = _with_workspace(
+            _server(_workspace_indexer(state, files[:1]), pipeline), "quic"
+        )
+        pipeline_state = {
+            **pipeline.get_pipeline_state(),
+            "bulkAnalysisRunning": running,
+            "bulkAnalysisCompleted": 1,
+            "bulkAnalysisTotal": 2,
+        }
+
+        with patch.object(pipeline, "get_pipeline_state", return_value=pipeline_state):
+            record = ctx.read_analysis_record(files, 1)
+
+        if named:
+            assert record["outside"] == files[1:]
+            assert record["workspace"] == "quic"
+        else:
+            assert "outside" not in record and "workspace" not in record
+        assert _context_warnings(caplog) == []
+
+    def test_with_no_workspace_filter_the_covered_set_is_never_read(
+        self, files, caplog
+    ):
+        """With no workspace active the passes cover every file."""
+
+        def refuse():
+            raise AssertionError("covered_files read with no workspace active")
+
+        indexer = SimpleNamespace(
+            resolver=None,
+            get_deep_index_progress=lambda: _progress(FINISHED),
+            covered_files=refuse,
+        )
+        ctx = _sidecar(_server(indexer, _pipeline()))
+
+        record = ctx.read_analysis_record(files, 1)
+
+        assert set(record) == {"of", "unanalysed", "phase", "bulk_pass"}
+        assert _context_warnings(caplog) == []
+
+    def test_a_workspace_scoped_to_one_test_has_no_group_name(self, files):
+        ctx = _with_workspace(
+            _server(_workspace_indexer(FINISHED, []), _pipeline()), None
+        )
+
+        record = ctx.read_analysis_record(files, 1)
+
+        assert record["outside"] == files
+        assert record["workspace"] is None
+
+    def test_a_file_the_latest_pass_failed_is_named_with_its_cause(self, files, caplog):
+        pipeline = _pipeline()
+        _failing_pass(pipeline, files, files[2])
+        ctx = _sidecar(_server(_indexer(FINISHED), pipeline))
+
+        record = ctx.read_analysis_record(files, 1)
+
+        assert record["unanalysed"] == [files[2]]
+        assert record["failed"] == {files[2]: "unreadable"}
+        assert _context_warnings(caplog) == []
+
+    def test_a_failed_file_outside_the_covered_set_is_named_outside_only(self, files):
+        """No next start would even try it, so its failure says nothing of the next."""
+        pipeline = _pipeline()
+        _failing_pass(pipeline, files, files[2])
+        ctx = _with_workspace(
+            _server(_workspace_indexer(FINISHED, files[:2]), pipeline), "bgp"
+        )
+
+        record = ctx.read_analysis_record(files, 1)
+
+        assert record["outside"] == [files[2]]
+        assert "failed" not in record

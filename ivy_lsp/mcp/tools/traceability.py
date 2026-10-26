@@ -20,6 +20,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
+from ivy_lsp.core.semantic.summaries import DEGRADATION_CAUSES
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.infra.utils.source_masking import mask_non_code
 from ivy_lsp.mcp import outcome as _outcome
@@ -408,14 +409,55 @@ def _model_state(ctx: Any) -> str | None:
         return None
 
 
+def _outside_clause(count: int, group: str | None) -> str:
+    """The window's clause for *count* files no analysis pass covers."""
+    where = f"the active workspace '{group}'" if group else "the active workspace"
+    return (
+        f"{count} of them lie outside {where}, which no analysis pass covers: the "
+        "server analyses such a file when it is opened, or at a start with a "
+        "workspace that covers it."
+    )
+
+
+def _failed_clause(failed: dict[str, str], root: str) -> str:
+    """The window's clause for the files whose Tier 1 the latest pass failed.
+
+    It names the first three by root-relative path, grouped by cause in the
+    causes' own order, and counts the rest.
+    """
+    named = sorted(
+        (os.path.relpath(path, root) if root else path, cause)
+        for path, cause in failed.items()
+    )
+    first = named[:3]
+    groups = [
+        f"{cause}: " + ", ".join(path for path, of_cause in first if of_cause == cause)
+        for cause in DEGRADATION_CAUSES
+        if any(of_cause == cause for _, of_cause in first)
+    ]
+    names = "; ".join(groups)
+    if len(named) > 3:
+        names += f" and {len(named) - 3} more"
+    return (
+        f"{len(named)} of them failed their analysis ({names}): the next start "
+        "fails the same way unless the file changes."
+    )
+
+
 def _analysed_reading(ctx: Any, read: ScopeRead) -> tuple[dict[str, int], str | None]:
     """How many of a reading's workspace files the semantic model has analysed.
 
     A Language Server's model fills one analysed file at a time, so until Tier 1
     has run on every workspace file the reading holds, its counts read the
     analysed files only. Such a reply is in the window: it says so in one
-    warning, chosen by what the server is doing, and the outcome reads
-    ``analysed`` to answer INCOMPLETE.
+    warning, and the outcome reads ``analysed`` to answer INCOMPLETE.
+
+    The warning says what will analyse the missing files. A bulk pass turned
+    off replaces it whole. Otherwise it opens with what the server is doing,
+    while some file is one a pass still reaches, else with the count alone;
+    then a clause for the files outside the active workspace, which no pass
+    covers, and one for the files whose Tier 1 the latest pass failed, which
+    the next start fails the same way.
 
     Args:
         ctx: A tool context with ``read_analysis_record``.
@@ -433,6 +475,30 @@ def _analysed_reading(ctx: Any, read: ScopeRead) -> tuple[dict[str, int], str | 
     done = analysed["files"]
     if done >= of:
         return analysed, None
+    if record.get("pass_off"):
+        return analysed, (
+            "This server's analysis pass is turned off (IVY_LSP_BULK_ANALYSIS=0): "
+            f"{done} of {of} files in this scope are analysed, and the counts read "
+            "those only. The server analyses a file when it is opened."
+        )
+    outside = record.get("outside", [])
+    failed = record.get("failed", {})
+    clauses = []
+    if outside:
+        clauses.append(_outside_clause(len(outside), record.get("workspace")))
+    if failed:
+        clauses.append(_failed_clause(failed, ctx.root))
+    if of - done == len(outside) + len(failed):
+        lead = (
+            f"{of - done} of {of} files in this scope are not analysed, and the "
+            "counts read the analysed files only."
+        )
+        return analysed, " ".join([lead, *clauses])
+    return analysed, " ".join([_phase_advice(record, done, of), *clauses])
+
+
+def _phase_advice(record: dict, done: int, of: int) -> str:
+    """The window's advice by what the server is doing, for files a pass reaches."""
     phase = record["phase"]
     if phase == "indexing":
         advice = (
@@ -454,7 +520,7 @@ def _analysed_reading(ctx: Any, read: ScopeRead) -> tuple[dict[str, int], str | 
             "counts read the analysed files only. The server analyses a file "
             "when it is opened, or at its next start."
         )
-    return analysed, advice
+    return advice
 
 
 def register_traceability_tools(mcp: Any, ctx: Any) -> None:

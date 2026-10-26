@@ -223,7 +223,14 @@ class ToolContext:
     # given tier, and what the server is doing:
     # ``{of, unanalysed, phase, bulk_pass}``, where ``phase`` is ``indexing``,
     # ``analysing`` (``bulk_pass`` then holds the pass's ``completed`` and
-    # ``total``) or ``idle``. The stdio MCP process builds its model whole, so
+    # ``total``) or ``idle``. A key naming why no analysis pass will reach some
+    # unanalysed files is present only when it names something, so a reader
+    # takes its absence as none: ``pass_off`` (the bulk pass is turned off, and
+    # then no other cause is named), ``outside`` (the unanalysed files the
+    # passes do not cover, named once the deep index has finished, with the
+    # active workspace's group name, or None, in ``workspace``) and ``failed``
+    # (the other unanalysed files whose Tier 1 the latest pass failed, each
+    # with its cause). The stdio MCP process builds its model whole, so
     # every file is analysed there; a Language Server's sidecar reads its
     # server live (from_lsp_server).
     read_analysis_record: Callable[[Sequence[str], int], dict] = field(
@@ -523,12 +530,56 @@ class ToolContext:
                 or progress["completed_test_files"] < progress["total_test_files"]
             )
 
+        def _active_group() -> str | None:
+            # The server applies its workspace once, at its start, from its
+            # own workspace context; the sidecar's active_workspace is unset.
+            context = getattr(server, "_workspace_context", None)
+            if context is None:
+                context = ctx.workspace_context
+            selection = getattr(context, "active_workspace", None)
+            return getattr(selection, "active_group", None)
+
+        def _why_unanalysed(pipeline: Any, unanalysed: list, phase: str) -> dict:
+            # What no analysis pass will reach, each key only when it names
+            # something. A pass turned off reaches no file, so it stands alone.
+            # The covered set is read only once the deep index has finished,
+            # since before then the test scopes, and so the files a workspace's
+            # tests include, are not computed; and only with a workspace
+            # filter, since without one the passes cover every file. A failed
+            # file outside the covered set is named outside: no next start
+            # would try it at all.
+            from ivy_lsp.infra.config import get_config
+
+            if not get_config().bulk_analysis:
+                return {"pass_off": True}
+            why: dict = {}
+            outside: list = []
+            if phase != "indexing" and ctx.discovery_filtered_to_active():
+                covered = {
+                    os.path.realpath(path)
+                    for path in _get_live_indexer().covered_files()
+                }
+                outside = [
+                    path for path in unanalysed if os.path.realpath(path) not in covered
+                ]
+            if outside:
+                why["outside"] = outside
+                why["workspace"] = _active_group()
+            if pipeline is not None:
+                failed = pipeline.failed_files(
+                    path for path in unanalysed if path not in outside
+                )
+                if failed:
+                    why["failed"] = failed
+            return why
+
         def _read_analysis_record(files: Sequence[str], tier: int) -> dict:
             # Read live: the sidecar starts before the server's indexer and
             # pipeline exist. A record that cannot be read never fails the
             # tool that asked: every file is then unanalysed while indexing,
             # so nothing claims a file analysed that nothing checked.
             files = list(files)
+            why: dict = {}
             try:
                 pipeline = getattr(server, "analysis_pipeline", None)
                 if pipeline is None:
@@ -547,18 +598,21 @@ class ToolContext:
                     phase = "indexing"
                 else:
                     phase = "idle"
+                if unanalysed:
+                    why = _why_unanalysed(pipeline, unanalysed, phase)
             except Exception:
                 logger.warning(
                     "The semantic model's analysis record could not be read; "
                     "every file is answered unanalysed",
                     exc_info=True,
                 )
-                unanalysed, phase, bulk_pass = list(files), "indexing", None
+                unanalysed, phase, bulk_pass, why = list(files), "indexing", None, {}
             return {
                 "of": len(files),
                 "unanalysed": unanalysed,
                 "phase": phase,
                 "bulk_pass": bulk_pass,
+                **why,
             }
 
         ctx.get_model = _get_model

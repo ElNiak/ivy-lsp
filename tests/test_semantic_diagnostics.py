@@ -13,6 +13,7 @@ from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement, SymbolNode
+from ivy_lsp.infra.config import reset_config
 from ivy_lsp.lsp.diagnostics.compute import compute_semantic_diagnostics
 from ivy_lsp.mcp.context import ToolContext
 from tests.helpers.null_parser import NullParserAdapter
@@ -325,6 +326,16 @@ def _language_server_context(root, model):
     Returns:
         ``(ctx, pipeline)``.
     """
+    ctx, pipeline, _server = _language_server(root, model)
+    return ctx, pipeline
+
+
+def _language_server(root, model):
+    """:func:`_language_server_context`, with the stand-in server it reads.
+
+    Returns:
+        ``(ctx, pipeline, server)``.
+    """
     pipeline = AnalysisPipeline(
         model=SemanticModel(),
         parser_adapter=NullParserAdapter(),
@@ -348,7 +359,7 @@ def _language_server_context(root, model):
     server._semantic_model = model
     server._workspace_context = None
     server.analysis_pipeline = pipeline
-    return ToolContext.from_lsp_server(server), pipeline
+    return ToolContext.from_lsp_server(server), pipeline, server
 
 
 async def _semantic_layer(ctx, relative_path) -> dict:
@@ -395,6 +406,94 @@ async def test_an_unanalysed_workspace_file_is_named_and_its_tags_go_unchecked(
         }
     ]
     assert result["diagnostics"] == []
+
+
+# Where no analysis pass will reach the file, the error says why and promises
+# only what will work.
+
+
+async def _semantic_error(server_setup, tmp_path, content=None) -> str:
+    """The semantic layer's one error for ``x.ivy``, after *server_setup*.
+
+    *server_setup* gets ``(ctx, pipeline, server, path)``; *content* replaces
+    the tagged source on disk when given.
+    """
+    ivy_file = tmp_path / "x.ivy"
+    ivy_file.write_text(_TAGGED_SOURCE)
+    ctx, pipeline, server = _language_server(
+        tmp_path, _model_with_an_orphaned_tag(ivy_file)
+    )
+    if content is not None:
+        ivy_file.write_bytes(content)
+    server_setup(ctx, pipeline, server, str(ivy_file))
+
+    result = await _semantic_layer(ctx, "x.ivy")
+
+    (error,) = result["layer_errors"]
+    assert error["layer"] == "semantic"
+    assert result["diagnostics"] == []
+    return error["error"]
+
+
+def _in_a_workspace(group, covered=()):
+    """Start the server with workspace *group* active, its passes covering *covered*."""
+
+    def setup(ctx, _pipeline, server, _path):
+        server._indexer.covered_files = lambda: list(covered)
+        server._workspace_context = SimpleNamespace(
+            active_workspace=SimpleNamespace(active_group=group)
+        )
+        ctx.discovery_filtered_to_active = lambda: True
+
+    return setup
+
+
+async def test_a_file_with_the_analysis_pass_turned_off_is_named_so(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("IVY_LSP_BULK_ANALYSIS", "0")
+    reset_config()
+    try:
+        error = await _semantic_error(_in_a_workspace("quic"), tmp_path)
+    finally:
+        monkeypatch.undo()
+        reset_config()
+
+    assert error == (
+        "x.ivy is not analysed, and this server's analysis pass is turned off "
+        "(IVY_LSP_BULK_ANALYSIS=0), so its RFC tags were not checked; the server "
+        "analyses it when it is opened"
+    )
+
+
+async def test_a_file_outside_the_active_workspace_is_named_so(tmp_path):
+    error = await _semantic_error(_in_a_workspace("bgp"), tmp_path)
+
+    assert error == (
+        "x.ivy lies outside the active workspace 'bgp', which no analysis pass "
+        "covers, so its RFC tags were not checked; the server analyses it when "
+        "it is opened, or at a start with a workspace that covers it"
+    )
+
+
+async def test_a_workspace_with_no_group_name_is_the_active_workspace(tmp_path):
+    error = await _semantic_error(_in_a_workspace(None), tmp_path)
+
+    assert error.startswith(
+        "x.ivy lies outside the active workspace, which no analysis pass covers,"
+    )
+
+
+async def test_a_file_the_latest_bulk_pass_failed_is_named_with_its_cause(tmp_path):
+    def run_the_pass(_ctx, pipeline, _server, path):
+        pipeline.run_bulk_t1_t2([path])
+
+    error = await _semantic_error(run_the_pass, tmp_path, content=b"\xff\xfe\x00bad")
+
+    assert error == (
+        "x.ivy failed its analysis (unreadable), so its RFC tags were not "
+        "checked; the next start fails the same way unless the file changes"
+    )
 
 
 async def test_an_analysed_workspace_file_has_its_tags_checked(tmp_path):
