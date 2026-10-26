@@ -658,6 +658,26 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- On a Language Server, the analysis-window advice of an `ivy_coverage` reply and the
+  semantic-layer error of `ivy_diagnostics` say why no analysis pass will reach a file, and advise
+  only what will work. They promised an analysis that never comes ("Retry once the analysis ends",
+  "or at its next start") for a file no pass reaches: with the bulk pass turned off
+  (`IVY_LSP_BULK_ANALYSIS=0`), a file outside the active workspace, a file whose Tier 1 failed. Now
+  a turned-off pass replaces the advice whole ("This server's analysis pass is turned off
+  (IVY_LSP_BULK_ANALYSIS=0): N of M files in this scope are analysed, and the counts read those
+  only. The server analyses a file when it is opened."). Otherwise the advice opens with the phase
+  text, unchanged, while some unanalysed file is one a pass still reaches, else with the count
+  alone, then counts the files outside the active workspace ("K of them lie outside the active
+  workspace '<group>', which no analysis pass covers: the server analyses such a file when it is
+  opened, or at a start with a workspace that covers it."), once the deep index has finished,
+  since the test scopes are not computed before; then the files whose Tier 1 the latest bulk pass
+  failed ("F of them failed their analysis (unreadable: a.ivy, …): the next start fails the same
+  way unless the file changes."), the first three named by root-relative path, grouped by cause,
+  then "and N more". `ivy_diagnostics` gives the matching text for its one file. The analysis
+  pipeline keeps the latest bulk pass's Tier 1 failures (`AnalysisPipeline.failed_files`) until an
+  analysis gives the file Tier 1 or a re-index clears them, and a Language Server's analysis record
+  names each cause. The outcome, the reply's fields and `analysed` are unchanged. `CONTEXT.md`
+  gains **Active workspace**.
 - `ivy_coverage` answers a protocol none of whose requirements manifests lists a requirement as
   having none to cover. On such a protocol (it resolves, its folder exists under
   `protocol-testing/`, and it has no manifest or its manifests list none), `stats` answered
