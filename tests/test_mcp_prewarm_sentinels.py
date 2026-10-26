@@ -34,6 +34,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from ivy_lsp.infra.config import reset_config
+from ivy_lsp.mcp import server
 from ivy_lsp.mcp.server import McpServerState
 
 _PREWARM_THREAD = "mcp-prewarm"
@@ -401,6 +402,30 @@ def test_a_model_stage_past_its_deadline_moves_on_and_lands_late(make_state, cap
     assert thread_line.endswith(
         "Pre-warming finished without: model (still running past its reporting deadline)"
     )
+    _assert_invariants(tokens)
+
+
+def test_the_pre_warm_waits_past_a_tool_calls_bound_for_its_build(
+    make_state, caplog, monkeypatch
+):
+    """A tool call's bound on its wait for a build never reaches the pre-warm.
+
+    The model build outlasts the shortened bound and lands well inside its reporting
+    deadline: the pre-warm waits for it and logs READY, not a bounded "not ready".
+    """
+    monkeypatch.setattr(server, "STORED_INDEX_LOAD_WAIT_SECONDS", 0.1)
+    state = make_state()
+
+    def _slow_build():
+        time.sleep(1.0)
+        return object()
+
+    state._build_model = _slow_build
+    state.get_req_graph = AsyncMock(return_value=object())
+
+    tokens = _prewarm_sentinels(state, caplog)
+
+    assert tokens == [_START, _MODEL_READY, _START, _GRAPH_READY, _DONE], tokens
     _assert_invariants(tokens)
 
 

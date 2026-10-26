@@ -91,7 +91,11 @@ def _context(root: Path, graph: Any) -> Any:
     from ivy_lsp.mcp.server import McpServerState
 
     ctx = McpServerState(root=str(root)).build_tool_context()
-    ctx.get_req_graph = lambda: graph
+
+    async def _graph(timeout: float = 0.0) -> Any:
+        return graph
+
+    ctx.get_req_graph_or_none = _graph
     return ctx
 
 

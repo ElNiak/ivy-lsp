@@ -3,7 +3,7 @@
 ``ivy_analysis(mode="includes")`` answers ``resolved_path`` from
 ``IncludeResolver.resolve`` (never a path-proximity guess over the basename
 cache), ``mode="scope"`` reads ``partition`` / ``collision_report`` from the
-context's resolver and awaits ``get_req_graph``, and ``ivy_status`` health
+context's resolver and reads the requirement graph, and ``ivy_status`` health
 reports the resolver's presence under ``server.include_resolver``.
 """
 
@@ -257,7 +257,7 @@ def _graph_with_apt_test(ws: Path):
     return graph
 
 
-def _empty_graph():
+async def _empty_graph(timeout: float = 0.0):
     """A requirement graph holding no test scope, so the scope mode answers."""
     from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 
@@ -270,7 +270,7 @@ class TestScope:
         ws, resolver = _layered_workspace(tmp_path)
         try:
             ctx = _context(ws, resolver)
-            ctx.get_req_graph = _empty_graph
+            ctx.get_req_graph_or_none = _empty_graph
             data = await _call(
                 ctx, "ivy_analysis", mode="scope", relative_path=_QUIC_COPY
             )
@@ -288,7 +288,7 @@ class TestScope:
         ws, resolver = _layered_workspace(tmp_path)
         try:
             ctx = _context(ws, resolver)
-            ctx.get_req_graph = _empty_graph
+            ctx.get_req_graph_or_none = _empty_graph
             ctx.staging_dir = None
             ctx._include_resolver_value = resolver
             resolver._staging_dir = None
@@ -301,22 +301,18 @@ class TestScope:
             resolver.cleanup_staging()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("awaitable", [True, False])
-    async def test_endpoint_mirrors_with_async_or_plain_req_graph(
-        self, tmp_path: Path, awaitable: bool
+    async def test_endpoint_mirrors_are_read_from_the_contexts_graph(
+        self, tmp_path: Path
     ):
         ws, resolver = _layered_workspace(tmp_path.resolve())
         try:
             ctx = _context(ws, resolver)
             graph = _graph_with_apt_test(ws)
-            if awaitable:
 
-                async def _get():
-                    return graph
+            async def _get(timeout: float = 0.0):
+                return graph
 
-                ctx.get_req_graph = _get
-            else:
-                ctx.get_req_graph = lambda: graph
+            ctx.get_req_graph_or_none = _get
             data = await _call(
                 ctx, "ivy_analysis", mode="scope", relative_path=_QUIC_COPY
             )

@@ -25,6 +25,7 @@ from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, preserved, safe_tool, tool_phase
 from ivy_lsp.mcp.tools._helpers import (
     _typed,
+    get_req_graph_within_build_wait,
     identifier_problem,
     resolve_effective_protocol,
     validated_path_or_error,
@@ -2219,7 +2220,7 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             redirect_failure: str | None = None
             if not isolate:
                 try:
-                    graph = await ctx.get_req_graph()
+                    graph = await get_req_graph_within_build_wait(ctx)
                     if graph is None:
                         redirect_failure = "failed (requirement graph not built)"
                         logger.warning(

@@ -195,8 +195,8 @@ class TestCoverageExtractionTiersWhenGraphUnavailable:
     """F4: extraction_tiers is None (JSON null) when the graph is unavailable.
 
     Distinct from ``[]``, which means a genuinely empty graph.
-    ``ctx.get_req_graph()`` returns ``None`` whenever another coroutine is
-    mid-build, the builder is in cooldown, or it failed permanently.
+    The context's graph read returns ``None`` while a build runs past the
+    bound, the builder is in cooldown, or it failed permanently.
     Passing no pre-built graph against a workspace with no .ivy files
     reproduces the "build failed, now on cooldown" case of that
     deterministically: LazyAsyncBuilder.get() runs the real build once

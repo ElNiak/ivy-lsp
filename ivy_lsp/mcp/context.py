@@ -201,7 +201,7 @@ class ToolContext:
     get_model_status: Callable[..., dict] = field(
         default=lambda: {"state": "not_built"}
     )
-    get_req_graph: Callable[..., Any] = field(default=lambda: None)
+    get_req_graph_or_none: Callable[..., Any] = field(default=lambda timeout=0.0: None)
     make_viz_server_proxy: Callable[..., Any] = field(default=lambda: None)
     get_basename_cache: Callable[..., dict[str, list[str]]] = field(default=lambda: {})
     make_resolve_callback: Callable[..., Any] = field(default=lambda: None)
@@ -445,6 +445,14 @@ class ToolContext:
                 return idx.requirement_graph
             return None
 
+        # The bounded reads answer at once: the model and the graph are the
+        # Language Server's own, and no build of them runs here to wait on.
+        async def _get_model_or_none(timeout: float = 0.0):
+            return server._semantic_model
+
+        async def _get_req_graph_or_none(timeout: float = 0.0):
+            return await _get_req_graph()
+
         def _get_model_status() -> dict:
             if server._semantic_model is not None:
                 return {"state": "ready"}
@@ -554,8 +562,9 @@ class ToolContext:
             }
 
         ctx.get_model = _get_model
+        ctx.get_model_or_none = _get_model_or_none
         ctx.get_model_status = _get_model_status
-        ctx.get_req_graph = _get_req_graph
+        ctx.get_req_graph_or_none = _get_req_graph_or_none
         ctx.counted_text_report = _counted_text_report
         ctx.read_analysis_record = _read_analysis_record
         ctx.get_basename_cache = _get_basename_cache

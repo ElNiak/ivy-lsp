@@ -127,10 +127,10 @@ def _held_graph(root):
 
 
 def _returning(graph):
-    async def get_req_graph():
+    async def get_req_graph_or_none(timeout: float = 0.0):
         return graph
 
-    return get_req_graph
+    return get_req_graph_or_none
 
 
 def _app_with_graph(root, graph):
@@ -151,7 +151,7 @@ def _app_with_graph(root, graph):
     with patch.object(startup, "create_mcp_app", side_effect=capture):
         app = startup.start_mcp(workspace_root=str(root), _return_app=True)
     (ctx,) = seen
-    ctx.get_req_graph = _returning(graph)
+    ctx.get_req_graph_or_none = _returning(graph)
     return app, ctx
 
 
@@ -285,7 +285,7 @@ class TestTheReadingByMode:
         app, ctx = _app_with_graph(quic_workspace, harness)
         await _call(app, mode="stats", relative_path=FRAME)
 
-        ctx.get_req_graph = _returning(RequirementGraph())
+        ctx.get_req_graph_or_none = _returning(RequirementGraph())
         data = await _call(app, mode="diff", relative_path=FRAME)
 
         assert data["baseline_scope_reading"] == {
@@ -694,7 +694,7 @@ def _gaps_app(root, graph):
     """``_app_with_graph``, its handler reading *graph* as the overlay does.
 
     ``ctx.make_viz_server_proxy`` is the server's own method and reads the
-    server's graph, not the patched ``ctx.get_req_graph``. The handler reads
+    server's graph, not the patched ``ctx.get_req_graph_or_none``. The handler reads
     only ``server.indexer.requirement_graph`` (and ``initializing`` when there
     is no indexer), so a plain object stands in for the server.
     """

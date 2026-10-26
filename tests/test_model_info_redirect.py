@@ -77,17 +77,17 @@ class _Graph:
         return self._target
 
 
-def _register(tmp_path, get_req_graph):
+def _register(tmp_path, get_req_graph_or_none):
     """Register ivy_model_info over a workspace holding ``model.ivy``.
 
-    ``get_req_graph`` is set on every case, never left at the default: a bare
-    ``ToolContext`` defaults it to a *sync* ``lambda: None``, and awaiting its
-    ``None`` raises ``TypeError`` -- a failure shape of its own, not the one a
-    case means to exercise.
+    ``get_req_graph_or_none`` is set on every case, never left at the default: a
+    bare ``ToolContext`` defaults it to a *sync* ``lambda timeout=0.0: None``, and
+    awaiting its ``None`` raises ``TypeError`` -- a failure shape of its own, not
+    the one a case means to exercise.
     """
     (tmp_path / "model.ivy").write_text("#lang ivy1.7\n")
     ctx = ToolContext(root=str(tmp_path))
-    ctx.get_req_graph = get_req_graph
+    ctx.get_req_graph_or_none = get_req_graph_or_none
     mcp = _FakeMcp()
     verification.register_verification_tools(mcp, ctx)
     return mcp.tools["ivy_model_info"], ctx
@@ -126,15 +126,15 @@ def _warnings(caplog):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("site", ["get_req_graph", "check_target"])
+@pytest.mark.parametrize("site", ["graph_read", "check_target"])
 async def test_a_lookup_that_raises_is_reported_and_warned(tmp_path, caplog, site):
     """Either raise site yields the same ruled reason and a WARNING with exc_info."""
     boom = RuntimeError("boom")
-    if site == "get_req_graph":
-        get_req_graph = AsyncMock(side_effect=boom)
+    if site == "graph_read":
+        graph_read = AsyncMock(side_effect=boom)
     else:
-        get_req_graph = AsyncMock(return_value=_Graph(raises=boom))
-    ivy_model_info, _ = _register(tmp_path, get_req_graph)
+        graph_read = AsyncMock(return_value=_Graph(raises=boom))
+    ivy_model_info, _ = _register(tmp_path, graph_read)
     show = _show_stub()
 
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
@@ -279,13 +279,13 @@ async def test_a_scoped_file_resolves_to_itself(tmp_path, scopes):
 
 async def test_an_explicit_isolate_skips_the_lookup(tmp_path):
     """With ``isolate`` given there is nothing to redirect, so nothing is asked."""
-    get_req_graph = AsyncMock()
-    ivy_model_info, _ = _register(tmp_path, get_req_graph)
+    graph_read = AsyncMock()
+    ivy_model_info, _ = _register(tmp_path, graph_read)
     show = _show_stub()
 
     data = await _call(ivy_model_info, show, isolate="foo")
 
-    get_req_graph.assert_not_awaited()
+    graph_read.assert_not_awaited()
     assert show.await_args.kwargs["isolate"] == "foo"
     assert "redirect" not in data
     assert "redirected_to" not in data

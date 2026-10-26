@@ -29,6 +29,7 @@ from ivy_lsp.mcp.tools._helpers import (
     build_viz_params,
     get_model_if_ready,
     get_model_or_error,
+    get_req_graph_within_build_wait,
     load_requirements_from_manifests,
     one_based_line,
     read_scope,
@@ -456,7 +457,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return err
         model_state = _model_state(ctx)
 
-        extraction_tiers = _extraction_tiers(await ctx.get_req_graph())
+        extraction_tiers = _extraction_tiers(await get_req_graph_within_build_wait(ctx))
 
         from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
         from ivy_lsp.core.semantic.rfc_annotations import (
@@ -625,7 +626,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             return err, None
         model_state = _model_state(ctx)
 
-        extraction_tiers = _extraction_tiers(await ctx.get_req_graph())
+        extraction_tiers = _extraction_tiers(await get_req_graph_within_build_wait(ctx))
 
         from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
         from ivy_lsp.core.semantic.rfc_annotations import (
@@ -923,7 +924,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         for key in ("unguardedStateVars", "orphanRequirements"):
             for entry in result.get(key, []):
                 show_entry_line_one_based(entry)
-        result["extraction_tiers"] = _extraction_tiers(await ctx.get_req_graph())
+        result["extraction_tiers"] = _extraction_tiers(
+            await get_req_graph_within_build_wait(ctx)
+        )
         result["scope_reading"] = stats["scope_reading"]
 
         try:
@@ -947,7 +950,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             # Fallback: when neither manifests nor model produced entries,
             # use the requirement graph
             if not req_map:
-                graph = await ctx.get_req_graph()
+                graph = await get_req_graph_within_build_wait(ctx)
                 if graph is not None:
                     for rid, rfc_req in getattr(graph, "rfc_requirements", {}).items():
                         req_map[rid] = rfc_req

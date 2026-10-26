@@ -427,9 +427,10 @@ class StoredIndexLoad:
             return {"state": self._state}
 
 
-# How long a tool call waits, polling on the event loop, for the stored-index load to end
-# or for a model or graph build queued behind it: the bound get_model_or_none uses. Read at
-# call time, so a test may patch it.
+# How long a tool call waits, polling on the event loop, for the stored-index load to
+# end, or for a model or graph build it starts or finds running, during the load or
+# after it; the build runs on past the answer. Read at call time, so a test may
+# patch it.
 STORED_INDEX_LOAD_WAIT_SECONDS = 5.0
 
 # get_model_status()'s "waiting_for" value while the stored indexes load: a queued status
@@ -668,8 +669,9 @@ class McpServerState:
     @staticmethod
     async def _get_within_stored_index_load_wait(builder: LazyAsyncBuilder) -> Any:
         # Both calls poll on the event loop. The first requests a build if none is queued or
-        # running (it queues behind the load) and returns at once; the second waits on that
-        # build up to the bound and returns as soon as it ends, with its value or None.
+        # running (during the load, it queues behind the load) and returns at once; the
+        # second waits on that build up to the bound and returns as soon as it ends,
+        # with its value or None.
         value = await builder.get_or_wait(0)
         if value is not None:
             return value
@@ -678,6 +680,20 @@ class McpServerState:
     async def get_model_or_none(self, timeout: float = 5.0) -> Any:
         """Return the model if ready, or wait briefly if building. Never blocks long."""
         return await self._model_builder.get_or_wait(timeout)
+
+    async def get_req_graph_or_none(self, timeout: float = 5.0) -> Any:
+        """Return the requirement graph, waiting at most *timeout* for a running build.
+
+        On an idle builder this starts a build and returns ``None`` at once, as
+        ``get_model_or_none`` does for the model.
+
+        Args:
+            timeout: Seconds to wait for a build already queued or running.
+
+        Returns:
+            The requirement graph, or ``None`` when it is not ready.
+        """
+        return await self._graph_builder.get_or_wait(timeout)
 
     def invalidate_caches(self) -> None:
         """Reset all cached models and file lists.
@@ -853,17 +869,15 @@ class McpServerState:
 
         The visualization handlers in features/visualization.py expect a
         server object with ``server.indexer.requirement_graph``.  This
-        lazily builds the requirement graph on first use and returns a
+        requests the requirement graph's build on first use and returns a
         lightweight proxy that satisfies that contract.
 
-        ``get`` comes first so an idle builder starts and waits (up to its
-        reporting deadline); only when it answers None -- a build another
-        caller started is already running, and ``get`` does not queue up --
-        does ``get_or_wait`` wait on that build.
+        Like a tool's own graph read, it waits at most
+        ``STORED_INDEX_LOAD_WAIT_SECONDS`` for the build it starts or finds
+        running; the build runs on, and a graph not ready by then leaves the
+        proxy's graph ``None``, which the handlers answer as not ready.
         """
-        graph = await self.get_req_graph()
-        if graph is None:
-            graph = await self._graph_builder.get_or_wait(timeout=15.0)
+        graph = await self._get_within_stored_index_load_wait(self._graph_builder)
         return _ServerProxy(
             indexer=_IndexerProxy(requirement_graph=graph),
             workspace_root=self.root,
@@ -1095,7 +1109,7 @@ class McpServerState:
         ctx.get_model_status = self.get_model_status
         ctx.get_stored_index_load = self.stored_index_load.snapshot
         ctx.owe_stored_index_reload = self.stored_index_load.owe_reload
-        ctx.get_req_graph = self.get_req_graph
+        ctx.get_req_graph_or_none = self.get_req_graph_or_none
         ctx.make_viz_server_proxy = self.make_viz_server_proxy
         ctx.get_basename_cache = self.get_basename_cache
         ctx.make_resolve_callback = self.make_resolve_callback

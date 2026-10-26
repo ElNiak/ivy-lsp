@@ -542,14 +542,14 @@ class _FakeMcp:
         return _decorator
 
 
-async def _no_graph():
+async def _no_graph(timeout: float = 0.0):
     return None
 
 
 def _verification_tools(tmp_path) -> dict:
     (tmp_path / "model.ivy").write_text("#lang ivy1.7\n")
     ctx = ToolContext(root=str(tmp_path))
-    ctx.get_req_graph = _no_graph
+    ctx.get_req_graph_or_none = _no_graph
     mcp = _FakeMcp()
     verification.register_verification_tools(mcp, ctx)
     return mcp.tools

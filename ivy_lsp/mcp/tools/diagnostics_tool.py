@@ -14,6 +14,7 @@ from ivy_lsp.core.patterns import ACTION_RE, EXPORT_RE, MONITOR_RE
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
+    get_req_graph_within_build_wait,
     mark_includes_unchecked,
     validated_path_or_error,
     workspace_members,
@@ -241,7 +242,7 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
         # 4. Coverage hints
         if layers is None or "coverage" in layers:
             try:
-                graph = await ctx.get_req_graph()
+                graph = await get_req_graph_within_build_wait(ctx)
                 if graph is not None:
                     from ivy_lsp.core.coverage_hints import compute_coverage_hints
 

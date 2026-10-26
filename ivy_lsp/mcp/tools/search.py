@@ -38,7 +38,12 @@ from pydantic import Field
 
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, safe_tool
-from ivy_lsp.mcp.tools._helpers import _typed, infer_protocol_from_path, one_based_line
+from ivy_lsp.mcp.tools._helpers import (
+    _typed,
+    get_req_graph_within_build_wait,
+    infer_protocol_from_path,
+    one_based_line,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +211,7 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
                 "limit returns nothing while the corpus is perfectly readable."
             )
 
-        graph = await ctx.get_req_graph()
+        graph = await get_req_graph_within_build_wait(ctx)
         if graph is None:
             # Not an empty corpus. The graph is missing while it builds, while
             # a failed build is on cooldown, or when it failed permanently --

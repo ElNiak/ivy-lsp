@@ -175,7 +175,7 @@ class _StubCtx:
         self._graph = graph
         self.root = root
 
-    async def get_req_graph(self):
+    async def get_req_graph_or_none(self, timeout: float = 0.0):
         return self._graph
 
     def build_context_metadata(self):
@@ -203,7 +203,7 @@ def _register_and_capture(ctx):
 
 @pytest.mark.mcp
 async def test_an_unreadable_corpus_is_an_error_not_an_empty_result():
-    """``get_req_graph()`` returns None while another coroutine builds it.
+    """The graph read returns None while a build runs past the bound.
 
     Answering that with ``results: []`` would be byte-identical to a genuine
     no-match, which is the confusion ``_extraction_tiers`` returns ``None``

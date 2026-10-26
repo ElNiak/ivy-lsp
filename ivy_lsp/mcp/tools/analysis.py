@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import inspect
 import logging
 import os
 import shlex
@@ -28,6 +27,7 @@ from ivy_lsp.mcp.tools._helpers import (
     _typed,
     existing_protocol_dir_or_error,
     files_honouring_exclude_paths,
+    get_req_graph_within_build_wait,
     mark_includes_unchecked,
     root_relative,
     validated_path_or_error,
@@ -279,9 +279,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             "abs_path": abs_path,
         }
 
-        req_graph = ctx.get_req_graph()
-        if inspect.isawaitable(req_graph):
-            req_graph = await req_graph
+        req_graph = await get_req_graph_within_build_wait(ctx)
         if req_graph is None or not hasattr(req_graph, "get_tests_for_file"):
             # With no requirement graph nothing was looked up, and an empty
             # endpoint_mirrors would claim that no test scope holds the path.

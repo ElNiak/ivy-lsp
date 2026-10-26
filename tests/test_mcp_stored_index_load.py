@@ -694,15 +694,17 @@ def test_a_readback_report_waits_for_a_load_that_ends_inside_the_window(
     assert took < _ROOMY_BOUND, took
 
 
-def test_get_model_or_error_is_unchanged_without_a_load(make_state, builds):
+def test_without_a_load_a_build_that_lands_inside_the_bound_answers_the_starter(
+    make_state, builds
+):
     seen, results = builds
     model = object()
     default = ToolContext(root="/w", staging_dir=None)
 
-    async def _get_model():
+    async def _get_model_or_none(timeout: float = 5.0):
         return model
 
-    default.get_model = _get_model
+    default.get_model_or_none = _get_model_or_none
     assert default.get_stored_index_load() == {"state": "not_started"}
     assert asyncio.run(get_model_or_error(default, "ivy_coverage")) == (model, None)
 
@@ -781,7 +783,7 @@ def test_a_coverage_diff_queued_behind_another_build_is_told_so_not_that_no_base
         "behind": "index",
         "waited_s": 1.0,
     }
-    ctx.get_model = AsyncMock(return_value=None)
+    ctx.get_model_or_none = AsyncMock(return_value=None)
 
     payload, _ = _timed(_coverage_diff(ctx))
 
@@ -796,7 +798,7 @@ def test_a_coverage_diff_queued_behind_another_build_is_told_so_not_that_no_base
     assert payload["outcome"]["reason"] == "still_computing"
     assert payload["outcome"]["tool"] == "ivy_coverage"
     # A build queued behind another is refused at once, never waited on.
-    ctx.get_model.assert_not_awaited()
+    ctx.get_model_or_none.assert_not_awaited()
 
 
 # --- An index build that finishes during the load is loaded when the load ends ------------

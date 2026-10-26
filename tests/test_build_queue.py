@@ -575,7 +575,7 @@ class _QueuedContext:
     def __init__(self, behind: str | None) -> None:
         self.semantic_model = None
         self._status = {"state": "queued", "behind": behind, "waited_s": 3.4}
-        self.get_model = AsyncMock(return_value=None)
+        self.get_model_or_none = AsyncMock(return_value=None)
 
     def get_model_status(self) -> dict:
         return dict(self._status)
@@ -617,7 +617,7 @@ def test_get_model_or_error_refuses_a_queued_model_without_waiting_for_it():
     assert error["outcome"]["reason"] == "still_computing"
     assert "waiting for the requirement_graph build" in error["message"]
     assert asyncio.run(get_model_if_ready(ctx)) is None
-    ctx.get_model.assert_not_called()
+    ctx.get_model_or_none.assert_not_called()
 
 
 # --- ticket 16 ruling 1 ---------------------------------------------------------------

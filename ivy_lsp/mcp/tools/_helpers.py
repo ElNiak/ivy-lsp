@@ -469,7 +469,9 @@ def model_unavailable_response(ctx: Any, tool: str = "unknown") -> dict:
                 "success": False,
                 "message": "Semantic model is currently building",
                 "note": (
-                    "The model is being built (this can take 2-4 minutes on first use). "
+                    "The model is being built. A protocol without a usable stored index "
+                    "is rebuilt from its source files, which takes seconds for a small "
+                    "protocol and can take more than ten minutes for the largest. "
                     "Try again shortly."
                 ),
             },
@@ -506,12 +508,15 @@ async def get_model_or_error(
 ) -> tuple[Any | None, dict | None]:
     """Get the semantic model, or return an error response.
 
-    A build queued behind the stored-index load is let through to
-    ``ctx.get_model()``, which waits for it only briefly; any other state that
-    is neither ``ready`` nor ``not_built`` is refused at once, without waiting.
+    A model that is not built, or whose build is queued behind the stored-index
+    load, is requested and waited for at most ``STORED_INDEX_LOAD_WAIT_SECONDS``,
+    during the load or after it; the build runs on past the answer. Any other
+    state that is neither ``ready`` nor ``not_built`` -- a build already running,
+    or queued behind another build -- is refused at once, without waiting.
 
     Args:
-        ctx: Workspace context exposing ``get_model_status()`` and ``get_model()``.
+        ctx: Workspace context exposing ``get_model_status()`` and
+            ``get_model_or_none(timeout)``.
         tool: Bare tool name, forwarded onto the outcome envelope.
 
     Returns:
@@ -524,7 +529,7 @@ async def get_model_or_error(
         status.get("waiting_for") != WAITING_FOR_STORED_INDEX_LOAD
     ):
         return None, model_unavailable_response(ctx, tool)
-    model = await ctx.get_model()
+    model = await _read_within_build_wait(ctx.get_model_or_none)
     if model is None:
         return None, model_unavailable_response(ctx, tool)
     return model, None
@@ -555,12 +560,45 @@ async def wait_for_stored_index_load(ctx: Any) -> None:
         await asyncio.sleep(0.05)
 
 
+async def _read_within_build_wait(read: Callable[[float], Any]) -> Any:
+    # The first read requests a build if none is queued or running and returns at once;
+    # the second waits on the build it started or found, up to the bound, and returns as
+    # soon as that build ends, with its value or None. The bound is read at call time.
+    from ivy_lsp.mcp import server
+
+    value = await read(0)
+    if value is not None:
+        return value
+    return await read(server.STORED_INDEX_LOAD_WAIT_SECONDS)
+
+
+async def get_req_graph_within_build_wait(ctx: Any) -> Any | None:
+    """Return the requirement graph, waiting at most the bound for its build.
+
+    A graph that is not built is requested; the call waits for the build it
+    started or found running at most ``STORED_INDEX_LOAD_WAIT_SECONDS``, then
+    answers ``None`` while the build runs on. A Language Server's sidecar
+    answers at once with the server's own graph.
+
+    Args:
+        ctx: Workspace context exposing ``get_req_graph_or_none(timeout)``.
+
+    Returns:
+        The requirement graph, or ``None`` when it is not ready.
+    """
+    return await _read_within_build_wait(ctx.get_req_graph_or_none)
+
+
 async def get_model_if_ready(ctx: Any) -> Any | None:
-    """Get the semantic model if available, else ``None`` (no error response)."""
+    """Get the semantic model if available, else ``None`` (no error response).
+
+    A model that is not built is requested and waited for at most the bound, as
+    in :func:`get_model_or_error`.
+    """
     status = ctx.get_model_status()
     if status.get("state") not in ("ready", "not_built"):
         return None
-    return await ctx.get_model()
+    return await _read_within_build_wait(ctx.get_model_or_none)
 
 
 _KNOWN_PROTOCOLS = frozenset({"bgp", "quic", "tls", "http", "dns", "tcp"})
@@ -766,8 +804,8 @@ async def read_scope(
     Args:
         relative_path: The path to read, relative to the workspace root, or
             None for the whole model.
-        ctx: A tool context with ``root``, ``validate_path``, ``get_req_graph``
-            and ``find_ivy_files``.
+        ctx: A tool context with ``root``, ``validate_path``,
+            ``get_req_graph_or_none`` and ``find_ivy_files``.
         tool: The calling tool's bare name, for the refusal's outcome.
 
     Returns:
@@ -799,7 +837,7 @@ async def read_scope(
             beneath,
         )
 
-    graph = await ctx.get_req_graph()
+    graph = await get_req_graph_within_build_wait(ctx)
     get_test_scope = getattr(graph, "get_test_scope", None)
     scope = get_test_scope(abs_path) if get_test_scope is not None else None
     if scope is not None:
@@ -851,7 +889,7 @@ def _missing_test_scope_cause(graph: Any) -> str:
     """Name why a requirement graph holds no test scope for a placed test.
 
     Args:
-        graph: What the context's ``get_req_graph`` returned.
+        graph: What the context's requirement graph read returned.
 
     Returns:
         One of the three causes, in words.
