@@ -192,7 +192,12 @@ server's request that a pull client ask again; also an _Avoid_ under Re-index).
 The editor's request to rebuild the server's view of the workspace from disk, as a fresh start would, without
 restarting it: which files exist, their staged copies, the requirement graph, and the record of which files have
 been analysed. A compile result stays while its include closure is unchanged.
-_Avoid_: live re-index (the pass over one file and its includers after an edit or a save), refresh.
+_Avoid_: live re-index (a Live re-index is the pass over one file and its includers after an open or a save), refresh.
+
+**Live re-index**:
+The pass over one file after its open, its save or the set-up replay, then over the files that include it, which
+leaves the server's view of those files as a fresh start would.
+_Avoid_: one-file re-index, re-index (the editor's whole-workspace request).
 
 **Clear cache**:
 A Re-index that also forgets every compile result the language server holds, so its next bulk compile compiles

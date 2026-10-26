@@ -462,7 +462,7 @@ def test_remove_file_removes_edges(populated_graph):
 def test_remove_file_rebuilds_adjacency(populated_graph):
     populated_graph.remove_file("/test/file_a.ivy")
     # quic.send was from file_a, so no more CONSTRAINS incoming to it
-    assert "quic.send" not in populated_graph.incoming
+    assert "/quic.send" not in populated_graph.incoming
     # quic.recv should still have its CONSTRAINS edge
     reqs = populated_graph.get_requirements_for_action("/quic.recv")
     assert len(reqs) == 1
@@ -823,7 +823,7 @@ def test_remove_file_then_query(graph):
 
 
 def test_remove_file_edges_involving_removed_targets(graph):
-    """Edges pointing TO removed nodes should also be cleaned up."""
+    """An edge pointing TO a removed node stays: an edge goes with its source."""
     sv = _make_state_var("my_var", "/test/removed.ivy", 1)
     req = _make_req("/test/kept.ivy", 1, "require", "my_var > 0")
     graph.add_state_var(sv)
@@ -832,8 +832,9 @@ def test_remove_file_edges_involving_removed_targets(graph):
 
     assert len(graph.edges) == 1
     graph.remove_file("/test/removed.ivy")
-    # The edge referencing removed state var "my_var" should be gone
-    assert len(graph.edges) == 0
+    # The state variable goes; the kept file's edge into it stays
+    assert "/my_var" not in graph.state_vars
+    assert graph.edges == [(req.id, EdgeType.READS, "/my_var")]
 
 
 # ---------------------------------------------------------------------------
@@ -1424,3 +1425,131 @@ class TestCoversEdgesFromRfcTagsOnly:
             (req_id, "rfc9000:4.6:a"),
             (req_id, "rfc9000:4.6:b"),
         }
+
+
+# ---------------------------------------------------------------------------
+# A live re-index keeps other files' edges into the file's nodes
+# ---------------------------------------------------------------------------
+
+DECL = "/test/decl.ivy"
+USER = "/test/user.ivy"
+
+
+def _rfc(req_id: str) -> RfcRequirement:
+    return RfcRequirement(
+        id=req_id,
+        rfc="RFC9000",
+        section=req_id.split(":", 1)[1],
+        text="...",
+        level="MUST",
+    )
+
+
+def _tagged(file: str, line: int, *tags: str) -> RequirementNode:
+    req = _make_req(file, line, "require", "x > 0", "p.act")
+    req.bracket_tags = list(tags)
+    return req
+
+
+def _place_decl_nodes(graph: RequirementGraph) -> None:
+    """Place the action and the state variable DECL declares, as the wiring does."""
+    graph.add_action(_make_action("p.act", DECL, 3))
+    graph.add_state_var(_make_state_var("v", DECL, 2))
+
+
+def _user_monitors_and_writes(graph: RequirementGraph) -> RequirementNode:
+    """USER's requirement monitors DECL's action, and USER writes DECL's variable."""
+    req = _make_req(USER, 10, "require", "v > 0", "p.act")
+    graph.add_file_requirements(USER, [req], [("v", USER, 12)])
+    return req
+
+
+class TestALiveReIndexKeepsOtherFilesEdges:
+    """Re-adding the declaring file keeps the edges another file's rows start."""
+
+    def test_another_files_constrains_edge_into_its_action_stays(self, graph):
+        _place_decl_nodes(graph)
+        req = _user_monitors_and_writes(graph)
+
+        graph.add_file_requirements(DECL, [])
+        _place_decl_nodes(graph)
+
+        assert graph.get_requirements_for_action("/p.act") == [req]
+
+    def test_another_files_writes_edge_into_its_state_variable_stays(self, graph):
+        _place_decl_nodes(graph)
+        _user_monitors_and_writes(graph)
+
+        graph.add_file_requirements(DECL, [])
+        _place_decl_nodes(graph)
+
+        assert (f"{USER}:12:write:v", EdgeType.WRITES, "/v") in graph.edges
+        assert [v.id for v in graph.get_all_state_vars_written()] == ["/v"]
+
+    def test_a_node_two_files_declare_keeps_the_second_declarants_edges(self, graph):
+        """The node shows its first declarant; re-adding that file keeps the other's edge."""
+        from lsprotocol.types import SymbolKind
+
+        symbols = [
+            _make_ivy_symbol("p.act", SymbolKind.Method, DECL, 3),
+            _make_ivy_symbol("p.act", SymbolKind.Method, USER, 7),
+        ]
+        req = _make_req(USER, 10, "require", "true", "p.act")
+        graph.add_file_requirements(USER, [req])
+        graph.populate_actions_from_symbols(symbols)
+        assert graph.actions["/p.act"].file == DECL
+
+        graph.add_file_requirements(DECL, [])
+        assert "/p.act" not in graph.actions
+        graph.populate_actions_from_symbols(symbols)
+
+        assert graph.actions["/p.act"].file == DECL
+        assert graph.get_requirements_for_action("/p.act") == [req]
+
+    def test_the_files_own_edges_still_go_with_it(self, graph):
+        _place_decl_nodes(graph)
+        own = _make_req(DECL, 5, "require", "v > 0", "p.act")
+        graph.add_file_requirements(DECL, [own], [("v", DECL, 6)])
+
+        graph.add_file_requirements(DECL, [])
+
+        assert graph.edges == []
+
+
+class TestAReAddWiresTheFilesOwnCoversEdges:
+    """Re-adding a file wires its own requirements' COVERS edges, and only theirs."""
+
+    def test_the_files_own_covers_edges_are_back_after_its_re_add(self, graph):
+        graph.add_rfc_requirement(_rfc("rfc9000:4.1"))
+        req = _tagged(DECL, 5, "rfc9000:4.1")
+        graph.add_file_requirements(DECL, [req])
+        graph.wire_coverage_edges()
+        assert _covers(graph) == {(req.id, "rfc9000:4.1")}
+
+        graph.add_file_requirements(DECL, [_tagged(DECL, 5, "rfc9000:4.1")])
+
+        assert _covers(graph) == {(req.id, "rfc9000:4.1")}
+
+    def test_a_requirement_whose_tag_the_file_dropped_loses_its_edge(self, graph):
+        graph.add_rfc_requirement(_rfc("rfc9000:4.1"))
+        graph.add_file_requirements(DECL, [_tagged(DECL, 5, "rfc9000:4.1")])
+        graph.wire_coverage_edges()
+
+        graph.add_file_requirements(DECL, [_tagged(DECL, 5)])
+
+        assert _covers(graph) == set()
+
+    def test_another_files_requirement_gets_no_covers_edge(self, graph):
+        """The wiring is the file's own, never the graph-wide pass."""
+        other = _tagged(USER, 10, "rfc9000:4.1")
+        graph.add_requirement(other)
+        graph.add_rfc_requirement(_rfc("rfc9000:4.1"))
+
+        graph.add_file_requirements(DECL, [_tagged(DECL, 5, "rfc9000:4.6")])
+
+        assert _covers(graph) == set()
+
+    def test_with_no_manifest_loaded_a_re_add_wires_no_covers_edge(self, graph):
+        graph.add_file_requirements(DECL, [_tagged(DECL, 5, "rfc9000:4.1")])
+
+        assert _covers(graph) == set()

@@ -722,6 +722,12 @@ class RequirementGraph:
     def remove_file(self, target_filepath: str) -> None:
         """Remove all nodes and edges originating from *target_filepath*.
 
+        An edge goes with its source. One that another file's row starts stays
+        when the node it reaches is removed here, so a re-index of the file
+        places the node again under the same id with its edges in place; one
+        into a node the file no longer declares stays until its own file is
+        re-indexed.
+
         A compile-found action filed under the file stays: it belongs to the
         test's latest compile, not to its parse. A parsed action removed here
         that some test's compile also found is replaced by that compile's
@@ -760,11 +766,7 @@ class RequirementGraph:
             if not removed_ids:
                 return
 
-            self.edges = [
-                (s, t, d)
-                for s, t, d in self.edges
-                if s not in removed_ids and d not in removed_ids
-            ]
+            self.edges = [(s, t, d) for s, t, d in self.edges if s not in removed_ids]
             self._edge_set = set(self.edges)
             self._rebuild_adjacency()
             self._version += 1
@@ -900,10 +902,12 @@ class RequirementGraph:
         reqs: List[RequirementNode],
         writes: Optional[List[Tuple[str, str, int]]] = None,
     ) -> None:
-        """Bulk-add requirements from a single file and wire CONSTRAINS edges.
+        """Bulk-add requirements from a single file and wire their edges.
 
         A requirement's CONSTRAINS edge reaches its own protocol's action, and
-        a write's WRITES edge its own file's protocol's state variable.
+        a write's WRITES edge its own file's protocol's state variable. Once
+        manifests are loaded, the file's requirements also get their COVERS
+        edges (:meth:`wire_coverage_edges`), and no other requirement does.
         """
         with self._lock:
             # Clear stale nodes/edges from previous index of this file.
@@ -918,6 +922,8 @@ class RequirementGraph:
                         EdgeType.CONSTRAINS,
                         self.node_id_for(req.file, req.monitor_action),
                     )
+            if self.rfc_requirements:
+                self.wire_coverage_edges(reqs)
 
             if writes:
                 for var_name, filepath_w, line in writes:
@@ -982,7 +988,9 @@ class RequirementGraph:
                             elif pb.kind == "axiom" and pa.kind != "axiom":
                                 self.add_edge(pid_a, EdgeType.DEPENDS_ON, pid_b)
 
-    def wire_coverage_edges(self) -> None:
+    def wire_coverage_edges(
+        self, requirements: Optional[Iterable[RequirementNode]] = None
+    ) -> None:
         """Match bracket_tags on RequirementNodes to rfc_requirements keys, add COVERS edges.
 
         Every stored tag is an RFC tag, which names its document itself, so
@@ -1003,17 +1011,20 @@ class RequirementGraph:
         bracket_tags, not by querying COVERS edges). Making this exact
         would silently narrow which RFC entries a coarse annotation can be
         browsed toward, for no coverage-count benefit.
+
+        Args:
+            requirements: The requirements to wire; every requirement of the
+                graph when None. ``add_edge`` skips an edge already there.
         """
         from ivy_lsp.core.semantic.rfc_annotations import normalize_tag_to_manifest_ids
 
         with self._lock:
-            existing = {(s, t) for s, et, t in self.edges if et == EdgeType.COVERS}
             rfc_keys = set(self.rfc_requirements.keys())
-            for req in self.requirements.values():
+            wired = self.requirements.values() if requirements is None else requirements
+            for req in wired:
                 for tag in req.bracket_tags:
                     for rfc_id in normalize_tag_to_manifest_ids(tag, rfc_keys):
-                        if (req.id, rfc_id) not in existing:
-                            self.add_edge(req.id, EdgeType.COVERS, rfc_id)
+                        self.add_edge(req.id, EdgeType.COVERS, rfc_id)
 
     def clear_wiring_edges(self) -> None:
         """Remove all READS, DEPENDS_ON, and PROPAGATED_FROM edges.
