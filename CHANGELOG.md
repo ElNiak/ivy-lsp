@@ -609,10 +609,10 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   pattern and option returns that many files, through a workspace whose patterns folder links
   to the corpus's (so no stored index is loaded); it skips where no corpus sits beside the
   checkout. The smart-suggestion hint for a `_frame` or `_message` file now names
-  `ivy_patterns(mode="scaffold", pattern="monitors")` and
-  `ivy_patterns(mode="scaffold", pattern="serdes")` where it named a plugin command that does
-  not exist, and the glossary gains **Pattern template** and says that a directory holding no
-  `.ivy` source is not a protocol.
+  `ivy_patterns(mode="scaffold", protocol="<protocol>", pattern="monitors")` and
+  `ivy_patterns(mode="scaffold", protocol="<protocol>", pattern="serdes")` where it named a
+  plugin command that does not exist, and the glossary gains **Pattern template** and says
+  that a directory holding no `.ivy` source is not a protocol.
 - A Language Server's semantic diagnostics read the model's names under the model's lock, so
   an open file's diagnostics are no longer lost to a race with the deep index. The
   shadow-declaration check walked the model's name index while the deep index wrote rows on its
