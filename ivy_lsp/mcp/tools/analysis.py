@@ -7,6 +7,8 @@ import functools
 import inspect
 import logging
 import os
+import shlex
+import sys
 from typing import Any, Literal
 
 from ivy_lsp.core.environment import ivy_entry_importable, recorded_ivy_install
@@ -712,6 +714,9 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                 ),
             )
             summaries = [summary]
+        _name_the_full_build(
+            summaries, [named_dir] if named_dir else protocol_directories(ctx.root)
+        )
 
         # Refresh staging directory so ivy_verify/ivy_compile pick up
         # renamed or newly added .ivy files without a server restart.
@@ -734,6 +739,35 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         build_result["outcome"] = _outcome.compute_index_outcome(build_result)
         inject_counted_text(build_result, ctx.counted_text_report())
         return _tc.finish(build_result)
+
+
+def _name_the_full_build(summaries: list[dict], protocol_dirs: list[str]) -> None:
+    """Append the full build in a shell to each tier-downgrade refusal's error.
+
+    The builder's refusal names no override and no route. Through this tool its
+    caller is usually one whose full build did not finish within the call's
+    timeout, so the reply names the escape that has none: the same build, run in
+    a shell by this server's interpreter on the protocol's absolute directory.
+    Called before the outcome is computed, so ``outcome.detail`` carries it too.
+
+    Args:
+        summaries: The builder's summaries; each refused one's ``errors[0]`` is
+            extended in place.
+        protocol_dirs: The directories the build walked; a summary names its
+            protocol by the directory's basename.
+    """
+    by_name = {os.path.basename(d): os.path.abspath(d) for d in protocol_dirs}
+    for summary in summaries:
+        if summary.get("status") != "refused_tier_downgrade":
+            continue
+        command = shlex.join(
+            [sys.executable, "-m", "ivy_lsp", "index", by_name[summary["protocol"]]]
+        )
+        summary["errors"][0] = (
+            f"{summary['errors'][0]} If a full build does not finish within this "
+            f"tool call's timeout, run it in a shell, where no timeout applies: "
+            f"{command}"
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -1084,10 +1084,11 @@ class IndexBuilder:
             and existing_tier == TIER_AST
             and not self.allow_tier_downgrade
         ):
+            # Neither text names the override: the MCP tool takes none, and the
+            # CLI's flag stays a deliberate look-up in its --help.
             logger.error(
                 "[%s] refusing fast rebuild: would downgrade an existing "
-                "'%s' index to '%s'. Re-run without fast, or pass "
-                "allow_tier_downgrade to overwrite it deliberately.",
+                "'%s' index to '%s'. Re-run without fast.",
                 protocol,
                 TIER_AST,
                 TIER_LEXER,
@@ -1102,7 +1103,7 @@ class IndexBuilder:
                     f"A fast build would replace this protocol's existing "
                     f"'{TIER_AST}' index with '{TIER_LEXER}'. Nothing was "
                     f"written. Re-run without fast to keep full-parse "
-                    f"fidelity, or pass allow_tier_downgrade to overwrite."
+                    f"fidelity."
                 ],
                 "parse_tiers": None,
                 "tier1_failures": None,

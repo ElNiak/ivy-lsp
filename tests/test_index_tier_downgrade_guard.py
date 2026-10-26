@@ -18,7 +18,10 @@ warned about, with an explicit opt-in to override.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import shlex
+import sys
 from pathlib import Path
 
 import pytest
@@ -119,6 +122,157 @@ class TestDowngradeIsRefusedThroughTheBuilder:
         )
         assert summary["status"] == "ok"
         assert _tier_on_disk(proto_dir) == "ast"
+
+
+# The refusal names no override: the MCP tool takes no allow_tier_downgrade, and
+# the plugin tells an agent never to reach for one. The builder's texts are the
+# same on every route; only ivy_index's reply adds the full build in a shell, the
+# escape for a caller whose full build did not fit the call's timeout.
+REFUSAL_TEXT = (
+    "A fast build would replace this protocol's existing 'ast' index with "
+    "'lexer'. Nothing was written. Re-run without fast to keep full-parse "
+    "fidelity."
+)
+REFUSAL_LOG = (
+    "[demo] refusing fast rebuild: would downgrade an existing 'ast' index to "
+    "'lexer'. Re-run without fast."
+)
+FULL_BUILD_POINTER = (
+    "If a full build does not finish within this tool call's timeout, run it in "
+    "a shell, where no timeout applies: "
+)
+
+
+def _full_build_words(proto_dir: str) -> list[str]:
+    return [sys.executable, "-m", "ivy_lsp", "index", os.path.abspath(proto_dir)]
+
+
+def _mcp_refusal(proto_dir: str) -> str:
+    return (
+        f"{REFUSAL_TEXT} {FULL_BUILD_POINTER}{shlex.join(_full_build_words(proto_dir))}"
+    )
+
+
+def _protocols(root: Path, names: list[str]):
+    """One-file protocols under ``root``, with the config the builder takes."""
+    from ivy_lsp.core.workspace.detection import WorkspaceConfig
+
+    dirs = {}
+    for name in names:
+        proto_dir = root / "protocol-testing" / name
+        proto_dir.mkdir(parents=True)
+        (proto_dir / "types.ivy").write_text(SAMPLE_IVY)
+        dirs[name] = str(proto_dir)
+    return dirs, WorkspaceConfig(workspace_root=str(root), detected_by="test")
+
+
+async def _ivy_index(root: str, args: dict) -> dict:
+    """Call the registered ``ivy_index`` tool; return its payload."""
+    from ivy_lsp.mcp.context import ToolContext
+    from ivy_lsp.mcp.server import create_mcp_app
+    from tests.helpers.mcp_helpers import extract_text
+
+    ctx = ToolContext(root=root, staging_dir=None)
+    result = await create_mcp_app(ctx).call_tool("ivy_index", args)
+    return json.loads(extract_text(result))
+
+
+class TestTheRefusalNamesNoOverride:
+    def test_the_builder_error_says_the_cause_and_to_rerun_without_fast(
+        self, workspace
+    ):
+        ws_root, proto_dir, config = workspace
+        IndexBuilder(ws_root, config, fast=False).build_protocol(proto_dir)
+
+        summary = IndexBuilder(ws_root, config, fast=True).build_protocol(proto_dir)
+
+        assert summary["status"] == "refused_tier_downgrade"
+        assert summary["errors"] == [REFUSAL_TEXT]
+
+    def test_the_log_line_follows_the_error(self, workspace, caplog):
+        ws_root, proto_dir, config = workspace
+        IndexBuilder(ws_root, config, fast=False).build_protocol(proto_dir)
+
+        with caplog.at_level(logging.ERROR, logger="ivy_lsp.lsp.index_builder"):
+            IndexBuilder(ws_root, config, fast=True).build_protocol(proto_dir)
+
+        refusals = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "ivy_lsp.lsp.index_builder" and r.levelno == logging.ERROR
+        ]
+        assert refusals == [REFUSAL_LOG]
+
+    def test_the_cli_prints_the_builders_text_alone(
+        self, workspace, capsys, monkeypatch
+    ):
+        from ivy_lsp.lsp.index_builder import cli_index
+
+        ws_root, proto_dir, config = workspace
+        IndexBuilder(ws_root, config, fast=False).build_protocol(proto_dir)
+        monkeypatch.setattr(
+            "ivy_lsp.lsp.index_builder.detect_ivy_workspace",
+            lambda start_dir: config,
+        )
+
+        assert cli_index([proto_dir, "--fast"]) == 1
+
+        summary = json.loads(capsys.readouterr().out)
+        assert summary["status"] == "refused_tier_downgrade"
+        assert summary["errors"] == [REFUSAL_TEXT]
+
+
+class TestTheMcpRefusalNamesTheFullBuildInAShell:
+    async def test_a_named_protocol(self, workspace):
+        ws_root, proto_dir, config = workspace
+        IndexBuilder(ws_root, config, fast=False).build_protocol(proto_dir)
+
+        reply = await _ivy_index(ws_root, {"protocol": "demo", "fast": True})
+
+        (summary,) = reply["summaries"]
+        assert summary["status"] == "refused_tier_downgrade"
+        assert summary["errors"] == [_mcp_refusal(proto_dir)]
+        assert reply["outcome"]["status"] == "ERROR"
+        assert reply["outcome"]["reason"] == "schema_downgrade"
+        assert reply["outcome"]["detail"] == summary["errors"][0]
+        command = summary["errors"][0].split(FULL_BUILD_POINTER, 1)[1]
+        assert shlex.split(command) == _full_build_words(proto_dir)
+
+    async def test_all_protocols_each_name_their_own_directory(self, tmp_path):
+        dirs, config = _protocols(tmp_path, ["demo", "fresh", "other"])
+        for name in ("demo", "other"):
+            IndexBuilder(str(tmp_path), config, fast=False).build_protocol(dirs[name])
+        # A build that succeeds can still report a file error; it is no refusal.
+        unreadable = Path(dirs["fresh"]) / "unreadable.ivy"
+        unreadable.write_text(SAMPLE_IVY)
+        unreadable.chmod(0)
+
+        reply = await _ivy_index(
+            str(tmp_path), {"protocol": "all", "fast": True, "force": True}
+        )
+
+        by_name = {s["protocol"]: s for s in reply["summaries"]}
+        assert set(by_name) == {"demo", "fresh", "other"}
+        for name in ("demo", "other"):
+            assert by_name[name]["status"] == "refused_tier_downgrade"
+            assert by_name[name]["errors"] == [_mcp_refusal(dirs[name])]
+        assert by_name["fresh"]["status"] == "ok"
+        (file_error,) = by_name["fresh"]["errors"]
+        assert file_error.startswith("read error: unreadable.ivy: ")
+        assert FULL_BUILD_POINTER not in file_error
+        assert reply["outcome"]["detail"] == _mcp_refusal(dirs["demo"])
+
+    async def test_a_directory_with_a_space_is_quoted(self, tmp_path):
+        root = tmp_path / "a workspace"
+        dirs, config = _protocols(root, ["demo"])
+        IndexBuilder(str(root), config, fast=False).build_protocol(dirs["demo"])
+
+        reply = await _ivy_index(str(root), {"protocol": "demo", "fast": True})
+
+        (summary,) = reply["summaries"]
+        assert summary["errors"] == [_mcp_refusal(dirs["demo"])]
+        command = summary["errors"][0].split(FULL_BUILD_POINTER, 1)[1]
+        assert shlex.split(command) == _full_build_words(dirs["demo"])
 
 
 class TestDefaultWorkers:
