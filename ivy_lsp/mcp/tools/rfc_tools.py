@@ -202,7 +202,7 @@ def register_rfc_tools(mcp: Any, ctx: Any) -> None:
             number: RFC number (e.g. "4271", "rfc9000"). Required for get and section.
             query: Search terms (e.g. "BGP path attributes"). Required for search.
             format: For get mode — "full", "metadata", or "sections".
-            section: Section number (e.g. "6.2"). Required for section mode.
+            section: Section number (e.g. "6.2"), or an appendix id (e.g. "A.1"). Required for section mode.
             analyze: For section mode — include normative statements and cross-references.
             limit: For search mode — maximum number of results.
         """

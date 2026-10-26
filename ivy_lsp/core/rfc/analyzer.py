@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import List
 
-from ivy_lsp.core.rfc.parser import RfcSection
+from ivy_lsp.core.rfc.parser import PAGE_FOOTER_RE, PAGE_HEADER_RE, RfcSection
 from ivy_lsp.core.rfc.types import CrossReference, NormativeStatement
 
 _KEYWORD_PRIORITY = [
@@ -43,16 +43,11 @@ _BARE_RFC_RE = re.compile(r"(?:\[RFC\s*(\d+)\]|RFC\s+(\d+))", re.IGNORECASE)
 _RFC_PREFIX_RE = re.compile(r"\[RFC\s*\d+\]\s*,?\s*$", re.IGNORECASE)
 
 
-# RFC Editor pagination: every page ends with a footer line terminating in
-# "[Page N]", then a form feed, then a header line naming the RFC. These must be
-# removed before lines are joined -- `_join_lines` collapses `\n\s+`, and `\s`
-# matches newlines, so the blank run around a break folds the furniture inline
-# and the sentence splitter then breaks at the footer's "et al.", truncating any
-# sentence that spans the page boundary.
-_PAGE_FOOTER_RE = re.compile(r"^.*\[Page \d+\][ \t]*$", re.MULTILINE)
-_PAGE_HEADER_RE = re.compile(r"^RFC\s+\d+[ \t]{2,}\S.*$", re.MULTILINE)
-
-
+# RFC page furniture (the parser's PAGE_FOOTER_RE and PAGE_HEADER_RE, and the
+# form feed between them) must be removed before lines are joined --
+# `_join_lines` collapses `\n\s+`, and `\s` matches newlines, so the blank run
+# around a break folds the furniture inline and the sentence splitter then breaks
+# at the footer's "et al.", truncating any sentence that spans the page boundary.
 def _strip_page_furniture(text: str) -> str:
     """Remove RFC page footers, headers, and form feeds from *text*.
 
@@ -63,8 +58,8 @@ def _strip_page_furniture(text: str) -> str:
         The text with page furniture removed. Line structure is otherwise
         preserved, so the caller's line-joining behaviour is unchanged.
     """
-    text = _PAGE_FOOTER_RE.sub("", text)
-    text = _PAGE_HEADER_RE.sub("", text)
+    text = PAGE_FOOTER_RE.sub("", text)
+    text = PAGE_HEADER_RE.sub("", text)
     return text.replace("\f", "")
 
 

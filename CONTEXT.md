@@ -282,6 +282,12 @@ _Avoid_: verified coverage, faithful coverage.
 
 ### Tagging requirements
 
+**RFC section**:
+A part of an RFC that a heading opens and the next heading closes, named by its number: a numbered section such
+as 4.1, or an appendix such as A or A.1. Front matter, and back matter under an unnumbered heading, are in no
+section.
+_Avoid_: section number (the id that names a section, not the section), heading (the line that opens a section).
+
 **RFC tag**:
 A bracket label on a line of an `.ivy` file that names one requirement by its document id and section, such
 as `[rfc9000:4.1]`, `[rfc4271:4.2:hold_timer_calc]` or `[minip1:2.1]`: the document id is lowercase letters

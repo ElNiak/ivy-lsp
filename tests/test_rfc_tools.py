@@ -91,6 +91,36 @@ class TestIvyRfcSectionTool:
         assert any(s.keyword == "MUST" for s in stmts)
         assert any(r.target_section == "1" for r in refs)
 
+    @pytest.mark.asyncio
+    async def test_section_mode_serves_an_appendix_section(self):
+        text = """\
+Request for Comments: 9002
+
+1.  Introduction
+
+   Loss detection for QUIC.
+
+Appendix A.  Loss Recovery Pseudocode
+
+   The pseudocode follows.
+
+A.1.  Tracking Sent Packets
+
+   A sender MUST store every packet it sends.
+"""
+        with patch("ivy_lsp.core.rfc.service.fetch_rfc") as mock_fetch:
+            mock_fetch.return_value = FetchResult(
+                text=text,
+                source="https://rfc-editor.org/rfc/rfc9002.txt",
+                content_hash="abc",
+            )
+            result = await _rfc_section_impl("9002", "A.1", True, _ctx(self.service))
+        assert result["status"] == "ok"
+        assert result["section"] == "A.1"
+        assert result["title"] == "Tracking Sent Packets"
+        assert result["text"] == "A sender MUST store every packet it sends."
+        assert any(s["keyword"] == "MUST" for s in result["normative_statements"])
+
 
 def _ctx(service) -> SimpleNamespace:
     return SimpleNamespace(rfc_service=service)
