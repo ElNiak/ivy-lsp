@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import List, Optional
 
 from lsprotocol import types as lsp
@@ -65,6 +66,26 @@ _DETAIL_KEYWORDS = frozenset(
     }
 )
 
+# Ivy's declaration modifiers, which a statement may begin with
+# (``trusted isolate iso = this``, ``explicit axiom [a] x = x``).
+_DECLARATION_MODIFIERS = frozenset({"trusted", "explicit", "temporal", "unprovable"})
+
+# A detail that states its declaration: modifiers, a keyword, then the rest.
+_STATEMENT_RE = re.compile(
+    r"\s*(?:(?:{})\s+)*[A-Za-z_]\w*\s+(.*)".format(
+        "|".join(sorted(_DECLARATION_MODIFIERS))
+    ),
+    re.DOTALL,
+)
+_PATH_RE = re.compile(r"[\w.]+")
+
+# The kinds whose statement ends where its body opens: an object or module, an
+# isolate, an action, a monitor and an ``implement`` (``object o = {`` reads
+# ``object o``). Any other kind drops only a trailing ``{`` or ``= {``.
+_BODY_KINDS = frozenset({SymbolKind.Module, SymbolKind.Namespace, SymbolKind.Method})
+
+_BRACKETS = (("(", ")"), ("[", "]"), ("{", "}"))
+
 
 def _relative_path(filepath: str) -> str:
     """Shorten an absolute path to a relative one from protocol-testing/ or ivy/include/."""
@@ -96,41 +117,126 @@ def _export_statement(name: str, detail: str) -> str:
     return f"{keyword} {statement.group(1) if statement else name}"
 
 
-def format_hover_content(symbol: Optional[IvySymbol]) -> Optional[str]:
-    """Format an IvySymbol as a Markdown hover string."""
-    if symbol is None:
+def _cut_statement(line: str, kind: SymbolKind) -> str:
+    """Cut a declaration's first line to its statement.
+
+    The text from a ``#`` on goes. A row of a kind in ``_BODY_KINDS`` ends before
+    its body's ``{``, with an ``=`` left before it (``object frame = { ...`` reads
+    ``object frame``); any other kind drops only a trailing ``{`` or ``= {``, so an
+    enum keeps its braces (``type c = {red, blue}``).
+
+    Args:
+        line: The declaration's first line.
+        kind: The row's kind.
+
+    Returns:
+        The statement, with no trailing whitespace.
+    """
+    statement = line.split("#", 1)[0].rstrip()
+    if kind in _BODY_KINDS:
+        statement = statement.split("{", 1)[0].rstrip()
+    elif statement.endswith("{"):
+        statement = statement[:-1].rstrip()
+    else:
+        return statement
+    return statement.removesuffix("=").rstrip()
+
+
+def _continues(statement: str) -> bool:
+    """Whether a statement's brackets leave it open: it continues on the next line."""
+    return any(statement.count(o) != statement.count(c) for o, c in _BRACKETS)
+
+
+def _declaration_statement(name: str, detail: str, kind: SymbolKind) -> Optional[str]:
+    """Read a row's detail as its declaration's statement, when it states one.
+
+    A detail states its declaration when, past Ivy's declaration modifiers, a
+    keyword is followed by the row's name: whole, as the last part of a dotted path
+    (``after o.c`` for ``c``) or as a label (``axiom [ax1] y = y``), then a
+    character that cannot continue a name, or nothing. The lexer scan gives every
+    row such a detail, its source line; Ivy's parser gives one to a monitor's, an
+    ``implement``'s and an attribute's row.
+
+    Args:
+        name: The row's name.
+        detail: The row's detail.
+        kind: The row's kind.
+
+    Returns:
+        The statement, its first line followed by `` …`` when it continues, or None
+        when the detail states no declaration.
+    """
+    declaration = _STATEMENT_RE.match(detail)
+    if not declaration:
         return None
+    rest = declaration.group(1)
+    path = _PATH_RE.match(rest)
+    if not (
+        rest.startswith(f"[{name}]")
+        or (path and (path.group() == name or path.group().endswith(f".{name}")))
+    ):
+        return None
+    statement = _cut_statement(detail.strip(), kind)
+    return f"{statement} …" if _continues(statement) else statement
+
+
+def _signature(symbol: IvySymbol) -> str:
+    """Read a row as the hover's signature line.
+
+    In order: an export's or import's row reads as its statement; a lexer-scan
+    action row reads its parameter and return lists; a row whose detail states its
+    declaration reads that statement; any other row reads a keyword, its name and
+    its detail.
+
+    Args:
+        symbol: The row.
+
+    Returns:
+        The signature line.
+    """
+    if symbol.kind == SymbolKind.Event:
+        return _export_statement(symbol.name, symbol.detail or "")
 
     keyword = _KIND_TO_KEYWORD.get(symbol.kind, "")
     detail = symbol.detail or ""
 
     # A lexer-scan action row's detail is its source line (``action f(x:t) = {``,
-    # ``export action f(x:t)``): read it as Tier 1's detail, the parameter and
-    # return lists alone, so the name is not written twice.
+    # ``export action f(x:t)``): read it as Ivy's parser's detail, the parameter
+    # and return lists alone, so the name is not written twice. A line that leaves
+    # a list open reads from the action's name on, followed by `` …``.
     if symbol.kind == SymbolKind.Method:
         action = ACTION_SIG_RE.match(detail)
         if action:
+            line = _cut_statement(detail[action.start(1) :], symbol.kind)
+            if _continues(line):
+                return f"action {line} …"
             detail = action_signature(action.group(2), action.group(3))
+
+    statement = _declaration_statement(symbol.name, detail, symbol.kind)
+    if statement:
+        return statement
 
     # Check if detail itself is a keyword override (fallback scanner pattern)
     if detail and detail.split()[0] in _DETAIL_KEYWORDS:
         keyword = detail.split()[0]
         detail = " ".join(detail.split()[1:])
 
-    # Build the signature line
-    if symbol.kind == SymbolKind.Event:
-        sig = _export_statement(symbol.name, symbol.detail or "")
-    elif detail.startswith("(") or detail.startswith("returns"):
-        sig = f"{keyword} {symbol.name}{detail}"
-    elif detail.startswith("enum:"):
+    if detail.startswith("(") or detail.startswith("returns"):
+        return f"{keyword} {symbol.name}{detail}"
+    if detail.startswith("enum:"):
         variants = detail[len("enum:") :].strip()
-        sig = f"{keyword} {symbol.name} = {{{variants}}}"
-    elif detail:
-        sig = f"{keyword} {symbol.name} {detail}".rstrip()
-    else:
-        sig = f"{keyword} {symbol.name}"
+        return f"{keyword} {symbol.name} = {{{variants}}}"
+    if detail:
+        return f"{keyword} {symbol.name} {detail}".rstrip()
+    return f"{keyword} {symbol.name}"
 
-    lines = [f"```ivy\n{sig}\n```"]
+
+def format_hover_content(symbol: Optional[IvySymbol]) -> Optional[str]:
+    """Format an IvySymbol as a Markdown hover string."""
+    if symbol is None:
+        return None
+
+    lines = [f"```ivy\n{_signature(symbol)}\n```"]
 
     if symbol.file_path:
         rel_path = _relative_path(symbol.file_path)

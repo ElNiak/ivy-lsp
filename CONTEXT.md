@@ -216,6 +216,11 @@ server takes instead of reading the protocol's sources once that record vouches 
 _Avoid_: offline index (the code's name for it), cache (a compile result is cached; a stored index is a
 record of the sources).
 
+**Lexer scan**:
+The reading of a file Ivy's parser cannot read, from its tokens alone; each row it gives carries the source line
+its declaration starts on.
+_Avoid_: fallback scanner, Tier 2 (an Analysis tier's Tier 2 parses the file).
+
 ### Serving the tools
 
 **Active workspace**:
