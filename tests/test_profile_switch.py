@@ -24,6 +24,8 @@ import time
 import types
 from pathlib import Path
 
+import ply.lex
+import ply.yacc
 import pytest
 
 from ivy_lsp.infra.config import get_config, reset_config
@@ -138,6 +140,31 @@ class _FakeMemray(types.ModuleType):
                 return False
 
         self.Tracker = Tracker
+
+
+@pytest.fixture(autouse=True)
+def _plys_null_loggers_put_back():
+    """Put ply's two NullLogger classes back as each test found them.
+
+    A yappi start patches them in place, process-wide; this file's tests start yappi.
+    """
+    saved = [
+        (
+            cls,
+            {
+                name: cls.__dict__.get(name)
+                for name in ("__getattribute__", "__getattr__")
+            },
+        )
+        for cls in (ply.lex.NullLogger, ply.yacc.NullLogger)
+    ]
+    yield
+    for cls, attrs in saved:
+        for name, value in attrs.items():
+            if value is None and name in cls.__dict__:
+                delattr(cls, name)
+            elif value is not None and cls.__dict__.get(name) is not value:
+                setattr(cls, name, value)
 
 
 @pytest.fixture
@@ -785,3 +812,70 @@ class TestASpawnChild:
             f"{_STEM_NAME}.child-{child_pid}.yappi-wall.pstat",
             f"{_STEM_NAME}.yappi-wall.pstat",
         ]
+
+
+class TestPlysNullLoggersUnderYappi:
+    """yappi reads a profiled method's class; ply's NullLogger answered it with itself.
+
+    ply.lex and ply.yacc each define a NullLogger whose ``__getattribute__`` answers every
+    name, ``__class__`` included, with the logger; the Ivy lexer builds one at import, and
+    every yappi-profiled engine process died there by SIGSEGV (13's evidence, ruling P5).
+    """
+
+    @pytest.mark.parametrize("value", ["yappi", "yappi-cpu"])
+    def test_a_yappi_start_quiets_both_loggers_before_yappi_starts(
+        self, monkeypatch, tmp_path, value
+    ):
+        seen: list = []
+
+        class _Recording(_FakeYappi):
+            def start(self, builtins: bool = False, profile_threads: bool = True):
+                seen.extend(
+                    "__getattribute__" in cls.__dict__
+                    for cls in (ply.lex.NullLogger, ply.yacc.NullLogger)
+                )
+                super().start(builtins, profile_threads)
+
+        monkeypatch.setitem(sys.modules, "yappi", _Recording([]))
+
+        profile.start_server_profile(value, str(tmp_path / _LOG_NAME))
+
+        assert seen == [False, False]
+
+    @pytest.mark.parametrize("module", [ply.lex, ply.yacc], ids=["lex", "yacc"])
+    def test_a_quieted_logger_still_swallows_every_call_and_names_its_class(
+        self, yappi_calls, tmp_path, module
+    ):
+        profile.start_server_profile("yappi", str(tmp_path / _LOG_NAME))
+        log = module.NullLogger()
+
+        assert log.__class__ is module.NullLogger
+        assert log.warning("%s is ignored", 1) is log
+        assert log.error is log
+        assert log("anything") is log
+
+    def test_a_logger_built_before_the_start_is_quieted_too(
+        self, yappi_calls, tmp_path
+    ):
+        early = ply.lex.NullLogger()
+
+        profile.start_server_profile("yappi", str(tmp_path / _LOG_NAME))
+
+        assert early.__class__ is ply.lex.NullLogger
+
+    def test_a_yappi_child_quiets_them_too(self, yappi_calls, handed_down):
+        handed_down("yappi-cpu")
+
+        profile.start_child_profile(interval_s=60.0)
+
+        assert "__getattribute__" not in ply.lex.NullLogger.__dict__
+        assert "__getattribute__" not in ply.yacc.NullLogger.__dict__
+
+    @pytest.mark.parametrize("value", ["memray", "memray-native", ""])
+    def test_memray_and_an_unprofiled_server_leave_them_as_they_are(
+        self, memray_calls, tmp_path, value
+    ):
+        profile.start_server_profile(value, str(tmp_path / _LOG_NAME))
+
+        assert "__getattribute__" in ply.lex.NullLogger.__dict__
+        assert "__getattribute__" in ply.yacc.NullLogger.__dict__

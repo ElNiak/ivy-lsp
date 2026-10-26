@@ -98,6 +98,32 @@ class _Profile(Protocol):
     def finish(self) -> None: ...
 
 
+def _answer_self(logger: Any, _name: str) -> Any:
+    return logger
+
+
+def _quiet_plys_null_loggers() -> None:
+    """Make ply's two NullLogger classes answer only the names they lack.
+
+    ``ply.lex`` and ``ply.yacc`` each define a NullLogger whose ``__getattribute__``
+    answers every name with the logger itself, ``__class__`` included. yappi reads a
+    profiled method's class through that lookup, takes the logger for a type, and the
+    process dies by SIGSEGV; the Ivy lexer builds one at import, so every
+    yappi-profiled engine process died there (ivy-lsp-performance ticket 13's
+    evidence, ruling P5). With ``__getattr__`` in its place a logger swallows every
+    call as before and its class is a type. The classes are patched in place, so a
+    logger built earlier is cured too; only a yappi run calls this.
+    """
+    for name in ("ply.lex", "ply.yacc"):
+        try:
+            logger_class = importlib.import_module(name).NullLogger
+        except (ImportError, AttributeError):
+            continue
+        if "__getattribute__" in logger_class.__dict__:
+            delattr(logger_class, "__getattribute__")
+            setattr(logger_class, "__getattr__", _answer_self)
+
+
 class _YappiProfile:
     """yappi over every thread, current and future, saved in pstat format."""
 
@@ -109,6 +135,7 @@ class _YappiProfile:
         self.path = path
 
     def start(self) -> None:
+        _quiet_plys_null_loggers()
         self._yappi.set_clock_type(self._clock)
         self._yappi.start(builtins=False, profile_threads=True)
 
