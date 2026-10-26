@@ -1378,7 +1378,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 '"matrix", "gaps", "stats", and "diff" modes; "diff" must '
                 'match the protocol passed to the "stats" call that set the '
                 "baseline it compares against). Inferred from relative_path "
-                "when omitted."
+                "when omitted, but a protocol inferred from relative_path "
+                "names no preserved_output home."
             ),
         ] = None,
         compact: Annotated[
@@ -1405,16 +1406,16 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         """Analyzes RFC requirement coverage across Ivy protocol models.
 
         Modes:
-        - matrix: requirement-to-annotation traceability map -> {total_requirements, covered, uncovered, matrix, scope_reading}
-        - stats: coverage by priority (MUST/SHOULD/MAY) and layer -> {total, covered, uncovered, coverage_percent, by_level, by_layer, uncovered_ids, scope_reading}
-        - gaps: unguarded state vars, uncovered requirements, orphan annotations -> {unguardedStateVars, uncoveredRfcRequirements, orphanRequirements, scope_reading}
-        - diff: delta against last stats baseline -> {delta_percent, delta_direction, new_gaps, recovered, baseline_scope_reading, current_scope_reading}
+        - matrix: requirement-to-annotation traceability map -> {total_requirements, covered, uncovered, matrix, scope_reading, analysed}
+        - stats: coverage by priority (MUST/SHOULD/MAY) and layer -> {total, covered, uncovered, coverage_percent, by_level, by_layer, uncovered_ids, scope_reading, analysed}
+        - gaps: unguarded state vars, uncovered requirements, orphan annotations -> {unguardedStateVars, uncoveredRfcRequirements, orphanRequirements, scope_reading, analysed}
+        - diff: delta against last stats baseline -> {delta_percent, delta_direction, new_gaps, recovered, baseline_scope_reading, current_scope_reading, analysed}
 
-        Run ivy_index first to populate the semantic model. Use ivy_extract_requirements to load manifests before first matrix/stats run.
+        analysed.files < analysed.of (a Language Server still analysing) answers INCOMPLETE still_computing over the analysed files only. ivy_index rewrites a protocol's stored index; it never reloads a Language Server's model. Use ivy_extract_requirements to load manifests before first matrix/stats run.
 
-        IMPORTANT: point relative_path at a test entry point for NCT-aligned results -- a test is read as its test scope, the scope the methodology is defined over. A directory reads as the files beneath it and any other file as itself; a placed test with no test scope is refused, ERROR no_test_scope. scope_reading {path, read_as, files} names the reading: read_as test_scope, directory, file, or whole_model when no path is given; diff warns when its two readings differ.
+        IMPORTANT: point relative_path at a test entry point for NCT-aligned results -- a test is read as its test scope, the scope the methodology is defined over. A placed test with no test scope is refused, ERROR no_test_scope. scope_reading {path, read_as, files} names the reading: read_as test_scope, directory, file, or whole_model when no path is given; diff warns when its two readings differ.
 
-        Every result also carries preserved_output: the uncut result, before max_items and compact, kept never rotated in the named protocol's preserved-output store ({digest, size, sub_kind, protocol}), or why none was kept. A protocol inferred from relative_path names no home.
+        Every result also carries preserved_output: the uncut result, before max_items and compact, kept never rotated in the named protocol's preserved-output store ({digest, size, sub_kind, protocol}), or why none was kept.
 
         In a Language Server, a result also names the files that server counts from text the disk does not hold -- unsaved_documents [{path, version}] and changed_on_disk [{path}], each with a warning -- with counts and outcome unchanged.
         """

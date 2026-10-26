@@ -585,6 +585,20 @@ class TestVerbatimTexts:
         assert "IMPORTANT: full index build takes 30s-5min." in tool.description
 
     @pytest.mark.asyncio
+    async def test_ivy_coverage_names_the_window_and_what_ivy_index_does(self, app):
+        """ivy_coverage names the window and no longer advises ivy_index first."""
+        tool = await _tool(app, "ivy_coverage")
+        assert "Run ivy_index first" not in tool.description
+        assert (
+            "analysed.files < analysed.of (a Language Server still analysing) answers "
+            "INCOMPLETE still_computing over the analysed files only."
+        ) in tool.description
+        assert (
+            "ivy_index rewrites a protocol's stored index; it never reloads a Language "
+            "Server's model."
+        ) in tool.description
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("tool_name", _CUT_TOOLS)
     async def test_no_changelog_prose_survives(self, app, tool_name):
         tool = await _tool(app, tool_name)
