@@ -24,6 +24,7 @@ from ivy_lsp.infra.observability import (
     resolve_session_log_dir,
     workspace_hash,
 )
+from ivy_lsp.infra.observability.core import call_context
 
 _ID_SOURCES = ("IVY_SESSION_ID", "CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID")
 
@@ -131,10 +132,31 @@ def test_lsp_trace_writes_session_event(monkeypatch, tmp_path):
     events_file = tmp_path / "obs" / "sessions" / "session-lsp" / "events.jsonl"
     events = _read_events(events_file)
     assert events[-1]["channel"] == "lsp"
-    assert events[-1]["event_type"] == "request"
+    # Never `request`: that name was the dispatch-time row, and the request
+    # rows are request_start/request_end (ivy-lsp-performance 14, P1).
+    assert events[-1]["event_type"] == "request_trace"
     assert events[-1]["name"] == "textDocument/hover"
     assert events[-1]["status"] == "ok"
     assert events[-1]["payload"]["source"] == "semantic"
+
+
+def test_lsp_trace_inside_a_request_carries_the_requests_call_id(monkeypatch, tmp_path):
+    monkeypatch.setenv("IVY_LSP_DEBUG_LOG", "1")
+    monkeypatch.setenv("IVY_OBSERVABILITY_ENABLED", "1")
+    monkeypatch.setenv("IVY_OBSERVABILITY_DIR", str(tmp_path / "obs"))
+    monkeypatch.setenv("IVY_SESSION_ID", "session-lsp-join")
+
+    tracer = init_tracer(workspace_root=str(tmp_path / "workspace"))
+    with call_context("req-textDocument_hover-0123456789"):
+        tracer.trace_lsp_request(
+            method="textDocument/hover",
+            filepath=str(tmp_path / "workspace" / "alpha.ivy"),
+            result_summary="Hover content",
+        )
+
+    events_file = tmp_path / "obs" / "sessions" / "session-lsp-join" / "events.jsonl"
+    events = _read_events(events_file)
+    assert events[-1]["call_id"] == "req-textDocument_hover-0123456789"
 
 
 def test_lsp_trace_persists_status_and_call_id(monkeypatch, tmp_path):

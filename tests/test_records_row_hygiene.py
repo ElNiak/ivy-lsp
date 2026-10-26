@@ -7,6 +7,7 @@ status its block gave it, with the process's peak resident memory.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 
@@ -106,6 +107,34 @@ def test_a_phase_end_row_carries_the_processs_peak_resident_memory(
     end_row = read_rows(events)[-1]
     assert end_row["status"] == "ok"
     assert touched <= end_row["payload"]["peak_rss_bytes"] < 2**40
+
+
+async def test_a_cancelled_phase_writes_its_end_row_and_the_cancel_goes_on(
+    monkeypatch, tmp_path
+):
+    # A start row with no end reads as a hang (04's R1), so a cancel says so.
+    events = enable_session_rows(monkeypatch, tmp_path)
+    entered = asyncio.Event()
+
+    async def phase_until_cancelled() -> None:
+        with timed_phase(
+            _log, category=LogCategory.PERFORMANCE, phase="p", name="cut"
+        ) as end:
+            end.fields["files_done"] = 1
+            entered.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.ensure_future(phase_until_cancelled())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    end_row = read_rows(events)[-1]
+    assert end_row["status"] == "cancelled"
+    assert end_row["payload"]["files_done"] == 1
+    assert end_row["payload"]["peak_rss_bytes"] > 0
+    assert end_row["duration_ms"] >= 0
 
 
 def test_a_failed_phase_end_row_keeps_its_fields_and_peak_memory(monkeypatch, tmp_path):

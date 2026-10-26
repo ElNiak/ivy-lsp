@@ -257,14 +257,18 @@ class DebugTracer:
         self._logger.debug("\n".join(lines))
 
         try:
+            from ivy_lsp.infra.observability.core import get_call_id
             from ivy_lsp.infra.observability.session import get_session_logger
 
+            # Not `request`: the request rows are request_start/request_end, and
+            # this trace carries the running request's call id to join them
+            # (ivy-lsp-performance 14, P1).
             get_session_logger().log_event(
                 channel="lsp",
-                event_type="request",
+                event_type="request_trace",
                 name=method,
                 status=status,
-                call_id=call_id or None,
+                call_id=call_id or get_call_id(),
                 payload={
                     "filepath": filepath,
                     "position": position,

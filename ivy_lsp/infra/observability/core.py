@@ -321,6 +321,23 @@ def timed_phase(
 
         try:
             yield end
+        except asyncio.CancelledError:
+            # A cancel is no Exception; its end row says so, because a start
+            # row with no end reads as a hang (ivy-lsp-performance 14).
+            _log_session_event(
+                channel=channel,
+                event_type="phase",
+                name=name,
+                status="cancelled",
+                duration_ms=(time.perf_counter() - start) * 1000,
+                payload={
+                    **end.fields,
+                    "peak_rss_bytes": peak_rss_bytes(),
+                    "parser_lock_ms": round(waits.parser_lock_ms, 2),
+                },
+                call_id=call_id,
+            )
+            raise
         except Exception as exc:
             elapsed = (time.perf_counter() - start) * 1000
             err_payload = dict(base_payload)
