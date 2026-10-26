@@ -361,3 +361,74 @@ def test_a_result_without_an_analysed_count_reads_as_before(fields, status, reas
     assert out["reason"] == reason
     assert out["partial"] is False
     oc.validate(out)
+
+
+_NO_REQUIREMENT = (
+    "No requirements manifest under protocol-testing/demo/, so there is no "
+    "requirement to cover: this is a fact about the protocol, not about coverage"
+)
+
+
+def _no_requirement(**fields):
+    """A result on a protocol none of whose requirements manifests lists one."""
+    result = {
+        "covered": 0,
+        "total": 0,
+        "index_freshness": "fresh",
+        "model_state": "ready",
+        "no_requirement_detail": _NO_REQUIREMENT,
+    }
+    result.update(fields)
+    return result
+
+
+def test_a_protocol_with_no_requirement_has_no_obligations():
+    """Zero of zero requirements: the call did its job, and the detail says why."""
+    out = oc.compute_coverage_outcome(_no_requirement())
+    assert out["status"] == oc.VACUOUS
+    assert out["reason"] == "no_obligations"
+    assert out["detail"] == _NO_REQUIREMENT
+    assert out["partial"] is False
+    assert out["evidence"]["kind"] == "requirements"
+    assert out["evidence"]["evaluated"] == 0
+    assert out["freshness"] == {"index": "fresh", "model": "ready"}
+    assert oc.next_action(out["status"]) == "fix_scope"
+    oc.validate(out)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"analysed": {"files": 1, "of": 3}},
+        {"index_freshness": "absent"},
+        {"index_freshness": "stale_major"},
+        {"index_freshness": "stale_minor"},
+        {"index_freshness": "unknown"},
+    ],
+)
+def test_no_requirement_comes_ahead_of_the_filling_window_and_freshness(fields):
+    """The zero is read from the manifests at the call.
+
+    No file still to analyse and no stale index can add a requirement, so
+    neither the filling window nor the index's freshness bears on it.
+    """
+    out = oc.compute_coverage_outcome(_no_requirement(**fields))
+    assert (out["status"], out["reason"]) == (oc.VACUOUS, "no_obligations")
+    assert out["detail"] == _NO_REQUIREMENT
+    assert out["partial"] is False
+    oc.validate(out)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"success": False, "model_not_ready": True},
+        {"model_state": "building"},
+    ],
+)
+def test_a_model_that_is_not_ready_still_wins_over_no_requirement(fields):
+    """A model that never loaded is an environment fault, whatever the manifests say."""
+    out = oc.compute_coverage_outcome(_no_requirement(**fields))
+    assert out["status"] == oc.ERROR
+    assert out["reason"] == "model_not_ready"
+    oc.validate(out)

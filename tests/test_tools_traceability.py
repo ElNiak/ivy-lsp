@@ -1281,3 +1281,347 @@ class TestTheMarkdownNamesTheAnalysedFiles:
         assert "## Coverage Diff: unchanged" in text
         assert "**Baseline**: 50.0%" in text
         assert "Analysed files" not in text
+
+
+# ---------------------------------------------------------------------------
+# A protocol none of whose requirements manifests lists a requirement
+# ---------------------------------------------------------------------------
+
+
+_DEMO_SEND = "protocol-testing/demo/demo_send.ivy"
+_DEMO_TYPES = "protocol-testing/demo/demo_types.ivy"
+_NO_DEMO_MANIFEST = (
+    "No requirements manifest under protocol-testing/demo/, so there is no "
+    "requirement to cover: this is a fact about the protocol, not about coverage"
+)
+_DEMO_LISTS_NONE = (
+    "No requirements manifest under protocol-testing/demo/ lists a requirement: "
+    "protocol-testing/demo/demo_requirements.yaml: no requirement listed, so "
+    "there is no requirement to cover: this is a fact about the protocol, not "
+    "about coverage"
+)
+_CANNOT_BE_COMPUTED = (
+    "RFC annotations found but no requirement manifests loaded. "
+    "Coverage cannot be computed."
+)
+_UNRESOLVABLE_DEMO_TAG = (
+    "Unresolvable tag [demo1:1.1] does not match any requirement in the "
+    "manifest, exactly or by prefix."
+)
+_DEMO_TYPES_UNANALYSED = (
+    "1 of 2 files in this scope are not analysed, and the counts read the "
+    "analysed files only. The server analyses a file when it is opened, or at "
+    "its next start."
+)
+
+
+def _manifest_listing(rfc: str, req_id: str) -> str:
+    """A requirements manifest that lists *req_id* alone."""
+    return (
+        f"rfc: {rfc}\n"
+        "requirements:\n"
+        f"  {req_id}:\n"
+        "    text: Sender MUST check its peer.\n"
+        "    section: '1.1'\n"
+        "    level: MUST\n"
+        "    layer: transport\n"
+        "    testable: true\n"
+    )
+
+
+def _protocol_folder(
+    root: Path, name: str, tag: str | None, manifest: str | None = None
+) -> None:
+    """Write ``protocol-testing/<name>/``: an untagged types file and a send file.
+
+    The send file's one ``require`` carries *tag* when it is given; *manifest*,
+    when given, is written as ``<name>_requirements.yaml``.
+    """
+    folder = root / "protocol-testing" / name
+    folder.mkdir(parents=True)
+    (folder / f"{name}_types.ivy").write_text("#lang ivy1.7\n\ntype cid\n")
+    comment = f" # [{tag}]" if tag else ""
+    (folder / f"{name}_send.ivy").write_text(
+        "#lang ivy1.7\n"
+        "\n"
+        f"include {name}_types\n"
+        "\n"
+        "action send(src:cid, dst:cid)\n"
+        "\n"
+        "before send {\n"
+        f"    require src ~= dst;{comment}\n"
+        "}\n"
+    )
+    if manifest is not None:
+        (folder / f"{name}_requirements.yaml").write_text(manifest)
+
+
+def _record_leaving_unanalysed(suffix: str):
+    """A ``read_analysis_record`` whose model has analysed every file but *suffix*."""
+
+    def record(files, tier):
+        files = list(files)
+        unanalysed = [f for f in files if f.endswith(suffix)]
+        return {"of": len(files), "unanalysed": unanalysed, "phase": "idle"}
+
+    return record
+
+
+async def _reply(mcp, mode: str, **args) -> dict:
+    """One uncut ivy_coverage call."""
+    return json.loads(
+        extract_text(
+            await mcp.call_tool("ivy_coverage", {"mode": mode, "max_items": 0, **args})
+        )
+    )
+
+
+def _status_reason(data: dict) -> tuple[str, str | None]:
+    return data["outcome"]["status"], data["outcome"]["reason"]
+
+
+class TestAProtocolWithNoRequirementHasNoObligations:
+    """A protocol whose folder exists and none of whose manifests lists a requirement.
+
+    Zero of zero requirements is what such a protocol has: every mode says so,
+    with a detail naming where it looked, and nothing that cannot hold.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "manifest, detail",
+        [
+            (None, _NO_DEMO_MANIFEST),
+            ("rfc: RFCD\nrequirements: {}\n", _DEMO_LISTS_NONE),
+        ],
+        ids=["no-manifest", "lists-none"],
+    )
+    @pytest.mark.parametrize(
+        "scope", [{}, {"relative_path": _DEMO_SEND}], ids=["whole-model", "tagged"]
+    )
+    async def test_stats_answers_no_obligations(
+        self, tmp_path, manifest, detail, scope
+    ):
+        _protocol_folder(tmp_path, "demo", "demo1:1.1", manifest)
+
+        data = await _reply(
+            get_mcp_app(workspace_root=str(tmp_path)), "stats", protocol="demo", **scope
+        )
+
+        assert _status_reason(data) == (_outcome.VACUOUS, "no_obligations")
+        assert data["outcome"]["detail"] == detail
+        assert _outcome.next_action(data["outcome"]["status"]) == "fix_scope"
+        assert data["total"] == 0
+        assert (data["judged"], data["unjudged"]) == (0, 0)
+        warnings = data.get("warnings", [])
+        # Each tag keeps its own warning; the two that cannot hold go.
+        assert _UNRESOLVABLE_DEMO_TAG in warnings
+        assert _CANNOT_BE_COMPUTED not in warnings
+        assert not any(
+            w.startswith("Judged coverage was not computed") for w in warnings
+        )
+        assert "no_requirement_detail" not in data
+
+    @pytest.mark.asyncio
+    async def test_an_untagged_scope_is_still_an_empty_scope_with_its_baseline(
+        self, tmp_path, monkeypatch
+    ):
+        """The empty scope comes first, and a diff compares it like any reading.
+
+        The index is made fresh, since a stale one comes ahead of an empty scope
+        in the outcome's order, as it does on any protocol.
+        """
+        from ivy_lsp.mcp.tools import traceability
+
+        monkeypatch.setattr(traceability, "_index_freshness", lambda ctx, p: "fresh")
+        _protocol_folder(tmp_path, "demo", "demo1:1.1")
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+        args = {"protocol": "demo", "relative_path": _DEMO_TYPES}
+
+        stats = await _reply(mcp, "stats", **args)
+        diff = await _reply(mcp, "diff", **args)
+
+        assert stats["empty_scope"] is True
+        assert _status_reason(stats) == (_outcome.VACUOUS, "empty_scope")
+        assert diff.get("success", True), diff
+        assert diff["summary"] == "Coverage unchanged by 0.0% (no changes)"
+
+    @pytest.mark.asyncio
+    async def test_stats_stores_no_baseline(self, tmp_path):
+        """A zero baseline would call every requirement a manifest brings recovered."""
+        _protocol_folder(tmp_path, "demo", "demo1:1.1")
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+        stats = await _reply(mcp, "stats", protocol="demo")
+        assert stats["total"] == 0
+        (tmp_path / "protocol-testing" / "demo" / "demo_requirements.yaml").write_text(
+            _manifest_listing("RFCD", "demo1:1.1")
+        )
+
+        diff = await _reply(mcp, "diff", protocol="demo")
+
+        _assert_diff_refused(diff, "no_coverage_baseline")
+
+    @pytest.mark.asyncio
+    async def test_a_later_diff_still_refuses_no_requirements(self, tmp_path):
+        _protocol_folder(tmp_path, "demo", "demo1:1.1")
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+        await _reply(mcp, "stats", protocol="demo")
+
+        diff = await _reply(mcp, "diff", protocol="demo")
+
+        _assert_diff_refused(diff, "no_requirements")
+        assert (
+            diff["message"] == "No requirements manifest under protocol-testing/demo/"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_protocol_naming_no_folder_is_not_such_a_protocol(self, tmp_path):
+        """A name with no folder is another question's: discovery searched everywhere."""
+        _protocol_folder(tmp_path, "demo", "demo1:1.1")
+
+        data = await _reply(
+            get_mcp_app(workspace_root=str(tmp_path)), "stats", protocol="nosuch"
+        )
+
+        assert data["outcome"]["reason"] != "no_obligations"
+        assert "protocol-testing/nosuch/" not in data["outcome"]["detail"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode, total_key", [("stats", "total"), ("matrix", "total_requirements")]
+    )
+    async def test_it_comes_ahead_of_the_analysis_window(
+        self, tmp_path, mode, total_key
+    ):
+        """The zero is read from the manifests, so no file left to analyse can move it."""
+        _protocol_folder(tmp_path, "demo", "demo1:1.1")
+        app = _app_with_record(tmp_path, _record_leaving_unanalysed("demo_types.ivy"))
+
+        data = await _reply(app, mode, protocol="demo")
+
+        assert data["analysed"] == {"files": 1, "of": 2}
+        assert _status_reason(data) == (_outcome.VACUOUS, "no_obligations")
+        assert data["outcome"]["detail"] == _NO_DEMO_MANIFEST
+        assert data[total_key] == 0
+        assert _DEMO_TYPES_UNANALYSED not in data.get("warnings", [])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["stats", "matrix"])
+    async def test_it_comes_ahead_of_an_absent_index(self, tmp_path, monkeypatch, mode):
+        from ivy_lsp.mcp.tools import traceability
+
+        _protocol_folder(tmp_path, "demo", "demo1:1.1")
+        monkeypatch.setattr(traceability, "_index_freshness", lambda ctx, p: "absent")
+
+        data = await _reply(
+            get_mcp_app(workspace_root=str(tmp_path)), mode, protocol="demo"
+        )
+
+        assert data["index_freshness"] == "absent"
+        assert _status_reason(data) == (_outcome.VACUOUS, "no_obligations")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["stats", "matrix"])
+    async def test_an_untagged_scope_in_the_window_is_still_computing(
+        self, tmp_path, mode
+    ):
+        """No analysed file of the scope carries a tag yet: it may yet be empty."""
+        _protocol_folder(tmp_path, "demo", "demo1:1.1")
+        app = _app_with_record(tmp_path, _record_analysing_none)
+
+        data = await _reply(app, mode, protocol="demo", relative_path=_DEMO_TYPES)
+
+        assert _status_reason(data) == (_outcome.INCOMPLETE, "still_computing")
+        assert data["analysed"] == {"files": 0, "of": 1}
+        warnings = data.get("warnings", [])
+        assert any("not analysed" in w for w in warnings)
+        assert not any(
+            w.startswith("Judged coverage was not computed") for w in warnings
+        )
+        if mode == "stats":
+            assert (data["judged"], data["unjudged"]) == (0, 0)
+
+    @pytest.mark.asyncio
+    async def test_matrix_answers_what_stats_answers(self, tmp_path, monkeypatch):
+        """No obligations over an empty matrix; an analysed untagged scope is empty.
+
+        For each call, matrix's outcome is the one stats gives for the same call.
+        """
+        from ivy_lsp.mcp.tools import traceability
+
+        monkeypatch.setattr(traceability, "_index_freshness", lambda ctx, p: "fresh")
+        _protocol_folder(tmp_path, "demo", "demo1:1.1")
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+        scopes = ({}, {"relative_path": _DEMO_SEND}, {"relative_path": _DEMO_TYPES})
+
+        replies = []
+        for scope in scopes:
+            stats = await _reply(mcp, "stats", protocol="demo", **scope)
+            matrix = await _reply(mcp, "matrix", protocol="demo", **scope)
+            assert matrix["outcome"] == stats["outcome"], scope
+            replies.append(matrix)
+        whole, tagged, untagged = replies
+
+        for data in (whole, tagged):
+            assert _status_reason(data) == (_outcome.VACUOUS, "no_obligations")
+            assert data["outcome"]["detail"] == _NO_DEMO_MANIFEST
+            assert (data["total_requirements"], data["matrix"]) == (0, [])
+            assert _CANNOT_BE_COMPUTED not in data.get("warnings", [])
+        assert _status_reason(untagged) == (_outcome.VACUOUS, "empty_scope")
+        assert "empty_scope" not in untagged
+        for data in (whole, tagged, untagged):
+            assert "no_requirement_detail" not in data
+
+    @pytest.mark.asyncio
+    async def test_gaps_lists_no_other_protocols_requirement(self, tmp_path):
+        """No fallback to the whole requirement graph for a resolved protocol."""
+        _protocol_folder(tmp_path, "demo", "demo1:1.1")
+        _protocol_folder(
+            tmp_path, "other", None, _manifest_listing("RFCO", "other1:1.1")
+        )
+
+        data = await _reply(
+            get_mcp_app(workspace_root=str(tmp_path)), "gaps", protocol="demo"
+        )
+
+        assert data["uncoveredRfcRequirements"] == []
+        assert data["summary"]["totalRfcReqs"] == 0
+        assert data["summary"]["uncoveredRfcCount"] == 0
+        assert _NO_DEMO_MANIFEST in data["warnings"]
+        # Its state-variable and orphan lists are real readings: no outcome of
+        # its own, as on any other protocol.
+        assert "outcome" not in data
+
+    @pytest.mark.asyncio
+    async def test_gaps_in_the_window_is_still_computing(self, tmp_path):
+        """Gaps' other lists read the analysed files only, so it is incomplete."""
+        _protocol_folder(tmp_path, "demo", "demo1:1.1")
+        app = _app_with_record(tmp_path, _record_leaving_unanalysed("demo_types.ivy"))
+
+        data = await _reply(app, "gaps", protocol="demo")
+
+        assert _status_reason(data) == (_outcome.INCOMPLETE, "still_computing")
+        assert data["outcome"]["detail"] == (
+            "1 of 2 files in the scope are analysed; the counts read those files only"
+        )
+        assert _DEMO_TYPES_UNANALYSED in data["warnings"]
+        assert _NO_DEMO_MANIFEST in data["warnings"]
+
+
+class TestMatrixCountsTheResolvedProtocolsOwnManifests:
+    @pytest.mark.asyncio
+    async def test_another_protocols_requirements_are_no_rows(self, tmp_path):
+        _protocol_folder(
+            tmp_path, "protoa", "protoa1:1.1", _manifest_listing("RFCA", "protoa1:1.1")
+        )
+        _protocol_folder(
+            tmp_path, "protob", "protob1:1.1", _manifest_listing("RFCB", "protob1:1.1")
+        )
+
+        data = await _reply(
+            get_mcp_app(workspace_root=str(tmp_path)), "matrix", protocol="protoa"
+        )
+
+        assert [row["id"] for row in data["matrix"]] == ["protoa1:1.1"]
+        assert data["total_requirements"] == 1
+        assert data["covered"] == 1

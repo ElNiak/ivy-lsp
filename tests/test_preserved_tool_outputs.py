@@ -199,7 +199,22 @@ def _coverage_app(root: Path):
             level="MUST",
         )
     )
-    (root / "protocol-testing" / "quic").mkdir(parents=True)
+    quic = root / "protocol-testing" / "quic"
+    quic.mkdir(parents=True)
+    # gaps counts a resolved protocol's own manifests, never the requirement
+    # graph's requirements, so quic's manifest lists the two it reports.
+    (quic / "quic_requirements.yaml").write_text(
+        "rfc: RFC9000\n"
+        "requirements:\n"
+        "  rfc9000:8.1:\n"
+        "    text: Must validate address\n"
+        "    section: '8.1'\n"
+        "    level: MUST\n"
+        "  rfc9000:9.1:\n"
+        "    text: Must migrate\n"
+        "    section: '9.1'\n"
+        "    level: MUST\n"
+    )
     return _get_mcp_app(requirement_graph=graph, workspace_root=str(root))
 
 

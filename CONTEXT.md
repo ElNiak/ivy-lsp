@@ -244,7 +244,8 @@ counts from it: a requirement covered then and not now is a new gap, one covered
 recovered. Only a statistics run sets it; a gaps run or a diff leaves it in place, so successive
 diffs count from the same run. It is kept by the server process that answered the statistics run, so
 a diff answered by another server process does not find it. A statistics run whose scope holds a
-file not yet analysed (the standard library's aside) sets none and leaves the previous one in place.
+file not yet analysed (the standard library's aside) sets none and leaves the previous one in place,
+and so does a statistics run on a protocol none of whose requirements manifests lists a requirement.
 _Avoid_: snapshot, last result (the statistics reply is cut; the baseline is not), previous run (any
 coverage run, whatever its mode).
 

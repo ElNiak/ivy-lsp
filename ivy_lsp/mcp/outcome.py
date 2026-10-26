@@ -42,7 +42,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "b40f0c665a740e226935f6fe6e6710b8ab41342665b9f2683b7f4a5c204aba98"
+    "69ac726ce35bd3a9846dcde2fd0fda3e74b6e321e934e3b224fe025918c37db2"
 )
 
 PASS = "PASS"
@@ -892,7 +892,7 @@ def is_trivial_assertion(line: str) -> bool:
 
 
 def compute_coverage_outcome(result: dict) -> dict:
-    """Derive ivy_coverage's outcome, splitting the ambiguous zero four ways.
+    """Derive ivy_coverage's outcome, splitting the ambiguous zero five ways.
 
     A coverage number of zero used to mean three unrelated things at once: a
     wedged server, an index too stale to trust, and an honest absence of
@@ -918,6 +918,12 @@ def compute_coverage_outcome(result: dict) -> dict:
     PASS and an empty one is never VACUOUS, since the files not yet analysed
     may hold the very annotations the counts lack.
 
+    A fifth zero is a protocol none of whose requirements manifests lists a
+    requirement. It has none to cover, which is VACUOUS ``no_obligations`` --
+    not ``no_evidence``, which says requirements were looked at. That zero is
+    read from the manifests at the call, so no file still to analyse and no
+    stale index can change it, and it comes ahead of both.
+
     Args:
         result: The dict the coverage handler returns before formatting.
             ``covered`` is expected to be the *honest* count, with
@@ -925,6 +931,8 @@ def compute_coverage_outcome(result: dict) -> dict:
             removed. ``model_state`` is the builder state read at the moment
             the model was obtained; when it is absent no claim about
             readiness is made, since absence asserts nothing.
+            ``no_requirement_detail`` is passed only for a protocol none of
+            whose manifests lists a requirement, and is the outcome's detail.
 
     Returns:
         A validated outcome envelope.
@@ -984,6 +992,19 @@ def compute_coverage_outcome(result: dict) -> dict:
         skipped=max(total - covered, 0),
         witness=witness,
     )
+
+    no_requirement = result.get("no_requirement_detail")
+    if no_requirement:
+        return _validated(
+            make(
+                "ivy_coverage",
+                VACUOUS,
+                reason="no_obligations",
+                detail=str(no_requirement),
+                evidence_=ev,
+                freshness=known,
+            )
+        )
 
     # A model that is still filling has not read every file in the scope, so
     # none of the readings below -- stale, empty, zero or covered -- can be

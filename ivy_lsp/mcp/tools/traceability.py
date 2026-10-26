@@ -49,11 +49,13 @@ class _CoverageBaseline:
     Only ``stats`` writes one, and only once every file of its scope is
     analysed: such a run, an empty scope's included, replaces its scope's
     baseline, and a run taken before then writes none and leaves the previous
-    one. It is copied from the run's result before the reply's cuts, so the
-    ``compact`` strip and the ``max_items`` cap never reach it, and a ``gaps``
-    or ``diff`` call never moves it. ``empty_scope`` marks a run whose scope
-    held no RFC annotations; its two sets are empty, as are those of a run with
-    no manifest loaded, so only the mark tells the two apart.
+    one. A run on a protocol none of whose requirements manifests lists a
+    requirement writes none either. It is copied from the run's result before
+    the reply's cuts, so the ``compact`` strip and the ``max_items`` cap never
+    reach it, and a ``gaps`` or ``diff`` call never moves it. ``empty_scope``
+    marks a run whose scope held no RFC annotations; its two sets are empty, as
+    are those of a run with no manifest loaded, so only the mark tells the two
+    apart.
     """
 
     covered_ids: frozenset[str]
@@ -96,6 +98,48 @@ def _diff_refused(reason: str, detail: str) -> dict:
     )
     _outcome.validate(response["outcome"])
     return response
+
+
+def _protocol_manifest_reading(
+    root: str, protocol: str | None
+) -> tuple[bool, str] | None:
+    """Read a resolved protocol's requirements manifests, when it has a folder.
+
+    Args:
+        root: The workspace root.
+        protocol: The resolved protocol, or None.
+
+    Returns:
+        ``requirements_manifest_reading``'s ``(found, detail)`` when *protocol*
+        names a folder under ``protocol-testing/``, else None: for a name with
+        no folder, manifest discovery searched every protocol's.
+    """
+    if not protocol or not os.path.isdir(
+        os.path.join(root, "protocol-testing", protocol)
+    ):
+        return None
+    return requirements_manifest_reading(root, protocol)
+
+
+def _no_requirement_detail(root: str, protocol: str | None) -> str | None:
+    """Say why a protocol none of whose manifests lists a requirement has none.
+
+    Args:
+        root: The workspace root.
+        protocol: The resolved protocol, or None.
+
+    Returns:
+        The coverage outcome's detail, naming where the call looked; or None
+        when *protocol* names no folder or one of its manifests lists a
+        requirement.
+    """
+    reading = _protocol_manifest_reading(root, protocol)
+    if reading is None or reading[0]:
+        return None
+    return (
+        f"{reading[1]}, so there is no requirement to cover: this is a fact "
+        "about the protocol, not about coverage"
+    )
 
 
 def _extraction_tiers(graph: Any) -> list[str] | None:
@@ -466,22 +510,31 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             normalize_tag_to_manifest_ids,
         )
 
-        requirements = model.get_nodes_by_type(RfcRequirement)
-
         effective_protocol = resolve_effective_protocol(
             protocol, relative_path, ctx.workspace_context
         )
 
-        # Fallback: if semantic model has no requirements, load from manifests
-        if not requirements:
-            if not effective_protocol:
+        # The resolved protocol's own manifests, as stats and gaps count them: a
+        # model merged over several protocol folders holds every protocol's
+        # requirement nodes, whatever the call names.
+        if effective_protocol:
+            requirements = load_requirements_from_manifests(
+                ctx.root, protocol=effective_protocol
+            )
+        else:
+            requirements = model.get_nodes_by_type(RfcRequirement)
+            # Fallback: if semantic model has no requirements, load from manifests
+            if not requirements:
                 logger.warning(
                     "[_ivy_traceability_matrix] No protocol filter — "
                     "loading manifests from all protocols"
                 )
-            requirements.extend(
-                load_requirements_from_manifests(ctx.root, protocol=effective_protocol)
-            )
+                requirements.extend(load_requirements_from_manifests(ctx.root))
+        no_requirement = (
+            _no_requirement_detail(ctx.root, effective_protocol)
+            if effective_protocol and not requirements
+            else None
+        )
 
         read = await read_scope(relative_path, ctx=ctx, tool="ivy_coverage")
         if isinstance(read, dict):
@@ -536,13 +589,21 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "requirement is credited."
             )
 
+        # On a protocol none of whose manifests lists a requirement, matrix
+        # answers what stats answers for the same call: no obligations for the
+        # whole model or a tagged scope, an empty scope for an analysed scope
+        # with no RFC tag, and the filling window's answer otherwise.
+        no_obligations = no_requirement is not None and (
+            relative_path is None or bool(annotations)
+        )
+
         # Warn if annotations exist but no requirements loaded
-        if annotations and not requirements:
+        if annotations and not requirements and no_requirement is None:
             warnings.append(
                 "RFC annotations found but no requirement manifests loaded. "
                 "Coverage cannot be computed."
             )
-        if analysis_advice is not None:
+        if analysis_advice is not None and not no_obligations:
             warnings.append(analysis_advice)
 
         # A requirement whose only exact assertions are trivial is not
@@ -585,9 +646,12 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         }
         if warnings:
             result["warnings"] = warnings
-        result["outcome"] = _outcome.compute_coverage_outcome(
-            {**result, "total": len(requirements)}
-        )
+        outcome_input = {**result, "total": len(requirements)}
+        if no_obligations:
+            outcome_input["no_requirement_detail"] = no_requirement
+        elif no_requirement is not None and analysis_advice is None:
+            outcome_input["empty_scope"] = True
+        result["outcome"] = _outcome.compute_coverage_outcome(outcome_input)
         return result
 
     async def _ivy_requirement_coverage(
@@ -653,6 +717,14 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                     "loading manifests from all protocols"
                 )
                 requirements.extend(load_requirements_from_manifests(ctx.root))
+        # A protocol none of whose manifests lists a requirement has none to
+        # cover: the zero is read from its manifests at the call, so no file
+        # still to analyse and no stale index can add one.
+        no_requirement = (
+            _no_requirement_detail(ctx.root, effective_protocol)
+            if effective_protocol and not requirements
+            else None
+        )
 
         if read is None:
             read_or_error = await read_scope(
@@ -739,11 +811,18 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             )
 
         # Warn if annotations exist but no requirements loaded
-        if annotations and not requirements:
+        if annotations and not requirements and no_requirement is None:
             coverage_warnings.append(
                 "RFC annotations found but no requirement manifests loaded. "
                 "Coverage cannot be computed."
             )
+
+        # No obligations is the reading of the whole model or of a scope whose
+        # files carry RFC tags. A path scope with no tag among its analysed
+        # files may yet be empty, so it keeps the filling window's answer.
+        no_obligations = no_requirement is not None and (
+            relative_path is None or bool(annotations)
+        )
 
         # A requirement whose only exact assertions are trivial is not
         # covered. Demote before by_level/by_layer so every derived number
@@ -793,17 +872,22 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         # them. A read-back says a human *can* now compare this requirement
         # against what its witness literally asserts -- not that the
         # comparison succeeded -- so `covered` and `coverage_percent` above
-        # stay exactly as the tag rules computed them.
-        readback_req_ids, readback_warning = _stored_readback_req_ids(
-            ctx, effective_protocol
-        )
+        # stay exactly as the tag rules computed them. With no requirement to
+        # cover nothing is credited, so nothing can be judged and no read-back
+        # index is looked up, as for an empty scope.
+        if no_requirement is None:
+            readback_req_ids, readback_warning = _stored_readback_req_ids(
+                ctx, effective_protocol
+            )
+        else:
+            readback_req_ids, readback_warning = set(), None
         judged = judged_counts(
             covered_ids=set(covered_ids),
             readback_req_ids=readback_req_ids,
         )
         if readback_warning:
             coverage_warnings.append(readback_warning)
-        if analysis_advice is not None:
+        if analysis_advice is not None and not no_obligations:
             coverage_warnings.append(analysis_advice)
 
         result: dict[str, Any] = {
@@ -830,7 +914,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         }
         if coverage_warnings:
             result["warnings"] = coverage_warnings
-        result["outcome"] = _outcome.compute_coverage_outcome(result)
+        result["outcome"] = _outcome.compute_coverage_outcome(
+            {**result, "no_requirement_detail": no_requirement}
+            if no_obligations
+            else result
+        )
 
         # Add manifests summary
         from ivy_lsp.core.semantic.rfc_annotations import find_manifests
@@ -845,7 +933,10 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         # A reading over some of the scope's files only is never a baseline:
         # the scope's last complete reading stays the one a diff compares with.
-        if store_baseline and analysis_advice is None:
+        # Nor is a protocol's with no requirement: diff refuses it before any
+        # lookup, and a zero baseline would call every requirement a manifest
+        # later brings recovered.
+        if store_baseline and analysis_advice is None and no_requirement is None:
             _store_baseline(
                 effective_protocol, relative_path, result, empty_scope=False
             )
@@ -948,8 +1039,10 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 req_map = {r.id: r for r in requirements}
 
             # Fallback: when neither manifests nor model produced entries,
-            # use the requirement graph
-            if not req_map:
+            # use the requirement graph -- never for a resolved protocol, whose
+            # own manifests are all it has to cover, while the graph holds
+            # every protocol's requirements.
+            if not req_map and not effective_protocol:
                 graph = await get_req_graph_within_build_wait(ctx)
                 if graph is not None:
                     for rid, rfc_req in getattr(graph, "rfc_requirements", {}).items():
@@ -1000,13 +1093,23 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         result["counting_method"] = "requirement_graph_with_stats_overlay"
 
+        # On a protocol none of whose manifests lists a requirement, the empty
+        # RFC lists say why. The other lists are real readings, so the outcome
+        # stays this mode's own.
+        if effective_protocol and not stats.get("total"):
+            no_requirement = _no_requirement_detail(ctx.root, effective_protocol)
+            if no_requirement is not None:
+                result.setdefault("warnings", []).append(no_requirement)
+
         # While some of the scope's files are not analysed, the lists read the
-        # analysed ones only: the reply says so and answers stats' outcome, so
-        # no default PASS is stamped on it.
+        # analysed ones only: the reply says so and answers the filling window's
+        # outcome, so no default PASS is stamped on it. It is computed from
+        # stats' counts rather than copied, since stats' own outcome may say
+        # there is no requirement to cover, which reads none of the lists'.
         result["analysed"] = stats["analysed"]
         if analysis_advice is not None:
             result.setdefault("warnings", []).append(analysis_advice)
-            result["outcome"] = stats["outcome"]
+            result["outcome"] = _outcome.compute_coverage_outcome(stats)
 
         return result
 
@@ -1051,10 +1154,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         if not current.get("total") and not current.get("empty_scope"):
             # The protocol's folder is named only when it exists: for a name
             # with no folder, manifest discovery searched every protocol's.
-            if effective_protocol and os.path.isdir(
-                os.path.join(ctx.root, "protocol-testing", effective_protocol)
-            ):
-                _, detail = requirements_manifest_reading(ctx.root, effective_protocol)
+            reading = _protocol_manifest_reading(ctx.root, effective_protocol)
+            if reading is not None:
+                _, detail = reading
             else:
                 detail = "No requirements manifest in the workspace lists a requirement"
             return _diff_refused("no_requirements", detail)
@@ -1207,10 +1309,10 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             str | None,
             Field(
                 description="Protocol name to scope results (used by "
-                '"gaps", "stats", and "diff" modes; "diff" must match the '
-                'protocol passed to the "stats" call that set the baseline '
-                "it compares against). Inferred from relative_path when "
-                "omitted."
+                '"matrix", "gaps", "stats", and "diff" modes; "diff" must '
+                'match the protocol passed to the "stats" call that set the '
+                "baseline it compares against). Inferred from relative_path "
+                "when omitted."
             ),
         ] = None,
         compact: Annotated[
