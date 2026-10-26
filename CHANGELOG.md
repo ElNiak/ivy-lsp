@@ -607,6 +607,24 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_readback`'s record and report, and the judged-coverage warning of
+  `ivy_coverage(mode="stats")`, say why no read-back index was consulted where a server's tools
+  hold no stored-index context, and advise no `ivy_index` there. Such a tool context is now refused
+  before any protocol is resolved, whatever `protocol=` says, with a new ERROR `no_stored_index`
+  whose message, which is also its outcome's detail, names the cause: on a Language Server's route,
+  `This Language Server's tools do not read its stored indexes, so no read-back index can be
+  consulted on this route.` (its sidecar's tool context is built before the server's own and is
+  never rebound); in an MCP process whose stored-index load failed, that the load failed, with its
+  error, and to restart the MCP server; in any other context holding none, that no stored-index
+  load was started. Before, such a call answered `No protocol resolved` with no protocol named, or
+  `No loaded index for protocol '<p>'; run ivy_index first.` with one, both typed ERROR
+  `internal_error`, and `ivy_index` reloads nothing there. A loaded context with no stored index
+  for the named protocol keeps its text, true there, now typed `no_stored_index`; `No protocol
+  resolved` and the loading answer are unchanged. The judged warning keeps its prefix and carries
+  the new texts, with `judged` 0 and `unjudged` the covered count beside it; the outcome is still
+  computed from tag coverage. The reason joins the outcome contract's ERROR set, neither partial
+  nor cacheable, with the next action `fix_environment` as for every ERROR, and the journal's
+  outcome reasons. `CONTEXT.md` gains **Read-back** and **Judged coverage**.
 - A test pins the corpus pattern catalog to the template files it names, and the texts around
   scaffold name the call that works. The catalog beside this checkout,
   `protocol-testing/patterns/pattern_catalog.yaml`, named each template `<name>_template.ivy`
