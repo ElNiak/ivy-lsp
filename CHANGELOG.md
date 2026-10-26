@@ -621,6 +621,17 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- The `noMonitor` quick fix writes its `after` monitor where the action's declaration ends, and
+  names the action as the declaration's own scope writes it. It inserted the monitor on the line
+  after the hint, which for an action whose body opens on its declaration line is inside that
+  body, and it wrote the name the hint carried, qualified or not, even inside the object that
+  declares the action. The monitor now goes after the body's closing brace, or after the
+  declaration's parameters and any `returns (...)` when it has no body, indented as the
+  declaration is, and names the action relative to its enclosing `object`, `isolate`, `class`,
+  `extract` or `module` bodies (`after handle {` inside `frame.ping`). A hint that sits on no
+  declaration keeps the line after it, as does every hint when the Ivy lexer cannot be imported,
+  which is logged once. The export reader's scope walk is a shared helper now, `token_scopes`,
+  which gives each token its enclosing scopes.
 - `ivy_readback`'s record and report, and the judged-coverage warning of
   `ivy_coverage(mode="stats")`, say why no read-back index was consulted where a server's tools
   hold no stored-index context, and advise no `ivy_index` there. Such a tool context is now refused

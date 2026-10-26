@@ -5,7 +5,8 @@ when a term here conflicts with wording in a docstring, a comment, the README or
 wins and the other should be corrected. The plugin that drives the engine keeps its own glossary,
 and a term defined there keeps its meaning there.
 
-It currently covers what a protocol and a system model are, under "Protocols and models"; how the
+It currently covers what a protocol and a system model are, and how a declaration inside a body is
+named, under "Protocols and models"; how the
 engine runs Ivy, under "Running Ivy"; what it counts as a test, under "Tests"; what it answers about a
 document the client has not saved, under "Unsaved documents"; how it delivers a document's
 diagnostics, under "Delivering diagnostics"; how it refreshes the workspace, under "Refreshing the
@@ -24,6 +25,12 @@ models belong to it. A directory holding no `.ivy` source, such as `patterns/`, 
 server leaves it out of its stored indexes.
 _Avoid_: workspace group (a selection of layers a session works in), layer (a set of include folders
 in the workspace marker).
+
+**Qualified name**:
+The name of a declaration written inside `object`, `isolate`, `class`, `extract` or `module`
+bodies: the enclosing names, outermost first, then its own, joined by dots (`frame.ping.handle`;
+`counter.bump` for a module's own action). Its last part is its leaf name.
+_Avoid_: full name; dotted name (a name written with dots).
 
 **System model**:
 A model kept under `apt/apt_protocols/<name>/` for the APT tests, most often repeating another
