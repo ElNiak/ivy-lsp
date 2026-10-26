@@ -4,6 +4,7 @@ Methods on this mixin operate on ``self`` attributes from
 :class:`~ivy_lsp.lsp.server.IvyLanguageServer` via Python's MRO.
 """
 
+import contextlib
 import logging
 import os
 import threading
@@ -46,6 +47,31 @@ def _validate_changes(staleness: StalenessInfo, protocol_dir: str) -> Set[str]:
         if current_sha != fc.cached_sha256:
             dirty.add(abs_path)
     return dirty
+
+
+def _reads_every_layer(indexer: Any, context: Any) -> bool:
+    """Return whether a server reads every layer of a layered workspace.
+
+    True when the indexer's resolver maps files to layers, the predicate
+    ``staging_target_for`` reads, and the workspace context's selection is
+    not set.  A missing resolver, context or selection answers False: that
+    server compiles as before.
+
+    Args:
+        indexer: The server's workspace indexer.
+        context: The server's workspace context, or None.
+
+    Returns:
+        Whether the start-up bulk compile would build every layer's tests.
+    """
+    resolver = getattr(indexer, "resolver", None)
+    selection = getattr(context, "active_workspace", None)
+    if resolver is None or selection is None:
+        return False
+    lock = getattr(resolver, "_staging_lock", None)
+    with lock if lock is not None else contextlib.nullcontext():
+        layered = bool(getattr(resolver, "_file_to_layer", None))
+    return layered and not selection.is_set()
 
 
 def _expand_dirty_set(dirty_files: Set[str], include_graph: IncludeGraph) -> Set[str]:
@@ -289,10 +315,12 @@ class BulkOrchestrationMixin(_BulkBase):
         Each pass runs on a worker of its own: the event loop's executor when
         the loop is running, else a daemon thread.
 
-        The bulk compile starts first, on every path through here, and runs
-        beside the analysis: it reads only the active test entry points,
-        and its compiles never take the parser lock.  Only
-        ``bulk_compile`` and a shutdown stop it.
+        The bulk compile's worker starts first, on every path through here,
+        and its compile runs beside the analysis: it reads only the active
+        test entry points, and its compiles never take the parser lock.
+        Only ``bulk_compile``, a shutdown, and a layered workspace with no
+        workspace selected keep it from compiling; that last server records
+        the compile skipped.
 
         The analysis covers the indexer's ``covered_files()``: every
         workspace file when no workspace is active, otherwise the active
@@ -605,6 +633,12 @@ class BulkOrchestrationMixin(_BulkBase):
         A verification harness has a scope but is not compiled.  Nothing starts
         once shutdown is set: the done-callback also fires after a deep index
         that a shutdown stopped.
+
+        A server in a layered workspace whose session selected no workspace
+        compiles nothing, since its active entry points are every layer's: it
+        records the run skipped (the pipeline's ``run_bulk_tier3`` row and a
+        milestone line naming how to get a compile) and returns.  The off
+        switch is read first and records no skip.
         """
         if self._shutdown_event.is_set():
             return
@@ -616,6 +650,24 @@ class BulkOrchestrationMixin(_BulkBase):
             slog.info(
                 "Bulk compilation disabled via IVY_LSP_BULK_COMPILE=0",
                 extra={"event": LogEvent(LogCategory.DIAGNOSTIC, "compile_bulk")},
+            )
+            return
+        if _reads_every_layer(self._indexer, getattr(self, "_workspace_context", None)):
+            reason = "no workspace selected"
+            self._analysis_pipeline.skip_bulk_tier3(reason)
+            slog.info(
+                "Bulk compilation skipped: no workspace is selected in this layered "
+                "workspace, so the start-up compile would build every layer's tests. "
+                "To compile at start, start the session with a starting workspace "
+                "(the plugin's starting_workspace option, or IVY_STARTING_WORKSPACE "
+                "for one launch); an editor that offers it can send ivy/recompileAll.",
+                extra={
+                    "event": LogEvent(
+                        LogCategory.MILESTONE,
+                        "compile_bulk",
+                        {"status": "skipped", "reason": reason},
+                    )
+                },
             )
             return
 

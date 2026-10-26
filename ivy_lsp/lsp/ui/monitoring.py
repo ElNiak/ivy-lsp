@@ -437,6 +437,7 @@ def handle_feature_status(server: IvyServerProtocol) -> Dict[str, Any]:
         "bulkCompileRunning": False,
         "bulkCompileTotal": 0,
         "bulkCompileCompleted": 0,
+        "bulkCompileSkipped": None,
         "cachedFiles": 0,
         "activeProcesses": 0,
         "maxConcurrent": 0,
@@ -522,6 +523,7 @@ def handle_compilation_progress(server: IvyServerProtocol) -> Dict[str, Any]:
 
     Reads from the unified ``AnalysisPipeline.get_pipeline_state()``
     which includes both bulk compile tracking and CompilerManager stats.
+    ``skipped`` is why the start-up bulk compile was skipped, or None.
     """
     pipeline = server.analysis_pipeline
     if pipeline is not None:
@@ -530,6 +532,7 @@ def handle_compilation_progress(server: IvyServerProtocol) -> Dict[str, Any]:
             "running": ps.get("bulkCompileRunning", False),
             "total": ps.get("bulkCompileTotal", 0),
             "completed": ps.get("bulkCompileCompleted", 0),
+            "skipped": ps.get("bulkCompileSkipped"),
             "cachedFiles": ps.get("cachedFiles", 0),
             "activeProcesses": ps.get("activeProcesses", 0),
             "maxConcurrent": ps.get("maxConcurrent", 0),
@@ -538,6 +541,7 @@ def handle_compilation_progress(server: IvyServerProtocol) -> Dict[str, Any]:
         "running": False,
         "total": 0,
         "completed": 0,
+        "skipped": None,
         "cachedFiles": 0,
         "activeProcesses": 0,
         "maxConcurrent": 0,
@@ -574,6 +578,7 @@ def handle_analysis_pipeline_detail(
             "bulkCompileRunning": False,
             "bulkCompileTotal": 0,
             "bulkCompileCompleted": 0,
+            "bulkCompileSkipped": None,
             "cachedFiles": 0,
             "activeProcesses": 0,
             "maxConcurrent": 0,

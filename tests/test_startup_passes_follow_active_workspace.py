@@ -7,7 +7,9 @@ when its file's own layer is active. A test placed in a ``_tests`` folder whose
 include closure has exports is an entry point; a file with export lines of its
 own that is not one is a verification harness, with a scope but no compile. A
 file reached only through an include is covered whichever layer it lives in, and
-is never an active scope. With no workspace set, every pass covers every file.
+is never an active scope. With no workspace set, every pass covers every file,
+except the start-up bulk compile of a layered workspace, which is skipped and
+recorded skipped; "Recompile all" still compiles every test entry point.
 """
 
 import asyncio
@@ -38,7 +40,9 @@ from ivy_lsp.infra.config import reset_config
 from ivy_lsp.lsp.commands_extended import register_extended_commands
 from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
 from ivy_lsp.lsp.server import IvyLanguageServer
+from ivy_lsp.lsp.ui.monitoring import handle_compilation_progress
 from tests.helpers.session_rows import enable_session_rows, read_rows, rows_of
+from tests.test_bulk_compilation import FakeCompilerManager
 
 _GROUPS = {"apt": {"apt", "apt_tests"}, "bgp": {"bgp"}}
 
@@ -490,12 +494,117 @@ def test_the_bulk_compile_takes_the_active_entry_points_only(layered):
     assert graph.has_test_scope(layered.files["quic_shim"])  # a scope, not a test
     assert graph.has_test_scope(layered.files["apt_entry"])  # a harness
     server = _bare_server(indexer)
+    server._workspace_context = _context(
+        layered.root, _selection("apt", _GROUPS["apt"])
+    )
 
     with patch.object(server, "_make_progress_callback", return_value=None):
         server._start_bulk_compilation_via_pipeline()
 
     handed = server._analysis_pipeline.run_bulk_tier3.call_args.args[0]
     assert sorted(handed) == layered.paths(*_APT_ENTRY_POINTS)
+
+
+def test_an_unlayered_workspace_compiles_every_test_entry_point(layered):
+    """No selection can exist without layers, so nothing is skipped."""
+    resolver = IncludeResolver(
+        str(layered.root), ivy_include_path=str(Path(layered.stdlib_file).parent)
+    )
+    resolver.create_staging_directory()
+    try:
+        workspace = _Workspace(
+            layered.root, resolver, layered.files, layered.stdlib_file
+        )
+        server = _bare_server(workspace.indexer())
+        server._workspace_context = _context(layered.root)  # nothing selected
+
+        with patch.object(server, "_make_progress_callback", return_value=None):
+            server._start_bulk_compilation_via_pipeline()
+    finally:
+        resolver.cleanup_staging()
+
+    handed = server._analysis_pipeline.run_bulk_tier3.call_args.args[0]
+    assert sorted(handed) == layered.paths(
+        "apt_probe_test", "apt_test", "bgp_test", "quic_test"
+    )
+
+
+def test_the_off_switch_keeps_its_line_and_records_no_skip(
+    layered, monkeypatch, tmp_path, caplog
+):
+    """``IVY_LSP_BULK_COMPILE=0`` turns the pass off before any skip is decided."""
+    events = enable_session_rows(monkeypatch, tmp_path)
+    monkeypatch.setenv("IVY_LSP_BULK_COMPILE", "0")
+    reset_config()
+    server = _bare_server(layered.indexer())
+    server._workspace_context = _context(layered.root)  # nothing selected
+    server._analysis_pipeline = _pipeline()
+    caplog.set_level(logging.INFO)
+
+    with patch.object(server._analysis_pipeline, "run_bulk_tier3") as run:
+        server._start_bulk_compilation_via_pipeline()
+
+    run.assert_not_called()
+    assert rows_of(read_rows(events), "phase", "run_bulk_tier3") == []
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        "Bulk compilation disabled via IVY_LSP_BULK_COMPILE=0" in m for m in messages
+    )
+    assert not any("Bulk compilation skipped" in m for m in messages)
+
+
+def test_a_layered_workspace_with_no_selection_skips_the_bulk_compile(
+    layered, monkeypatch, tmp_path, caplog
+):
+    """It compiles nothing, opens no progress bar, and records the skip."""
+    events = enable_session_rows(monkeypatch, tmp_path)
+    server = _bare_server(layered.indexer())
+    server._workspace_context = _context(layered.root)  # nothing selected
+    server._analysis_pipeline = _pipeline()
+    caplog.set_level(logging.INFO)
+
+    with (
+        patch.object(server._analysis_pipeline, "run_bulk_tier3") as run,
+        patch.object(server, "_make_progress_callback", return_value=None) as bar,
+    ):
+        server._start_bulk_compilation_via_pipeline()
+
+    run.assert_not_called()
+    bar.assert_not_called()
+    rows = rows_of(read_rows(events), "phase", "run_bulk_tier3")
+    assert [r["status"] for r in rows] == ["start", "skipped"]
+    assert rows[1]["payload"]["files"] == 0
+    assert rows[1]["payload"]["reason"] == "no workspace selected"
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "Bulk compilation skipped" in record.getMessage()
+    ]
+    assert len(lines) == 1, lines
+    for name in ("starting_workspace", "IVY_STARTING_WORKSPACE", "ivy/recompileAll"):
+        assert name in lines[0]
+
+
+def test_a_skip_sends_no_compilation_progress_and_the_monitor_says_skipped(layered):
+    """An editor sees no pending compile: no notification, and a skipped reply."""
+    server = _bare_server(layered.indexer())
+    server._workspace_context = _context(layered.root)  # nothing selected
+    server.protocol = MagicMock()
+    server._analysis_pipeline = AnalysisPipeline(
+        SemanticModel(),
+        _SucceedingParser(),
+        NullAstEnrichmentAdapter(),
+        NullCompilerAdapter(),
+        notification_callback=server._send_compilation_progress,
+    )
+    assert handle_compilation_progress(server)["skipped"] is None
+
+    with patch.object(server, "_make_progress_callback", return_value=None):
+        server._start_bulk_compilation_via_pipeline()
+
+    sent = [call.args[0] for call in server.protocol.notify.call_args_list]
+    assert "ivy/compilationProgress" not in sent
+    assert handle_compilation_progress(server)["skipped"] == "no workspace selected"
 
 
 def test_recompile_all_compiles_the_test_entry_points_only(layered):
@@ -509,6 +618,40 @@ def test_recompile_all_compiles_the_test_entry_points_only(layered):
     assert reply["testFileCount"] == 2
     handed = host.analysis_pipeline.run_bulk_tier3.call_args.args[0]
     assert sorted(handed) == layered.paths(*_APT_ENTRY_POINTS)
+
+
+def test_recompile_all_on_a_skipped_server_compiles_every_test_and_ends_the_skip(
+    layered,
+):
+    """The editor's override still compiles every layer's test entry points."""
+    indexer = layered.indexer()
+    manager = FakeCompilerManager()
+    pipeline = AnalysisPipeline(
+        SemanticModel(),
+        _SucceedingParser(),
+        NullAstEnrichmentAdapter(),
+        NullCompilerAdapter(),
+        compiler_manager=manager,
+        graph_provider=lambda: indexer.requirement_graph,
+    )
+    server = _bare_server(indexer)
+    server._workspace_context = _context(layered.root)  # nothing selected
+    server._analysis_pipeline = pipeline
+    with patch.object(server, "_make_progress_callback", return_value=None):
+        server._start_bulk_compilation_via_pipeline()
+    assert manager.compile_calls == []
+    assert handle_compilation_progress(server)["skipped"] == "no workspace selected"
+    host = _CommandHost(indexer)
+    host.analysis_pipeline = pipeline
+    register_extended_commands(host)
+
+    reply = asyncio.run(host.handlers["ivy/recompileAll"]())
+
+    assert reply["testFileCount"] == 4
+    assert sorted(manager.compile_calls) == layered.paths(
+        "apt_probe_test", "apt_test", "bgp_test", "quic_test"
+    )
+    assert handle_compilation_progress(server)["skipped"] is None
 
 
 class _SucceedingParser:

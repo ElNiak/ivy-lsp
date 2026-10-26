@@ -404,15 +404,18 @@ class AnalysisPipeline:
         self._notification_callback = notification_callback
         self._tier1_files: set[str] = set()
         self._tier2_files: set[str] = set()
-        # Lock protecting _tier1_files, _tier2_files, and the _TierState
-        # instances (_tier3, _bulk, _bulk_compile) that are written from
-        # background threads and read from the LSP main thread.
+        # Lock protecting _tier1_files, _tier2_files, the _TierState
+        # instances (_tier3, _bulk, _bulk_compile) and the bulk compile's
+        # skip reason, which are written from background threads and read
+        # from the LSP main thread.
         self._state_lock = threading.Lock()
         self._tier3_results: OrderedDict[str, Tier3FileResult] = OrderedDict()
         self._tier3 = _TierState()
         self._bulk = _TierState()
         # Bulk compilation state (workspace-wide T3)
         self._bulk_compile = _TierState()
+        # Why the start-up bulk T3 run was skipped, or None.
+        self._bulk_compile_skip_reason: Optional[str] = None
         # Mean compile_duration of the real compiles of the last bulk T3 run
         # that had any; None until then.  In memory only, never persisted.
         self._compile_mean_s: Optional[float] = None
@@ -1275,6 +1278,24 @@ class AnalysisPipeline:
 
     # -- Bulk Tier 3 (workspace-wide compilation) ------------------------------
 
+    def skip_bulk_tier3(self, reason: str) -> None:
+        """Record that the start-up bulk T3 run was skipped, and why.
+
+        Writes the run's ``run_bulk_tier3`` phase row: its start, then an end
+        with status ``skipped``, ``files`` 0 and *reason*.  The monitoring
+        endpoints read *reason* as ``bulkCompileSkipped``.  Nothing is
+        compiled and no notification is sent.
+
+        Args:
+            reason: Why the run was skipped, as the row and the monitor state it.
+        """
+        with self._state_lock:
+            # Cleared when a bulk T3 run starts, the editor's recompile's too.
+            self._bulk_compile_skip_reason = reason
+        OpenPhase("run_bulk_tier3", channel="analysis", payload={"files": 0}).end(
+            "skipped", files=0, reason=reason
+        )
+
     def run_bulk_tier3(
         self,
         test_files: List[str],
@@ -1326,6 +1347,7 @@ class AnalysisPipeline:
                 logger.info("Bulk T3 already running, skipping")
                 return
             self._bulk_compile.running = True
+            self._bulk_compile_skip_reason = None
             self._bulk_compile.total = len(test_files)
             self._bulk_compile.completed = 0
             self._bulk_compile.pending = 0
@@ -1740,6 +1762,8 @@ class AnalysisPipeline:
         bulk analysis, and bulk compilation state.  ``tier3Pending`` is the
         bulk compile's outstanding submissions: submitted and not yet
         completed, and 0 when no bulk run is in progress.
+        ``bulkCompileSkipped`` is why the start-up bulk compile was skipped,
+        or None.
         """
         with self._state_lock:
             succeeded = sum(1 for r in self._tier3_results.values() if r.success)
@@ -1759,6 +1783,7 @@ class AnalysisPipeline:
             bulk_compile_total = self._bulk_compile.total
             bulk_compile_completed = self._bulk_compile.completed
             bulk_compile_cancelled = self._bulk_compile.cancelled
+            bulk_compile_skipped = self._bulk_compile_skip_reason
 
         # Compiler manager stats (cache/process counts)
         mgr_stats = {"cachedFiles": 0, "activeProcesses": 0, "maxConcurrent": 0}
@@ -1789,6 +1814,7 @@ class AnalysisPipeline:
             "bulkCompileTotal": bulk_compile_total,
             "bulkCompileCompleted": bulk_compile_completed,
             "bulkCompileCancelled": bulk_compile_cancelled,
+            "bulkCompileSkipped": bulk_compile_skipped,
             **mgr_stats,
         }
 

@@ -3,7 +3,8 @@
 The deep index parses the active entry points and runs their Tier 1 and Tier 2
 inline; it submits no compile. Its done-callback starts the bulk compile on a
 worker of its own, beside the bulk analysis, on every start-up path. Only
-``bulk_compile`` and a shutdown keep it from starting.
+``bulk_compile``, a shutdown, and a layered workspace with no workspace selected
+keep it from compiling; that last server records the compile skipped.
 """
 
 from __future__ import annotations
