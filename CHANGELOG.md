@@ -16,6 +16,15 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- An RFC tag can name an appendix section, exactly as the RFC parser numbers one: `[rfc9002:A]`,
+  `[rfc9002:A.1]`, `[rfc9002:A.1.1]`, with named parts as a numbered tag may carry them
+  (`[rfc4271:E:tcp_md5]`). Such a tag is kept at parse, so coverage credits it exactly and warns
+  about a coarse one (`[rfc9002:A]` reaching `rfc9002:A.1` and `rfc9002:A.10`), and the
+  requirement graph and the other tag readers see it as they see a numbered section; until now it
+  was dropped, with no warning. A label that only looks like one is still no RFC tag:
+  `rfc9002:A1`, `rfc9000:TODO`, `rfc9000:Note.x` and `rfc9002:a.1`. One regex changes,
+  `_RFC_TAG_RE` in `core/semantic/rfc_annotations.py`, which every tag reader goes through. No
+  stored-index format, manifest or reply field changes.
 - An RFC section's text, as `ivy_rfc` serves it in get and section modes, holds no page furniture
   (the footer ending "[Page N]", the form feed and the running header): a page break closes to one
   line break, or to one blank line after a line ending in ".", ":" or ";", and at the end of a
