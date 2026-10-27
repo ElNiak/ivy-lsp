@@ -831,6 +831,21 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- The structural lint reads a declaration's name written with dots whole. `relation a.r` was
+  read as `a`, so it was reported `'a' is never initialized` even when `after init` assigned
+  `a.r`, and `relation a.r` beside `relation a.s` (or beside `type a`) was reported as a
+  duplicate declaration of `a`. Now `ivy.state.missingInit` names `a.r`, and an `after init`
+  assignment counts for a declaration when the two names match by whole dot-separated
+  segments, either way round: `o.r(X) := false` counts for a `relation r` declared inside
+  `object o`, and a bare `r(X) := false` in `object a`'s `after init` counts for a top-level
+  `relation a.r`. `ivy.naming.duplicateDecl` compares whole names, and its range covers the
+  whole name. Every assignment in an `after init` body counts, so a one-line
+  `after init { r(X) := false }` initialises `r`, and so does the second of two assignments on
+  one line; a relation read inside an assignment's condition is not counted as assigned. The
+  totality check (`ivy.axiom.totalityOverUninterpretedSort`) reads a relation's name and its
+  axiom's applications whole, so `relation a.lt(X:t, Y:t)` with `axiom a.lt(X,Y) | a.lt(Y,X)`
+  over an uninterpreted `t` is reported as the plain form is. Over the 675 `.ivy` files of
+  `protocol-testing/` the three checks' findings are unchanged.
 - A compiler manager's shutdown no longer reports the compiles it kills itself as failures. It
   marks every compile it holds, running or still queued, `cancelled` before any kill: a running
   compile is delivered `cancelled` (its record reads "Compilation cancelled", never a `crashed`
