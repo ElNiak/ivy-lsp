@@ -262,6 +262,13 @@ The reading of a file Ivy's parser cannot read, from its tokens alone; each row 
 its declaration starts on.
 _Avoid_: fallback scanner, Tier 2 (an Analysis tier's Tier 2 parses the file).
 
+**Deep index**:
+The server's reading, in the background after its start or a Re-index, of every test entry point and verification
+harness in the active workspace with Ivy's parser: each file's rows replace the ones the start gave it, and the
+test scopes are built again once all are read. Until it ends, however it ends, a search and a reading of the test
+scopes answer that they are still computing, and coverage hints name the files it has not read yet.
+_Avoid_: deep indexing (alone), full index, background index, Tier 2 (an analysis tier).
+
 ### Serving the tools
 
 **Active workspace**:

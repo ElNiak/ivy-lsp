@@ -23,6 +23,7 @@ from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, preserved, safe_tool, tool_phase
 from ivy_lsp.mcp.tools._helpers import (
     _typed,
+    deep_index_ended_early,
     graph_still_building,
     identifier_problem,
     read_req_graph,
@@ -2336,9 +2337,15 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # else an enclosing test entry point, else an enclosing harness.
             effective_path = abs_path
             redirect_failure: str | None = None
+            redirect_read = False
             if not isolate:
                 try:
-                    graph, graph_status = await read_req_graph(ctx)
+                    # The redirect reads the test scopes, so it waits for the
+                    # deep index: while it runs the file is shown as itself.
+                    graph, graph_status = await read_req_graph(
+                        ctx, wait_for_deep_index=True
+                    )
+                    redirect_read = graph is not None
                     if graph is None:
                         state = req_graph_state(graph_status)
                         if graph_still_building(graph_status):
@@ -2390,6 +2397,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 result["redirected_to"] = os.path.relpath(effective_path, ctx.root)
             if redirect_failure is not None:
                 result["redirect"] = redirect_failure
+            ended_early = deep_index_ended_early(ctx) if redirect_read else None
+            if ended_early is not None:
+                result["deep_index_ended_early"] = ended_early
 
             _tt[0] = result
             return _tt[0]

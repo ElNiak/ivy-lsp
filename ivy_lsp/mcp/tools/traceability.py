@@ -28,6 +28,7 @@ from ivy_lsp.mcp.tools import error_response, inject_counted_text, preserved, sa
 from ivy_lsp.mcp.tools._helpers import (
     ScopeRead,
     build_viz_params,
+    deep_index_ended_early,
     get_model_if_ready,
     get_model_or_error,
     get_req_graph_within_build_wait,
@@ -1490,6 +1491,24 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             if refusal is not None:
                 return _tc.finish(refusal)
 
+        def _note_deep_index_ended_early(result_dict: Any) -> None:
+            """Mark a reply that read a test scope when the latest deep index ended early.
+
+            The test scopes are built again once the deep index has read every
+            test entry point and harness; a run that ended first left them as
+            the files it did read made them.
+            """
+            if not isinstance(result_dict, dict):
+                return
+            reading = result_dict.get("scope_reading") or result_dict.get(
+                "current_scope_reading"
+            )
+            if not isinstance(reading, dict) or reading.get("read_as") != "test_scope":
+                return
+            ended_early = deep_index_ended_early(ctx)
+            if ended_early is not None:
+                result_dict["deep_index_ended_early"] = ended_early
+
         def _preserve_uncut(result_dict: Any) -> None:
             """Preserve a mode's result before its cuts, as sorted-key JSON.
 
@@ -1505,6 +1524,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         if mode == "matrix":
             result_dict = await _ivy_traceability_matrix(relative_path, protocol)
             inject_counted_text(result_dict, ctx.counted_text_report())
+            _note_deep_index_ended_early(result_dict)
             _preserve_uncut(result_dict)
             if max_items > 0:
                 matrix = result_dict.get("matrix", [])
@@ -1516,6 +1536,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         elif mode == "gaps":
             result_dict = await _ivy_coverage_gaps(relative_path, protocol)
             inject_counted_text(result_dict, ctx.counted_text_report())
+            _note_deep_index_ended_early(result_dict)
             _preserve_uncut(result_dict)
             if max_items > 0:
                 for key, trunc_key, total_key in (
@@ -1544,6 +1565,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         elif mode == "diff":
             result_dict = await _ivy_coverage_diff(relative_path, protocol)
             inject_counted_text(result_dict, ctx.counted_text_report())
+            _note_deep_index_ended_early(result_dict)
             _preserve_uncut(result_dict)
             if max_items > 0:
                 for key in ("new_gaps", "recovered"):
@@ -1558,6 +1580,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 relative_path, protocol=protocol, store_baseline=True
             )
             inject_counted_text(result_dict, ctx.counted_text_report())
+            _note_deep_index_ended_early(result_dict)
             _preserve_uncut(result_dict)
             if compact:
                 result_dict.pop("_uncovered_ids_full", None)

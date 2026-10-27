@@ -25,6 +25,7 @@ from ivy_lsp.mcp.tools import (
 )
 from ivy_lsp.mcp.tools._helpers import (
     _typed,
+    deep_index_ended_early,
     existing_protocol_dir_or_error,
     files_honouring_exclude_paths,
     mark_includes_unchecked,
@@ -280,7 +281,9 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             "abs_path": abs_path,
         }
 
-        req_graph, graph_status = await read_req_graph(ctx)
+        # A reading of the test scopes waits for the deep index, which builds
+        # them again once it has re-read every test entry point and harness.
+        req_graph, graph_status = await read_req_graph(ctx, wait_for_deep_index=True)
         if req_graph is None or not hasattr(req_graph, "get_tests_for_file"):
             # With no requirement graph nothing was looked up, and an empty
             # endpoint_mirrors would claim that no test scope holds the path.
@@ -309,6 +312,9 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         tests = sorted(req_graph.get_tests_for_file(abs_path))
         result["endpoint_mirrors"] = [os.path.relpath(t, ctx.root) for t in tests]
         result["endpoint_mirror_count"] = len(tests)
+        ended_early = deep_index_ended_early(ctx)
+        if ended_early is not None:
+            result["deep_index_ended_early"] = ended_early
 
         # The figures are the path's own test scope's or none: a stack file's
         # holders differ in role and size, so no one of them speaks for it.

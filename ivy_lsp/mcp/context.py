@@ -206,6 +206,11 @@ class ToolContext:
     get_req_graph_status: Callable[..., dict] = field(
         default=lambda: {"state": "not_built"}
     )
+    # The Language Server's current run of the deep index, a ``DeepIndexWindow``,
+    # or None when it has none. Only a Language Server's sidecar has one
+    # (from_lsp_server): the stdio MCP process builds its graph whole and never
+    # runs a deep index, so the readers that wait for one never wait there.
+    get_deep_index_window: Callable[[], Any] = field(default=lambda: None)
     make_viz_server_proxy: Callable[..., Any] = field(default=lambda: None)
     get_basename_cache: Callable[..., dict[str, list[str]]] = field(default=lambda: {})
     make_resolve_callback: Callable[..., Any] = field(default=lambda: None)
@@ -501,8 +506,15 @@ class ToolContext:
         def _get_req_graph_status() -> dict:
             # As the server's initialisation reads. The flag comes first: the
             # indexer exists from the start of initialisation, holding an empty
-            # graph that its first index fills.
+            # graph that its first index fills. A Re-index empties the graph and
+            # fills it again by the scan while the state tracker reads INDEXING,
+            # so the graph is building then too.
             if server._initializing:
+                return {"state": "building"}
+            from ivy_lsp.lsp.ui.status import IndexingState
+
+            tracker = getattr(server, "state_tracker", None)
+            if getattr(tracker, "indexing_state", None) is IndexingState.INDEXING:
                 return {"state": "building"}
             if _get_live_indexer() is not None:
                 return {"state": "ready"}
@@ -557,18 +569,22 @@ class ToolContext:
                 report["changed_on_disk"] = changed
             return report
 
-        def _deep_index_unfinished(indexer: Any) -> bool:
-            # A re-index runs the deep index again without resetting its
-            # counts, so the running flag is what says a pass is under way;
-            # the counts and the start time cover a pass not yet begun.
-            if indexer is None:
+        def _get_deep_index_window() -> Any:
+            # Read live, as the graph is: a start or a Re-index opens a new run.
+            # Only a real window is one; an indexer that gives none has none.
+            from ivy_lsp.core.indexer.workspace_indexer import DeepIndexWindow
+
+            read = getattr(_get_live_indexer(), "deep_index_window", None)
+            window = read() if callable(read) else None
+            return window if isinstance(window, DeepIndexWindow) else None
+
+        def _deep_index_open() -> bool:
+            # Before the server has an indexer nothing is indexed yet; after,
+            # the deep index runs while its window is open.
+            if _get_live_indexer() is None:
                 return True
-            progress = indexer.get_deep_index_progress()
-            return (
-                progress["running"]
-                or progress["started_at"] is None
-                or progress["completed_test_files"] < progress["total_test_files"]
-            )
+            window = _get_deep_index_window()
+            return window is not None and window.open
 
         def _active_group() -> str | None:
             # The server applies its workspace once, at its start, from its
@@ -634,7 +650,7 @@ class ToolContext:
                         "completed": int(state["bulkAnalysisCompleted"]),
                         "total": int(state["bulkAnalysisTotal"]),
                     }
-                elif _deep_index_unfinished(_get_live_indexer()):
+                elif _deep_index_open():
                     phase = "indexing"
                 else:
                     phase = "idle"
@@ -660,6 +676,7 @@ class ToolContext:
         ctx.get_model_status = _get_model_status
         ctx.get_req_graph_or_none = _get_req_graph_or_none
         ctx.get_req_graph_status = _get_req_graph_status
+        ctx.get_deep_index_window = _get_deep_index_window
         ctx.counted_text_report = _counted_text_report
         ctx.read_analysis_record = _read_analysis_record
         ctx.get_basename_cache = _get_basename_cache

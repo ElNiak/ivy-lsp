@@ -14,6 +14,7 @@ from ivy_lsp.core.patterns import ACTION_RE, EXPORT_RE, MONITOR_RE
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
+    deep_index_ended_early,
     graph_still_building,
     mark_includes_unchecked,
     no_workspace_file_cause,
@@ -24,6 +25,35 @@ from ivy_lsp.mcp.tools._helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _deep_index_pending(ctx: Any, graph: Any, abs_path: str) -> int:
+    """How many files the open deep index has still to re-read that hold *abs_path*.
+
+    A file's coverage hints read the requirement graph, whose rows a test's
+    scope gathers, so they can change when the deep index re-reads a test whose
+    scope holds the file, or the file itself when it has a test scope.
+
+    Args:
+        ctx: Workspace context exposing ``get_deep_index_window()``.
+        graph: The requirement graph the hints were read from.
+        abs_path: The file asked about.
+
+    Returns:
+        The count of the open run's files, among those tests and the file
+        itself, whose full parse has not been attempted; 0 when no run is open.
+    """
+    window = ctx.get_deep_index_window()
+    if window is None or not window.open:
+        return 0
+    get_tests_for_file = getattr(graph, "get_tests_for_file", None)
+    holders: set[str] = (
+        set(get_tests_for_file(abs_path)) if get_tests_for_file is not None else set()
+    )
+    get_test_scope = getattr(graph, "get_test_scope", None)
+    if get_test_scope is not None and get_test_scope(abs_path) is not None:
+        holders.add(abs_path)
+    return len((holders & window.files) - window.attempted)
 
 
 def _no_workspace_file_error(relative_path: str, cause: str) -> str:
@@ -318,6 +348,7 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                 layer_errors.append({"layer": "semantic", "error": str(exc)})
 
         # 4. Coverage hints
+        coverage_ended_early: dict[str, int] | None = None
         if layers is None or "coverage" in layers:
             try:
                 graph, graph_status = await read_req_graph(ctx)
@@ -341,6 +372,23 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
 
                     for hint in compute_coverage_hints(graph, abs_path):
                         all_diags.append(hint.to_mcp_dict())
+                    # The hints are kept while the deep index runs; they can
+                    # still change once it re-reads the tests holding the file.
+                    pending = _deep_index_pending(ctx, graph, abs_path)
+                    if pending:
+                        layer_errors.append(
+                            {
+                                "layer": "coverage",
+                                "error": (
+                                    f"The deep index has not re-read {pending} of "
+                                    "the test entry points and verification "
+                                    "harnesses whose test scope holds this file "
+                                    "yet; its coverage hints can change once it "
+                                    "has."
+                                ),
+                            }
+                        )
+                    coverage_ended_early = deep_index_ended_early(ctx)
             except Exception as exc:
                 logger.warning("Coverage hints failed for %s: %s", relative_path, exc)
                 layer_errors.append({"layer": "coverage", "error": str(exc)})
@@ -469,6 +517,8 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
             "layer_errors": layer_errors,
             "partial": bool(layer_errors),
         }
+        if coverage_ended_early is not None:
+            _diag_result["deep_index_ended_early"] = coverage_ended_early
         if structural_ran and resolve_cb is None:
             mark_includes_unchecked(_diag_result, source, "ivy_diagnostics")
 

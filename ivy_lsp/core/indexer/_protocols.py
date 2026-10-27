@@ -54,6 +54,7 @@ class WorkspaceIndexerHost(Protocol):
     _done_callback: Optional[Callable[[], None]]
     _deep_index_progress: "DeepIndexProgress"
     _deep_index_running: bool
+    _deep_index_runs: int
 
     # -- Sub-objects --
     _parser: Any

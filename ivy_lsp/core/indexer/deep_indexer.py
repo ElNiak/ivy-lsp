@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from typing import TYPE_CHECKING, Any, List, Optional
 
@@ -19,6 +20,7 @@ from ivy_lsp.infra.observability import LogCategory, LogEvent, timed_phase
 
 if TYPE_CHECKING:
     from ivy_lsp.core.indexer._protocols import WorkspaceIndexerHost
+    from ivy_lsp.core.indexer.workspace_indexer import DeepIndexProgress
 
     _DeepIndexBase = WorkspaceIndexerHost
 else:
@@ -33,6 +35,80 @@ class DeepIndexMixin(_DeepIndexBase):
     # ------------------------------------------------------------------
     # Phase 2: Background full-parse from the test scopes
     # ------------------------------------------------------------------
+
+    def _start_deep_index(self) -> bool:
+        """Open a run of the deep index and start its thread.
+
+        Only the real Ivy parser can deep-index: with the
+        ``FallbackOnlyParser``, which always fails, no run is opened, so the
+        server has no deep-index window.
+
+        Returns:
+            Whether a run was started.
+        """
+        from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
+
+        if isinstance(self._parser, FallbackOnlyParser):
+            return False
+        progress = self._open_deep_index_run()
+        threading.Thread(
+            target=self._deep_index_from_tests,
+            args=(progress,),
+            daemon=True,
+            name="ivy-deep-index",
+        ).start()
+        return True
+
+    def _open_deep_index_run(self) -> "DeepIndexProgress":
+        """Open a run on the current progress record: its window opens now.
+
+        The run's files are the active test scopes, computed before the run as
+        every start does.
+
+        Returns:
+            The record the run reads and writes.
+        """
+        files = tuple(self.active_test_scopes())
+        with self._progress_lock:
+            self._deep_index_runs += 1
+            progress = self._deep_index_progress
+            progress.run = self._deep_index_runs
+            progress.files = files
+            progress.ended_at = None
+            self._deep_index_running = True
+        return progress
+
+    def _end_deep_index_run(self, progress: "DeepIndexProgress") -> None:
+        """Mark *progress*'s run ended; its window closes if it is still current.
+
+        Called however the run's thread ends, and safe to call twice: the first
+        call's time stands. A run whose record a Re-index has replaced leaves the
+        new run's state alone.
+        """
+        with self._progress_lock:
+            if progress.ended_at is None:
+                progress.ended_at = time.time()
+            progress.current_file = None
+            if self._deep_index_progress is progress:
+                self._deep_index_running = False
+
+    def _deep_index_run_stopped(self, progress: "DeepIndexProgress") -> bool:
+        """Whether *progress*'s run must stop: a shutdown, or a Re-index replaced it."""
+        return (
+            self._stop_requested.is_set() or self._deep_index_progress is not progress
+        )
+
+    def _adopt_or_open_deep_index_run(self) -> "DeepIndexProgress":
+        """The open run on the current record, or a new run when none is open.
+
+        For a caller that runs the deep index itself instead of through
+        :meth:`_start_deep_index`'s thread.
+        """
+        with self._progress_lock:
+            current = self._deep_index_progress
+            if current.run and current.ended_at is None:
+                return current
+        return self._open_deep_index_run()
 
     def _notify_progress(self) -> None:
         """Invoke the progress callback with current deep-index state.
@@ -56,7 +132,9 @@ class DeepIndexMixin(_DeepIndexBase):
                 exc_info=True,
             )
 
-    def _deep_index_from_tests(self) -> None:
+    def _deep_index_from_tests(
+        self, progress: Optional["DeepIndexProgress"] = None
+    ) -> None:
         """Full-parse from the test scopes in a background thread.
 
         Only the active test scopes are parsed: the files of the active
@@ -65,9 +143,19 @@ class DeepIndexMixin(_DeepIndexBase):
         completes, its symbols are upgraded to AST quality.  This
         progressively enriches the symbol table while keeping lock
         contention to a minimum.
+
+        The run ends here however it ends -- its end, an exception, a refused
+        process pool or a stop -- and its window closes with it.
+
+        Args:
+            progress: The record of the run :meth:`_start_deep_index` opened;
+                None for a caller that runs the deep index itself, which then
+                runs the open run of the current record, or opens one.
         """
+        if progress is None:
+            progress = self._adopt_or_open_deep_index_run()
         try:
-            self._deep_index_from_tests_impl()
+            self._deep_index_from_tests_impl(progress)
         except RuntimeError as e:
             if "shutdown" in str(e).lower() or "interpreter" in str(e).lower():
                 return
@@ -76,14 +164,25 @@ class DeepIndexMixin(_DeepIndexBase):
             if self._stop_requested.is_set():
                 return
             logger.exception("Unexpected error in deep indexer thread")
+        finally:
+            self._end_deep_index_run(progress)
 
-    def _deep_index_from_tests_impl(self) -> None:
-        """Inner implementation of deep indexing (separated for clean shutdown)."""
+    def _deep_index_from_tests_impl(
+        self, progress: Optional["DeepIndexProgress"] = None
+    ) -> None:
+        """Inner implementation of deep indexing (separated for clean shutdown).
+
+        Args:
+            progress: The run's record; None runs on the current record, from
+                the active test scopes when no run was opened on it.
+        """
         from ivy_lsp.infra.observability import StructuredLogAdapter
 
         slog = StructuredLogAdapter(logger, {})
 
-        test_files = self.active_test_scopes()
+        if progress is None:
+            progress = self._deep_index_progress
+        test_files = list(progress.files) if progress.run else self.active_test_scopes()
         slog.info(
             "Deep index: %d test scopes out of %d files",
             len(test_files),
@@ -110,9 +209,9 @@ class DeepIndexMixin(_DeepIndexBase):
             channel="index",
         ) as phase:
             try:
-                reached_end = self._deep_index_scopes(test_files, slog)
+                reached_end = self._deep_index_scopes(test_files, slog, progress)
             finally:
-                done = self._deep_index_progress.completed_test_files
+                done = progress.completed_test_files
                 phase.fields["files_done"] = done
                 phase.fields["files_total"] = len(test_files)
                 phase.status = "complete" if done >= len(test_files) else "interrupted"
@@ -125,16 +224,24 @@ class DeepIndexMixin(_DeepIndexBase):
             except Exception:
                 logger.warning("Deep index done callback failed", exc_info=True)
 
-    def _deep_index_scopes(self, test_files: List[str], slog: Any) -> bool:
+    def _deep_index_scopes(
+        self, test_files: List[str], slog: Any, progress: "DeepIndexProgress"
+    ) -> bool:
         """Deep-index *test_files*, then re-wire the graphs and log the end.
+
+        Args:
+            test_files: The run's files.
+            slog: The structured logger the run's lines go through.
+            progress: The run's record.
 
         Returns:
             Whether the run reached its end; ``False`` when a stop before the
-            start or an interpreter shutdown ended it first.
+            start, an interpreter shutdown, or a Re-index that replaced the
+            run's record ended it first.
         """
         with self._progress_lock:
-            self._deep_index_progress.total_test_files = len(test_files)
-            self._deep_index_progress.started_at = time.time()
+            progress.total_test_files = len(test_files)
+            progress.started_at = time.time()
 
         # Signal progress start (0/total)
         self._notify_progress()
@@ -142,21 +249,30 @@ class DeepIndexMixin(_DeepIndexBase):
         num_workers = get_config().parse_workers
         use_parallel = num_workers != 1 and len(test_files) > 3
 
-        if self._stop_requested.is_set():
+        if self._deep_index_run_stopped(progress):
             return False
 
         if use_parallel:
-            if self._stop_requested.is_set():
-                return False
             try:
-                self._deep_index_parallel(test_files, num_workers)
+                self._deep_index_parallel(test_files, num_workers, progress)
             except RuntimeError as e:
                 if "shutdown" in str(e).lower():
                     logger.debug("Parallel indexer interrupted by interpreter shutdown")
                     return False
                 raise
         else:
-            self._deep_index_serial(test_files)
+            self._deep_index_serial(test_files, progress)
+
+        # A Re-index replaced the run's record: the new run re-wires the graphs,
+        # clears the source cache and starts what follows the deep index.
+        if self._deep_index_progress is not progress:
+            slog.info(
+                "Deep index run %d replaced by a Re-index after %d of %d test files",
+                progress.run,
+                progress.completed_test_files,
+                len(test_files),
+            )
+            return False
 
         # Re-wire graphs after all upgrades
         if not self._stop_requested.is_set():
@@ -166,13 +282,11 @@ class DeepIndexMixin(_DeepIndexBase):
         # Release source cache memory now that all phases are done.
         self._clear_source_cache()
 
-        with self._progress_lock:
-            self._deep_index_progress.current_file = None
-            self._deep_index_running = False
+        self._end_deep_index_run(progress)
         # Signal progress end (total/total)
         self._notify_progress()
-        deep_duration = time.time() - (self._deep_index_progress.started_at or 0.0)
-        done = self._deep_index_progress.completed_test_files
+        deep_duration = time.time() - (progress.started_at or 0.0)
+        done = progress.completed_test_files
         event = LogEvent(
             LogCategory.PERFORMANCE,
             "deep_index",
@@ -199,34 +313,44 @@ class DeepIndexMixin(_DeepIndexBase):
             )
         return True
 
-    def _deep_index_serial(self, test_files: List[str]) -> None:
-        """Serial deep indexing of test files."""
+    def _deep_index_serial(
+        self, test_files: List[str], progress: Optional["DeepIndexProgress"] = None
+    ) -> None:
+        """Serial deep indexing of test files, recorded on the run's *progress*.
+
+        Args:
+            test_files: The files to read.
+            progress: The run's record; None for the current record.
+        """
         from ivy_lsp.core.indexer.workspace_indexer import FileIndexStatus
         from ivy_lsp.core.parsing.ast_to_symbols import ast_to_symbols
 
+        if progress is None:
+            progress = self._deep_index_progress
         for test_file in test_files:
-            if self._stop_requested.is_set():
-                logger.info(
-                    "Deep index interrupted by shutdown after %d files",
-                    self._deep_index_progress.completed_test_files,
-                )
+            if self._deep_index_run_stopped(progress):
+                if self._stop_requested.is_set():
+                    logger.info(
+                        "Deep index interrupted by shutdown after %d files",
+                        progress.completed_test_files,
+                    )
                 break
             file_start = time.time()
             with self._progress_lock:
-                self._deep_index_progress.current_file = test_file
+                progress.current_file = test_file
 
             source = self._read_source(test_file)
             if source is None:
                 with self._progress_lock:
-                    status = self._deep_index_progress.file_statuses.get(
+                    status = progress.file_statuses.get(
                         test_file, FileIndexStatus(filepath=test_file)
                     )
                     status.deep_parse_attempted = True
                     status.deep_parse_succeeded = False
                     status.parse_error = "Cannot read file"
                     status.parse_duration = time.time() - file_start
-                    self._deep_index_progress.file_statuses[test_file] = status
-                    self._deep_index_progress.completed_test_files += 1
+                    progress.file_statuses[test_file] = status
+                    progress.completed_test_files += 1
                 self._notify_progress()
                 continue
 
@@ -287,7 +411,7 @@ class DeepIndexMixin(_DeepIndexBase):
                     )
 
             with self._progress_lock:
-                status = self._deep_index_progress.file_statuses.get(
+                status = progress.file_statuses.get(
                     test_file, FileIndexStatus(filepath=test_file)
                 )
                 status.deep_parse_attempted = True
@@ -308,19 +432,28 @@ class DeepIndexMixin(_DeepIndexBase):
                                 "error": err_msg,
                             }
                         )
-                self._deep_index_progress.file_statuses[test_file] = status
-                self._deep_index_progress.completed_test_files += 1
+                progress.file_statuses[test_file] = status
+                progress.completed_test_files += 1
             self._notify_progress()
 
     def _deep_index_parallel(
         self,
         test_files: List[str],
         num_workers: int,
+        progress: Optional["DeepIndexProgress"] = None,
     ) -> None:
-        """Parallel deep indexing using ProcessPoolExecutor."""
+        """Parallel deep indexing using ProcessPoolExecutor, recorded on *progress*.
+
+        Args:
+            test_files: The files to read.
+            num_workers: The process pool's size.
+            progress: The run's record; None for the current record.
+        """
         from ivy_lsp.core.indexer.workspace_indexer import FileIndexStatus
 
-        if self._stop_requested.is_set():
+        if progress is None:
+            progress = self._deep_index_progress
+        if self._deep_index_run_stopped(progress):
             return
 
         from ivy_lsp.core.analysis.requirement_graph import RequirementNode
@@ -336,14 +469,15 @@ class DeepIndexMixin(_DeepIndexBase):
         results = indexer.parse_files(test_files)
 
         for filepath, worker_result in results.items():
-            if self._stop_requested.is_set():
-                logger.info(
-                    "Deep index (parallel) interrupted by shutdown after %d files",
-                    self._deep_index_progress.completed_test_files,
-                )
+            if self._deep_index_run_stopped(progress):
+                if self._stop_requested.is_set():
+                    logger.info(
+                        "Deep index (parallel) interrupted by shutdown after %d files",
+                        progress.completed_test_files,
+                    )
                 break
             with self._progress_lock:
-                self._deep_index_progress.current_file = filepath
+                progress.current_file = filepath
             if worker_result.success:
                 symbols = [_IvySymbol.from_dict(d) for d in worker_result.symbols]
                 self._upgrade_file_symbols(filepath, symbols, None)
@@ -422,7 +556,7 @@ class DeepIndexMixin(_DeepIndexBase):
                         exc_info=True,
                     )
             with self._progress_lock:
-                status = self._deep_index_progress.file_statuses.get(
+                status = progress.file_statuses.get(
                     filepath, FileIndexStatus(filepath=filepath)
                 )
                 status.deep_parse_attempted = True
@@ -436,8 +570,8 @@ class DeepIndexMixin(_DeepIndexBase):
                             "error": status.parse_error,
                         }
                     )
-                self._deep_index_progress.file_statuses[filepath] = status
-                self._deep_index_progress.completed_test_files += 1
+                progress.file_statuses[filepath] = status
+                progress.completed_test_files += 1
             self._notify_progress()
 
     def _upgrade_file_symbols(

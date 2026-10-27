@@ -995,20 +995,20 @@ from ivy_lsp.core.adapters.null_adapter import (  # noqa: E402
     NullCompilerAdapter,
 )
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver  # noqa: E402
+from ivy_lsp.core.indexer.workspace_indexer import DeepIndexWindow  # noqa: E402
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline  # noqa: E402
 from ivy_lsp.core.semantic.model import SemanticModel  # noqa: E402
 from tests.helpers.null_parser import NullParserAdapter  # noqa: E402
 
-#: The deep index's progress once it has finished, as the indexer reports it.
-_DEEP_INDEX_FINISHED = {
-    "running": False,
-    "total_test_files": 1,
-    "completed_test_files": 1,
-    "current_file": None,
-    "started_at": 1.0,
-    "file_status_count": 0,
-    "file_statuses": {},
-}
+#: The deep index's run once it has finished, as the indexer reports it.
+_DEEP_INDEX_FINISHED = DeepIndexWindow(
+    run=1,
+    open=False,
+    files=frozenset(),
+    attempted=frozenset(),
+    reread=1,
+    of=1,
+)
 
 
 def _idle_advice(n, m):
@@ -1071,7 +1071,7 @@ def _sidecar_context(root, graph):
         resolver=IncludeResolver(str(root)),
         _workspace_root=str(root),
         requirement_graph=graph,
-        get_deep_index_progress=lambda: dict(_DEEP_INDEX_FINISHED),
+        deep_index_window=lambda: _DEEP_INDEX_FINISHED,
     )
     server._initializing = False
     server._workspace_context = None
@@ -1516,12 +1516,13 @@ class TestTheSidecarNamesWhyNoPassReachesAFile:
     async def test_while_the_deep_index_runs_no_file_is_called_outside(
         self, quic_workspace
     ):
-        """The test scopes are not computed yet, so the indexing lead stands alone."""
+        """The test scopes are not built again yet, so the indexing lead stands alone."""
+        from dataclasses import replace
+
         app, server = _sidecar_in_a_workspace(quic_workspace, [FRAME, HELD])
-        server._indexer.get_deep_index_progress = lambda: {
-            **_DEEP_INDEX_FINISHED,
-            "running": True,
-        }
+        server._indexer.deep_index_window = lambda: replace(
+            _DEEP_INDEX_FINISHED, open=True, reread=0
+        )
         _analyse(server, quic_workspace, FRAME)
 
         data = await _call(app, mode="stats")
@@ -1743,7 +1744,7 @@ def _sidecar_app_before_the_handshake(root, graph):
         resolver=IncludeResolver(str(root)),
         _workspace_root=str(root),
         requirement_graph=graph,
-        get_deep_index_progress=lambda: dict(_DEEP_INDEX_FINISHED),
+        deep_index_window=lambda: _DEEP_INDEX_FINISHED,
     )
     ctx.root = str(root)
     assert ctx.workspace_context is None

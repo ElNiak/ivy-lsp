@@ -38,6 +38,7 @@ from pydantic import Field
 
 from ivy_lsp.mcp.tools import error_response, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
+    deep_index_ended_early,
     infer_protocol_from_path,
     one_based_line,
     read_req_graph,
@@ -210,7 +211,10 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
                 "limit returns nothing while the corpus is perfectly readable."
             )
 
-        graph, graph_status = await read_req_graph(ctx)
+        # A search waits for the deep index: until it ends, a test entry
+        # point's records hold the scan's text and its test scopes are not
+        # built again, so the corpus would change under the caller.
+        graph, graph_status = await read_req_graph(ctx, wait_for_deep_index=True)
         if graph is None:
             # Not an empty corpus. The graph is missing while it builds, while
             # a failed build is on cooldown, or when it failed permanently --
@@ -254,6 +258,9 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
             "truncated": len(matches) > limit,
             "results": matches[:limit],
         }
+        ended_early = deep_index_ended_early(ctx)
+        if ended_early is not None:
+            result["deep_index_ended_early"] = ended_early
         if records and not described:
             # described == 0 is a proxy for two different states, and only one
             # of them is a broken workspace. Naming the wrong one is not a

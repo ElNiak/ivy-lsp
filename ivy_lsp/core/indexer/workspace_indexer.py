@@ -11,7 +11,7 @@ import time
 import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
 from ivy_lsp.core.analysis.light_mode_extractor import (
     extract_exports_imports_light,
@@ -136,13 +136,68 @@ class FileIndexStatus:
 
 @dataclass
 class DeepIndexProgress:
-    """Progress of background deep indexing."""
+    """Progress of background deep indexing: one record per run of the deep index.
+
+    The indexer holds the current run's record, and a start or a Re-index
+    replaces it with a fresh one. A run's thread keeps the record it was opened
+    on, so once a Re-index has replaced it the old run writes into a record
+    nobody reads.
+
+    Attributes:
+        total_test_files: The files the run set out to read.
+        completed_test_files: The files it has read so far, however each parse
+            went.
+        current_file: The file being read, or None between files.
+        started_at: When the run's thread began reading, or None before.
+        file_statuses: Every file's index depth, the scan's and the run's.
+        run: The run's number, counted from 1 over the indexer's life; 0 while
+            no run has been opened on this record.
+        files: The run's files: the active test scopes (test entry points and
+            verification harnesses) when it was opened.
+        ended_at: When the run's thread ended, however it ended, or None while
+            it runs.
+    """
 
     total_test_files: int = 0
     completed_test_files: int = 0
     current_file: Optional[str] = None
     started_at: Optional[float] = None
     file_statuses: Dict[str, FileIndexStatus] = field(default_factory=dict)
+    run: int = 0
+    files: Tuple[str, ...] = ()
+    ended_at: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class DeepIndexWindow:
+    """A run of the deep index as the graph's readers see it.
+
+    The window is open from the run's start until its thread ends, by its end,
+    an exception, a refused process pool or a stop. While it is open a search
+    and a reading of the test scopes answer that they are still computing.
+
+    Attributes:
+        run: The run's number.
+        open: Whether the run's thread is still running.
+        files: The run's files, the test entry points and verification
+            harnesses it set out to read.
+        attempted: The files whose full parse has been attempted, by the run or
+            on demand.
+        reread: How many of the run's files it has read.
+        of: How many files it set out to read.
+    """
+
+    run: int
+    open: bool
+    files: FrozenSet[str]
+    attempted: FrozenSet[str]
+    reread: int
+    of: int
+
+    @property
+    def ended_early(self) -> bool:
+        """Whether the run ended with fewer files read than it set out to read."""
+        return not self.open and self.reread < self.of
 
 
 @dataclass(frozen=True)
@@ -207,6 +262,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         self._last_index_time: Optional[float] = None
         self._deep_index_running = False
         self._deep_index_progress = DeepIndexProgress()
+        self._deep_index_runs = 0  # the last run's number; 0 before the first
         self._progress_lock = threading.Lock()
         self._stop_requested = threading.Event()
         # Use weakref to avoid preventing GC of the indexer.
@@ -296,6 +352,33 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
                 "file_status_count": len(p.file_statuses),
                 "file_statuses": dict(p.file_statuses),
             }
+
+    def deep_index_window(self) -> Optional[DeepIndexWindow]:
+        """The current run of the deep index, as its readers see it.
+
+        Returns:
+            The window of the run the current progress record holds, open until
+            its thread ends; or None when no run has been opened on it: before
+            the first, on a server with no Ivy parser, which never starts one,
+            and from a Re-index's start until its own run opens.
+        """
+        with self._progress_lock:
+            p = self._deep_index_progress
+            if p.run == 0:
+                return None
+            attempted = frozenset(
+                path
+                for path, status in p.file_statuses.items()
+                if status.deep_parse_attempted
+            )
+            return DeepIndexWindow(
+                run=p.run,
+                open=p.ended_at is None,
+                files=frozenset(p.files),
+                attempted=attempted,
+                reread=p.completed_test_files,
+                of=len(p.files),
+            )
 
     def get_cached_file(self, filepath: str):
         """Get cached file data by path."""
@@ -394,7 +477,11 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
             self._indexed_read = {}
             self._indexed_content_hash = {}
             self._last_read_hash = {}
+        # A fresh progress record: a Re-index's counts and per-file statuses are
+        # its own run's, and a run still going on the replaced record stops at
+        # its next file and writes only into that record.
         with self._progress_lock:
+            self._deep_index_progress = DeepIndexProgress()
             self._deep_index_running = False
 
         # Phase 1: fast lexer-only scan (no lock needed)
@@ -409,20 +496,7 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         self._last_index_time = time.time()
 
         # Phase 2: background full-parse from the active test scopes
-        # Only run deep indexing with the real Ivy parser (IvyParserWrapper),
-        # not the FallbackOnlyParser which always returns success=False.
-        from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
-
-        has_full_parser = not isinstance(self._parser, FallbackOnlyParser)
-        if has_full_parser:
-            with self._progress_lock:
-                self._deep_index_running = True
-            t = threading.Thread(
-                target=self._deep_index_from_tests,
-                daemon=True,
-                name="ivy-deep-index",
-            )
-            t.start()
+        self._start_deep_index()
 
     # ------------------------------------------------------------------
     # Phase 1: Fast lexer-only scan

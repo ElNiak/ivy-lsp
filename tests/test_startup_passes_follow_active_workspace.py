@@ -255,7 +255,8 @@ def _record_the_deep_index_start(indexer: WorkspaceIndexer, monkeypatch):
     seen: Dict[str, List[str]] = {}
     started = threading.Event()
 
-    def _record() -> None:
+    def _record(progress=None) -> None:
+        # The thread hands the deep index the record of the run it opened.
         seen["scopes"] = sorted(indexer.active_test_scopes())
         seen["entry_points"] = sorted(indexer.active_entry_points())
         started.set()

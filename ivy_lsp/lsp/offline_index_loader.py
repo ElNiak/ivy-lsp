@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import threading
 import time
 from typing import Any, Dict, Optional, Set
 
@@ -239,17 +238,6 @@ def populate_from_offline_index(
     indexer._last_index_duration = time.time() - prepop_start
     indexer._last_index_time = time.time()
 
-    from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
-
-    has_full_parser = not isinstance(indexer._parser, FallbackOnlyParser)
-    if has_full_parser:
-        with indexer._progress_lock:
-            indexer._deep_index_running = True
-        t = threading.Thread(
-            target=indexer._deep_index_from_tests,
-            daemon=True,
-            name="ivy-deep-index",
-        )
-        t.start()
+    indexer._start_deep_index()
 
     return semantic_model if loaded_model_protocols > 0 else None

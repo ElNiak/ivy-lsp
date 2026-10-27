@@ -182,6 +182,10 @@ class _StubCtx:
     def get_req_graph_status(self):
         return dict(self._status)
 
+    def get_deep_index_window(self):
+        # The stdio MCP process's answer: it runs no deep index.
+        return None
+
     def build_context_metadata(self):
         return {}
 

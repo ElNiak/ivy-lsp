@@ -2,9 +2,11 @@
 
 ``ToolContext.read_analysis_record(files, tier)`` answers
 ``{of, unanalysed, phase, bulk_pass}``: how many files were asked about, the ones
-not analysed through *tier*, and what the server is doing -- ``indexing`` until
-its deep index has finished, ``analysing`` while the bulk Tier 1/Tier 2 pass
-runs (with that pass's counts), ``idle`` otherwise.
+not analysed through *tier*, and what the server is doing -- ``indexing`` while
+its deep index's window is open (and before it has an indexer at all),
+``analysing`` while the bulk Tier 1/Tier 2 pass runs (with that pass's counts),
+``idle`` otherwise: a deep index that ended, however it ended, or that never
+started, is not indexing.
 
 The stdio MCP process builds its model whole, so its default answers every file
 analysed. A Language Server's sidecar reads its server live at each call, since
@@ -26,7 +28,7 @@ from ivy_lsp.core.adapters.null_adapter import (
     NullCompilerAdapter,
 )
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
-from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+from ivy_lsp.core.indexer.workspace_indexer import DeepIndexWindow, WorkspaceIndexer
 from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.infra.config import reset_config
@@ -37,32 +39,32 @@ pytestmark = pytest.mark.unit
 
 _CONTEXT_LOGGER = "ivy_lsp.mcp.context"
 
-# The deep index's progress, as WorkspaceIndexer.get_deep_index_progress gives it.
-NOT_STARTED = {"running": False, "started_at": None, "total": 0, "completed": 0}
-RUNNING = {"running": True, "started_at": 1.0, "total": 3, "completed": 1}
-# A re-index runs a second deep index without resetting the counts, so the
-# completed count can already exceed the total while it runs.
-RERUNNING = {"running": True, "started_at": 1.0, "total": 3, "completed": 5}
-FINISHED = {"running": False, "started_at": 1.0, "total": 3, "completed": 3}
+# The deep index's run, as WorkspaceIndexer.deep_index_window gives it: None
+# before any run (and on a server with no Ivy parser, which starts none), else a
+# run open or ended.
+NOT_STARTED = None
+RUNNING = {"open": True, "reread": 1, "of": 3}
+# A run that ended with files unread: an exception, a refused pool, a stop.
+ENDED_EARLY = {"open": False, "reread": 1, "of": 3}
+FINISHED = {"open": False, "reread": 3, "of": 3}
 
 
-def _progress(state: dict) -> dict:
-    return {
-        "running": state["running"],
-        "total_test_files": state["total"],
-        "completed_test_files": state["completed"],
-        "current_file": None,
-        "started_at": state["started_at"],
-        "file_status_count": 0,
-        "file_statuses": {},
-    }
-
-
-def _indexer(state: dict) -> SimpleNamespace:
-    """A stand-in indexer whose deep index is in *state*."""
-    return SimpleNamespace(
-        resolver=None, get_deep_index_progress=lambda: _progress(state)
+def _window(state: dict | None) -> DeepIndexWindow | None:
+    if state is None:
+        return None
+    return DeepIndexWindow(
+        run=1,
+        open=state["open"],
+        files=frozenset(),
+        attempted=frozenset(),
+        reread=state["reread"],
+        of=state["of"],
     )
+
+
+def _indexer(state: dict | None) -> SimpleNamespace:
+    """A stand-in indexer whose deep index is in *state*."""
+    return SimpleNamespace(resolver=None, deep_index_window=lambda: _window(state))
 
 
 def _pipeline() -> AnalysisPipeline:
@@ -180,12 +182,12 @@ class TestTheSidecarReadsThePhase:
     @pytest.mark.parametrize(
         "state, phase",
         [
-            (NOT_STARTED, "indexing"),
+            (NOT_STARTED, "idle"),
             (RUNNING, "indexing"),
-            (RERUNNING, "indexing"),
+            (ENDED_EARLY, "idle"),
             (FINISHED, "idle"),
         ],
-        ids=["not-started", "running", "re-running", "finished"],
+        ids=["not-started", "running", "ended-early", "finished"],
     )
     def test_the_deep_index_decides_between_indexing_and_idle(
         self, files, caplog, state, phase
@@ -208,7 +210,11 @@ class TestTheSidecarReadsThePhase:
         assert _context_warnings(caplog) == []
 
     def test_a_real_deep_index_reads_indexing_until_it_finishes(self, tmp_path, caplog):
-        """The phase follows a real deep index from before its start to its end."""
+        """The phase follows a real deep index from before its start to its end.
+
+        Before its first run a server has no deep-index window; while it
+        initialises its graph reads ``building`` anyway.
+        """
         path = tmp_path / "a.ivy"
         path.write_text("#lang ivy1.7\ntype t\n")
         entered, release, done = threading.Event(), threading.Event(), threading.Event()
@@ -238,7 +244,7 @@ class TestTheSidecarReadsThePhase:
         assert done.wait(10)
         after = ctx.read_analysis_record(files, 1)["phase"]
 
-        assert (before, during, after) == ("indexing", "indexing", "idle")
+        assert (before, during, after) == ("idle", "indexing", "idle")
         assert _context_warnings(caplog) == []
 
 
@@ -266,11 +272,11 @@ class TestAReadThatRaises:
         (warning,) = _context_warnings(caplog)
         assert warning.exc_info is not None
 
-    def test_a_deep_index_progress_that_raises_reads_the_same(self, files, caplog):
+    def test_a_deep_index_window_that_raises_reads_the_same(self, files, caplog):
         def refuse():
-            raise RuntimeError("progress unreadable")
+            raise RuntimeError("window unreadable")
 
-        indexer = SimpleNamespace(resolver=None, get_deep_index_progress=refuse)
+        indexer = SimpleNamespace(resolver=None, deep_index_window=refuse)
         ctx = _sidecar(_server(indexer, _pipeline()))
 
         with caplog.at_level(logging.WARNING, logger=_CONTEXT_LOGGER):
@@ -295,11 +301,11 @@ def pass_off(monkeypatch):
     reset_config()
 
 
-def _workspace_indexer(state: dict, covered) -> SimpleNamespace:
+def _workspace_indexer(state: dict | None, covered) -> SimpleNamespace:
     """A stand-in indexer in deep-index *state* whose passes cover *covered*."""
     return SimpleNamespace(
         resolver=None,
-        get_deep_index_progress=lambda: _progress(state),
+        deep_index_window=lambda: _window(state),
         covered_files=lambda: list(covered),
     )
 
@@ -339,15 +345,20 @@ class TestTheRecordNamesWhyNoPassReachesAFile:
         [
             (FINISHED, False, True),
             (FINISHED, True, True),
-            (NOT_STARTED, False, False),
+            (NOT_STARTED, False, True),
+            (ENDED_EARLY, False, True),
             (RUNNING, False, False),
         ],
-        ids=["idle", "analysing", "not-started", "indexing"],
+        ids=["idle", "analysing", "not-started", "ended-early", "indexing"],
     )
     def test_files_outside_the_covered_set_are_named_once_the_deep_index_ends(
         self, files, caplog, state, running, named
     ):
-        """Before then the test scopes are not computed, so no read tells them apart."""
+        """While it runs the test scopes are not built again, so no read tells them apart.
+
+        A server with no deep index has the scan's test scopes; one whose run
+        ended early has the scopes that run left.
+        """
         pipeline = _pipeline()
         ctx = _with_workspace(
             _server(_workspace_indexer(state, files[:1]), pipeline), "quic"
@@ -379,7 +390,7 @@ class TestTheRecordNamesWhyNoPassReachesAFile:
 
         indexer = SimpleNamespace(
             resolver=None,
-            get_deep_index_progress=lambda: _progress(FINISHED),
+            deep_index_window=lambda: _window(FINISHED),
             covered_files=refuse,
         )
         ctx = _sidecar(_server(indexer, _pipeline()))

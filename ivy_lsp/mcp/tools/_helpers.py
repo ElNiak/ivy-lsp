@@ -571,7 +571,9 @@ async def _read_within_build_wait(read: Callable[[float], Any]) -> Any:
     return await read(server.STORED_INDEX_LOAD_WAIT_SECONDS)
 
 
-async def read_req_graph(ctx: Any) -> tuple[Any | None, dict]:
+async def read_req_graph(
+    ctx: Any, *, wait_for_deep_index: bool = False
+) -> tuple[Any | None, dict]:
     """Read the requirement graph by its build's status.
 
     A graph that is ready or not built, whose build is queued behind the
@@ -581,12 +583,19 @@ async def read_req_graph(ctx: Any) -> tuple[Any | None, dict]:
     the build runs on. A build already running or queued behind another build,
     and a failure inside its cooldown or a permanent one, are answered at once
     without reading the graph. A Language Server's sidecar reads ``building``
-    while the server initialises and answers at once with the server's own
-    graph once it has.
+    while the server initialises or a Re-index scans, and answers at once with
+    the server's own graph otherwise.
+
+    A reader that waits for the deep index (a search, and the readings of the
+    test scopes) is also answered at once, without the graph, while the
+    server's deep index runs: its status then reads ``building`` and carries
+    the run's counts under ``deep_index`` (:func:`deep_index_status`).
 
     Args:
-        ctx: Workspace context exposing ``get_req_graph_status()`` and
-            ``get_req_graph_or_none(timeout)``.
+        ctx: Workspace context exposing ``get_req_graph_status()``,
+            ``get_req_graph_or_none(timeout)`` and ``get_deep_index_window()``.
+        wait_for_deep_index: Whether an open deep-index window counts as a graph
+            not ready.
 
     Returns:
         ``(graph, status)``: the graph, or ``None`` when it is not ready, and the
@@ -598,8 +607,63 @@ async def read_req_graph(ctx: Any) -> tuple[Any | None, dict]:
     status = ctx.get_req_graph_status()
     if not reads_within_build_wait(status):
         return None, status
+    if wait_for_deep_index:
+        window = ctx.get_deep_index_window()
+        if window is not None and window.open:
+            return None, deep_index_status(window)
     graph = await _read_within_build_wait(ctx.get_req_graph_or_none)
     return graph, ctx.get_req_graph_status()
+
+
+def deep_index_status(window: Any) -> dict:
+    """The graph status a reader that waits for the deep index reads while it runs.
+
+    Args:
+        window: The open ``DeepIndexWindow``.
+
+    Returns:
+        ``{"state": "building", "deep_index": {"reread": N, "of": M}}``, typed by
+        :func:`req_graph_unavailable` as INCOMPLETE ``still_computing``.
+    """
+    return {
+        "state": "building",
+        "deep_index": {"reread": window.reread, "of": window.of},
+    }
+
+
+def deep_index_ended_early(ctx: Any) -> dict | None:
+    """The early-end note for a reader that waits for the deep index.
+
+    Args:
+        ctx: Workspace context exposing ``get_deep_index_window()``.
+
+    Returns:
+        ``{"reread": N, "of": M}`` when the server's latest deep index ended with
+        fewer test entry points and verification harnesses read than it set out
+        to read (an exception, a refused process pool or a stop); otherwise None.
+    """
+    window = ctx.get_deep_index_window()
+    if window is None or not window.ended_early:
+        return None
+    return {"reread": window.reread, "of": window.of}
+
+
+def _deep_index_rereads(ctx: Any, abs_path: str) -> bool:
+    # Whether the server's open deep-index run is to read *abs_path*: a test
+    # entry point or a verification harness of its run.
+    window = ctx.get_deep_index_window()
+    if window is None or not window.open:
+        return False
+    wanted = os.path.realpath(abs_path)
+    return any(os.path.realpath(path) == wanted for path in window.files)
+
+
+def _deep_index_count(status: dict) -> str | None:
+    # "N of M", for a status the deep index stands behind (deep_index_status).
+    counts = status.get("deep_index")
+    if not counts:
+        return None
+    return f"{counts['reread']} of {counts['of']}"
 
 
 async def get_req_graph_within_build_wait(ctx: Any) -> Any | None:
@@ -630,11 +694,18 @@ def req_graph_state(status: dict) -> str:
         status: The graph's status, as :func:`read_req_graph` returned it.
 
     Returns:
-        ``still building``, ``queued, waiting for <what>``, ``not built yet``,
-        ``build failed: <error>``, or ``unavailable`` for a status that reads
-        ready with no graph handed back.
+        ``still building``, ``waiting for the deep index, <N of M> re-read`` for
+        a reader that waits for the deep index while it runs, ``queued, waiting
+        for <what>``, ``not built yet``, ``build failed: <error>``, or
+        ``unavailable`` for a status that reads ready with no graph handed back.
     """
     state = status.get("state")
+    count = _deep_index_count(status)
+    if state == "building" and count:
+        return (
+            f"waiting for the deep index, {count} test entry points and "
+            "verification harnesses re-read"
+        )
     if state == "building":
         return "still building"
     if state == "queued":
@@ -667,7 +738,13 @@ def req_graph_unavailable(status: dict, tool: str, unread: str) -> dict:
     """
     state = status.get("state")
     if graph_still_building(status):
-        if state == "building":
+        count = _deep_index_count(status)
+        if state == "building" and count:
+            sentence = (
+                "The deep index is still re-reading the test entry points and "
+                f"verification harnesses ({count} re-read)."
+            )
+        elif state == "building":
             sentence = "The requirement graph is still building."
         elif state == "queued":
             sentence = (
@@ -1024,7 +1101,7 @@ async def read_scope(
     if not os.path.isfile(abs_path):
         return _names_no_file(ctx.root, relative_path, tool)
 
-    graph, graph_status = await read_req_graph(ctx)
+    graph, graph_status = await read_req_graph(ctx, wait_for_deep_index=True)
     get_test_scope = getattr(graph, "get_test_scope", None)
     scope = get_test_scope(abs_path) if get_test_scope is not None else None
     if scope is not None:
@@ -1046,6 +1123,15 @@ async def read_scope(
                 "a test, could not be read, and it is not read as one file.",
             )
         return _no_test_scope(tool, relative_path, _missing_test_scope_cause(graph))
+    # A verification harness is not placed as a test, yet it has a test scope:
+    # while the deep index re-reads it, it is refused as a test is.
+    if graph is None and _deep_index_rereads(ctx, abs_path):
+        return req_graph_unavailable(
+            graph_status,
+            tool,
+            f"The test scope of {relative_path}, which the deep index is "
+            "re-reading, could not be read, and it is not read as one file.",
+        )
 
     members = workspace_members(ctx, [abs_path])
     if not members:
