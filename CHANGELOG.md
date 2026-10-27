@@ -678,6 +678,28 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A requirement-graph reader reads the graph build's status, as the semantic model's readers
+  do. On the stdio MCP process a reader that found a graph build already running, or queued
+  behind another build, waited up to 5 s for it; it now answers at once, and only the call that
+  starts the build, or finds it queued behind the stored-index load, waits up to
+  `STORED_INDEX_LOAD_WAIT_SECONDS`. The not-ready answers said ERROR `model_not_ready` whether
+  the build was running, cooling down or had failed for good: `ivy_search` and
+  `ivy_analysis(mode="scope")` now answer INCOMPLETE `still_computing` while the graph is not
+  built, queued or building, and ERROR `model_not_ready` when its build failed, with the error
+  and the retry seconds or that the failure is permanent, and neither advises `ivy_index` any
+  more; `ivy_diagnostics`' coverage layer adds a `layer_errors` entry naming the graph's state
+  instead of skipping the layer silently; `ivy_model_info`'s redirect note reads
+  `pending (requirement graph still building)` or `failed (requirement graph build failed:
+  <error>)`; and `ivy_coverage` answers a placed test with no graph from the graph's status
+  instead of ERROR `no_test_scope`, whose cause "this process has no requirement graph" is
+  gone. A Language Server's sidecar read the empty or partial graph while the server was
+  initialising; its graph status now reads `building` then, so a reader answers
+  `still_computing` at once, and `ready` once initialisation has ended, or a permanent failure
+  when it ended with no workspace indexer. A transient build failure whose cooldown had passed
+  was refused ("Retry in 0s") without the retry ever being requested; the next model or graph
+  reader now requests it and waits up to the bound, and a failed status's `retry_in_seconds` is
+  rounded up, so it reads 0 only once the cooldown has passed. The visualization proxy reads
+  the graph by the same rule; its handlers' not-ready shapes are unchanged.
 - The lexer scan reads a declaration that writes its own name with dots by the whole name. It
   took the one token after the keyword as the row's name, so `relation a.r(x:t)` gave a row `a`,
   `action o.c(x:t)` a Method row `o`, and `export action a.b(x:t)` a Method row `a`. After
