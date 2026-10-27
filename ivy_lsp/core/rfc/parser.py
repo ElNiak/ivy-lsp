@@ -44,10 +44,103 @@ _RFC_TITLE_RE = re.compile(r"RFC\s*(\d+)\s")
 
 # RFC Editor pagination: every page ends with a footer line terminating in
 # "[Page N]", then a form feed, then a header line naming the RFC. A footer or
-# header line is page furniture: it never ends a section, and the analyzer
-# strips it before joining a section's lines.
+# header line is page furniture: it never ends a section, and clean_rfc_text
+# closes it out of a section's text.
 PAGE_FOOTER_RE = re.compile(r"^.*\[Page \d+\][ \t]*$", re.MULTILINE)
 PAGE_HEADER_RE = re.compile(r"^RFC\s+\d+[ \t]{2,}\S.*$", re.MULTILINE)
+
+# A line-end split: a run of letters and digits, then "-" as the line's last
+# character, then the next line's indent before the text it goes on with.
+# Group 1 is the run before the hyphen, group 2 the run after the indent.
+_LINE_END_SPLIT_RE = re.compile(r"([^\W_]+)-\n[ \t]*(?=([^\W_]*))(?=\S)")
+
+
+def _is_page_furniture(line: str) -> bool:
+    """Check if *line* is a page footer, a running header or a form-feed line."""
+    bare = line.replace("\f", "")
+    if not bare.strip():
+        return "\f" in line
+    return bool(PAGE_FOOTER_RE.match(bare) or PAGE_HEADER_RE.match(bare))
+
+
+def _close_page_breaks(text: str) -> str:
+    """Close every run of page furniture and blank lines in *text*.
+
+    A run becomes one blank line when the last line before it ends with ".",
+    ":" or ";", and one line break otherwise; at either end of the text it
+    goes. A form feed left inside a line of text is dropped.
+    """
+    lines = text.split("\n")
+    kept: list[str] = []
+    i = 0
+    while i < len(lines):
+        if not _is_page_furniture(lines[i]):
+            kept.append(lines[i].replace("\f", ""))
+            i += 1
+            continue
+        while kept and not kept[-1].strip():
+            kept.pop()
+        while i < len(lines) and (not lines[i].strip() or _is_page_furniture(lines[i])):
+            i += 1
+        if kept and i < len(lines) and kept[-1].rstrip().endswith((".", ":", ";")):
+            kept.append("")
+    return "\n".join(kept)
+
+
+def _written_closed_only(before: str, after: str, document: str) -> bool:
+    """Check if *document* writes *before* + *after* closed and never hyphenated.
+
+    Case is ignored; a closed form must not follow a letter, a digit or "-",
+    and neither form may run on into a letter or a digit.
+    """
+    closed = re.search(
+        rf"(?<![^\W_])(?<!-){re.escape(before + after)}(?![^\W_])",
+        document,
+        re.IGNORECASE,
+    )
+    if closed is None:
+        return False
+    hyphenated = re.search(
+        rf"(?<![^\W_]){re.escape(before)}-{re.escape(after)}(?![^\W_])",
+        document,
+        re.IGNORECASE,
+    )
+    return hyphenated is None
+
+
+def clean_rfc_text(text: str, document: str | None = None) -> str:
+    """Close the page breaks in an RFC text and rejoin its line-end splits.
+
+    A page break -- the page furniture (the footer ending "[Page N]", the form
+    feed and the running header) with the blank lines around it -- becomes one
+    blank line when the last line before it ends with ".", ":" or ";", and one
+    line break otherwise; at either end of the text it goes. A run of blank
+    lines and furniture that holds no footer closes the same way.
+
+    Then every line-end split -- a letter or digit, "-" as the line's last
+    character, and a next line that holds text -- loses its line break and the
+    next line's indent. Its hyphen goes too only when *document* writes the
+    word closed and never hyphenated on one line, case ignored. A dash or a
+    figure's rule line at a line's end is no split. Cleaning a cleaned text
+    changes nothing.
+
+    Args:
+        text: An RFC text, such as a section's lines joined by line breaks.
+        document: The text the one-line forms are read from: the whole RFC
+            for one of its sections; *text* itself when omitted.
+
+    Returns:
+        The cleaned text.
+    """
+    forms = text if document is None else document
+
+    def rejoin(split: re.Match[str]) -> str:
+        before, after = split.group(1), split.group(2)
+        if after and _written_closed_only(before, after, forms):
+            return before
+        return before + "-"
+
+    return _LINE_END_SPLIT_RE.sub(rejoin, _close_page_breaks(text))
 
 
 def _is_valid_section_title(title: str) -> bool:
@@ -86,7 +179,8 @@ def parse_rfc_text(text: str) -> ParsedRfc:
 
     An ASCII art line is never a heading, and a numbered line whose title fails
     the title check is body text. A section's text runs from the line after its
-    heading to the next heading.
+    heading to the next heading, cleaned by clean_rfc_text against the whole
+    RFC: no page furniture, and its line-end splits rejoined.
 
     Args:
         text: The RFC's plain text.
@@ -155,9 +249,10 @@ def parse_rfc_text(text: str) -> ParsedRfc:
         else:
             end_line = len(lines)
 
-        # Extract section text (skip the header line itself)
+        # Extract section text (skip the header line itself), cleaned against
+        # the whole RFC
         section_lines = lines[line_idx + 1 : end_line]
-        section_text = "\n".join(section_lines).strip()
+        section_text = clean_rfc_text("\n".join(section_lines), text).strip()
 
         result.sections.append(
             RfcSection(

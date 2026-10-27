@@ -316,6 +316,15 @@ as 4.1, or an appendix such as A or A.1. Front matter, and back matter under an 
 section.
 _Avoid_: section number (the id that names a section, not the section), heading (the line that opens a section).
 
+**Page furniture**:
+The footer ending "[Page N]", the form feed and the running header at each page break of a paginated RFC; in no
+section's text.
+
+**Line-end split**:
+A word the RFC's plain text breaks across two lines at a hyphen; a section's text rejoins it, keeping the hyphen
+unless the RFC writes the word closed and never hyphenated; a dash or a figure's rule line at a line's end is not
+one.
+
 **RFC tag**:
 A bracket label on a line of an `.ivy` file that names one requirement by its document id and section, such as
 `[rfc9000:4.1]`, `[rfc4271:4.2:hold_timer_calc]`, `[minip1:2.1]` or `[rfc9002:A.1]`: the document id is

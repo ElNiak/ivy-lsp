@@ -350,3 +350,93 @@ RFC 9999                    Test Protocol                   October 2026
         by_num = _sections(text)
         assert list(by_num) == ["1", "3"]
         assert "After the figure." in by_num["1"].text
+
+
+# A page break as the RFC Editor writes it: blank lines, the footer, the form
+# feed on a line of its own, the running header, blank lines.
+_PAGE_BREAK = """
+
+
+
+
+Author                      Standards Track                     [Page 1]
+\f
+RFC 9999                    Test Protocol                   October 2026
+
+
+"""
+
+
+def _served(body: str) -> str:
+    """Section 1's text in a two-section RFC whose section 1 holds *body*."""
+    text = "1.  Introduction\n\n" + body + "\n2.  Next\n\n   Next text.\n"
+    return _sections(text)["1"].text
+
+
+class TestSectionTextCleaning:
+    """A section's text drops page furniture and rejoins line-end splits.
+
+    A page break closes to one line break, or to one blank line after a line
+    ending in ".", ":" or ";"; at the end of a text it goes. A word split at a
+    line-end hyphen loses its line break and the next line's indent, and keeps
+    its hyphen unless the RFC writes the word closed and never hyphenated. A
+    dash or a figure's rule line at a line's end keeps its line break.
+    """
+
+    def test_a_split_before_a_lowercase_letter_keeps_its_hyphen(self):
+        # The RFC writes the word hyphenated too, so it is not closed although
+        # it also writes it closed once.
+        text = _served(
+            "   Each lower-\n"
+            "   numbered peer wins.  A lower-numbered peer is a lowernumbered\n"
+            "   peer.\n"
+        )
+        assert text.startswith("Each lower-numbered peer wins.")
+
+    def test_a_split_before_an_uppercase_letter_is_rejoined(self):
+        text = _served("   An If-\n   Unmodified request is refused.\n")
+        assert text == "An If-Unmodified request is refused."
+
+    def test_a_split_before_a_digit_is_rejoined(self):
+        text = _served("   The SHA-\n   256 hash is used.\n")
+        assert text == "The SHA-256 hash is used."
+
+    def test_an_unattested_compound_keeps_its_hyphen(self):
+        text = _served("   An ACK-\n   only packet is sent.\n")
+        assert text == "An ACK-only packet is sent."
+
+    def test_a_double_dash_keeps_its_line_break(self):
+        text = _served("   The value is zero--\n   that is, unset.\n")
+        assert text == "The value is zero--\n   that is, unset."
+
+    def test_a_spaced_dash_keeps_its_line_break(self):
+        text = _served("   It is a matter of security -\n   CCS included.\n")
+        assert text == "It is a matter of security -\n   CCS included."
+
+    def test_a_figure_rule_line_keeps_its_line_break(self):
+        text = _served("   | Type |\n   --------\n   Figure 1\n")
+        assert text == "| Type |\n   --------\n   Figure 1"
+
+    def test_a_page_break_between_paragraphs_closes_to_one_blank_line(self):
+        text = _served("   First paragraph." + _PAGE_BREAK + "   Second paragraph.\n")
+        assert text == "First paragraph.\n\n   Second paragraph."
+
+    def test_a_split_on_a_pages_last_line_is_rejoined_across_the_break(self):
+        text = _served("   Each lower-" + _PAGE_BREAK + "   numbered peer wins.\n")
+        assert text == "Each lower-numbered peer wins."
+        # Without the page break, the blank line ends a paragraph: no split.
+        text = _served("   Each lower-\n\n   numbered peer wins.\n")
+        assert text == "Each lower-\n\n   numbered peer wins."
+
+    def test_cleaning_twice_equals_cleaning_once(self):
+        from ivy_lsp.core.rfc.parser import clean_rfc_text
+
+        raw = (
+            "   Each lower-"
+            + _PAGE_BREAK
+            + "   numbered peer.  The error sub-\n   code; the Subcode.\n"
+            + "   The value is zero--\n   that is, unset.\n"
+        )
+        once = clean_rfc_text(raw)
+        assert clean_rfc_text(once) == once
+        assert clean_rfc_text(once, raw) == once

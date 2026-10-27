@@ -121,6 +121,68 @@ A.1.  Tracking Sent Packets
         assert result["text"] == "A sender MUST store every packet it sends."
         assert any(s["keyword"] == "MUST" for s in result["normative_statements"])
 
+    @pytest.mark.asyncio
+    async def test_section_mode_serves_a_page_break_mid_sentence_as_one_line_break(
+        self,
+    ):
+        text = """\
+Request for Comments: 4271
+
+1.  Introduction
+
+   It is common for a single AS to
+
+
+
+
+Rekhter, et al.             Standards Track                     [Page 1]
+\f
+RFC 4271                         BGP-4                      January 2006
+
+
+   use several IGPs.
+
+2.  Summary
+
+   Next text.
+"""
+        with patch("ivy_lsp.core.rfc.service.fetch_rfc") as mock_fetch:
+            mock_fetch.return_value = FetchResult(
+                text=text,
+                source="https://rfc-editor.org/rfc/rfc4271.txt",
+                content_hash="abc",
+            )
+            result = await _rfc_section_impl("4271", "1", False, _ctx(self.service))
+        assert result["text"] == "It is common for a single AS to\n   use several IGPs."
+
+    @pytest.mark.asyncio
+    async def test_section_mode_closes_a_split_the_rfc_writes_closed(self):
+        # The RFC writes "Subcode" and never "sub-code" on one line, so the
+        # split closes; the lookup ignores case.
+        text = """\
+Request for Comments: 4271
+
+6.  Errors
+
+   The error sub-
+   code MUST be set.
+
+7.  Codes
+
+   Each Error Subcode is listed.
+"""
+        with patch("ivy_lsp.core.rfc.service.fetch_rfc") as mock_fetch:
+            mock_fetch.return_value = FetchResult(
+                text=text,
+                source="https://rfc-editor.org/rfc/rfc4271.txt",
+                content_hash="abc",
+            )
+            result = await _rfc_section_impl("4271", "6", True, _ctx(self.service))
+        assert result["text"] == "The error subcode MUST be set."
+        assert [s["text"] for s in result["normative_statements"]] == [
+            "The error subcode MUST be set."
+        ]
+
 
 def _ctx(service) -> SimpleNamespace:
     return SimpleNamespace(rfc_service=service)

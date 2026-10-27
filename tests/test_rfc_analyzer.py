@@ -183,3 +183,29 @@ class TestPageFurniture:
             s.text == "Hold Time MUST be either zero or at least three seconds."
             for s in must
         )
+
+
+class TestLineEndSplits:
+    """A statement rejoins a word its section splits at a line-end hyphen."""
+
+    def test_a_bare_snippet_reads_its_one_line_forms_from_itself(self):
+        # A caller's snippet is the only document at hand: it writes "Subcode",
+        # so the split closes. A running header with no footer, as a snippet
+        # copied across a page top may hold, is page furniture all the same.
+        section = RfcSection(
+            number="4.5",
+            title="",
+            start_line=0,
+            text=(
+                "   The Error Sub-\n"
+                "   code field MUST be set\n"
+                "\n"
+                "RFC 4271                         BGP-4                      January 2006\n"
+                "\n"
+                "   to zero.  Each Subcode is defined below.\n"
+            ),
+        )
+        stmts = RfcAnalyzer().extract_normative_statements(section, rfc="rfc4271")
+        assert [s.text for s in stmts] == [
+            "The Error Subcode field MUST be set to zero."
+        ]

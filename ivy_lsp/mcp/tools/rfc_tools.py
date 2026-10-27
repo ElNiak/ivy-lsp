@@ -193,6 +193,8 @@ def register_rfc_tools(mcp: Any, ctx: Any) -> None:
         - search: keyword search via IETF Datatracker → {results: [{number, title, date, status, abstract}], count}
         - section: extract one section with optional normative analysis → {rfc, section, title, text, normative_statements?: [{keyword, text, tag}]}
 
+        A section's text, in get and section modes, and its normative statements are cleaned: page furniture is stripped and line-end splits are rejoined.
+
         Use search to find RFC numbers, then get or section for content.
 
         RFC offline mode: nothing is fetched from the network. get and section serve an RFC already in the cache, whatever its age; an RFC that is not cached, and every search, returns ERROR environment_missing.

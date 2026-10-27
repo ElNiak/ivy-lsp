@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import List
 
-from ivy_lsp.core.rfc.parser import PAGE_FOOTER_RE, PAGE_HEADER_RE, RfcSection
+from ivy_lsp.core.rfc.parser import RfcSection, clean_rfc_text
 from ivy_lsp.core.rfc.types import CrossReference, NormativeStatement
 
 _KEYWORD_PRIORITY = [
@@ -48,29 +48,16 @@ _RFC_PREFIX_RE = re.compile(r"\[RFC\s*\d+\]\s*,?\s*$", re.IGNORECASE)
 # `_join_lines` collapses `\n\s+`, and `\s` matches newlines, so the blank run
 # around a break folds the furniture inline and the sentence splitter then breaks
 # at the footer's "et al.", truncating any sentence that spans the page boundary.
-def _strip_page_furniture(text: str) -> str:
-    """Remove RFC page footers, headers, and form feeds from *text*.
-
-    Args:
-        text: Raw RFC section text, possibly spanning a page boundary.
-
-    Returns:
-        The text with page furniture removed. Line structure is otherwise
-        preserved, so the caller's line-joining behaviour is unchanged.
-    """
-    text = PAGE_FOOTER_RE.sub("", text)
-    text = PAGE_HEADER_RE.sub("", text)
-    return text.replace("\f", "")
-
-
+# clean_rfc_text closes it, and rejoins line-end splits, before the fold; a bare
+# snippet is its own document for the split's one-line forms.
 def _join_lines(text: str) -> str:
-    return re.sub(r"\n\s+", " ", _strip_page_furniture(text)).strip()
+    return re.sub(r"\n\s+", " ", clean_rfc_text(text)).strip()
 
 
 # Abbreviations whose trailing period must never be treated as a sentence
 # boundary, even when followed by a capitalized word (e.g. "i.e. Early Data").
-# "et al" also guards body-text citations, independently of the page-footer
-# stripping above.
+# "et al" also guards body-text citations, independently of the page-furniture
+# cleaning above.
 _ABBREVIATIONS = ("e.g", "i.e", "etc", "vs", "cf", "et al")
 
 _SENTENCE_SPLIT_RE = re.compile(
