@@ -139,15 +139,20 @@ async def test_a_lookup_that_raises_is_reported_and_warned(tmp_path, caplog, sit
     ), [rec.getMessage() for rec in caplog.records]
 
 
-async def test_an_unbuilt_graph_is_reported_and_warned(tmp_path, caplog):
+async def test_a_failed_graph_build_is_reported_and_warned(tmp_path, caplog):
     """A ``None`` graph is not "no test includes this file"."""
-    ivy_model_info, _ = _register(tmp_path, AsyncMock(return_value=None))
+    ivy_model_info, ctx = _register(tmp_path, AsyncMock(return_value=None))
+    ctx.get_req_graph_status = lambda: {
+        "state": "failed",
+        "error": "boom",
+        "retry_in_seconds": 12,
+    }
     show = _show_stub()
 
     with caplog.at_level(logging.WARNING, logger=_LOGGER):
         data = await _call(ivy_model_info, show)
 
-    assert data["redirect"] == "failed (requirement graph not built)"
+    assert data["redirect"] == "failed (requirement graph build failed: boom)"
     assert "redirected_to" not in data
     assert data["success"] is True
     assert _warnings(caplog), [rec.getMessage() for rec in caplog.records]

@@ -517,7 +517,7 @@ def test_get_or_wait_starts_a_build_without_ensure_future(monkeypatch):
     assert build.calls == 1
 
 
-# --- the visualization proxy waits for the graph -----------------------------------------
+# --- the visualization proxy waits for the graph build it starts ---------------------------
 
 
 def test_the_viz_proxy_builds_the_graph_on_a_cold_builder(make_state):
@@ -545,18 +545,28 @@ def test_the_viz_proxy_builds_the_graph_on_a_cold_builder(make_state):
     assert build.calls == 1
 
 
-def test_the_viz_proxy_waits_on_a_build_another_caller_started(make_state):
+def test_the_viz_proxy_that_finds_a_build_another_caller_started_answers_at_once(
+    make_state,
+):
+    """It reads the graph's status first, as a tool's own graph read does; the build runs on."""
     state = make_state(budget=5.0)
     graph = object()
     build = GatedBuild(result=graph)
     state._build_requirement_graph = build
     assert asyncio.run(state._graph_builder.get_or_wait(0.0)) is None
     assert build.started.wait(5)
-    threading.Timer(0.3, build.release.set).start()
 
-    proxy = asyncio.run(state.make_viz_server_proxy())
+    started = time.monotonic()
+    try:
+        proxy = asyncio.run(state.make_viz_server_proxy())
+        took = time.monotonic() - started
+    finally:
+        build.release.set()
+    _join_builder_threads()
 
-    assert proxy.indexer.requirement_graph is graph
+    assert proxy.indexer.requirement_graph is None
+    assert took < 0.2, took
+    assert state._graph_builder.value is graph
     assert build.calls == 1
 
 

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -474,8 +475,10 @@ class LazyAsyncBuilder(Generic[T]):
         ``"behind"`` (the gate's current holder label, read live; ``None``
         when nobody holds it) and ``"waited_s"`` (seconds since the build was
         requested, one decimal).  A build running past its deadline reads
-        ``"building"``.  On failure, includes ``"error"`` and
-        ``"retry_in_seconds"`` keys.
+        ``"building"``.  On failure, includes ``"error"`` and, unless the
+        failure is permanent, ``"retry_in_seconds"``: the cooldown's remaining
+        seconds rounded up, so it reads 0 only once the cooldown has passed and
+        a build may start again.
         """
         if self._value is not None:
             return {"state": "ready"}
@@ -503,7 +506,7 @@ class LazyAsyncBuilder(Generic[T]):
             return {
                 "state": "failed",
                 "error": self._last_error,
-                "retry_in_seconds": round(remaining),
+                "retry_in_seconds": math.ceil(remaining),
             }
         return {"state": "not_built"}
 

@@ -202,6 +202,10 @@ class ToolContext:
         default=lambda: {"state": "not_built"}
     )
     get_req_graph_or_none: Callable[..., Any] = field(default=lambda timeout=0.0: None)
+    # The requirement graph's build status, read as get_model_status is for the model.
+    get_req_graph_status: Callable[..., dict] = field(
+        default=lambda: {"state": "not_built"}
+    )
     make_viz_server_proxy: Callable[..., Any] = field(default=lambda: None)
     get_basename_cache: Callable[..., dict[str, list[str]]] = field(default=lambda: {})
     make_resolve_callback: Callable[..., Any] = field(default=lambda: None)
@@ -472,6 +476,20 @@ class ToolContext:
                 return {"state": "ready"}
             return {"state": "not_built"}
 
+        def _get_req_graph_status() -> dict:
+            # As the server's initialisation reads. The flag comes first: the
+            # indexer exists from the start of initialisation, holding an empty
+            # graph that its first index fills.
+            if server._initializing:
+                return {"state": "building"}
+            if _get_live_indexer() is not None:
+                return {"state": "ready"}
+            return {
+                "state": "failed",
+                "error": "the Language Server has no workspace indexer",
+                "permanent": True,
+            }
+
         def _counted_text_report() -> dict:
             # Read live: the pipeline and the open documents are the server's,
             # whatever workspace context this sidecar was built with. A report
@@ -619,6 +637,7 @@ class ToolContext:
         ctx.get_model_or_none = _get_model_or_none
         ctx.get_model_status = _get_model_status
         ctx.get_req_graph_or_none = _get_req_graph_or_none
+        ctx.get_req_graph_status = _get_req_graph_status
         ctx.counted_text_report = _counted_text_report
         ctx.read_analysis_record = _read_analysis_record
         ctx.get_basename_cache = _get_basename_cache

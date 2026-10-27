@@ -438,6 +438,53 @@ STORED_INDEX_LOAD_WAIT_SECONDS = 5.0
 WAITING_FOR_STORED_INDEX_LOAD = "stored_index_load"
 
 
+def reads_within_build_wait(status: dict) -> bool:
+    """Whether a tool call reads a model or graph through the bounded two-step.
+
+    A value that is ready or not built, a build queued behind the stored-index
+    load, and a transient failure whose cooldown has passed are read through
+    the two-step: it requests a build when none is queued or running, and waits
+    for it at most ``STORED_INDEX_LOAD_WAIT_SECONDS``. A build already running
+    or queued behind another build, and a failure inside its cooldown or a
+    permanent one, are answered at once from the status: the call did not start
+    that build, and no build would start for a failure.
+
+    Args:
+        status: A builder status, as ``get_model_status`` or
+            ``get_req_graph_status`` returns it.
+
+    Returns:
+        True when the call reads through the two-step.
+    """
+    state = status.get("state")
+    if state in ("ready", "not_built"):
+        return True
+    if state == "queued":
+        return status.get("waiting_for") == WAITING_FOR_STORED_INDEX_LOAD
+    return failure_past_its_cooldown(status)
+
+
+def failure_past_its_cooldown(status: dict) -> bool:
+    """Whether *status* is a transient build failure whose cooldown has passed.
+
+    Such a failure reads ``failed`` until a build starts again, which only a
+    read that requests one does; ``retry_in_seconds`` is rounded up, so 0 means
+    the cooldown has passed.
+
+    Args:
+        status: A builder status, as ``get_model_status`` or
+            ``get_req_graph_status`` returns it.
+
+    Returns:
+        True for a failure that is not permanent and has no cooldown left.
+    """
+    return (
+        status.get("state") == "failed"
+        and not status.get("permanent")
+        and status.get("retry_in_seconds") == 0
+    )
+
+
 # ---------------------------------------------------------------------------
 # McpServerState — replaces the nonlocal closures formerly in start_mcp()
 # ---------------------------------------------------------------------------
@@ -656,7 +703,26 @@ class McpServerState:
             WAITING_FOR_STORED_INDEX_LOAD, "waited_s": s}`` (the load's seconds
             so far) during the load.
         """
-        status = self._model_builder.get_status()
+        return self._status_during_the_load(self._model_builder)
+
+    def get_req_graph_status(self) -> dict:
+        """Return the requirement graph's build status, as ``get_model_status`` does.
+
+        While the stored indexes load and the graph is not ready, the status
+        reads ``queued``, waiting for the stored-index load. A graph build
+        requested then waits for the load after taking the build lock, so its
+        builder alone would read ``building``; the overlay keeps a call during
+        the load one that requests the build and waits for it.
+
+        Returns:
+            The graph builder's status, or the load's ``queued`` status during
+            the load.
+        """
+        return self._status_during_the_load(self._graph_builder)
+
+    def _status_during_the_load(self, builder: LazyAsyncBuilder) -> dict:
+        # A value that is not ready reads queued, waiting for the load, while it runs.
+        status = builder.get_status()
         if status.get("state") == "ready":
             return status
         load = self.stored_index_load.snapshot()
@@ -874,12 +940,17 @@ class McpServerState:
         requests the requirement graph's build on first use and returns a
         lightweight proxy that satisfies that contract.
 
-        Like a tool's own graph read, it waits at most
-        ``STORED_INDEX_LOAD_WAIT_SECONDS`` for the build it starts or finds
-        running; the build runs on, and a graph not ready by then leaves the
-        proxy's graph ``None``, which the handlers answer as not ready.
+        Like a tool's own graph read, it reads the graph's status first
+        (:func:`reads_within_build_wait`): the call that starts the build, or
+        finds it queued behind the stored-index load, waits for it at most
+        ``STORED_INDEX_LOAD_WAIT_SECONDS``; a build already running or queued
+        behind another build, or a failure inside its cooldown or for good,
+        leaves the proxy's graph ``None`` at once. The build runs on, and the
+        handlers answer a ``None`` graph as not ready.
         """
-        graph = await self._get_within_stored_index_load_wait(self._graph_builder)
+        graph = None
+        if reads_within_build_wait(self.get_req_graph_status()):
+            graph = await self._get_within_stored_index_load_wait(self._graph_builder)
         return _ServerProxy(
             indexer=_IndexerProxy(requirement_graph=graph),
             workspace_root=self.root,
@@ -1112,6 +1183,7 @@ class McpServerState:
         ctx.get_stored_index_load = self.stored_index_load.snapshot
         ctx.owe_stored_index_reload = self.stored_index_load.owe_reload
         ctx.get_req_graph_or_none = self.get_req_graph_or_none
+        ctx.get_req_graph_status = self.get_req_graph_status
         ctx.make_viz_server_proxy = self.make_viz_server_proxy
         ctx.get_basename_cache = self.get_basename_cache
         ctx.make_resolve_callback = self.make_resolve_callback

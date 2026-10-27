@@ -23,8 +23,10 @@ from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, preserved, safe_tool, tool_phase
 from ivy_lsp.mcp.tools._helpers import (
     _typed,
-    get_req_graph_within_build_wait,
+    graph_still_building,
     identifier_problem,
+    read_req_graph,
+    req_graph_state,
     resolve_effective_protocol,
     validated_path_or_error,
 )
@@ -2336,12 +2338,19 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             redirect_failure: str | None = None
             if not isolate:
                 try:
-                    graph = await get_req_graph_within_build_wait(ctx)
+                    graph, graph_status = await read_req_graph(ctx)
                     if graph is None:
-                        redirect_failure = "failed (requirement graph not built)"
-                        logger.warning(
-                            "[ivy_model_info] requirement graph not built; %s was "
-                            "not redirected to a test entry point",
+                        state = req_graph_state(graph_status)
+                        if graph_still_building(graph_status):
+                            redirect_failure = f"pending (requirement graph {state})"
+                            log = logger.info
+                        else:
+                            redirect_failure = f"failed (requirement graph {state})"
+                            log = logger.warning
+                        log(
+                            "[ivy_model_info] requirement graph %s; %s was not "
+                            "redirected to a test entry point",
+                            state,
                             relative_path,
                         )
                     elif hasattr(graph, "check_target"):

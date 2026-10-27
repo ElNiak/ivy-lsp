@@ -171,12 +171,16 @@ def test_record_ids_are_workspace_relative():
 class _StubCtx:
     """Minimal ToolContext stand-in exposing only what ivy_search reads."""
 
-    def __init__(self, graph, root=ROOT):
+    def __init__(self, graph, root=ROOT, status=None):
         self._graph = graph
         self.root = root
+        self._status = status if status is not None else {"state": "ready"}
 
     async def get_req_graph_or_none(self, timeout: float = 0.0):
         return self._graph
+
+    def get_req_graph_status(self):
+        return dict(self._status)
 
     def build_context_metadata(self):
         return {}
@@ -203,7 +207,7 @@ def _register_and_capture(ctx):
 
 @pytest.mark.mcp
 async def test_an_unreadable_corpus_is_an_error_not_an_empty_result():
-    """The graph read returns None while a build runs past the bound.
+    """The graph's build failed for good, so there is no graph to read.
 
     Answering that with ``results: []`` would be byte-identical to a genuine
     no-match, which is the confusion ``_extraction_tiers`` returns ``None``
@@ -216,7 +220,8 @@ async def test_an_unreadable_corpus_is_an_error_not_an_empty_result():
     ``outcome`` into the raw handler dict, so this is visible even under the
     suite's autouse ``IVY_LSP_RAW_JSON=1``.
     """
-    tool_fn = _register_and_capture(_StubCtx(None))
+    failed = {"state": "failed", "error": "Permanent: no ivy", "permanent": True}
+    tool_fn = _register_and_capture(_StubCtx(None, status=failed))
 
     result = await tool_fn(q="hold timer")
 

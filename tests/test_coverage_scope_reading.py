@@ -4,9 +4,10 @@
 one file -- or, when it is omitted, as the whole model. Each mode's reply says which
 under ``scope_reading {path, read_as, files}``, with counts and outcome unchanged.
 A path placed and named as a test that holds no test scope is refused, ERROR
-``no_test_scope``, naming the cause: no requirement graph, a graph that holds no
-test scopes at all, or a graph that does not hold this test. The context banner's
-Scope line is read from ``scope_reading``.
+``no_test_scope``, naming the cause: a graph that holds no test scopes at all, or a
+graph that does not hold this test (with no graph yet, the reply is the graph's
+not-ready answer, ``test_graph_build_status.py``). The context banner's Scope line is
+read from ``scope_reading``.
 """
 
 import json
@@ -587,6 +588,7 @@ class TestTheRealWorkspaceIsCompletable:
 
         server = MagicMock()
         server._indexer = indexer
+        server._initializing = False
         server.analysis_pipeline = None
         return ToolContext.from_lsp_server(server)
 
@@ -833,12 +835,11 @@ class TestAPlacedTestWithNoTestScopeIsRefused:
     @pytest.mark.parametrize(
         ("graph", "cause"),
         [
-            (None, "no requirement graph"),
             (RequirementGraph(), "holds no test scopes at all"),
             (ScopedRequirementModel(), "holds no test scopes at all"),
             ("held", "does not hold this test"),
         ],
-        ids=["no-graph", "plain-graph", "graph-with-no-scopes", "graph-without-it"],
+        ids=["plain-graph", "graph-with-no-scopes", "graph-without-it"],
     )
     async def test_each_cause_is_named(self, quic_workspace, graph, cause):
         if graph == "held":

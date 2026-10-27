@@ -508,11 +508,13 @@ async def get_model_or_error(
 ) -> tuple[Any | None, dict | None]:
     """Get the semantic model, or return an error response.
 
-    A model that is not built, or whose build is queued behind the stored-index
-    load, is requested and waited for at most ``STORED_INDEX_LOAD_WAIT_SECONDS``,
-    during the load or after it; the build runs on past the answer. Any other
-    state that is neither ``ready`` nor ``not_built`` -- a build already running,
-    or queued behind another build -- is refused at once, without waiting.
+    A model that is not built, whose build is queued behind the stored-index
+    load, or whose transient failure is past its cooldown, is requested and
+    waited for at most ``STORED_INDEX_LOAD_WAIT_SECONDS``, during the load or
+    after it; the build runs on past the answer. Any other state that is not
+    ``ready`` -- a build already running or queued behind another build, a
+    failure inside its cooldown or a permanent one -- is refused at once,
+    without waiting.
 
     Args:
         ctx: Workspace context exposing ``get_model_status()`` and
@@ -522,12 +524,9 @@ async def get_model_or_error(
     Returns:
         ``(model, None)`` on success, or ``(None, error_dict)`` on failure.
     """
-    from ivy_lsp.mcp.server import WAITING_FOR_STORED_INDEX_LOAD
+    from ivy_lsp.mcp.server import reads_within_build_wait
 
-    status = ctx.get_model_status()
-    if status.get("state") not in ("ready", "not_built") and (
-        status.get("waiting_for") != WAITING_FOR_STORED_INDEX_LOAD
-    ):
+    if not reads_within_build_wait(ctx.get_model_status()):
         return None, model_unavailable_response(ctx, tool)
     model = await _read_within_build_wait(ctx.get_model_or_none)
     if model is None:
@@ -572,31 +571,155 @@ async def _read_within_build_wait(read: Callable[[float], Any]) -> Any:
     return await read(server.STORED_INDEX_LOAD_WAIT_SECONDS)
 
 
-async def get_req_graph_within_build_wait(ctx: Any) -> Any | None:
-    """Return the requirement graph, waiting at most the bound for its build.
+async def read_req_graph(ctx: Any) -> tuple[Any | None, dict]:
+    """Read the requirement graph by its build's status.
 
-    A graph that is not built is requested; the call waits for the build it
-    started or found running at most ``STORED_INDEX_LOAD_WAIT_SECONDS``, then
-    answers ``None`` while the build runs on. A Language Server's sidecar
-    answers at once with the server's own graph.
+    A graph that is ready or not built, whose build is queued behind the
+    stored-index load, or whose transient failure is past its cooldown, is read
+    through the two-step: the read requests a build when none is queued or
+    running, and waits for it at most ``STORED_INDEX_LOAD_WAIT_SECONDS`` while
+    the build runs on. A build already running or queued behind another build,
+    and a failure inside its cooldown or a permanent one, are answered at once
+    without reading the graph. A Language Server's sidecar reads ``building``
+    while the server initialises and answers at once with the server's own
+    graph once it has.
 
     Args:
-        ctx: Workspace context exposing ``get_req_graph_or_none(timeout)``.
+        ctx: Workspace context exposing ``get_req_graph_status()`` and
+            ``get_req_graph_or_none(timeout)``.
+
+    Returns:
+        ``(graph, status)``: the graph, or ``None`` when it is not ready, and the
+        graph's status read after the read, which a not-ready answer is typed
+        from (:func:`req_graph_unavailable`).
+    """
+    from ivy_lsp.mcp.server import reads_within_build_wait
+
+    status = ctx.get_req_graph_status()
+    if not reads_within_build_wait(status):
+        return None, status
+    graph = await _read_within_build_wait(ctx.get_req_graph_or_none)
+    return graph, ctx.get_req_graph_status()
+
+
+async def get_req_graph_within_build_wait(ctx: Any) -> Any | None:
+    """Return the requirement graph by its build's status, as :func:`read_req_graph` reads it.
+
+    For a reader whose answer does not depend on why the graph is missing.
+
+    Args:
+        ctx: Workspace context exposing ``get_req_graph_status()`` and
+            ``get_req_graph_or_none(timeout)``.
 
     Returns:
         The requirement graph, or ``None`` when it is not ready.
     """
-    return await _read_within_build_wait(ctx.get_req_graph_or_none)
+    graph, _ = await read_req_graph(ctx)
+    return graph
+
+
+def graph_still_building(status: dict) -> bool:
+    """Whether a requirement graph's status says waiting can help: not built, queued or building."""
+    return status.get("state") in ("not_built", "queued", "building")
+
+
+def req_graph_state(status: dict) -> str:
+    """Name a requirement graph's build state in a few words, for a not-ready answer.
+
+    Args:
+        status: The graph's status, as :func:`read_req_graph` returned it.
+
+    Returns:
+        ``still building``, ``queued, waiting for <what>``, ``not built yet``,
+        ``build failed: <error>``, or ``unavailable`` for a status that reads
+        ready with no graph handed back.
+    """
+    state = status.get("state")
+    if state == "building":
+        return "still building"
+    if state == "queued":
+        return f"queued, waiting for {queued_waiting_for(status)}"
+    if state == "not_built":
+        return "not built yet"
+    if state == "failed":
+        return f"build failed: {status.get('error', 'unknown')}"
+    return "unavailable"
+
+
+def req_graph_unavailable(status: dict, tool: str, unread: str) -> dict:
+    """Build a graph reader's not-ready answer, typed from the graph's build status.
+
+    The model path's two reasons, as :func:`model_unavailable_response` gives
+    them: a graph not built, queued or building is INCOMPLETE
+    ``still_computing``; a failed build is ERROR ``model_not_ready``, with its
+    error and the retry time or that the failure is permanent. A status that
+    reads ready with no graph handed back is ERROR ``model_not_ready`` as well:
+    no build is in flight, so waiting cannot help. No answer advises
+    ``ivy_index``, which changes neither a running build nor a failed one.
+
+    Args:
+        status: The graph's status, as :func:`read_req_graph` returned it.
+        tool: Bare tool name, recorded on the outcome envelope.
+        unread: The reader's own sentence saying what it did not do.
+
+    Returns:
+        The error payload, carrying an ``outcome`` block.
+    """
+    state = status.get("state")
+    if graph_still_building(status):
+        if state == "building":
+            sentence = "The requirement graph is still building."
+        elif state == "queued":
+            sentence = (
+                "The requirement graph's build is queued, waiting for "
+                f"{queued_waiting_for(status)}."
+            )
+        else:
+            sentence = (
+                "The requirement graph is not built yet; its build was requested."
+            )
+        return _typed(
+            error_response(f"{sentence} {unread} Try again shortly."),
+            tool,
+            _outcome.INCOMPLETE,
+            "still_computing",
+        )
+    if state == "failed":
+        if status.get("permanent"):
+            advice = "The failure is permanent."
+        else:
+            advice = f"Retry in {status.get('retry_in_seconds', '?')}s."
+        return _typed(
+            error_response(
+                "The requirement graph's build failed: "
+                f"{status.get('error', 'unknown')}. {unread} {advice}"
+            ),
+            tool,
+            _outcome.ERROR,
+            "model_not_ready",
+        )
+    return _typed(
+        error_response(f"The requirement graph is unavailable. {unread}"),
+        tool,
+        _outcome.ERROR,
+        "model_not_ready",
+    )
 
 
 async def get_model_if_ready(ctx: Any) -> Any | None:
     """Get the semantic model if available, else ``None`` (no error response).
 
-    A model that is not built is requested and waited for at most the bound, as
-    in :func:`get_model_or_error`.
+    A model that is not built, or whose transient failure is past its cooldown,
+    is requested and waited for at most the bound, as in
+    :func:`get_model_or_error`.
     """
+    from ivy_lsp.mcp.server import failure_past_its_cooldown
+
     status = ctx.get_model_status()
-    if status.get("state") not in ("ready", "not_built"):
+    if status.get("state") not in (
+        "ready",
+        "not_built",
+    ) and not failure_past_its_cooldown(status):
         return None
     return await _read_within_build_wait(ctx.get_model_or_none)
 
@@ -789,9 +912,12 @@ async def read_scope(
     A path placed and named as a test that holds no test scope is refused
     rather than read as one file: one file of a test answers a narrower
     question than the test does, and nothing in the counts would say so. The
-    refusal is ERROR ``no_test_scope`` and names its cause -- no requirement
-    graph, a graph that holds no test scopes at all (the MCP process's fallback
-    graph has no ``get_test_scope``), or a graph that does not hold this test.
+    refusal is ERROR ``no_test_scope`` and names its cause -- a graph that holds
+    no test scopes at all (the MCP process's fallback graph has no
+    ``get_test_scope``), or a graph that does not hold this test. While there is
+    no graph to read, the answer is the graph's own not-ready one
+    (:func:`req_graph_unavailable`): INCOMPLETE ``still_computing`` while it
+    builds, ERROR ``model_not_ready`` once its build failed.
 
     This used to be two parameters, ``test_file`` and ``relative_path``, with the
     former documented as winning when both were set. That precedence was real for
@@ -805,7 +931,8 @@ async def read_scope(
         relative_path: The path to read, relative to the workspace root, or
             None for the whole model.
         ctx: A tool context with ``root``, ``validate_path``,
-            ``get_req_graph_or_none`` and ``find_ivy_files``.
+            ``get_req_graph_status``, ``get_req_graph_or_none`` and
+            ``find_ivy_files``.
         tool: The calling tool's bare name, for the refusal's outcome.
 
     Returns:
@@ -815,7 +942,8 @@ async def read_scope(
         ``files`` the count of what was read -- the test scope's files, 1 for
         one file, the discovered ``.ivy`` files beneath a directory or in the
         whole model. Or an ``error_response`` dict: a path that fails
-        validation, or the refusal, which carries its outcome.
+        validation, the refusal, or the graph's not-ready answer, the last two
+        carrying their outcome.
     """
     if not relative_path:
         discovered = tuple(path for _, path in _discovered_honouring_exclude_paths(ctx))
@@ -837,7 +965,7 @@ async def read_scope(
             beneath,
         )
 
-    graph = await get_req_graph_within_build_wait(ctx)
+    graph, graph_status = await read_req_graph(ctx)
     get_test_scope = getattr(graph, "get_test_scope", None)
     scope = get_test_scope(abs_path) if get_test_scope is not None else None
     if scope is not None:
@@ -851,6 +979,13 @@ async def read_scope(
     from ivy_lsp.core.indexer.scope_manager import placed_as_test_in_workspace
 
     if placed_as_test_in_workspace(ctx.root, abs_path):
+        if graph is None:
+            return req_graph_unavailable(
+                graph_status,
+                tool,
+                f"The test scope of {relative_path}, which is placed and named as "
+                "a test, could not be read, and it is not read as one file.",
+            )
         return _no_test_scope(tool, relative_path, _missing_test_scope_cause(graph))
 
     return ScopeRead(
@@ -889,13 +1024,11 @@ def _missing_test_scope_cause(graph: Any) -> str:
     """Name why a requirement graph holds no test scope for a placed test.
 
     Args:
-        graph: What the context's requirement graph read returned.
+        graph: The requirement graph the context's read returned.
 
     Returns:
-        One of the three causes, in words.
+        One of the two causes, in words.
     """
-    if graph is None:
-        return "this process has no requirement graph"
     list_test_files = getattr(graph, "list_test_files", None)
     if not hasattr(graph, "get_test_scope") or not (
         callable(list_test_files) and list_test_files()

@@ -192,7 +192,16 @@ class TestNoRequirementGraph:
     @pytest.mark.parametrize("graph", [None, object()], ids=["none", "no_scope_layer"])
     async def test_the_mode_refuses_model_not_ready(self, tmp_path: Path, graph: Any):
         root, _ = _workspace(tmp_path)
-        data = await _scope(_context(root, graph), _rel("stack_two"))
+        ctx = _context(root, graph)
+        if graph is None:
+            # No graph because its build failed; a build still running answers
+            # INCOMPLETE instead (test_graph_build_status.py).
+            ctx.get_req_graph_status = lambda: {
+                "state": "failed",
+                "error": "boom",
+                "retry_in_seconds": 12,
+            }
+        data = await _scope(ctx, _rel("stack_two"))
         assert data["success"] is False
         assert data["outcome"]["tool"] == "ivy_analysis"
         assert data["outcome"]["status"] == oc.ERROR

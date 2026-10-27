@@ -27,8 +27,9 @@ from ivy_lsp.mcp.tools._helpers import (
     _typed,
     existing_protocol_dir_or_error,
     files_honouring_exclude_paths,
-    get_req_graph_within_build_wait,
     mark_includes_unchecked,
+    read_req_graph,
+    req_graph_unavailable,
     root_relative,
     validated_path_or_error,
 )
@@ -279,15 +280,20 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             "abs_path": abs_path,
         }
 
-        req_graph = await get_req_graph_within_build_wait(ctx)
+        req_graph, graph_status = await read_req_graph(ctx)
         if req_graph is None or not hasattr(req_graph, "get_tests_for_file"):
             # With no requirement graph nothing was looked up, and an empty
             # endpoint_mirrors would claim that no test scope holds the path.
-            # The graph is missing while it builds, after a failed build, and
-            # after a build that extracted nothing; ivy_search refuses the same
-            # state with the same reason.
-            return _tc.finish(
-                _typed(
+            # A missing graph is answered from its status, as ivy_search's is;
+            # a graph with no test-scope layer cannot be asked either.
+            if req_graph is None:
+                refusal = req_graph_unavailable(
+                    graph_status,
+                    "ivy_analysis",
+                    "No test scope was looked up -- this is not an empty result.",
+                )
+            else:
+                refusal = _typed(
                     error_response(
                         "The requirement graph is unavailable (still building, "
                         "on retry cooldown, failed, or built from files with "
@@ -299,7 +305,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                     _outcome.ERROR,
                     "model_not_ready",
                 )
-            )
+            return _tc.finish(refusal)
 
         tests = sorted(req_graph.get_tests_for_file(abs_path))
         result["endpoint_mirrors"] = [os.path.relpath(t, ctx.root) for t in tests]

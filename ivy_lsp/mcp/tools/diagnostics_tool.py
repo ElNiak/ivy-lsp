@@ -14,8 +14,10 @@ from ivy_lsp.core.patterns import ACTION_RE, EXPORT_RE, MONITOR_RE
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
-    get_req_graph_within_build_wait,
+    graph_still_building,
     mark_includes_unchecked,
+    read_req_graph,
+    req_graph_state,
     validated_path_or_error,
     workspace_members,
 )
@@ -282,8 +284,23 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
         # 4. Coverage hints
         if layers is None or "coverage" in layers:
             try:
-                graph = await get_req_graph_within_build_wait(ctx)
-                if graph is not None:
+                graph, graph_status = await read_req_graph(ctx)
+                if graph is None:
+                    # Named as the semantic layer names a model not ready, so the
+                    # reply reads partial rather than as a file with no hints.
+                    advice = (
+                        " Retry shortly." if graph_still_building(graph_status) else ""
+                    )
+                    layer_errors.append(
+                        {
+                            "layer": "coverage",
+                            "error": (
+                                f"Requirement graph {req_graph_state(graph_status)}; "
+                                f"coverage hints were not computed.{advice}"
+                            ),
+                        }
+                    )
+                else:
                     from ivy_lsp.core.coverage_hints import compute_coverage_hints
 
                     for hint in compute_coverage_hints(graph, abs_path):

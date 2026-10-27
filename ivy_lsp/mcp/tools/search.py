@@ -36,13 +36,12 @@ from typing import Annotated, Any, Dict, List
 
 from pydantic import Field
 
-from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
-    _typed,
-    get_req_graph_within_build_wait,
     infer_protocol_from_path,
     one_based_line,
+    read_req_graph,
+    req_graph_unavailable,
 )
 
 logger = logging.getLogger(__name__)
@@ -211,33 +210,24 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
                 "limit returns nothing while the corpus is perfectly readable."
             )
 
-        graph = await get_req_graph_within_build_wait(ctx)
+        graph, graph_status = await read_req_graph(ctx)
         if graph is None:
             # Not an empty corpus. The graph is missing while it builds, while
             # a failed build is on cooldown, or when it failed permanently --
             # and "found nothing" would be indistinguishable from "could not
             # look", the distinction _extraction_tiers returns None to keep.
             #
-            # Typed here rather than left to the floor, which stamps an
-            # unstamped falsy payload ERROR/internal_error -- a crash-shaped
-            # reason for a graph that is merely unbuilt. model_not_ready is the
-            # reason the contract defines for this state. The status stays
-            # ERROR: None collapses building, cooldown and permanent failure,
-            # so INCOMPLETE/still_computing would promise that waiting helps,
-            # which is false for a permanent failure. Separating those three
-            # needs a graph-status accessor on ToolContext; LazyAsyncBuilder
-            # already exposes get_status(), so only the wiring is missing.
-            return _typed(
-                error_response(
-                    "The model corpus could not be read: the requirement graph "
-                    "is unavailable (still building, on retry cooldown, or "
-                    "failed). No search was performed -- this is not an empty "
-                    "result. Retry shortly, or run ivy_index if the workspace "
-                    "is unindexed."
-                ),
+            # Typed from the graph's own status rather than left to the floor,
+            # which stamps an unstamped falsy payload ERROR/internal_error -- a
+            # crash-shaped reason for a graph that is merely unbuilt. A build
+            # still running is INCOMPLETE/still_computing, since waiting helps;
+            # a failed one is ERROR/model_not_ready, with its error and whether
+            # it will be retried.
+            return req_graph_unavailable(
+                graph_status,
                 "ivy_search",
-                _outcome.ERROR,
-                "model_not_ready",
+                "No search was performed: the model corpus could not be read -- "
+                "this is not an empty result.",
             )
 
         records = build_corpus(graph, ctx.root)

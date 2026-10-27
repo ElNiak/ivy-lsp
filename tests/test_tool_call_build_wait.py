@@ -4,10 +4,10 @@ After the stored-index load, as during it, a tool call that needs the semantic m
 requirement graph and finds it not built requests the build, waits for it at most
 ``server.STORED_INDEX_LOAD_WAIT_SECONDS``, then answers not ready while the build runs on: the
 model through ``model_unavailable_response`` (INCOMPLETE ``still_computing``), the graph through
-each reader's own not-ready answer. A model reader that finds the build running is answered at
-once; a graph reader that finds one running waits on it up to the bound. The pre-warm is not
-bounded (``test_mcp_prewarm_sentinels.py``). A Language Server's sidecar answers at once with the
-server's own model and graph.
+each reader's own not-ready answer. A model or graph reader that finds the build running is
+answered at once. The pre-warm is not bounded (``test_mcp_prewarm_sentinels.py``). A Language
+Server's sidecar, once the server has initialised, answers at once with the server's own model
+and graph.
 
 The tests shorten the bound and gate the builds, so nothing waits real minutes. The graph
 helper is imported inside each test that calls it.
@@ -248,7 +248,7 @@ def test_after_the_load_the_graph_starter_gets_none_within_the_bound(
     _lands(state, gated, "graph")
 
 
-def test_a_graph_reader_that_finds_the_build_running_waits_at_most_the_bound(
+def test_a_graph_reader_that_finds_the_build_running_is_told_so_at_once(
     make_state, slow_load, gated, monkeypatch
 ):
     from ivy_lsp.mcp.tools._helpers import get_req_graph_within_build_wait
@@ -261,7 +261,7 @@ def test_a_graph_reader_that_finds_the_build_running_waits_at_most_the_bound(
     graph, took = _timed(get_req_graph_within_build_wait(ctx))
 
     assert graph is None
-    assert _BOUND * 0.8 <= took < _LATE, took
+    assert took < 0.2, took
     _lands(state, gated, "graph")
 
 
@@ -356,6 +356,7 @@ def test_a_sidecar_context_answers_at_once_with_the_servers_model_and_graph(tmp_
     lsp_server = MagicMock()
     lsp_server._workspace_context = None
     lsp_server._semantic_model = model
+    lsp_server._initializing = False
     lsp_server._indexer._workspace_root = str(tmp_path)
     lsp_server._indexer.requirement_graph = graph
     ctx = ToolContext.from_lsp_server(lsp_server)
