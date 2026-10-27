@@ -691,6 +691,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A file on an include cycle that leads back to itself is parsed once, as itself. Ivy skips an
+  include only when its bare name is already in an `included` set on the parse stack, and the
+  file being parsed is never there, so when one of its includes reached it again Ivy spliced a
+  second copy of it into its own parse; the parse wrapper silenced the redefinitions that
+  followed, and each of the file's own symbols and requirements was stored twice (bgp's
+  `bgp_shims/bgp_shim.ivy` held 364 symbol rows and 40 requirements for 182 and 20). The
+  wrapper's include handler now refuses an include whose real path is the file being parsed and
+  answers it with an empty nested parse, as Ivy treats a module that a test includes, so each
+  such file stores its own rows once; a same-named file elsewhere is still included. Read once,
+  `quic_stack/quic_packet.ivy` no longer stores the rows of the standard library's
+  `vector[tls.extension]` expansion, which the second copy had placed in the file and Ivy places
+  in `collections.ivy`. `CONTEXT.md` gains **Include cycle**. The stored-index format moves to
+  11, so a stored index built before reads `stale_major` and is rebuilt whole.
 - A server's workspace files follow the disk. A `.ivy` file created after a server's start
   was no workspace file until a Re-index, an `ivy_index` build or a restart, so its coverage
   reading answered a vacuous `analysed 0 of 0`, its semantic layer passed silently, and an
