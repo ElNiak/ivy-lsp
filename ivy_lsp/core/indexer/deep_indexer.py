@@ -243,9 +243,11 @@ class DeepIndexMixin(_DeepIndexBase):
             if result is not None and result.success and result.ast is not None:
                 ast_symbols = ast_to_symbols(result.ast, test_file, source)
                 self._upgrade_file_symbols(test_file, ast_symbols, result)
-                # Remove Phase 1 light requirements before adding Phase 2 full
-                self._requirement_graph.remove_file(test_file)
-                self._extract_file_requirements(test_file, result, source)
+                # The Phase 2 full requirements replace the Phase 1 light ones
+                # in one hold of the graph's lock; a failed extraction leaves
+                # the file with none.
+                if not self._extract_file_requirements(test_file, result, source):
+                    self._requirement_graph.remove_file(test_file)
                 self._extract_file_exports_imports(test_file, result, source)
                 # Inline T1+T2 if pipeline is available.  Each tier is wrapped
                 # individually so a failure in one does not prevent the other
@@ -353,15 +355,20 @@ class DeepIndexMixin(_DeepIndexBase):
                 # ship empty/None, matching what serial does when
                 # _extract_file_requirements's try/except swallows a
                 # failure: the file's old nodes are removed and nothing
-                # new is added.
+                # new is added. The new rows replace the old in one hold of
+                # the graph's lock; a row that cannot be read leaves none.
                 try:
-                    self._requirement_graph.remove_file(filepath)
-                    reqs = [
-                        RequirementNode.from_dict(d) for d in worker_result.requirements
-                    ]
-                    self._requirement_graph.add_file_requirements(
-                        filepath, reqs, worker_result.writes
-                    )
+                    try:
+                        reqs = [
+                            RequirementNode.from_dict(d)
+                            for d in worker_result.requirements
+                        ]
+                        self._requirement_graph.add_file_requirements(
+                            filepath, reqs, worker_result.writes
+                        )
+                    except Exception:
+                        self._requirement_graph.remove_file(filepath)
+                        raise
                     if worker_result.exports is not None:
                         info = ExportImportInfo.from_dict(worker_result.exports)
                         with self._exports_lock:

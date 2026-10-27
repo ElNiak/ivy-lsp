@@ -1039,6 +1039,26 @@ class RequirementGraph:
             self._rebuild_adjacency()
             self._version += 1
 
+    def rewire(self, known_vars: Mapping[str, Set[str]], include_graph: Any) -> None:
+        """Rebuild the READS, DEPENDS_ON and PROPAGATED_FROM edges in one lock hold.
+
+        A reader that takes the graph's lock (a query or :meth:`snapshot`)
+        sees every one of these edges as they were before the call or as they
+        are after it, never the graph between the clear and the refill. Call
+        after the nodes are populated.
+
+        Args:
+            known_vars: Each protocol's state variables' qualified names
+                (:meth:`wire_state_var_edges`).
+            include_graph: The include graph the PROPAGATED_FROM edges follow
+                (:meth:`wire_propagation_edges`).
+        """
+        with self._lock:
+            self.clear_wiring_edges()
+            self.wire_state_var_edges(known_vars)
+            self.wire_dependency_edges()
+            self.wire_propagation_edges(include_graph)
+
     def populate_actions_from_symbols(self, symbols: List[Any]) -> None:
         """Create ActionNodes from symbol table entries.
 
@@ -1248,6 +1268,21 @@ class RequirementGraph:
         """Return outgoing edges for the given node (copy of internal list)."""
         with self._lock:
             return list(self._outgoing.get(node_id, []))
+
+    def get_incoming_edges(self, node_id: str) -> List[Tuple[EdgeType, str]]:
+        """Return the edges into the given node, each with its source (a copy).
+
+        Read under the graph's lock, so a re-wire in progress on another
+        thread (:meth:`rewire`) is waited for, not seen half done.
+
+        Args:
+            node_id: The node the edges reach.
+
+        Returns:
+            Each incoming edge's type and source node id.
+        """
+        with self._lock:
+            return list(self._incoming.get(node_id, []))
 
     @property
     def outgoing(self) -> Dict[str, List[Tuple[EdgeType, str]]]:

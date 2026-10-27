@@ -13,7 +13,7 @@ import threading
 from collections import defaultdict
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, FrozenSet, List, Optional, Set
+from typing import Dict, FrozenSet, Iterable, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 
@@ -158,3 +158,18 @@ class MirrorRegistry:
             self._mirrors.clear()
             self._by_entry_file.clear()
             self._file_to_mirrors.clear()
+
+    def replace_all(self, mirrors: Iterable[Mirror]) -> None:
+        """Make *mirrors* the registry's only mirrors, in one hold of its lock.
+
+        A reader sees the mirrors from before the call or the new set, never
+        the registry empty between the two.
+
+        Args:
+            mirrors: The mirrors to register, in order; a later one with an
+                id already given replaces the earlier, as :meth:`register` does.
+        """
+        with self._lock:
+            self.clear()
+            for mirror in mirrors:
+                self.register(mirror)

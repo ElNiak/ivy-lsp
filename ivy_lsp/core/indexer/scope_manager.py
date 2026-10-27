@@ -685,8 +685,15 @@ class ScopeManagerMixin(_ScopeManagerBase):
 
     def _extract_file_requirements(
         self, filepath: str, result: Any, source: str
-    ) -> None:
-        """Extract requirements from a single file and add to the graph."""
+    ) -> bool:
+        """Extract requirements from a single file and put them in the graph.
+
+        The file's new rows replace its old ones in one hold of the graph's
+        lock. A failed extraction leaves the old rows in place.
+
+        Returns:
+            Whether the new rows replaced the old.
+        """
         try:
             ast = result.ast if (result.success and result.ast is not None) else None
             reqs, writes = extract_requirements(source, filepath, ast=ast)
@@ -695,6 +702,8 @@ class ScopeManagerMixin(_ScopeManagerBase):
             logger.warning(
                 "Requirement extraction failed for %s", filepath, exc_info=True
             )
+            return False
+        return True
 
     def _extract_file_exports_imports(
         self, filepath: str, result: Any, source: str
@@ -716,7 +725,11 @@ class ScopeManagerMixin(_ScopeManagerBase):
 
     @timed_calls("wire_requirement_graph", phase="graph", channel="index")
     def _wire_requirement_graph(self) -> None:
-        """Wire requirement graph: populate nodes, wire edges."""
+        """Wire requirement graph: populate nodes, then rebuild the wiring edges.
+
+        The READS, DEPENDS_ON and PROPAGATED_FROM edges are rebuilt in one hold
+        of the graph's lock (``rewire``), so a reader never sees them cleared.
+        """
         from lsprotocol.types import SymbolKind
 
         all_symbols = self._symbol_table.all_symbols()
@@ -740,15 +753,9 @@ class ScopeManagerMixin(_ScopeManagerBase):
         # Populate StateVarNodes
         graph.populate_state_vars(known_vars, all_symbols)
 
-        # Clear stale wiring edges before re-wiring
-        graph.clear_wiring_edges()
-
-        # Wire edges
-        graph.wire_state_var_edges(known_vars)
-        self._requirement_graph.wire_dependency_edges()
-
-        # Wire cross-file propagation edges
-        self._requirement_graph.wire_propagation_edges(self._include_graph)
+        # Clear the stale wiring edges and wire them again, cross-file
+        # propagation included, in one hold of the graph's lock
+        graph.rewire(known_vars, self._include_graph)
 
     def _load_requirement_manifests(self) -> None:
         """Load RFC requirement manifests from the workspace and add to the graph."""
@@ -810,7 +817,9 @@ class ScopeManagerMixin(_ScopeManagerBase):
         entry point, and an unplaced file with export lines of its own is a
         verification harness. Placement is read on the file's path relative
         to its protocol directory; a file under no protocol directory is read
-        relative to the workspace root. Each scope also gets a mirror.
+        relative to the workspace root. Each scope also gets a mirror; the
+        mirrors are built first and replace the registry's in one hold of its
+        lock, so a reader never sees the registry empty.
 
         Args:
             dirty_files: If provided, only invalidate mirror-scope cache
@@ -818,7 +827,7 @@ class ScopeManagerMixin(_ScopeManagerBase):
                 test scopes. If None, clear the entire cache (full rebuild).
         """
         real_protocol_dirs = real_protocol_directories(self._workspace_root)
-        self._mirror_registry.clear()
+        mirrors: List[Mirror] = []
         with self._exports_lock:
             export_rows = dict(self._file_export_imports)
         for filepath, info in export_rows.items():
@@ -861,7 +870,8 @@ class ScopeManagerMixin(_ScopeManagerBase):
                 imported_actions=frozenset(all_imports),
                 role=role,
             )
-            self._mirror_registry.register(mirror)
+            mirrors.append(mirror)
+        self._mirror_registry.replace_all(mirrors)
 
         # Selective or full cache invalidation
         if dirty_files is not None:
