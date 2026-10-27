@@ -84,7 +84,7 @@ _VERIFY_PROTOCOL_FIELD = (
     "and warnings say so."
 )
 
-# Ticket 42 R1: the whole registered description of ivy_visualize (635 chars).
+# Ticket 42 R1: the whole registered description of ivy_visualize (614 chars).
 _VISUALIZE_DESCRIPTION = """Visualizes Ivy model structure: dependency graphs, state machines, layers, and action summaries.
 
 Modes (each result also carries mode and scopeInfo):
@@ -94,7 +94,30 @@ Modes (each result also carries mode and scopeInfo):
 - summary: per-action requirement and state-variable counts → {rows, totals}
 - requirements: per-action monitors, paged → {actions, pagination}
 
-Run ivy_index first. For RFC coverage stats (not per-action), use ivy_coverage mode=stats instead."""
+For RFC coverage stats (not per-action), use ivy_coverage mode=stats instead."""
+
+# What each tool that once advised running ivy_index first says instead.
+_INDEX_ADVICE_SENTENCES = {
+    "ivy_analysis": (
+        "A .ivy file added since the server started resolves once ivy_index has run."
+    ),
+    "ivy_index": (
+        "Builds or checks a protocol's stored index (.ivy-index/); it never reloads "
+        "a Language Server's model."
+    ),
+    "ivy_diagnostics": (
+        "IMPORTANT: full mode's semantic and coverage layers read the semantic model "
+        "and the requirement graph; structural mode works without them."
+    ),
+    "ivy_coverage": (
+        "Requirements come from the protocol directory's saved manifests "
+        "(ivy_manifest mode=info)."
+    ),
+    "ivy_extract_requirements": (
+        "It writes nothing: save a manifest's YAML in the protocol directory for "
+        "ivy_coverage to read it."
+    ),
+}
 
 _VISUALIZE_MODES = (
     "dependencies",
@@ -575,7 +598,7 @@ class TestVerbatimTexts:
     async def test_ivy_visualize_description_is_ticket_42s_text(self, app):
         tool = await _tool(app, "ivy_visualize")
         assert tool.description == _VISUALIZE_DESCRIPTION
-        assert len(tool.description) == 635
+        assert len(tool.description) == 614
 
     @pytest.mark.asyncio
     async def test_ivy_index_no_longer_advertises_fast_as_a_fallback(self, app):
@@ -597,6 +620,29 @@ class TestVerbatimTexts:
             "ivy_index rewrites a protocol's stored index; it never reloads a Language "
             "Server's model."
         ) in tool.description
+
+    @pytest.mark.asyncio
+    async def test_descriptions_advise_ivy_index_only_where_it_changes_the_next_read(
+        self, app
+    ):
+        """No registered text makes ivy_index a prerequisite of another tool.
+
+        Running ivy_index changes nothing those tools read next, so each one that
+        carried the advice says instead what is true: what ivy_index builds, the one
+        case in which it changes a later read, and where coverage's requirements
+        come from.
+        """
+        tools = {t.name: t for t in await app.list_tools()}
+        for tool in tools.values():
+            texts = [tool.description or ""] + [
+                schema.get("description", "")
+                for schema in tool.inputSchema["properties"].values()
+            ]
+            for text in texts:
+                assert "ivy_index first" not in text, tool.name
+                assert "Run before ivy_coverage" not in text, tool.name
+        for name, sentence in _INDEX_ADVICE_SENTENCES.items():
+            assert sentence in tools[name].description, name
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("tool_name", _CUT_TOOLS)

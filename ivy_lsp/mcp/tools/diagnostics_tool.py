@@ -93,7 +93,7 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
 
         For fast feedback during editing, use structural. For pre-commit checks, use full. Use dashboard to see overall verification progress.
 
-        IMPORTANT: full mode requires the semantic model (ivy_index first). structural mode works without it.
+        IMPORTANT: full mode's semantic and coverage layers read the semantic model and the requirement graph; structural mode works without them.
         """
         logger.debug(
             "[ivy_diagnostics] workspace=%s, args=%r",

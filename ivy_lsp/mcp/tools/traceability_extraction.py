@@ -198,7 +198,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
         - structured: parsed requirement objects -> {requirements: [{id, keyword, text, section, level}], count, total, by_level}
         - manifest: YAML manifest ready for traceability tools -> {yaml: str, rfc_name, requirement_count}
 
-        Use before ivy_coverage to populate requirement manifests. Provide rfc_text directly or use rfc_source to fetch automatically.
+        It writes nothing: save a manifest's YAML in the protocol directory for ivy_coverage to read it. Provide rfc_text directly or use rfc_source to fetch automatically.
 
         Args:
             rfc_text: Raw RFC text to parse for normative requirements.

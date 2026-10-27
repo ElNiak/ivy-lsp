@@ -289,7 +289,7 @@ def register_visualization_tools(mcp: Any, ctx: Any) -> None:
         - summary: per-action requirement and state-variable counts → {rows, totals}
         - requirements: per-action monitors, paged → {actions, pagination}
 
-        Run ivy_index first. For RFC coverage stats (not per-action), use ivy_coverage mode=stats instead.
+        For RFC coverage stats (not per-action), use ivy_coverage mode=stats instead.
         """
         _tc = ToolTraceContext(
             "ivy_visualize",

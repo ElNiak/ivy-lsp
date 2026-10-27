@@ -1411,7 +1411,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         - gaps: unguarded state vars, uncovered requirements, orphan annotations -> {unguardedStateVars, uncoveredRfcRequirements, orphanRequirements, scope_reading, analysed}
         - diff: delta against last stats baseline -> {delta_percent, delta_direction, new_gaps, recovered, baseline_scope_reading, current_scope_reading, analysed}
 
-        analysed.files < analysed.of (a Language Server still analysing) answers INCOMPLETE still_computing over the analysed files only. ivy_index rewrites a protocol's stored index; it never reloads a Language Server's model. Use ivy_extract_requirements to load manifests before first matrix/stats run.
+        analysed.files < analysed.of (a Language Server still analysing) answers INCOMPLETE still_computing over the analysed files only. ivy_index rewrites a protocol's stored index; it never reloads a Language Server's model. Requirements come from the protocol directory's saved manifests (ivy_manifest mode=info).
 
         IMPORTANT: point relative_path at a test entry point for NCT-aligned results -- a test is read as its test scope, the scope the methodology is defined over. A placed test with no test scope is refused, ERROR no_test_scope. scope_reading {path, read_as, files} names the reading: read_as test_scope, directory, file, or whole_model when no path is given; diff warns when its two readings differ.
 

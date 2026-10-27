@@ -562,7 +562,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         - includes: include dependency graph → {file, includes, included_by, transitive_includes} (single-file) or {total_files, entry_points, most_included} (summary)
         - scope: a file's test scope, or the tests that hold it → {file, test_scope, endpoint_mirrors, endpoint_mirror_count, mirror_roles, partition, collision_report}; test_scope is {path, kind} and tester_role, include_closure, include_closure_size, exported_actions and imported_actions appear only for a file with its own test scope; a stack file gets its tests' roles in mirror_roles, test_scope null
 
-        Run ivy_index first for accurate include resolution. For workspace-level
+        A .ivy file added since the server started resolves once ivy_index has run. For workspace-level
         collisions, use ivy_diagnostics mode=collisions.
         """
         if mode == "includes":
@@ -581,7 +581,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         status: bool = False,
         force: bool = False,
     ) -> dict:
-        """Builds or checks the offline .ivy-index/ for semantic model population.
+        """Builds or checks a protocol's stored index (.ivy-index/); it never reloads a Language Server's model.
 
         Returns, by path -- these differ, and none of them is a flat
         ``{protocol, files_indexed, duration_s, tier}``:
@@ -603,7 +603,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         hold (``unsaved_documents``, ``changed_on_disk``, each with a warning),
         which no rebuild of the index reaches.
 
-        Run before ivy_coverage, ivy_visualize, or ivy_diagnostics mode=full. Use status=True to check staleness without rebuilding.
+        Use status=True to check staleness without rebuilding.
 
         IMPORTANT: full index build takes 30s-5min.
 
