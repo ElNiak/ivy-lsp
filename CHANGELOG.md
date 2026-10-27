@@ -785,6 +785,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A compiler manager's shutdown no longer reports the compiles it kills itself as failures. It
+  marks every compile it holds, running or still queued, `cancelled` before any kill: a running
+  compile is delivered `cancelled` (its record reads "Compilation cancelled", never a `crashed`
+  "Compilation completed"), and a queued one never starts. A submission made after the shutdown
+  is delivered `cancelled` once, on a thread of its own, and starts no compile process, so none
+  compiles into the removed scratch directory any more (the `[Errno 2]` compile errors). A bulk
+  run that the server's shutdown cuts short counts those results `stale`, as it counts any
+  withdrawn result. A compile result already read from its process is still delivered as it
+  came, and never cached. A second shutdown kills and removes nothing and writes no "Could not
+  remove scratch dir" warning: it logs one INFO line naming its caller.
 - The lexer scan nests a dotted `export` or `import` where Ivy's parser does. It nested `export a.b`
   only under a Module row found by the path `a` from the root, so `import lower.send` under
   `instance lower : m(…)` stayed whole at its own scope, as did an export under an isolate, one whose
