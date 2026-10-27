@@ -24,6 +24,7 @@ import pytest
 
 from ivy_lsp.core.adapters.null_adapter import NullAstEnrichmentAdapter
 from ivy_lsp.core.adapters.protocols import CompileResult
+from ivy_lsp.core.analysis.requirement_graph import RequirementNode
 from ivy_lsp.core.analysis.test_scope import ExportImportInfo, ScopedRequirementModel
 from ivy_lsp.core.compilation.ir import ActionIR, CompiledModuleIR
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
@@ -34,9 +35,11 @@ from ivy_lsp.core.semantic.analysis_pipeline import AnalysisPipeline
 from ivy_lsp.core.semantic.model import SemanticModel
 from ivy_lsp.core.workspace.detection import WorkspaceLayer
 from ivy_lsp.infra.config import reset_config
+from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
 from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
 from ivy_lsp.lsp.ui.monitoring import handle_clear_cache, handle_reindex
 from ivy_lsp.lsp.ui.status import ServerStateTracker
+from ivy_lsp.mcp.model_builder import merge_stored_requirement_graphs
 
 WAIT = 10.0
 _TEST = "proto_tests/one_test.ivy"
@@ -368,22 +371,54 @@ class TestEveryRebuildKeepsATestsCompileFoundActions:
 
         assert ws.graph.node_id_for(ws.test, "ext:kept") in ws.graph.compile_found_ids()
 
-    def test_the_offline_loaders_graph_takes_them_over(self, ws):
+    def test_the_stored_starts_graph_takes_them_over(self, ws):
+        """A compile delivered before a stored start reaches the graph that start installs.
+
+        The start installs every protocol's stored graph merged into a new
+        model, one protocol included, so the stored row is read in the graph
+        the indexer holds rather than in the stored graph object.
+        """
         ws.deliver_compile(["ext:kept"])
+        stored_graph = ScopedRequirementModel()
+        stored_graph.add_requirement(
+            RequirementNode(
+                id=f"{_TEST}:4",
+                kind="require",
+                formula_text="true",
+                line=4,
+                col=0,
+                file=_TEST,
+                monitor_action="one_go",
+                mixin_kind="before",
+                extraction_tier="ast",
+            )
+        )
         stored = SimpleNamespace(
             index_dir=os.path.join(ws.root, ".ivy-index"),
+            manifest={
+                "version": INDEX_FORMAT_VERSION,
+                "default_parse_tier": "ast",
+                "tier1_available": True,
+            },
+            staleness=SimpleNamespace(status="fresh"),
             symbols={},
             includes=SimpleNamespace(to_edges=dict),
             exports={_TEST: ExportImportInfo(file=_TEST, exports=["one_go"])},
-            requirement_graph=ScopedRequirementModel(),
+            requirement_graph=stored_graph,
             semantic_model=None,
+        )
+        merge = merge_stored_requirement_graphs(
+            {"p": stored}, str(ws.ws), tier1_here=True
         )
 
         populate_from_offline_index(
-            SimpleNamespace(protocol_indexes={"p": stored}), ws.indexer
+            SimpleNamespace(protocol_indexes={"p": stored}),
+            ws.indexer,
+            requirement_graph=merge.graph,
         )
 
-        assert ws.graph is stored.requirement_graph
+        assert ws.graph is merge.graph
+        assert ws.test in {node.file for node in ws.graph.requirements.values()}
         assert ws.graph.node_id_for(ws.test, "ext:kept") in ws.graph.compile_found_ids()
 
 

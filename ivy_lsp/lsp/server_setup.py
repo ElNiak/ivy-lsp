@@ -516,8 +516,9 @@ class ServerSetupMixin(_SetupBase):
             index_start = time.time()
 
             ws_ctx = getattr(self, "_workspace_context", None)
-            if ws_ctx is not None and ws_ctx.has_index():
-                self._prepopulate_from_offline_index(ws_ctx)
+            stored_graph = self._stored_start_graph(ws_ctx, ws_root)
+            if stored_graph is not None:
+                self._prepopulate_from_offline_index(ws_ctx, stored_graph)
             else:
                 self._indexer.index_workspace()
 
@@ -609,7 +610,42 @@ class ServerSetupMixin(_SetupBase):
     # Offline index pre-population
     # ------------------------------------------------------------------
 
-    def _prepopulate_from_offline_index(self, ws_ctx) -> None:
+    def _stored_start_graph(self, ws_ctx, ws_root: str):
+        """Return the stored start's requirement graph, or None to scan instead.
+
+        The stored start is taken only once the background load of the stored
+        indexes has returned, and only when every protocol's stored graph
+        merges by the rule the stdio route reads them by. Nothing is filled
+        before this decision, so a start that cannot be taken whole leaves the
+        indexer as the workspace scan finds it. Each start that scans says why.
+
+        Args:
+            ws_ctx: The workspace context, or None.
+            ws_root: The workspace root the merged graph is rooted at.
+
+        Returns:
+            Every protocol's stored graph merged, or None.
+        """
+        from ivy_lsp.core.parsing.tiered_extractor import tier1_available
+        from ivy_lsp.mcp.model_builder import merge_stored_requirement_graphs
+
+        if ws_ctx is not None and not ws_ctx.indexes_loaded():
+            reason = "the stored indexes are still loading"
+        elif ws_ctx is None or not ws_ctx.has_index():
+            reason = "no stored index"
+        else:
+            merge = merge_stored_requirement_graphs(
+                ws_ctx.protocol_indexes, ws_root, tier1_available()
+            )
+            if merge.graph is not None:
+                return merge.graph
+            reason = "a protocol's stored graph cannot be used: " + ", ".join(
+                merge.skipped
+            )
+        logger.info("Stored start not taken (%s): scanning the workspace", reason)
+        return None
+
+    def _prepopulate_from_offline_index(self, ws_ctx, requirement_graph) -> None:
         """Replace the fast-scan phase with pre-built index data."""
         from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
 
@@ -617,6 +653,7 @@ class ServerSetupMixin(_SetupBase):
             workspace_context=ws_ctx,
             indexer=self._indexer,
             analysis_pipeline=getattr(self, "_analysis_pipeline", None),
+            requirement_graph=requirement_graph,
         )
         self._semantic_model_from_cache = model is not None
         if model is not None:

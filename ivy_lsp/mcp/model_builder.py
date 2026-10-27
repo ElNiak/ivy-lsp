@@ -12,7 +12,7 @@ import os
 import time
 from collections import Counter
 from dataclasses import replace
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple, Optional
 
 from ivy_lsp.core.analysis.requirement_extractor import extract_requirements
 from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
@@ -428,6 +428,82 @@ def _offline_graph_is_acceptable(
     return built_at_tier1 or not tier1_here
 
 
+class StoredGraphMerge(NamedTuple):
+    """Every protocol's stored requirement graph merged into one, or why not.
+
+    Attributes:
+        graph: The merged graph, or None when a protocol's stored graph is
+            missing or may not be reused (``skipped`` names each), or when no
+            protocol index was given.
+        used: The protocols whose stored graph was merged, in load order.
+        skipped: Each refused protocol as ``name(reason)``.
+    """
+
+    graph: Optional[Any]
+    used: list[str]
+    skipped: list[str]
+
+
+def merge_stored_requirement_graphs(
+    protocol_indexes: dict[str, Any], root: str, tier1_here: bool
+) -> StoredGraphMerge:
+    """Merge every protocol's stored requirement graph, all protocols or none.
+
+    The rule both routes read a stored graph by: the stdio process when it
+    builds its graph from the stored indexes, and a Language Server when it
+    starts from them. Each stored graph is first remapped, in place, to its
+    protocol's directory.
+
+    Args:
+        protocol_indexes: Protocol name -> loaded protocol index; a copy is
+            iterated, so a load still adding protocols changes nothing here.
+        root: The workspace root the merged graph is rooted at.
+        tier1_here: Whether this process can run Tier 1 itself
+            (``tier1_available()``), for :func:`_offline_graph_is_acceptable`.
+
+    Returns:
+        The merge, with the protocols used and skipped.
+    """
+    from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+    from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
+
+    # Merge every protocol, never just the first. Returning one
+    # protocol's graph as the workspace's made the other six
+    # invisible: their requirements answered "absent" exactly as a
+    # genuinely missing requirement does.
+    merged = ScopedRequirementModel(root)
+    used: list[str] = []
+    skipped: list[str] = []
+    for proto, idx in dict(protocol_indexes).items():
+        if idx.requirement_graph is None:
+            skipped.append(f"{proto}(no graph)")
+            continue
+        status = idx.staleness.status
+        if not _offline_graph_is_acceptable(idx.manifest, tier1_here, status):
+            reason = (
+                status
+                if status not in _ACCEPTABLE_STALENESS
+                else f"not a Tier 1 index of format {INDEX_FORMAT_VERSION}"
+            )
+            skipped.append(f"{proto}({reason})")
+            continue
+        # index_builder.py:224-225 stores relative file/id on every node;
+        # the live route always builds with abs_path. Remap so file-scoped
+        # queries (remove_file, get_all_requirements_in_file, ...) work
+        # identically whichever route the graph came from. Idempotent, so
+        # safe even if already remapped.
+        idx.requirement_graph.remap_paths(os.path.dirname(idx.index_dir))
+        merged.merge_from(idx.requirement_graph)
+        used.append(proto)
+
+    # All protocols or none. A graph missing whole protocols cannot be
+    # told apart from one whose requirements genuinely do not exist, so a
+    # silent partial is worse than building the graph another way.
+    if used and not skipped:
+        return StoredGraphMerge(merged, used, skipped)
+    return StoredGraphMerge(None, used, skipped)
+
+
 @timed_calls("build_requirement_graph", phase="graph", channel="mcp")
 def build_requirement_graph(
     root: str,
@@ -477,51 +553,22 @@ def build_requirement_graph(
     # Try offline index before doing the expensive build
     try:
         if workspace_context is not None and workspace_context.has_index():
-            from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
-
-            # Merge every protocol, never just the first. Returning one
-            # protocol's graph as the workspace's made the other six
-            # invisible: their requirements answered "absent" exactly as a
-            # genuinely missing requirement does.
-            merged = ScopedRequirementModel(root)
-            used: list[str] = []
-            skipped: list[str] = []
-            for proto, idx in workspace_context.protocol_indexes.items():
-                if idx.requirement_graph is None:
-                    skipped.append(f"{proto}(no graph)")
-                    continue
-                if not _offline_graph_is_acceptable(
-                    idx.manifest, tier1_here, idx.staleness.status
-                ):
-                    skipped.append(f"{proto}({idx.staleness.status})")
-                    continue
-                # index_builder.py:224-225 stores relative file/id on
-                # every node; the live route below always builds with
-                # abs_path. Mirror offline_index_loader.py:107 so
-                # file-scoped queries (remove_file,
-                # get_all_requirements_in_file, ...) work identically
-                # whether the graph came from this route or that one.
-                # Idempotent, so safe even if already remapped.
-                idx.requirement_graph.remap_paths(os.path.dirname(idx.index_dir))
-                merged.merge_from(idx.requirement_graph)
-                used.append(proto)
-
-            # All protocols or none. A graph missing whole protocols cannot be
-            # told apart from one whose requirements genuinely do not exist,
-            # so a silent partial is worse than the slower rebuild below.
-            if used and not skipped:
+            merge = merge_stored_requirement_graphs(
+                workspace_context.protocol_indexes, root, tier1_here
+            )
+            if merge.graph is not None:
                 logger.info(
                     "Loaded requirement graph from offline index: "
                     "%d requirements from %s",
-                    len(merged.requirements),
-                    ", ".join(used),
+                    len(merge.graph.requirements),
+                    ", ".join(merge.used),
                 )
-                return merged
-            if skipped:
+                return merge.graph
+            if merge.skipped:
                 logger.info(
                     "Offline requirement graphs incomplete, falling back to "
                     "full build (skipped: %s)",
-                    ", ".join(skipped),
+                    ", ".join(merge.skipped),
                 )
     except Exception:
         logger.warning(

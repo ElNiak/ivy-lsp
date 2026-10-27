@@ -2465,6 +2465,7 @@ class TestRowsFromAStoredIndexAreComparedWithTheDisk:
         """Start from a stored index holding one file's rows; return its path and pipeline."""
         import pickle
 
+        from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
         from ivy_lsp.infra.utils.hashing import file_sha256
         from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
 
@@ -2496,7 +2497,9 @@ class TestRowsFromAStoredIndexAreComparedWithTheDisk:
             semantic_model=pickle.loads(pickle.dumps(built)),
         )
         model = populate_from_offline_index(
-            SimpleNamespace(protocol_indexes={"p": stored}), MagicMock()
+            SimpleNamespace(protocol_indexes={"p": stored}),
+            MagicMock(),
+            requirement_graph=ScopedRequirementModel(),
         )
         assert _tags(model, path) == ["rfc9000:17.2"]
         return path, pipeline_over(model)

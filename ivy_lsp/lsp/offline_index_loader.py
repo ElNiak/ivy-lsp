@@ -74,17 +74,24 @@ def populate_from_offline_index(
     workspace_context: Any,
     indexer: Any,
     analysis_pipeline: Any = None,
+    *,
+    requirement_graph: Any,
 ) -> Optional[Any]:
     """Populate indexer from offline index artifacts.
 
     Mutates *indexer* in place (symbol table, include graph, exports,
     requirement graph). Returns the merged SemanticModel if one was
-    loaded, or None.
+    loaded, or None. Whether the stored indexes may be used at all is the
+    caller's decision, made before this call: the requirement graph it
+    installs is *requirement_graph*, every protocol's stored graph merged
+    (``merge_stored_requirement_graphs``), never one protocol's stored graph.
 
     Args:
         workspace_context: Object with a ``protocol_indexes`` mapping.
         indexer: Workspace indexer to populate in place.
         analysis_pipeline: Optional pipeline for marking cached files analyzed.
+        requirement_graph: The requirement graph the indexer takes, by one
+            ``replace_requirement_graph``.
 
     Returns:
         Merged SemanticModel if any protocol index carried one, else None.
@@ -153,9 +160,7 @@ def populate_from_offline_index(
             with indexer._exports_lock:
                 indexer._file_export_imports[abs_path] = patched
 
-        if proto_idx.requirement_graph is not None:
-            proto_idx.requirement_graph.remap_paths(protocol_dir)
-            indexer.replace_requirement_graph(proto_idx.requirement_graph)
+    indexer.replace_requirement_graph(requirement_graph)
 
     semantic_model: Any = None
     loaded_model_protocols = 0

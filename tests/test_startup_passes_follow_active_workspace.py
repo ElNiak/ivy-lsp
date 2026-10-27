@@ -27,7 +27,7 @@ from ivy_lsp.core.adapters.null_adapter import (
     NullAstEnrichmentAdapter,
     NullCompilerAdapter,
 )
-from ivy_lsp.core.analysis.test_scope import ExportImportInfo
+from ivy_lsp.core.analysis.test_scope import ExportImportInfo, ScopedRequirementModel
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
@@ -449,7 +449,9 @@ def test_the_offline_loader_computes_test_scopes_before_its_deep_index(
     )
 
     populate_from_offline_index(
-        SimpleNamespace(protocol_indexes={"apt": stored}), indexer
+        SimpleNamespace(protocol_indexes={"apt": stored}),
+        indexer,
+        requirement_graph=ScopedRequirementModel(),
     )
 
     assert started.wait(10), "the deep index never started"
@@ -734,7 +736,10 @@ def test_a_stored_index_start_marks_every_file_its_own_manifest_lists(tmp_path, 
     caplog.set_level(logging.INFO)
 
     populate_from_offline_index(
-        SimpleNamespace(protocol_indexes={"quic": stored}), MagicMock(), pipeline
+        SimpleNamespace(protocol_indexes={"quic": stored}),
+        MagicMock(),
+        pipeline,
+        requirement_graph=ScopedRequirementModel(),
     )
 
     assert pipeline.unanalysed_files([tagged, untagged], 1) == []
@@ -762,7 +767,10 @@ def test_a_stored_index_start_marks_no_file_of_its_foreign_files(tmp_path):
     pipeline = _pipeline()
 
     populate_from_offline_index(
-        SimpleNamespace(protocol_indexes={"apt": stored}), MagicMock(), pipeline
+        SimpleNamespace(protocol_indexes={"apt": stored}),
+        MagicMock(),
+        pipeline,
+        requirement_graph=ScopedRequirementModel(),
     )
 
     assert pipeline.unanalysed_files([own, foreign], 1) == [foreign]
@@ -783,7 +791,10 @@ def test_a_protocol_whose_stored_model_failed_to_merge_marks_nothing(tmp_path):
     pipeline = _pipeline()
 
     populate_from_offline_index(
-        SimpleNamespace(protocol_indexes=indexes), MagicMock(), pipeline
+        SimpleNamespace(protocol_indexes=indexes),
+        MagicMock(),
+        pipeline,
+        requirement_graph=ScopedRequirementModel(),
     )
 
     assert pipeline.unanalysed_files([quic_file, apt_file, apt_untagged], 1) == [

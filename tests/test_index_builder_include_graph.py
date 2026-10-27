@@ -26,12 +26,14 @@ import pytest
 from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
+from ivy_lsp.core.parsing.tiered_extractor import tier1_available
 from ivy_lsp.core.workspace.context import WorkspaceContext
 from ivy_lsp.core.workspace.detection import WorkspaceConfig, WorkspaceLayer
 from ivy_lsp.infra.config import reset_config
 from ivy_lsp.infra.utils.hashing import file_sha256
 from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION, IndexBuilder
 from ivy_lsp.lsp.offline_index_loader import populate_from_offline_index
+from ivy_lsp.mcp.model_builder import merge_stored_requirement_graphs
 
 STDLIB = "ivy/include/1.7"
 
@@ -269,8 +271,14 @@ def _cold_indexer(root: Path) -> WorkspaceIndexer:
 
 
 def _stored_indexer(root: Path) -> WorkspaceIndexer:
+    """An indexer filled as a Language Server's stored start fills it."""
     indexer = WorkspaceIndexer(str(root), FallbackOnlyParser(), _server_resolver(root))
-    populate_from_offline_index(_context(root), indexer)
+    context = _context(root)
+    merge = merge_stored_requirement_graphs(
+        context.protocol_indexes, str(root), tier1_available()
+    )
+    assert merge.graph is not None, merge.skipped
+    populate_from_offline_index(context, indexer, requirement_graph=merge.graph)
     return indexer
 
 

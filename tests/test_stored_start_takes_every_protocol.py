@@ -1,0 +1,299 @@
+"""A Language Server's stored start holds every protocol's requirement graph, or is not taken.
+
+The stored start fills the indexer from each protocol's stored index instead of
+scanning the workspace. Its requirement graph is every protocol's stored graph,
+merged by the rule the stdio route uses: one protocol with no stored graph, or
+one whose graph that rule refuses, leaves the stored start unusable, and the
+server scans the workspace exactly as it does when no stored index has loaded.
+Nothing is filled before that decision, so a refused start leaves no stored row
+or symbol behind.
+
+The start is also taken only once the background load of the stored indexes has
+returned: a check made while it is still running would see the protocols loaded
+so far and start from them alone.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Dict, List, Optional, Set
+from unittest.mock import patch
+
+import pytest
+from lsprotocol.types import SymbolKind
+
+from ivy_lsp.core.analysis.requirement_graph import RequirementNode
+from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+from ivy_lsp.core.parsing import tiered_extractor
+from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
+from ivy_lsp.core.parsing.symbols import IvySymbol
+from ivy_lsp.core.workspace.context import WorkspaceContext
+from ivy_lsp.core.workspace.detection import WorkspaceLayer
+from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
+from ivy_lsp.lsp.server import IvyLanguageServer
+
+pytestmark = pytest.mark.unit
+
+# quic last: a start that swaps the graph once per protocol keeps quic's alone.
+_PROTOCOLS = ("apt", "bgp", "quic")
+_ACCEPTABLE_MANIFEST = {
+    "version": INDEX_FORMAT_VERSION,
+    "default_parse_tier": "ast",
+    "tier1_available": True,
+}
+_NOT_TAKEN = "Stored start not taken"
+
+
+class _Workspace:
+    """Three protocols on disk, one module each, and a stored index for each.
+
+    No stored index is on disk: the tests hand the context the stored indexes,
+    so a scan of the workspace can never supply a stored row or symbol.
+    """
+
+    def __init__(self, base: Path) -> None:
+        base = Path(os.path.realpath(base))
+        self.root = str(base / "ws")
+        std = base / "std"
+        std.mkdir()
+        (std / "collections.ivy").write_text("#lang ivy1.7\n")
+        self.modules: Dict[str, str] = {}
+        for proto in _PROTOCOLS:
+            path = os.path.join(self.root, "protocol-testing", proto, self._rel(proto))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(f"#lang ivy1.7\naction {proto}_step\n")
+            self.modules[proto] = path
+        self.resolver = IncludeResolver(
+            self.root,
+            ivy_include_path=str(std),
+            workspace_layers=[
+                WorkspaceLayer(
+                    id=proto, include_paths=[f"protocol-testing/{proto}"], priority=1
+                )
+                for proto in _PROTOCOLS
+            ],
+        )
+        self.resolver.create_staging_directory()
+        self.resolver.build_layered_staging()
+
+    @staticmethod
+    def _rel(proto: str) -> str:
+        return f"{proto}_stack/{proto}_mod.ivy"
+
+    def stored(
+        self,
+        proto: str,
+        *,
+        graph: bool = True,
+        staleness: str = "fresh",
+        manifest: Optional[dict] = None,
+    ) -> SimpleNamespace:
+        """One protocol's stored index: a row and a symbol only a stored start supplies."""
+        rel = self._rel(proto)
+        requirement_graph = None
+        if graph:
+            requirement_graph = ScopedRequirementModel()
+            requirement_graph.add_requirement(
+                RequirementNode(
+                    id=f"{rel}:2",
+                    kind="require",
+                    formula_text="true",
+                    line=2,
+                    col=0,
+                    file=rel,
+                    monitor_action=f"{proto}_step",
+                    mixin_kind="before",
+                    extraction_tier="ast",
+                )
+            )
+        symbol = IvySymbol(
+            name=f"stored_{proto}_only", kind=SymbolKind.Function, range=(1, 0, 1, 10)
+        )
+        return SimpleNamespace(
+            index_dir=os.path.join(self.root, "protocol-testing", proto, ".ivy-index"),
+            manifest=dict(_ACCEPTABLE_MANIFEST if manifest is None else manifest),
+            staleness=SimpleNamespace(status=staleness),
+            symbols={rel: [symbol.to_dict()]},
+            includes=SimpleNamespace(to_edges=dict),
+            exports={},
+            requirement_graph=requirement_graph,
+            semantic_model=None,
+        )
+
+    def loaded_context(self, indexes: Dict[str, SimpleNamespace]) -> WorkspaceContext:
+        """A context whose load of the stored indexes has returned, holding *indexes*.
+
+        The workspace holds no stored index on disk, so the load finds none; the
+        context then holds the ones the test hands it, in the order given.
+        """
+        context = WorkspaceContext.detect_only(self.root)
+        context.load_indexes()
+        context.protocol_indexes.update(indexes)
+        return context
+
+    def loading_context(self, indexes: Dict[str, SimpleNamespace]) -> WorkspaceContext:
+        """A context whose load has not returned: what a check made mid-load sees."""
+        context = WorkspaceContext.detect_only(self.root)
+        context.protocol_indexes.update(indexes)
+        return context
+
+    def start(self, context: WorkspaceContext) -> IvyLanguageServer:
+        """Run a Language Server's indexer start on *context*."""
+        server = IvyLanguageServer()
+        server._parser = FallbackOnlyParser()
+        server._workspace_context = context
+        with (
+            patch.object(server, "_make_progress_callback", return_value=None),
+            patch.object(server, "window_log_message"),
+            patch.object(server, "window_show_message"),
+            patch.object(server, "_send_model_ready_notification"),
+        ):
+            assert server._create_indexer(self.root, self.resolver)
+        return server
+
+    def stored_row_files(self, server: IvyLanguageServer) -> Set[str]:
+        """The files of the rows the server's graph holds."""
+        graph = server._indexer.requirement_graph
+        return {node.file for node in graph.requirements.values()}
+
+    @staticmethod
+    def symbol_names(server: IvyLanguageServer) -> Set[str]:
+        return {symbol.name for symbol in server._indexer.lookup_all_symbols()}
+
+
+@pytest.fixture
+def ws(tmp_path, monkeypatch):
+    # Pinned so a refused manifest reads the same wherever the suite runs.
+    monkeypatch.setattr(tiered_extractor, "tier1_available", lambda: True)
+    workspace = _Workspace(tmp_path)
+    yield workspace
+    workspace.resolver.cleanup_staging()
+
+
+def _not_taken_lines(caplog) -> List[str]:
+    return [r.getMessage() for r in caplog.records if _NOT_TAKEN in r.getMessage()]
+
+
+class TestAStoredStartHoldsEveryProtocol:
+    def test_every_protocols_rows_reach_the_indexers_graph(self, ws, caplog):
+        caplog.set_level(logging.INFO)
+        context = ws.loaded_context({p: ws.stored(p) for p in _PROTOCOLS})
+
+        server = ws.start(context)
+
+        assert ws.stored_row_files(server) == set(ws.modules.values())
+        assert {f"stored_{p}_only" for p in _PROTOCOLS} <= ws.symbol_names(server)
+        assert _not_taken_lines(caplog) == []
+
+    def test_the_graph_is_none_of_the_stored_graph_objects(self, ws):
+        context = ws.loaded_context({p: ws.stored(p) for p in _PROTOCOLS})
+
+        server = ws.start(context)
+
+        graph = server._indexer.requirement_graph
+        assert all(
+            graph is not index.requirement_graph
+            for index in context.protocol_indexes.values()
+        )
+
+
+class TestAStoredStartThatCannotBeTakenWhole:
+    """The server scans the workspace, and says why, leaving no stored data behind."""
+
+    def test_a_check_made_while_the_stored_indexes_load_scans(self, ws, caplog):
+        caplog.set_level(logging.INFO)
+        context = ws.loading_context({"apt": ws.stored("apt")})
+
+        server = ws.start(context)
+
+        assert ws.stored_row_files(server) == set()
+        assert "stored_apt_only" not in ws.symbol_names(server)
+        lines = _not_taken_lines(caplog)
+        assert len(lines) == 1, lines
+        assert "still loading" in lines[0]
+
+    @pytest.mark.parametrize(
+        ("bgp_index", "reason"),
+        [
+            ({"graph": False}, "bgp(no graph)"),
+            ({"staleness": "stale_major"}, "bgp(stale_major)"),
+            (
+                {
+                    "manifest": dict(
+                        _ACCEPTABLE_MANIFEST, version=INDEX_FORMAT_VERSION - 1
+                    )
+                },
+                f"bgp(not a Tier 1 index of format {INDEX_FORMAT_VERSION})",
+            ),
+        ],
+        ids=["no-graph", "stale", "other-format"],
+    )
+    def test_one_protocol_the_merge_refuses_scans(self, ws, caplog, bgp_index, reason):
+        caplog.set_level(logging.INFO)
+        indexes = {
+            "apt": ws.stored("apt"),
+            "bgp": ws.stored("bgp", **bgp_index),
+            "quic": ws.stored("quic"),
+        }
+        context = ws.loaded_context(indexes)
+
+        server = ws.start(context)
+
+        assert ws.stored_row_files(server) == set()
+        assert not {f"stored_{p}_only" for p in _PROTOCOLS} & ws.symbol_names(server)
+        lines = _not_taken_lines(caplog)
+        assert len(lines) == 1, lines
+        assert reason in lines[0]
+
+    def test_no_stored_index_scans_and_says_so(self, ws, caplog):
+        caplog.set_level(logging.INFO)
+
+        ws.start(ws.loaded_context({}))
+
+        lines = _not_taken_lines(caplog)
+        assert len(lines) == 1, lines
+        assert "no stored index" in lines[0]
+
+
+class TestTheLoadOfTheStoredIndexesReturns:
+    def test_not_before_the_load(self, tmp_path):
+        assert WorkspaceContext.detect_only(str(tmp_path)).indexes_loaded() is False
+
+    def test_once_the_load_has_returned(self, tmp_path):
+        context = WorkspaceContext.detect_only(str(tmp_path))
+
+        context.load_indexes()
+
+        assert context.indexes_loaded() is True
+
+    def test_not_when_the_load_raised_midway(self, tmp_path, monkeypatch):
+        root = Path(os.path.realpath(tmp_path))
+        for proto in ("apt", "bgp"):
+            index_dir = root / "protocol-testing" / proto / ".ivy-index"
+            index_dir.mkdir(parents=True)
+            (index_dir / "manifest.json").write_text("{}")
+            (root / "protocol-testing" / proto / f"{proto}.ivy").write_text(
+                "#lang ivy1.7\n"
+            )
+        failing = str(
+            root / "protocol-testing" / "bgp" / ".ivy-index" / "manifest.json"
+        )
+        isfile = os.path.isfile
+
+        def _isfile(path):
+            if os.path.realpath(path) == failing:
+                raise OSError("the disk went away")
+            return isfile(path)
+
+        context = WorkspaceContext.detect_only(str(root))
+        monkeypatch.setattr(os.path, "isfile", _isfile)
+
+        with pytest.raises(OSError):
+            context.load_indexes()
+
+        assert context.indexes_loaded() is False

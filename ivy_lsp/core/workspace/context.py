@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import pickle
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
@@ -122,6 +123,9 @@ class WorkspaceContext:
         self.workspace_config = workspace_config
         self.protocol_indexes: Dict[str, ProtocolIndex] = protocol_indexes or {}
         self.index_refusals: Dict[str, str] = {}
+        # Set when load_indexes returns, never when it raises: until then
+        # protocol_indexes may hold only the protocols loaded so far.
+        self._indexes_loaded = threading.Event()
         self.unsaved_overlay = UnsavedOverlay()
         self.active_workspace: ActiveWorkspace = ActiveWorkspace.cleared()
         # False until load_active_workspace has run: until then the cleared
@@ -154,9 +158,11 @@ class WorkspaceContext:
     def load_indexes(self) -> None:
         """Load offline protocol indexes from .ivy-index directories.
 
-        Populates ``self.protocol_indexes`` in place, and records in
-        ``self.index_refusals`` why each stored index on disk was refused.
-        Safe to call from a background thread — only writes to those two dicts.
+        Populates ``self.protocol_indexes`` in place, one protocol at a time,
+        and records in ``self.index_refusals`` why each stored index on disk
+        was refused. Safe to call from a background thread — only writes to
+        those two dicts, and marks the load returned as its last step
+        (:meth:`indexes_loaded`); a load that raises is never marked.
         """
         for protocol_dir in protocol_directories(self.workspace_root):
             protocol = os.path.basename(protocol_dir)
@@ -199,6 +205,7 @@ class WorkspaceContext:
                 "No .ivy-index directories found under %s",
                 self.workspace_root,
             )
+        self._indexes_loaded.set()
 
     @classmethod
     def load(cls, start_dir: str) -> "WorkspaceContext":
@@ -462,6 +469,20 @@ class WorkspaceContext:
     def has_index(self) -> bool:
         """Return True if any protocol index was loaded."""
         return len(self.protocol_indexes) > 0
+
+    def indexes_loaded(self) -> bool:
+        """Report whether a load of the stored indexes has returned.
+
+        :meth:`has_index` is true once one protocol has loaded, while
+        :meth:`load_indexes`, often on a background thread, may still be
+        loading the others. Only once this is true does ``protocol_indexes``
+        hold every stored index the load could read.
+
+        Returns:
+            True once :meth:`load_indexes` has returned; False before it, while
+            it runs, and after a load that raised.
+        """
+        return self._indexes_loaded.is_set()
 
     def list_protocols(self) -> List[str]:
         """Return sorted list of indexed protocol names."""
