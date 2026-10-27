@@ -741,7 +741,9 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
   between found no mirror. Now the deep index replaces a file's rows in one `add_file_requirements`
   call, a failed extraction still leaving the file with none; `RequirementGraph.rewire` clears and
   rebuilds the three edge kinds in one hold, so a reader that takes the lock waits for it, at
-  most a few hundred milliseconds; and the recompute builds the mirrors first and swaps them in
+  most as long as that rebuild takes (a whole re-wire took 1-295 ms on selected servers in the
+  Performance lab logs, and about 2.1 s at a whole-workspace server's initialization and 0.26 s
+  at its deep index's end); and the recompute builds the mirrors first and swaps them in
   with `MirrorRegistry.replace_all`. The coverage hints' unused-state-variable check read a state
   variable's incoming edges without the lock and, during a re-wire, could report a variable that
   is only read as unused; it now reads them through the new locked
