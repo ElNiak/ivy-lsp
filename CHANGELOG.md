@@ -642,6 +642,14 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Added
 
+- A corpus test compiles one protocol scaffolded pattern by pattern on the TCP path.
+  `tests/test_pattern_catalog_corpus.py` scaffolds the variants file, the symmetric entity,
+  either serdes pair and the TCP shim through `ivy_patterns`, writes them beside two author files
+  and a test entry, and runs Ivy's `ivy_to_cpp target=test build=false` on the entry. Two more
+  tests read the corpus with Ivy's parser: the TCP shim's `net.recv_tcp` hands what arrives to the
+  `behavior` of the symmetric entity's Ivy instance, which the entity declares beside the
+  implementation's (a compile accepts a receive handler that calls nothing); and scaffold's
+  `dependencies` for each shim name exactly the patterns whose files it includes.
 - A corpus test compiles one protocol scaffolded pattern by pattern on the UDP path.
   `tests/test_pattern_catalog_corpus.py` scaffolds the variants file, the asymmetric entity,
   either serdes pair and the UDP shim through `ivy_patterns`, writes them beside three author
