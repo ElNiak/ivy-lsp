@@ -5,11 +5,17 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, List, Optional
 
 from lsprotocol import types as lsp
 from lsprotocol.types import SymbolKind
 
+from ivy_lsp.core.parsing.statements import (
+    continues,
+    cut_statement,
+    declaration_statement,
+    split_detail_keyword,
+)
 from ivy_lsp.core.parsing.symbols import IvySymbol
 from ivy_lsp.core.parsing.tiered_extractor import action_signature
 from ivy_lsp.core.patterns import ACTION_SIG_RE, EXPORT_RE, IMPORT_RE
@@ -46,49 +52,6 @@ _KIND_TO_KEYWORD = {
     SymbolKind.Constant: "attribute",
 }
 
-# Detail prefixes that override the kind-based keyword.
-_DETAIL_KEYWORDS = frozenset(
-    {
-        "type",
-        "action",
-        "relation",
-        "function",
-        "object",
-        "module",
-        "isolate",
-        "alias",
-        "property",
-        "axiom",
-        "conjecture",
-        "invariant",
-        "destructor",
-        "constructor",
-        "instance",
-        "individual",
-        "interpret",
-    }
-)
-
-# Ivy's declaration modifiers, which a statement may begin with
-# (``trusted isolate iso = this``, ``explicit axiom [a] x = x``).
-_DECLARATION_MODIFIERS = frozenset({"trusted", "explicit", "temporal", "unprovable"})
-
-# A detail that states its declaration: modifiers, a keyword, then the rest.
-_STATEMENT_RE = re.compile(
-    r"\s*(?:(?:{})\s+)*[A-Za-z_]\w*\s+(.*)".format(
-        "|".join(sorted(_DECLARATION_MODIFIERS))
-    ),
-    re.DOTALL,
-)
-_PATH_RE = re.compile(r"[\w.]+")
-
-# The kinds whose statement ends where its body opens: an object or module, an
-# isolate, an action, a monitor and an ``implement`` (``object o = {`` reads
-# ``object o``). Any other kind drops only a trailing ``{`` or ``= {``.
-_BODY_KINDS = frozenset({SymbolKind.Module, SymbolKind.Namespace, SymbolKind.Method})
-
-_BRACKETS = (("(", ")"), ("[", "]"), ("{", "}"))
-
 # The sort Ivy's parser writes after a relation's parameters (``(X:t) : bool``).
 _RELATION_SORT_RE = re.compile(r"\s*:\s*bool$")
 
@@ -123,90 +86,9 @@ def _export_statement(name: str, detail: str) -> str:
     return f"{keyword} {statement.group(1) if statement else name}"
 
 
-def _cut_statement(line: str, kind: SymbolKind) -> str:
-    """Cut a declaration's first line to its statement.
-
-    The text from a ``#`` on goes. A row of a kind in ``_BODY_KINDS`` ends before
-    its body's ``{``, with an ``=`` left before it (``object frame = { ...`` reads
-    ``object frame``); any other kind drops only a trailing ``{`` or ``= {``, so an
-    enum keeps its braces (``type c = {red, blue}``).
-
-    Args:
-        line: The declaration's first line.
-        kind: The row's kind.
-
-    Returns:
-        The statement, with no trailing whitespace.
-    """
-    statement = line.split("#", 1)[0].rstrip()
-    if kind in _BODY_KINDS:
-        statement = statement.split("{", 1)[0].rstrip()
-    elif statement.endswith("{"):
-        statement = statement[:-1].rstrip()
-    else:
-        return statement
-    return statement.removesuffix("=").rstrip()
-
-
-def _continues(statement: str) -> bool:
-    """Whether a statement's brackets leave it open: it continues on the next line."""
-    return any(statement.count(o) != statement.count(c) for o, c in _BRACKETS)
-
-
-def _declaration_statement(name: str, detail: str, kind: SymbolKind) -> Optional[str]:
-    """Read a row's detail as its declaration's statement, when it states one.
-
-    A detail states its declaration when, past Ivy's declaration modifiers, a
-    keyword is followed by the row's name: whole, as the last part of a dotted path
-    (``after o.c`` for ``c``) or as a label (``axiom [ax1] y = y``), then a
-    character that cannot continue a name, or nothing. The lexer scan gives every
-    row such a detail, its source line; Ivy's parser gives one to a monitor's, an
-    ``implement``'s and an attribute's row.
-
-    Args:
-        name: The row's name.
-        detail: The row's detail.
-        kind: The row's kind.
-
-    Returns:
-        The statement, its first line followed by `` …`` when it continues, or None
-        when the detail states no declaration.
-    """
-    declaration = _STATEMENT_RE.match(detail)
-    if not declaration:
-        return None
-    rest = declaration.group(1)
-    path = _PATH_RE.match(rest)
-    if not (
-        rest.startswith(f"[{name}]")
-        or (path and (path.group() == name or path.group().endswith(f".{name}")))
-    ):
-        return None
-    statement = _cut_statement(detail.strip(), kind)
-    return f"{statement} …" if _continues(statement) else statement
-
-
 def _enum_variants(detail: str) -> str:
     """Read an ``enum: red, blue`` detail as its braced variants: ``{red, blue}``."""
     return "{" + detail[len("enum:") :].strip() + "}"
-
-
-def _split_detail_keyword(detail: str) -> Tuple[Optional[str], str]:
-    """Split a detail that starts with a declaration keyword (``relation (X:t)``).
-
-    The regular-expression scan writes its pattern's keyword as a row's whole
-    detail when it reads nothing more (``module``, ``relation``).
-
-    Args:
-        detail: The row's detail.
-
-    Returns:
-        The keyword and the rest of the detail, or None and the detail unchanged.
-    """
-    words = detail.split(maxsplit=1)
-    if words and words[0] in _DETAIL_KEYWORDS:
-        return words[0], words[1] if len(words) > 1 else ""
-    return None, detail
 
 
 def detail_with_keyword(symbol: IvySymbol) -> Optional[str]:
@@ -231,9 +113,9 @@ def detail_with_keyword(symbol: IvySymbol) -> Optional[str]:
         return detail
     if not detail:
         return keyword
-    if _declaration_statement(symbol.name, detail, symbol.kind) is not None:
+    if declaration_statement(symbol.name, detail, symbol.kind) is not None:
         return detail
-    _, detail = _split_detail_keyword(detail)
+    _, detail = split_detail_keyword(detail)
     if detail.startswith("enum:"):
         return f"{keyword} = {_enum_variants(detail)}"
     return f"{keyword} {detail}".rstrip()
@@ -279,18 +161,18 @@ def _signature(symbol: IvySymbol) -> str:
     if symbol.kind == SymbolKind.Method:
         action = ACTION_SIG_RE.match(detail)
         if action:
-            line = _cut_statement(detail[action.start(1) :], symbol.kind)
-            if _continues(line):
+            line = cut_statement(detail[action.start(1) :], symbol.kind)
+            if continues(line):
                 return f"action {line} …"
             detail = action_signature(action.group(2), action.group(3))
 
-    statement = _declaration_statement(symbol.name, detail, symbol.kind)
+    statement = declaration_statement(symbol.name, detail, symbol.kind)
     if statement:
         return statement
 
     # A detail led by a keyword (the regular-expression scan's ``module``) gives
     # that keyword to a row whose reading recorded none.
-    detail_keyword, detail = _split_detail_keyword(detail)
+    detail_keyword, detail = split_detail_keyword(detail)
     if detail_keyword and not symbol.decl_keyword:
         keyword = detail_keyword
 
@@ -451,8 +333,16 @@ def _hover_from_semantic_model(
         param_str = ""
         if sn.params:
             param_str = "(" + ", ".join(sn.params) + ")"
+        # Ivy's syntax per kind: an action's results go in ``returns (...)``,
+        # a function's range and an individual's sort after a colon.
         ret_str = ""
-        if sn.return_sort:
+        if sn.kind == "action":
+            if sn.return_sort:
+                ret_str = f" returns ({sn.return_sort})"
+        elif sn.kind == "individual":
+            if sn.sort_name:
+                ret_str = f" : {sn.sort_name}"
+        elif sn.return_sort:
             ret_str = f" : {sn.return_sort}"
         sig = f"{keyword} {sn.qualified_name}{param_str}{ret_str}"
         parts.append(f"```ivy\n{sig}\n```")

@@ -130,7 +130,13 @@ TIER_UNKNOWN = "unknown"
 # parser generates for a monitor's body is ``synthetic``, and a ``parameter``
 # with a default holds an individual's detail (``: bool``); a row stored at 13
 # has no keyword, which every loader refuses.
-INDEX_FORMAT_VERSION = 14
+# 15: the stored semantic model's nodes take their kind from each row's
+# declaration keyword, a monitor's or an ``implement``'s own row makes no node,
+# and a function records its return sort; a model stored at 14 could hold a
+# second node, made from a monitor's or an ``implement``'s own row, beside its
+# target's, read a kind from a row's detail, and hold a function with no return
+# sort.
+INDEX_FORMAT_VERSION = 15
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names

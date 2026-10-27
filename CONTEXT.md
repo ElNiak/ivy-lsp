@@ -130,6 +130,11 @@ A `before`, `after` or `around` block that runs with an action, its target; a re
 target, and a monitor declares no action of its own.
 _Avoid_: mixin, mixer.
 
+**Implement**:
+An `implement` block names an action, its target, and gives it its body; like a monitor, it declares no action of
+its own. (`implement type t with u` is a separate statement, about a type.)
+_Avoid_: implementation (the whole action).
+
 **Export**:
 An `export` makes an action one the environment calls; an `import` makes one the model calls in its environment.
 `export action f` and `import action f` declare the action and export or import it in one statement; a bare

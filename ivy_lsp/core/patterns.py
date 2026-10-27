@@ -230,6 +230,24 @@ DEFINABLE_BODY_RE = re.compile(
     re.MULTILINE,
 )
 
+# A `parameter` or `var` declaration. Groups: the name, the sort by `_SORT`, so a
+# dotted or bracketed sort reads whole: `parameter p : t` and `var v : t` give
+# `t`, `parameter flag : bool = true` gives `bool`. The sort is optional, as
+# INDIVIDUAL_RE's is: a declaration with none still matches, its sort None.
+PARAMETER_VAR_RE = re.compile(
+    rf"^[^\S\n]*(?:parameter|var)\s+([\w.]+)(?:\s*:\s*({_SORT}))?", re.MULTILINE
+)
+
+# An `alias` declaration. Groups: the name, the aliased sort by `_SORT`:
+# `alias a = t` gives `t`, `alias b = ip.addr` gives `ip.addr`.
+ALIAS_RE = re.compile(rf"^[^\S\n]*alias\s+([\w.]+)\s*=\s*({_SORT})", re.MULTILINE)
+
+# A `definition` declaration. Groups: the name, the parameter list or None:
+# `definition g(X:t) = X` gives `X:t`, `definition zero = zero` gives None.
+DEFINITION_RE = re.compile(
+    r"^[^\S\n]*definition\s+([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE
+)
+
 
 # ---------------------------------------------------------------------------
 # Instances and variants

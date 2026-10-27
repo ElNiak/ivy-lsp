@@ -362,8 +362,11 @@ def _wire_semantic_edges(
         # RETURNS_TYPE
         ret = getattr(sn, "return_sort", None)
         if ret:
-            base = ret.split(".")[-1]
-            target = type_by_name.get(base) or type_by_name.get(ret)
+            # An action's return clause names its result (``pid:endpoint_id``);
+            # the sort is what follows its last colon.
+            sort = ret.rsplit(":", 1)[-1].strip()
+            base = sort.split(".")[-1]
+            target = type_by_name.get(base) or type_by_name.get(sort)
             if target:
                 model.add_edge(sn.id, SemanticEdgeType.RETURNS_TYPE, target)
 
