@@ -731,6 +731,25 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- The lexer scan gives a local variable no row, names an `invariant` or a `theorem` by its
+  label, and gives an unlabelled `property`, `axiom`, `conjecture` or `invariant` no row. It gave
+  every `var` a Variable row, so a `var` inside an action's (an `export action`'s included), a
+  monitor's (`before`, `after`, `around`) or an `implement`'s body, which lives for one call and
+  declares nothing, was listed in the outline, completed, and found by go-to-definition as if it
+  were a state variable: 3,161 such rows over the 675 model files, where Ivy's parser gives a local
+  variable none. The scan now tracks where such a body opens (at the `{` that ends the
+  declaration's header, after its parameters, any `returns (…)` and an optional `=`; an action
+  declared with no body opens none) and closes, and a `var` inside it gives no row; a `var` at
+  declaration level (the root, an object's, an isolate's or a module's body) keeps its row.
+  `invariant [inv1] …` and `theorem [th1] …` gave no row; they now give a Property row named by the
+  label, as `property`, `axiom` and `conjecture` do and as Ivy's parser does. An unlabelled
+  `property`, `axiom`, `conjecture` or `invariant` was named by its formula's first name (bgp's two
+  invariants read `hold_time` and `is_errored`); it now gives no row, as that word declares
+  nothing. A `theorem` written without a label is written with its name (`theorem t = …`), which
+  still names its row, as Ivy's parser names it. Every other row of every model file is unchanged,
+  its detail included. Three of the stored lexer-read rows were local variables, so the stored
+  index moves to format 12 and every stored index is rebuilt once. `CONTEXT.md` gains **Local
+  variable**.
 - A reader of the requirement graph no longer meets it half rebuilt. Three steps cleared part of
   the graph and refilled it in separate holds of its lock, so a graph query or snapshot on
   another thread could land between the two: the deep index removed a test entry file's rows,
