@@ -5,8 +5,11 @@ files, and scaffold loads a template only when the path the catalog gives is a f
 in that folder; otherwise the call is refused, naming that path. The files end
 in ``.ivy.template`` so that the indexer skips them, and the catalog must spell them
 so. Each template's header declares exactly the placeholders the template uses, and
-scaffold names, per file, the ones its call leaves unfilled. These tests read the
-corpus co-located with this checkout and skip without it.
+scaffold names, per file, the ones its call leaves unfilled. The serdes pair each
+wire format scaffolds declares, as its Ivy objects and as the C++ classes its native
+code names, what both shims include and what the UDP shim passes to its serdes
+instance. These tests read the corpus co-located with this checkout and skip without
+it.
 """
 
 import json
@@ -14,7 +17,9 @@ import re
 
 import pytest
 import yaml
+from ivy import ivy_ast
 
+from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
 # One scaffold call per template-bearing pattern and option, with the catalog keys
@@ -53,6 +58,10 @@ _DECLARATION = re.compile(r"^#\s+(\{[A-Za-z_][A-Za-z0-9_]*\})\s+-\s+(.*)$")
 
 # What a call with no roles and no variant_names fills.
 _FILLED_BY_EVERY_CALL = {"{prot}", "{PROT}"}
+
+# The serdes wire formats, and the shim transports whose files a serdes pair must fit.
+_SERDES_FORMATS = ("binary", "json")
+_SHIM_TRANSPORTS = ("udp", "tcp")
 
 
 @pytest.fixture
@@ -158,3 +167,128 @@ async def test_scaffold_answers_with_the_files_the_catalog_names(
         assert [p["description"] for p in listed] == [
             declared.get(name) for name in names
         ], generated["template"]
+
+
+async def _scaffolded_files(mcp, options: dict) -> list[dict]:
+    """Scaffold one pattern for the protocol ``demo``.
+
+    Args:
+        mcp: The test MCP app.
+        options: The scaffold call's options besides protocol and mode.
+
+    Returns:
+        The reply's ``files`` entries, in order.
+    """
+    result = await mcp.call_tool(
+        "ivy_patterns", {"protocol": "demo", "mode": "scaffold", **options}
+    )
+    data = json.loads(extract_text(result))
+    assert data["success"] is True, data
+    return data["files"]
+
+
+def _parsed(generated: dict, parser: IvyParserWrapper):
+    """Parse a scaffolded file with Ivy's parser, a stand-in for each unfilled name.
+
+    Args:
+        generated: One ``files`` entry of a scaffold reply.
+        parser: A parser whose include callback answers every include.
+
+    Returns:
+        The parsed module.
+    """
+    content = generated["content"]
+    for placeholder in generated["unfilled_placeholders"]:
+        name = placeholder["name"]
+        content = content.replace(name, "x_" + name.strip("{}"))
+    result = parser.parse(content, filename=generated["target"])
+    assert result.success, (generated["target"], result.errors)
+    return result.ast
+
+
+def _pair_file_names(module) -> tuple[str, list[str]]:
+    """Read the names a serdes pair file declares.
+
+    Args:
+        module: A parsed serializer or deserializer file.
+
+    Returns:
+        Its one Ivy object's name, and every name its native code backquotes.
+    """
+    objects = [
+        decl.args[0].rep
+        for decl in module.decls
+        if isinstance(decl, ivy_ast.ObjectDecl)
+    ]
+    backquoted = [
+        decl.args[0].args[2:]
+        for decl in module.decls
+        if isinstance(decl, ivy_ast.NativeDecl)
+    ]
+    assert len(objects) == 1, objects
+    assert backquoted and all(backquoted), backquoted
+    return objects[0], [atom.rep for names in backquoted for atom in names]
+
+
+def _serdes_arguments(module) -> list[str]:
+    """Read the serializer and deserializer a shim passes to its serdes instance.
+
+    Args:
+        module: A parsed shim.
+
+    Returns:
+        The one serdes instance's third and fourth arguments.
+    """
+    applications = [
+        decl.args[0].args[1]
+        for decl in module.decls
+        if isinstance(decl, ivy_ast.InstantiateDecl)
+        and decl.args[0].args[1].rep == "serdes"
+    ]
+    assert len(applications) == 1, applications
+    return [atom.rep for atom in applications[0].args[2:4]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wire_format", _SERDES_FORMATS)
+async def test_each_serdes_pair_declares_what_the_shims_include_and_pass_to_serdes(
+    corpus_workspace, tmp_path_factory, wire_format
+):
+    """Each serdes pair fits both shims, read with Ivy's parser from scaffold's replies.
+
+    The serdes module writes its serializer and deserializer arguments into native
+    code, so each must name both the pair's Ivy object and its C++ class. Ivy accepts
+    a backquoted class name that no declaration backs, so the backquoted names are
+    read as well as the objects. Every include is answered with an empty module.
+
+    The pair's constructor and destructor are plain C++, which only a compile of a
+    scaffolded protocol reads; this test compiles nothing.
+    """
+    empty = tmp_path_factory.mktemp("includes") / "empty.ivy"
+    empty.write_text("")
+    parser = IvyParserWrapper(resolve_callback=lambda name, from_file: str(empty))
+    mcp = get_mcp_app(workspace_root=str(corpus_workspace))
+    pair = [
+        _pair_file_names(_parsed(generated, parser))
+        for generated in await _scaffolded_files(
+            mcp, {"pattern": "serdes", "wire_format": wire_format}
+        )
+    ]
+    shims = {}
+    for transport in _SHIM_TRANSPORTS:
+        (generated,) = await _scaffolded_files(
+            mcp, {"pattern": "shim", "wire_format": transport}
+        )
+        shims[transport] = _parsed(generated, parser)
+    (ser_object, ser_classes), (deser_object, deser_classes) = pair
+    arguments = _serdes_arguments(shims["udp"])
+
+    assert [ser_object, deser_object] == arguments, "the pair's Ivy objects"
+    assert [sorted(set(ser_classes)), sorted(set(deser_classes))] == [
+        [arguments[0]],
+        [arguments[1]],
+    ], "the C++ classes the pair's native code names"
+    for transport, shim in shims.items():
+        assert (
+            sorted({ser_object, deser_object} - shim.included) == []
+        ), f"the {transport} shim's includes"
