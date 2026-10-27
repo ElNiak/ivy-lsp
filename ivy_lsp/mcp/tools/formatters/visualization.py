@@ -789,22 +789,57 @@ def _format_ivy_quality(data: dict) -> str:
     return _format_quality_suggestions(data)
 
 
-def _format_quality_suggestions(data: dict) -> str:
-    suggestions = data.get("suggestions", [])
-    parts = [f"## Quality Suggestions ({len(suggestions)})"]
+# The suggestion types ivy_quality returns, whose counts come first, in this order.
+_SUGGESTION_TYPES = ("uncovered_action", "unguarded_state", "pattern_hint")
 
-    for s in suggestions:
-        msg = s.get("message", s.get("reason", s.get("suggestion", s.get("text", ""))))
-        category = s.get("category", s.get("type", ""))
-        severity = s.get("severity", s.get("priority", ""))
-        prefix = ""
-        if severity:
-            prefix = f"[{severity}] "
-        elif category:
-            prefix = f"[{category}] "
-        parts.append(f"- {prefix}{msg}")
+
+def _format_quality_suggestions(data: dict) -> str:
+    suggestions = data.get("suggestions") or []
+    parts = [f"## Quality Suggestions ({len(suggestions)})"]
+    if not suggestions:
+        # Not "nothing to suggest": an empty list also answers a graph not built.
+        parts.append("")
+        parts.append("No suggestions in this reply.")
+        return "\n".join(parts)
+
+    # Any other type follows the known ones, as first seen, so the parts always
+    # sum to the count in the heading.
+    types = Counter(s.get("type", "?") for s in suggestions)
+    known = [t for t in _SUGGESTION_TYPES if t in types]
+    others = [t for t in types if t not in _SUGGESTION_TYPES]
+    parts.append(_kv("Types", ", ".join(f"{types[t]} {t}" for t in known + others)))
+
+    # A suggestion about an action or a state variable is a row; a pattern hint,
+    # about the whole file, is a line of its own after the table.
+    rows = [s for s in suggestions if s.get("type") != "pattern_hint"]
+    if rows:
+        shown = rows[:_PATTERN_ROWS_SHOWN]
+        table_rows = [
+            [
+                _cell(s.get("type", "?")),
+                _code_cell(s.get("name")),
+                _code_cell(s.get("file")),
+                s.get("line", 0),
+                _cell(s.get("priority", "?")),
+                _cell(s.get("reason", "")),
+            ]
+            for s in shown
+        ]
+        headers = ["Type", "Name", "File", "Line", "Priority", "Reason"]
+        parts.append("")
+        parts.append(_table(headers, table_rows))
+        if len(rows) > len(shown):
+            # A blank line ends the table; GFM reads an unseparated line as a row.
+            parts.append("")
+            parts.append(f"*(showing {len(shown)} of {len(rows)} rows)*")
+
+    hints = [s for s in suggestions if s.get("type") == "pattern_hint"]
+    if hints:
+        parts.append("")
+        parts.extend(f"- {s.get('message', '')}" for s in hints)
 
     if data.get("truncated"):
+        parts.append("")
         parts.append(f"*(showing {len(suggestions)} of {data.get('total', '?')})*")
 
     return "\n".join(parts)

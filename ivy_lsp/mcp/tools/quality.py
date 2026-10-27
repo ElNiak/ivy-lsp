@@ -14,6 +14,7 @@ from ivy_lsp.mcp.tools._helpers import (
     build_viz_params,
     protocol_files_or_no_match,
     requirements_manifest_reading,
+    show_entry_line_one_based,
     validated_identifier_or_error,
 )
 
@@ -29,7 +30,6 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
     async def _ivy_smart_suggestions(
         file_path: str | None = None,
         line: int | None = None,
-        context: str | None = None,
         protocol: str | None = None,
         max_items: int = 50,
     ) -> dict:
@@ -48,11 +48,16 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
         one_based = line if line is not None and line >= 1 else 0
         if one_based:
             params["line"] = one_based - 1
-        if context:
-            params["context"] = context
         result = handle_smart_suggestions(server_proxy, params)
         if isinstance(result.get("context"), dict):
             result["context"]["line"] = one_based
+        # Each suggestion's line too: a pattern hint, about the whole file, and a
+        # state variable with no symbol have no location and show 0.
+        for suggestion in result.get("suggestions", []):
+            if "line" in suggestion:
+                show_entry_line_one_based(suggestion)
+            else:
+                suggestion["line"] = 0
 
         # Apply output size limit
         suggestions = result.get("suggestions", [])
@@ -309,16 +314,17 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
         mode: Literal["suggestions", "gate"] = "suggestions",
         relative_path: str | None = None,
         line: int | None = None,
-        context: str | None = None,
         protocol: str | None = None,
         gate_level: str = "minimal",
         max_items: int = 50,
     ) -> dict:
         """Analyzes Ivy specification quality: context-aware suggestions and gate validation.
 
-        Modes:
-        - suggestions: quality improvement suggestions for a file -> {suggestions: [{line, severity, message, category}]}
-        - gate: pass/fail quality gate validation -> {passed: bool, gate_level, checks_passed, checks_total, failures[]}
+        Modes (every reply also carries outcome):
+        - suggestions: improvements read from the requirement graph, for a file, a protocol or the whole model -> {suggestions: [{type, name, protocol, file, line, reason, priority} | {type, message, line, priority}], context: {file, line, action}, total?, truncated?}
+        - gate: pass/fail checks on a protocol's files -> {protocol, gate_level, passed, checks_passed, checks_total, checks: [{check, level, passed, detail, unresolved?}], skipped_files?, skipped_file_count?}
+
+        A suggestion's type is uncovered_action (an action no monitor constrains), unguarded_state (a state variable no requirement reads) or pattern_hint (advice read from the file's name, carrying message where the others carry name and reason); its line counts from 1, and is 0 when it has no location, as for a pattern_hint; priority is high, medium or low. An empty suggestions list with context: null means the requirement graph is not built yet or its build failed, so it proves nothing.
 
         Use suggestions during editing. Use gate before committing or in CI.
 
@@ -326,8 +332,6 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
             mode: Quality analysis mode ("suggestions" or "gate").
             relative_path: File to analyze. Used by mode="suggestions".
             line: Optional 1-based line for cursor-local suggestions.
-                Used by mode="suggestions".
-            context: Optional context hint (e.g., "monitor", "property").
                 Used by mode="suggestions".
             protocol: Protocol name (e.g., "quic", "bgp"). Required for
                 mode="gate", optional for mode="suggestions".
@@ -367,7 +371,5 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
             return _tc.finish(await _ivy_quality_gate(protocol, gate_level))
         else:  # default: suggestions
             return _tc.finish(
-                await _ivy_smart_suggestions(
-                    relative_path, line, context, protocol, max_items
-                )
+                await _ivy_smart_suggestions(relative_path, line, protocol, max_items)
             )

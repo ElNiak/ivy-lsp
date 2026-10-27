@@ -9,10 +9,13 @@ Covers:
 - Unreadable file -> skipped_files
 - Mode validation (unknown mode -> error)
 - The manifest check reads the protocol's requirements manifests
+- Each mode's reply keys, and the description naming them
+- Each suggestion's line, counted from 1, and 0 for one with no location
 """
 
 import json
 import os
+import re
 
 import pytest
 
@@ -493,3 +496,228 @@ class TestQualityGateReadsRequirementsManifests:
             "protocol-testing/minip/minip1_requirements.yaml: "
             "minip1:1: missing or empty 'section' field"
         )
+
+
+# ---------------------------------------------------------------------------
+# Tests: each mode's reply, each suggestion's line, and the description
+# ---------------------------------------------------------------------------
+
+# Per mode: the reply's top-level keys (less ``_context``), the keys a reply
+# carries only sometimes, and the fields of each row it holds. A suggestion's
+# fields depend on its type: the three types the tool returns.
+_SUGGESTION_FIELDS = {
+    "uncovered_action": {
+        "type",
+        "name",
+        "protocol",
+        "file",
+        "line",
+        "reason",
+        "priority",
+    },
+    "unguarded_state": {
+        "type",
+        "name",
+        "protocol",
+        "file",
+        "line",
+        "reason",
+        "priority",
+    },
+    "pattern_hint": {"type", "message", "line", "priority"},
+}
+_CONTEXT_FIELDS = {"file", "line", "action"}
+_CHECK_FIELDS = {"check", "level", "passed", "detail"}
+_REPLY_SHAPES = {
+    "suggestions": ({"suggestions", "context"}, {"total", "truncated"}),
+    "gate": (
+        {"protocol", "gate_level", "passed", "checks_passed", "checks_total", "checks"},
+        {"skipped_files", "skipped_file_count"},
+    ),
+}
+# Row fields a row carries only sometimes: the include check's unresolved list.
+_OPTIONAL_CHECK_FIELDS = {"unresolved"}
+
+_NOT_READY_SENTENCE = (
+    "An empty suggestions list with context: null means the requirement graph "
+    "is not built yet or its build failed, so it proves nothing."
+)
+
+
+def _frame_file(root) -> str:
+    """Write a protocol's ``*_frame.ivy`` under *root*; return its real path."""
+    frame = root / "protocol-testing" / "minip" / "minip_stack" / "ping_frame.ivy"
+    frame.parent.mkdir(parents=True)
+    frame.write_text("#lang ivy1.7\n\naction send\naction recv\n")
+    return str(frame.resolve())
+
+
+def _graph_with_every_type(frame: str):
+    """A graph whose suggestions on *frame* take every type the tool returns.
+
+    ``recv`` (0-based line 9) is constrained by no requirement and ``count``
+    (0-based line 4) is read by none; ``orphan`` is a state variable with no
+    symbol, so no file and no line.
+    """
+    from ivy_lsp.core.analysis.requirement_graph import ActionNode, StateVarNode
+    from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
+
+    graph = ScopedRequirementModel()
+    graph.add_action(
+        ActionNode(
+            id="/recv",
+            name="recv",
+            qualified_name="minip.recv",
+            file=frame,
+            line=9,
+            protocol="",
+        )
+    )
+    for name, file, line in (("count", frame, 4), ("orphan", "", 0)):
+        graph.add_state_var(
+            StateVarNode(
+                id=f"/{name}",
+                name=name,
+                qualified_name=f"minip.{name}",
+                file=file,
+                line=line,
+                protocol="",
+            )
+        )
+    return graph
+
+
+async def _suggestions_on(root, args: dict) -> dict:
+    """Call ivy_quality(suggestions) on *root* with ``_graph_with_every_type``."""
+    from ivy_lsp.mcp.startup import start_mcp
+
+    frame = _frame_file(root)
+    mcp = start_mcp(
+        workspace_root=str(root),
+        requirement_graph=_graph_with_every_type(frame),
+        _return_app=True,
+    )
+    args = {key: frame if value == "<frame>" else value for key, value in args.items()}
+    result = await mcp.call_tool("ivy_quality", {"mode": "suggestions", **args})
+    return json.loads(extract_text(result))
+
+
+async def _quality_tool(tmp_path):
+    mcp = get_mcp_app(workspace_root=str(tmp_path))
+    tools = {tool.name: tool for tool in await mcp.list_tools()}
+    return tools["ivy_quality"]
+
+
+def _mode_line(description: str, mode: str) -> str:
+    lines = [ln for ln in description.splitlines() if ln.startswith(f"- {mode}:")]
+    assert len(lines) == 1, lines
+    return lines[0]
+
+
+def _mode_arrow(description: str, mode: str) -> str:
+    # The reply shape alone: the prose before `->` names words such as "file".
+    line = _mode_line(description, mode)
+    assert line.count("->") == 1, line
+    return line.split("->", 1)[1]
+
+
+class TestReplyShapes:
+    @pytest.mark.asyncio
+    async def test_a_suggestions_reply_carries_exactly_the_tables_keys(self, tmp_path):
+        data = await _suggestions_on(tmp_path, {"relative_path": "<frame>"})
+        keys, _optional = _REPLY_SHAPES["suggestions"]
+
+        assert set(data) - {"_context"} == keys
+        assert set(data["context"]) == _CONTEXT_FIELDS
+        types = {s["type"] for s in data["suggestions"]}
+        assert types == set(_SUGGESTION_FIELDS)
+        for suggestion in data["suggestions"]:
+            assert set(suggestion) == _SUGGESTION_FIELDS[suggestion["type"]], suggestion
+
+    @pytest.mark.asyncio
+    async def test_a_gate_reply_carries_exactly_the_tables_keys(self, tmp_path):
+        _create_protocol_workspace(tmp_path)
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+        result = await mcp.call_tool(
+            "ivy_quality",
+            {"mode": "gate", "protocol": "minip", "gate_level": "comprehensive"},
+        )
+        data = json.loads(extract_text(result))
+        keys, _optional = _REPLY_SHAPES["gate"]
+
+        assert set(data) - {"_context"} == keys
+        assert data["checks"]
+        for check in data["checks"]:
+            assert set(check) - _OPTIONAL_CHECK_FIELDS == _CHECK_FIELDS, check
+
+
+class TestSuggestionLinesAreOneBased:
+    @pytest.mark.asyncio
+    async def test_a_files_suggestions_show_their_lines_from_one(self, tmp_path):
+        data = await _suggestions_on(tmp_path, {"relative_path": "<frame>"})
+
+        lines = {(s["type"], s.get("name"), s["line"]) for s in data["suggestions"]}
+        assert lines == {
+            ("uncovered_action", "recv", 10),
+            ("unguarded_state", "count", 5),
+            ("pattern_hint", None, 0),
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_suggestion_with_no_file_shows_line_zero(self, tmp_path):
+        data = await _suggestions_on(tmp_path, {})
+
+        lines = {(s["name"], s["line"]) for s in data["suggestions"]}
+        assert lines == {("recv", 10), ("count", 5), ("orphan", 0)}
+
+
+class TestDescriptionNamesTheReply:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", sorted(_REPLY_SHAPES))
+    async def test_mode_line_names_every_key_and_row_field(self, tmp_path, mode):
+        arrow = _mode_arrow((await _quality_tool(tmp_path)).description, mode)
+        keys, optional = _REPLY_SHAPES[mode]
+        names = keys | optional
+        if mode == "suggestions":
+            names |= _CONTEXT_FIELDS
+            for fields in _SUGGESTION_FIELDS.values():
+                names |= fields
+        else:
+            names |= _CHECK_FIELDS | _OPTIONAL_CHECK_FIELDS
+
+        missing = sorted(n for n in names if not re.search(rf"\b{n}\b", arrow))
+        assert missing == [], arrow
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("mode", "absent"),
+        [
+            ("suggestions", "severity"),
+            ("suggestions", "category"),
+            ("gate", "failures"),
+        ],
+    )
+    async def test_mode_line_names_no_key_the_reply_lacks(self, tmp_path, mode, absent):
+        line = _mode_line((await _quality_tool(tmp_path)).description, mode)
+        assert not re.search(rf"\b{absent}\b", line), line
+
+    @pytest.mark.asyncio
+    async def test_the_description_names_each_type_each_priority_and_not_ready(
+        self, tmp_path
+    ):
+        description = (await _quality_tool(tmp_path)).description
+        prose = description.split("Args:", 1)[0]
+        for mode in _REPLY_SHAPES:
+            prose = prose.replace(_mode_line(description, mode), "")
+
+        # Each type is named with its clause, in parentheses right after it.
+        for kind in _SUGGESTION_FIELDS:
+            assert re.search(rf"\b{kind} \(", prose), kind
+        for priority in ("high", "medium", "low"):
+            assert re.search(rf"\b{priority}\b", prose), priority
+        assert _NOT_READY_SENTENCE in description
+
+    @pytest.mark.asyncio
+    async def test_the_tool_takes_no_context_argument(self, tmp_path):
+        tool = await _quality_tool(tmp_path)
+        assert "context" not in tool.inputSchema["properties"]

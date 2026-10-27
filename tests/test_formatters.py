@@ -1216,48 +1216,75 @@ class TestQualityFormatter:
         assert "PASSED" in md
         assert "3/3" in md
 
-    def test_suggestions(self):
-        md = format_tool_result(
-            "ivy_quality",
-            {
-                "suggestions": [
-                    {"message": "Consider adding a monitor", "severity": "info"}
-                ]
-            },
-        )
-        assert "Suggestions" in md
-        assert "monitor" in md
+    _FRAME = "/ws/protocol-testing/minip/minip_stack/ping_frame.ivy"
+    _HINT = "This looks like a variant/message definition file."
 
-    def test_suggestions_render_reason_text(self):
-        guard = "State var 'conn_state' is written by send but not guarded"
-        uncovered = (
-            "Action 'recv' has no monitor requirements — consider adding "
-            "before/after clauses"
-        )
+    @classmethod
+    def _graph_item(cls, kind: str, name: str, line: int) -> dict:
+        return {
+            "type": kind,
+            "name": name,
+            "protocol": "minip",
+            "file": cls._FRAME,
+            "line": line,
+            "reason": f"{name} needs a monitor | or a guard",
+            "priority": "high",
+        }
+
+    def test_suggestions_render_a_count_line_a_table_and_each_hint(self):
         md = format_tool_result(
             "ivy_quality",
             {
                 "suggestions": [
+                    self._graph_item("uncovered_action", "recv", 10),
+                    self._graph_item("unguarded_state", "count", 5),
                     {
-                        "type": "missing_guard",
-                        "name": "conn_state",
-                        "file": "conn.ivy",
-                        "reason": guard,
-                        "priority": "high",
-                        "template": "require conn_state(...) ",
+                        "type": "pattern_hint",
+                        "message": self._HINT,
+                        "line": 0,
+                        "priority": "low",
                     },
-                    {
-                        "type": "uncovered_action",
-                        "name": "recv",
-                        "file": "conn.ivy",
-                        "reason": uncovered,
-                        "priority": "high",
-                    },
-                ]
+                ],
+                "context": {"file": self._FRAME, "line": 0, "action": None},
             },
         )
-        assert f"- [high] {guard}" in md
-        assert f"- [high] {uncovered}" in md
+        assert md == "\n".join(
+            [
+                "## Quality Suggestions (3)",
+                "**Types**: 1 uncovered_action, 1 unguarded_state, 1 pattern_hint",
+                "",
+                "| Type | Name | File | Line | Priority | Reason |",
+                "| --- | --- | --- | --- | --- | --- |",
+                f"| uncovered_action | `recv` | `{self._FRAME}` | 10 | high | "
+                "recv needs a monitor \\| or a guard |",
+                f"| unguarded_state | `count` | `{self._FRAME}` | 5 | high | "
+                "count needs a monitor \\| or a guard |",
+                "",
+                f"- {self._HINT}",
+            ]
+        )
+
+    def test_the_table_shows_fifty_rows_and_says_how_many_it_left_out(self):
+        items = [self._graph_item("uncovered_action", f"a{i}", i) for i in range(51)]
+        md = format_tool_result(
+            "ivy_quality",
+            {"suggestions": items, "context": None, "total": 60, "truncated": True},
+        )
+        lines = md.splitlines()
+        assert len([ln for ln in lines if ln.startswith("| uncovered_action |")]) == 50
+        assert "| uncovered_action | `a50` |" not in md
+        assert lines[-3:] == ["*(showing 50 of 51 rows)*", "", "*(showing 51 of 60)*"]
+
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            {"suggestions": [], "context": None},
+            {"suggestions": [], "context": None, "error": "ValueError: boom"},
+        ],
+    )
+    def test_a_reply_with_no_suggestion_renders_without_raising(self, reply):
+        md = format_tool_result("ivy_quality", reply)
+        assert md == "## Quality Suggestions (0)\n\nNo suggestions in this reply."
 
 
 # ---------------------------------------------------------------------------

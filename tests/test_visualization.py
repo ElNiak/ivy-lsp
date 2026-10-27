@@ -1823,6 +1823,148 @@ class TestHandleSmartSuggestions:
         ] == ["frame_ack"]
 
 
+SUGGESTED_FRAME = "/test/quic_frame.ivy"
+
+
+def _graph_of_every_suggestion_type() -> ScopedRequirementModel:
+    """A graph whose suggestions take every type, each node on its own line.
+
+    ``send_pkt``'s requirement reads ``sent``; ``ack_pkt``'s reads ``sent`` and
+    ``acked``, so ``acked`` is a ``state_var`` for ``send_pkt``. ``count`` is
+    written in ``send_pkt``'s monitor file and read by no requirement, so it is
+    ``send_pkt``'s ``missing_guard`` and, with no action named, an
+    ``unguarded_state``. ``recv_pkt`` is constrained by nothing.
+    """
+    graph = ScopedRequirementModel()
+    reqs = [
+        RequirementNode(
+            id=f"{SUGGESTED_FRAME}:12",
+            kind="require",
+            formula_text="sent(C)",
+            line=12,
+            col=0,
+            file=SUGGESTED_FRAME,
+            monitor_action="send_pkt",
+            mixin_kind="before",
+        ),
+        RequirementNode(
+            id=f"{SUGGESTED_FRAME}:30",
+            kind="require",
+            formula_text="sent(C) & acked(C)",
+            line=30,
+            col=0,
+            file=SUGGESTED_FRAME,
+            monitor_action="ack_pkt",
+            mixin_kind="before",
+        ),
+    ]
+    graph.add_file_requirements(SUGGESTED_FRAME, reqs)
+    for name, line in (("send_pkt", 10), ("recv_pkt", 20), ("ack_pkt", 28)):
+        graph.add_action(
+            ActionNode(
+                id=f"/{name}",
+                name=name,
+                qualified_name=f"quic.{name}",
+                file=SUGGESTED_FRAME,
+                line=line,
+                protocol="",
+            )
+        )
+    for name, line in (("sent", 5), ("acked", 7), ("count", 8)):
+        graph.add_state_var(
+            StateVarNode(
+                id=f"/{name}",
+                name=name,
+                qualified_name=f"quic.{name}",
+                file=SUGGESTED_FRAME,
+                line=line,
+                is_relation=True,
+                protocol="",
+            )
+        )
+    graph.add_edge(reqs[0].id, EdgeType.READS, "/sent")
+    graph.add_edge(reqs[1].id, EdgeType.READS, "/sent")
+    graph.add_edge(reqs[1].id, EdgeType.READS, "/acked")
+    graph.add_edge(f"{SUGGESTED_FRAME}:14:write:count", EdgeType.WRITES, "/count")
+    return graph
+
+
+def _uncovered_graph(lines: tuple[int, ...]) -> ScopedRequirementModel:
+    """A graph of uncovered actions in one file, added in the order of *lines*."""
+    graph = ScopedRequirementModel()
+    for line in lines:
+        graph.add_action(
+            ActionNode(
+                id=f"/a{line}",
+                name=f"a{line}",
+                qualified_name=f"quic.a{line}",
+                file=SUGGESTED_FRAME,
+                line=line,
+                protocol="",
+            )
+        )
+    return graph
+
+
+class TestSmartSuggestionLines:
+    """The Language Server request's suggestions carry their node's 0-based line."""
+
+    def test_a_files_graph_items_carry_their_lines_and_a_pattern_hint_none(self):
+        server = _FakeServer(_graph_of_every_suggestion_type())
+        result = handle_smart_suggestions(server, {"filePath": SUGGESTED_FRAME})
+
+        located = {
+            (s["type"], s["name"], s["line"])
+            for s in result["suggestions"]
+            if s["type"] != "pattern_hint"
+        }
+        hints = [s for s in result["suggestions"] if s["type"] == "pattern_hint"]
+        assert located == {
+            ("uncovered_action", "recv_pkt", 20),
+            ("unguarded_state", "count", 8),
+        }
+        assert len(hints) == 1
+        assert "line" not in hints[0]
+
+    def test_an_actions_state_var_and_missing_guard_carry_their_lines(self):
+        server = _FakeServer(_graph_of_every_suggestion_type())
+        result = handle_smart_suggestions(
+            server, {"filePath": SUGGESTED_FRAME, "actionName": "send_pkt"}
+        )
+
+        located = {
+            (s["type"], s["name"], s["line"])
+            for s in result["suggestions"]
+            if s["type"] != "pattern_hint"
+        }
+        assert located == {("state_var", "acked", 7), ("missing_guard", "count", 8)}
+
+    @pytest.mark.parametrize(
+        ("cursor", "expected"),
+        [(0, ["a0", "a8", "a20"]), (1, ["a0", "a8", "a20"]), (19, ["a20", "a8", "a0"])],
+    )
+    def test_a_files_suggestions_are_ordered_by_distance_from_the_line(
+        self, cursor, expected
+    ):
+        # Line 0 is the file's first line, for the cursor and for an item alike.
+        server = _FakeServer(_uncovered_graph((20, 8, 0)))
+        result = handle_smart_suggestions(
+            server, {"filePath": SUGGESTED_FRAME, "line": cursor}
+        )
+
+        assert [
+            s["name"] for s in result["suggestions"] if s["type"] != "pattern_hint"
+        ] == expected
+
+    def test_with_no_line_the_suggestions_keep_their_order(self):
+        server = _FakeServer(_uncovered_graph((20, 8, 0)))
+        result = handle_smart_suggestions(server, {"filePath": SUGGESTED_FRAME})
+
+        assert [
+            s["name"] for s in result["suggestions"] if s["type"] != "pattern_hint"
+        ] == ["a20", "a8", "a0"]
+
+
 # ---------------------------------------------------------------------------
 # register() — LSP wiring
 # ---------------------------------------------------------------------------
