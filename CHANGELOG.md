@@ -16,6 +16,17 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- An RFC section's text, as `ivy_rfc` serves it in get and section modes, holds no page furniture
+  (the footer ending "[Page N]", the form feed and the running header): a page break closes to one
+  line break, or to one blank line after a line ending in ".", ":" or ";", and at the end of a
+  section it goes. A word the RFC breaks across two lines at a hyphen is rejoined, keeping the
+  hyphen unless the RFC writes the word closed and never hyphenated, so RFC 4271's "Sub-" and
+  "code" read "Subcode"; a dash or a figure's rule line at a line's end keeps its line break. The
+  analyzer's statements and cross-reference contexts (`ivy_extract_requirements`,
+  `ivy_manifest mode=refresh`, `ivy_rfc analyze=True`) read the same cleaned text, so no statement
+  reads "Sub- code" any more, and a caller's bare `rfc_text` is cleaned against itself. One
+  function, `clean_rfc_text` in `core/rfc/parser.py`, does both; the analyzer's own furniture strip
+  is gone. No reply field, manifest, stored state or stored-index format changes.
 - An `ivy_coverage` call that names a protocol, or infers one, and gives no `relative_path` now
   reads only that protocol's folder, `protocol-testing/<p>/`, as `relative_path="protocol-testing/<p>"`
   reads it, in every mode and on both routes, and names the reading `scope_reading`
