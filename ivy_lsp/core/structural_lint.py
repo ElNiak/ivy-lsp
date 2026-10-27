@@ -16,6 +16,31 @@ from ivy_lsp.core.patterns import INCLUDE_RE
 from ivy_lsp.infra.utils.position_utils import offset_to_position
 from ivy_lsp.infra.utils.source_masking import mask_non_code
 
+# A name as written: one word, or words joined by dots (`a.r`), never with a
+# leading or trailing dot. Ivy's parser accepts a declaration's own name written
+# this way after `relation` and `function`, so the checks below read it whole.
+_NAME = r"\w+(?:\.\w+)*"
+
+# An assignment in an `after init` body: a name, an optional argument list that
+# ends at its own closing parenthesis (one level of nesting inside it), then
+# `:=`. The argument list cannot run on into a later term, so in
+# `if r(X) then { s(X) := true }` only `s` is assigned. The lookbehind keeps a
+# match from starting inside another name.
+_INIT_ASSIGN_RE = re.compile(rf"(?<![\w.])({_NAME})(?:\((?:[^()]|\([^()]*\))*\))?\s*:=")
+
+
+def _dot_tails(name: str) -> set[str]:
+    """Return a name and each of its tails that starts after a dot.
+
+    Args:
+        name: A name, possibly written with dots.
+
+    Returns:
+        ``{"o.a.r", "a.r", "r"}`` for ``o.a.r``, and ``{"r"}`` for ``r``.
+    """
+    parts = name.split(".")
+    return {".".join(parts[i:]) for i in range(len(parts))}
+
 
 def check_structural_issues(
     source: str,
@@ -106,9 +131,14 @@ def check_structural_issues(
     # and still needs initialising, and anchoring at column zero hid 13 such
     # declarations across the corpus. Unlike the duplicate-decl check below, name
     # scope does not matter — the question is only whether some `after init`
-    # assigns the name. Canonical RELATION_RE/FUNCTION_RE are separate patterns
-    # with different capture shapes, so neither is a drop-in.
-    _MUTABLE_RE = re.compile(r"^[ \t]*(?:relation|function)\s+(\w+)", re.MULTILINE)
+    # assigns the name. A name written with dots (`relation a.r`) is read whole.
+    # Having no scope to go by, the check matches an assignment to a declaration
+    # by whole dot-separated segments, either way round: `o.r(X) := …` counts for
+    # a `relation r` declared inside `object o`, and a bare `r(X) := …` in
+    # `object a`'s `after init` counts for a top-level `relation a.r`. Canonical
+    # RELATION_RE/FUNCTION_RE are separate patterns with different capture
+    # shapes, so neither is a drop-in.
+    _MUTABLE_RE = re.compile(rf"^[ \t]*(?:relation|function)\s+({_NAME})", re.MULTILINE)
     mutable_names: set[str] = set()
     mutable_lines: dict[str, int] = {}
     for m in _MUTABLE_RE.finditer(masked):
@@ -117,7 +147,7 @@ def check_structural_issues(
         mutable_names.add(name)
         mutable_lines[name] = line_no
 
-    initialized: set[str] = set()
+    assigned: set[str] = set()
     in_init = False
     init_depth = 0
     for masked_line in masked_lines:
@@ -133,9 +163,22 @@ def check_structural_issues(
                     init_depth -= 1
                     if init_depth <= 0:
                         in_init = False
-            assign_match = re.match(r"(\w+)(?:\(.*?\))?\s*:=", stripped_line)
-            if assign_match:
-                initialized.add(assign_match.group(1))
+            # Every assignment on the line counts, not only one at its start:
+            # a one-line `after init { r(X) := false }` assigns `r`.
+            for assign_match in _INIT_ASSIGN_RE.finditer(stripped_line):
+                assigned.add(assign_match.group(1))
+
+    # A declared name is initialised when an assignment's name equals it, ends
+    # with it at a dot (`o.a.r` for `a.r`), or is one of its tails after a dot
+    # (`r` for `a.r`).
+    assigned_tails: set[str] = set()
+    for assigned_name in assigned:
+        assigned_tails |= _dot_tails(assigned_name)
+    initialized = {
+        name
+        for name in mutable_names
+        if name in assigned_tails or not assigned.isdisjoint(_dot_tails(name))
+    }
 
     # Line-only by design: the diagnostic flags an *uninitialized* decl, so
     # there is no 'after init' source span to point at — the decl line itself
@@ -185,15 +228,17 @@ def check_structural_issues(
 
     # 5. Duplicate top-level declarations (same file)
     # ivy-pattern-exempt: the column-zero anchor IS the scope test, not an
-    # oversight. `seen_decls` compares bare names, so the check is only sound
-    # where names share one namespace. Allowing leading whitespace takes this
-    # from 4 findings to 111 across 25 files — `type this` declared inside six
-    # sibling objects is idiomatic Ivy, not a redeclaration. Every canonical
-    # declaration constant allows indentation, so importing one would silently
-    # convert this into a 111-finding check. Widen the anchor only together with
-    # scope tracking.
+    # oversight. `seen_decls` compares names as written, with no scope, so the
+    # check is only sound where names share one namespace. Allowing leading
+    # whitespace takes this from 4 findings to 111 across 25 files — `type this`
+    # declared inside six sibling objects is idiomatic Ivy, not a redeclaration.
+    # Every canonical declaration constant allows indentation, so importing one
+    # would silently convert this into a 111-finding check. Widen the anchor only
+    # together with scope tracking. A name written with dots is compared whole,
+    # so `relation a.r` and `relation a.s` are two names, and neither repeats a
+    # `type a`.
     _TOP_DECL_RE = re.compile(
-        r"^(relation|function|type|individual)\s+(\w+)", re.MULTILINE
+        rf"^(relation|function|type|individual)\s+({_NAME})", re.MULTILINE
     )
     seen_decls: dict[str, int] = {}
     for m in _TOP_DECL_RE.finditer(masked):
@@ -636,12 +681,14 @@ def check_commented_out_requires(
 
 
 # `relation R(X:T, Y:T)` -- a binary relation whose two argument sorts are named.
+# Its name is read whole when written with dots (`relation a.lt`), as its axiom's
+# applications are below, so the two meet.
 # ivy-pattern-exempt: arity two is the check. This must capture both argument
 # sorts to decide whether the relation is over the same sort twice; canonical
 # RELATION_RE captures the parameter list as one opaque string, which would make
 # the arity and sort test impossible without re-parsing it here.
 _BINARY_RELATION_DECL_RE = re.compile(
-    r"^[^\S\n]*relation\s+(\w+)\s*\(\s*\w+\s*:\s*(\w+)\s*,\s*\w+\s*:\s*(\w+)\s*\)",
+    rf"^[^\S\n]*relation\s+({_NAME})\s*\(\s*\w+\s*:\s*(\w+)\s*,\s*\w+\s*:\s*(\w+)\s*\)",
     re.MULTILINE,
 )
 # `type T` with nothing after it -- an uninterpreted sort unless a later
@@ -651,7 +698,9 @@ _BINARY_RELATION_DECL_RE = re.compile(
 # report every enumerated type as an uninterpreted sort.
 _BARE_TYPE_DECL_RE = re.compile(r"^[^\S\n]*type\s+(\w+)\s*$", re.MULTILINE)
 _INTERPRET_RE = re.compile(r"^[^\S\n]*interpret\s+(\w+)\s*->", re.MULTILINE)
-_APPLICATION_RE = re.compile(r"\b(\w+)\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)")
+# An application `R(A, B)` in an axiom, its relation's name read whole
+# (`a.lt(X,Y)`); the lookbehind keeps a match from starting inside a name.
+_APPLICATION_RE = re.compile(rf"(?<![\w.])({_NAME})\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)")
 
 
 def check_totality_over_uninterpreted_sort(

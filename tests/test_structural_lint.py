@@ -760,3 +760,153 @@ class TestIncludeNearMiss:
             check_unresolved_includes_raw(  # type: ignore[call-arg]
                 "#lang ivy1.7\ninclude quic_time\n", str(tmp_path / "f.ivy")
             )
+
+
+def _qualified_lint(body):
+    """Lint ``body`` after a ``#lang`` header and a ``type t`` declaration."""
+    return check_structural_issues("#lang ivy1.7\ntype t\n" + body, "/fake/test.ivy")
+
+
+def _messages(issues, code):
+    """Return the messages of every diagnostic with the given code."""
+    return [d.message for d in issues if d.code == code]
+
+
+class TestNamesWrittenWithDots:
+    """A declaration may write its name with dots: `relation a.r` declares `a.r`.
+
+    Ivy's parser accepts that form after `relation` and `function`. The lint used
+    to read such a name only up to its first dot, so `relation a.r` was reported
+    as `'a' is never initialized` even when `after init` assigned `a.r`, and two
+    relations `a.r` and `a.s` were reported as a duplicate `a`. It also could not
+    read an `after init` assignment whose left side is written with dots.
+    """
+
+    def test_two_relations_under_one_prefix_both_initialised(self):
+        issues = _qualified_lint(
+            "object a = {}\n"
+            "relation a.r(X:t)\n"
+            "relation a.s(X:t)\n"
+            "after init {\n"
+            "    a.r(X) := false;\n"
+            "    a.s(X) := false\n"
+            "}\n"
+        )
+        assert [d.code for d in issues] == []
+
+    def test_one_relation_initialised_by_its_whole_name(self):
+        issues = _qualified_lint(
+            "object a = {}\n"
+            "relation a.r(X:t)\n"
+            "after init {\n"
+            "    a.r(X) := false\n"
+            "}\n"
+        )
+        assert [d.code for d in issues] == []
+
+    def test_two_relations_under_one_prefix_are_not_duplicates(self):
+        issues = _qualified_lint("relation a.r(X:t)\nrelation a.s(X:t)\n")
+        assert _messages(issues, "ivy.naming.duplicateDecl") == []
+
+    def test_an_assignment_written_with_the_objects_name_counts(self):
+        """`o.r(X) := false` at top level initialises `relation r` inside `object o`."""
+        issues = _qualified_lint(
+            "object o = {\n"
+            "    relation r(X:t)\n"
+            "}\n"
+            "after init {\n"
+            "    o.r(X) := false\n"
+            "}\n"
+        )
+        assert _messages(issues, "ivy.state.missingInit") == []
+
+    def test_a_bare_assignment_inside_the_object_counts(self):
+        """A bare `r` in `object a`'s `after init` counts for a top-level `relation a.r`."""
+        issues = _qualified_lint(
+            "relation a.r(X:t)\n"
+            "object a = {\n"
+            "    after init {\n"
+            "        r(X) := false\n"
+            "    }\n"
+            "}\n"
+        )
+        assert _messages(issues, "ivy.state.missingInit") == []
+
+    def test_an_assignment_to_another_prefix_does_not_count(self):
+        """`b.r` is not `a.r`: the match is by whole dot-separated segments."""
+        issues = _qualified_lint(
+            "relation a.r(X:t)\n" "after init {\n" "    b.r(X) := false\n" "}\n"
+        )
+        messages = _messages(issues, "ivy.state.missingInit")
+        assert len(messages) == 1
+        assert "'a.r'" in messages[0]
+
+    def test_an_assignment_ending_in_the_name_without_a_dot_does_not_count(self):
+        """`br` is not `r`: a suffix counts only at a dot."""
+        issues = _qualified_lint(
+            "relation r(X:t)\n" "after init {\n" "    br(X) := false\n" "}\n"
+        )
+        messages = _messages(issues, "ivy.state.missingInit")
+        assert len(messages) == 1
+        assert "'r'" in messages[0]
+
+    def test_a_never_assigned_relation_is_named_whole(self):
+        issues = _qualified_lint("relation a.q(X:t)\n")
+        messages = _messages(issues, "ivy.state.missingInit")
+        assert len(messages) == 1
+        assert "'a.q'" in messages[0]
+
+    def test_a_type_beside_a_relation_under_its_name_is_not_a_duplicate(self):
+        issues = _qualified_lint("type a\nrelation a.r(X:t)\n")
+        assert _messages(issues, "ivy.naming.duplicateDecl") == []
+
+    def test_a_relation_declared_twice_is_one_duplicate_named_whole(self):
+        issues = _qualified_lint("relation a.r(X:t)\nrelation a.r(X:t)\n")
+        dups = [d for d in issues if d.code == "ivy.naming.duplicateDecl"]
+        assert len(dups) == 1
+        d = dups[0]
+        assert d.message == "Duplicate declaration of 'a.r' (first declared at line 3)."
+        assert (d.line, d.character, d.end_line, d.end_character) == (3, 9, 3, 12)
+
+    def test_the_plain_control_stays_silent(self):
+        issues = _qualified_lint(
+            "relation r(X:t)\n" "after init {\n" "    r(X) := false\n" "}\n"
+        )
+        assert [d.code for d in issues] == []
+
+
+class TestEveryAfterInitAssignment:
+    """Every assignment in an `after init` body counts, wherever it stands.
+
+    The matcher used to read one assignment, and only at the start of a line,
+    so a one-line `after init { r(X) := false }` reported `r`, and of two
+    assignments on one line only the first counted.
+    """
+
+    def test_a_one_line_after_init(self):
+        issues = _qualified_lint("relation r(X:t)\nafter init { r(X) := false }\n")
+        assert _messages(issues, "ivy.state.missingInit") == []
+
+    def test_two_assignments_on_one_line(self):
+        issues = _qualified_lint(
+            "relation r(X:t)\n"
+            "relation s(X:t)\n"
+            "after init {\n"
+            "    r(X) := false; s(X) := false\n"
+            "}\n"
+        )
+        assert _messages(issues, "ivy.state.missingInit") == []
+
+    def test_a_relation_read_in_a_condition_is_not_assigned(self):
+        """An assignment's argument list ends at its own closing parenthesis.
+
+        `r(X)` here is read, not assigned: only `s` is initialised.
+        """
+        issues = _qualified_lint(
+            "relation r(X:t)\n"
+            "relation s(X:t)\n"
+            "after init { if r(X) then { s(X) := true } }\n"
+        )
+        messages = _messages(issues, "ivy.state.missingInit")
+        assert len(messages) == 1
+        assert "'r'" in messages[0]

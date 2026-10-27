@@ -120,3 +120,25 @@ class TestWiring:
         from ivy_lsp.lsp.diagnostics import compute
 
         assert "check_totality_over_uninterpreted_sort" in inspect.getsource(compute)
+
+
+class TestRelationNamesWrittenWithDots:
+    """A relation's name written with dots is read whole, in its declaration and its axiom."""
+
+    def test_fires_on_a_relation_written_with_dots(self):
+        src = """#lang ivy1.7
+type t
+relation a.lt(X:t, Y:t)
+axiom forall X, Y. a.lt(X,Y) | a.lt(Y,X)
+"""
+        diags = check_totality_over_uninterpreted_sort(src, "f.ivy")
+        assert [d.line for d in diags] == [3]
+        assert "uninterpreted sort t." in diags[0].message
+
+    def test_an_axiom_over_another_prefix_stays_silent(self):
+        src = """#lang ivy1.7
+type t
+relation a.lt(X:t, Y:t)
+axiom forall X, Y. b.lt(X,Y) | b.lt(Y,X)
+"""
+        assert check_totality_over_uninterpreted_sort(src, "f.ivy") == []
