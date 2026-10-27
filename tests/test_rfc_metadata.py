@@ -321,6 +321,7 @@ class TestNoSilentBroadHandlers:
             ("core", "rfc", "fetcher.py"),
             ("core", "rfc", "service.py"),
             ("core", "rfc", "cache.py"),
+            ("core", "rfc", "manifest_texts.py"),
             ("mcp", "tools", "workspace.py"),
         ],
         ids=[
@@ -329,6 +330,7 @@ class TestNoSilentBroadHandlers:
             "fetcher.py",
             "service.py",
             "cache.py",
+            "manifest_texts.py",
             "workspace.py",
         ],
     )

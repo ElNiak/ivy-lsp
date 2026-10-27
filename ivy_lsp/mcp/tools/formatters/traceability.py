@@ -382,6 +382,9 @@ def _format_manifest_validate(data: dict) -> str:
         parts.append(f"- [{icon}] `{path}`")
         for w in r.get("warnings", []):
             parts.append(f"  - {w}")
+        # Information never decides validity: it is marked apart from a warning.
+        for i in r.get("info", []):
+            parts.append(f"  - (info) {i}")
 
     return "\n".join(parts)
 

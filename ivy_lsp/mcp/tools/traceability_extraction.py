@@ -331,7 +331,9 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
 
         Modes:
         - info: manifest summary -> {protocols[], total_requirements, last_updated}
-        - validate: check manifest consistency -> {valid: bool, issues[]}
+        - validate: check each manifest's structure, and each requirement's text
+          against its RFC section's text -> {results[{path, valid, warnings[],
+          info[]}], all_valid}
         - staleness: check if manifests are outdated -> {stale: bool, stale_rfcs[]}
         - refresh: re-extract requirements from RFC source -> {refreshed_count, protocol}
 
@@ -414,6 +416,8 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
         elif mode == "validate":
             import yaml
 
+            from ivy_lsp.core.rfc.manifest_texts import check_requirement_texts
+
             results = []
             for mpath in all_manifests:
                 try:
@@ -430,15 +434,35 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                         {
                             "path": mpath,
                             "warnings": [f"Failed to load: {exc}"],
+                            "info": [],
+                            "valid": False,
                         }
                     )
                     continue
 
-                warnings = (
-                    validate_manifest(data)
-                    if isinstance(data, dict)
-                    else ["Not a mapping"]
-                )
+                info: list[str] = []
+                if isinstance(data, dict):
+                    warnings = validate_manifest(data)
+                    # The texts are read against their RFC here, never in
+                    # validate_manifest(), which every manifest load calls.
+                    reqs = data.get("requirements")
+                    meta = data.get("metadata")
+                    if data.get("rfc") and isinstance(reqs, dict):
+                        recorded = (
+                            str(meta.get("content_hash") or "")
+                            if isinstance(meta, dict)
+                            else ""
+                        )
+                        texts = await check_requirement_texts(
+                            str(data["rfc"]),
+                            reqs,
+                            recorded,
+                            rfc_service=ctx.rfc_service,
+                        )
+                        warnings = warnings + texts.warnings
+                        info = texts.info
+                else:
+                    warnings = ["Not a mapping"]
                 rel = (
                     os.path.relpath(mpath, workspace_root) if workspace_root else mpath
                 )
@@ -446,6 +470,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                     {
                         "path": rel,
                         "warnings": warnings,
+                        "info": info,
                         "valid": len(warnings) == 0,
                     }
                 )
@@ -459,6 +484,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
             )
 
         elif mode == "staleness":
+            from ivy_lsp.core.rfc.fetcher import rfc_number
             from ivy_lsp.core.rfc.staleness import check_staleness
 
             if ctx.rfc_service is None:
@@ -507,11 +533,8 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                             )
                         break
 
-                import re as _re
-
-                rfc_match = _re.search(r"(\d+)", rfc_field)
-                if rfc_match:
-                    rfc_num = rfc_match.group(1)
+                # A document that is not an RFC gets no RFC Editor query.
+                rfc_num = rfc_number(rfc_field) or ""
 
                 report = await check_staleness(
                     manifest_source=meta.source,

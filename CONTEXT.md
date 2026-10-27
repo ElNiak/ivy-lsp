@@ -376,6 +376,9 @@ tag (a bare number is never an RFC tag).
 **Requirements manifest**:
 A file of a protocol that lists one document's requirements, each by its id, section, text and level; a
 protocol has none, one or several, and coverage credits a requirement only if one of them lists it.
+A requirement's text is a copy of one passage of its RFC section, found in that section's text once
+whitespace is collapsed; the author's own words go in its note. A manifest records the document text its
+requirements copy, by its source and content hash.
 _Avoid_: requirements file, spec.
 
 **Local requirement label**:

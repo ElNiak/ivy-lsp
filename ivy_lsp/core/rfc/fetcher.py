@@ -99,6 +99,23 @@ def _fetch_local(path: str) -> str:
         raise FetchError(f"Failed to read {path}: {exc}") from exc
 
 
+def rfc_number(name: str) -> str | None:
+    """Return the RFC number a document name gives, when the name is an RFC's.
+
+    The whole name must be an RFC number, with or without an ``RFC`` prefix,
+    as an RFC source is read: ``RFC4271``, ``rfc9000`` and ``9000`` name RFCs;
+    ``MINIP-1`` and a draft name do not.
+
+    Args:
+        name: A document name, such as a requirements manifest's ``rfc:``.
+
+    Returns:
+        The number's digits, or None when the name is not an RFC's.
+    """
+    m = _RFC_NUMBER_RE.match(name.strip())
+    return m.group(1) if m else None
+
+
 def resolve_source(rfc_source: str) -> tuple[str, str]:
     """Resolve an RFC source string to (kind, identifier).
 

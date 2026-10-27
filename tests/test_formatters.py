@@ -927,6 +927,29 @@ class TestManifestFormatter:
         assert "[+]" in md
         assert "[X]" in md
 
+    def test_validate_prints_information_apart_from_warnings(self):
+        md = format_tool_result(
+            "ivy_manifest",
+            {
+                "results": [
+                    {
+                        "path": "protocol-testing/t/t_requirements.yaml",
+                        "warnings": ["t:1: text not found in section 1 of RFC9999"],
+                        "info": ["Source unrecorded"],
+                        "valid": False,
+                    }
+                ],
+                "total_manifests": 1,
+                "all_valid": False,
+            },
+        )
+        lines = md.splitlines()
+        assert "  - t:1: text not found in section 1 of RFC9999" in lines
+        assert "  - (info) Source unrecorded" in lines
+        assert lines.index("  - (info) Source unrecorded") > lines.index(
+            "  - t:1: text not found in section 1 of RFC9999"
+        )
+
 
 # ---------------------------------------------------------------------------
 # ivy_patterns
