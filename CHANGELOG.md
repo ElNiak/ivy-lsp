@@ -16,6 +16,22 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- A protocol's stored index keeps the standard library's declarations apart. Every declaration Ivy
+  places in a standard-library file of the protocol's include closure, a library module's expansion
+  (`vector[t]`) included, is stored once per protocol in `library_declarations.json`, by library
+  file, at the line Ivy's parse gives: an instantiated declaration sits on its instantiating
+  statement, so `vector[t].append` reads `collections.ivy:160`, not the module body's
+  `action append`. None is in a protocol file's own rows. The manifest's `foreign_files` vouches
+  for every library file of that closure, the library's own includes too, so a changed `order.ivy`
+  makes the index out of date; the include graph and the test scopes are unchanged. Only
+  navigation reads them: go-to-definition and references add one location per distinct
+  `file:line` after the protocol's own, hover falls back to one when the protocol answers nothing,
+  and workspace symbols list up to 100 library matches after the protocol's own, each with
+  containerName `library`. A Language Server reads them from its loaded stored index, whether its
+  start took the stored index or the live scan. No count, census, dashboard, semantic model or
+  graph reads them. Beside them the build keeps `library_contributions.json`, its record of the
+  rows each file placed, so an incremental build stores what a forced build stores; a changed
+  library file, or a missing record, makes every file parse again. The stored-index format is 13.
 - An RFC tag can name an appendix section, exactly as the RFC parser numbers one: `[rfc9002:A]`,
   `[rfc9002:A.1]`, `[rfc9002:A.1.1]`, with named parts as a numbered tag may carry them
   (`[rfc4271:E:tcp_md5]`). Such a tag is kept at parse, so coverage credits it exactly and warns
