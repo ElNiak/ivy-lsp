@@ -448,7 +448,8 @@ class TestTheMirrorsAreSwappedInOneHold:
         ws = _Wired(tmp_path)
         race = _Race(ws.mirrors)
         if step == "the scope loop":
-            _hook(monkeypatch, ws.graph, "register_test_scope", race)
+            # The loop's per-file call; the graph is written only at the swap.
+            _hook(monkeypatch, scope_manager, "scope_kind", race)
         else:
             _hook(monkeypatch, ws.indexer.mirror_registry, "register", race)
 

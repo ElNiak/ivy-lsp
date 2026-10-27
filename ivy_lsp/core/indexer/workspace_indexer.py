@@ -283,6 +283,11 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         # _compute_test_scopes; fully cleared on initial/full rebuilds.
         self._mirror_scope_cache: Dict[str, List[IvySymbol]] = {}
         self._mirror_registry = MirrorRegistry()
+        # One scope recompute at a time, from reading the export rows to the
+        # swap of the test scopes and the mirrors, so the last recompute to
+        # swap is the last one to read. Never taken while the re-index lock or
+        # the requirement graph's lock is held.
+        self._scope_recompute_lock = threading.Lock()
         # Re-index bookkeeping. One lock makes "check, then write" a single
         # step for a re-index pass. A pass holds it to read a file and to
         # write one, never while it parses.
@@ -894,12 +899,17 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         """Replace one file's rows in the index with those of *parsed*.
 
         The file's previous symbols go here and nowhere earlier, so they stay
-        in place until the new parse has returned.
+        in place until the new parse has returned. Its include edges become
+        the ones its text now names: an ``include`` line removed, or one that
+        no longer resolves, takes its edge with it, as a fresh index would
+        never have made it.
 
         Args:
             filepath: Absolute path of the file.
             parsed: The file's new parse, or None for a file that could not
-                be read, which is left with no symbols and no cache entry.
+                be read, which is left with no symbols and no cache entry. Its
+                include edges stay, as its requirement and export rows do, until
+                the file is forgotten.
         """
         self._remove_file_symbols(filepath)
         if parsed is None:
@@ -912,10 +922,12 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
             if sym.detail != "include":
                 self._symbol_table.add_symbol(sym)
 
+        targets = []
         for inc_name in parsed.includes:
             resolved = self._resolver.resolve(inc_name, filepath)
             if resolved:
-                self._include_graph.add_edge(filepath, resolved)
+                targets.append(resolved)
+        self._include_graph.replace_includes(filepath, targets)
 
         # Requirement extraction
         self._extract_file_requirements(filepath, parsed.result, parsed.source)

@@ -14,6 +14,7 @@ from enum import Enum
 from pathlib import PurePath
 from typing import (
     Any,
+    Callable,
     Dict,
     FrozenSet,
     Iterable,
@@ -501,6 +502,40 @@ class ScopedRequirementModel(RequirementGraph):
                 self._file_to_tests[f].add(scope.test_file)
             self._scope_cache.pop((scope.test_file, False), None)
             self._scope_cache.pop((scope.test_file, True), None)
+
+    def replace_test_scopes(
+        self,
+        scopes: Iterable[TestScope],
+        on_replaced: Optional[Callable[[Dict[str, TestScope]], None]] = None,
+    ) -> None:
+        """Make the registered test scopes exactly *scopes*.
+
+        The new scope table and file-to-tests map are built before the lock is
+        taken and swapped in one hold of it, so a reader meets the old scopes
+        or the new ones, never a set half replaced. A test whose scope is gone
+        or changed loses its cached scoped requirements in the same hold.
+
+        Args:
+            scopes: Every test scope the caller's recompute produced.
+            on_replaced: Called inside the same hold with the scope table the
+                swap replaced, for a caller that clears its own caches in that
+                step.
+        """
+        table = {scope.test_file: scope for scope in scopes}
+        file_to_tests: Dict[str, Set[str]] = defaultdict(set)
+        for scope in table.values():
+            for f in scope.include_closure:
+                file_to_tests[f].add(scope.test_file)
+        with self._lock:
+            old = self._test_scopes
+            for test_file, scope in old.items():
+                if table.get(test_file) != scope:
+                    self._scope_cache.pop((test_file, False), None)
+                    self._scope_cache.pop((test_file, True), None)
+            self._test_scopes = table
+            self._file_to_tests = file_to_tests
+            if on_replaced is not None:
+                on_replaced(old)
 
     def remap_paths(self, base_dir: str) -> None:
         """Canonicalize all paths in scopes and graph nodes to absolute form.

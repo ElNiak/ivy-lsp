@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Literal, Optional, Set, Tuple
 
 from lsprotocol.types import SymbolKind
 
@@ -250,6 +250,34 @@ class IncludeGraph:
         """Record that *from_file* includes *to_file*."""
         self._includes[from_file].add(to_file)
         self._included_by[to_file].add(from_file)
+
+    def replace_includes(self, from_file: str, to_files: Iterable[str]) -> None:
+        """Make *from_file*'s outgoing edges exactly *to_files*.
+
+        A live re-index names here every file the file's text now includes.
+        Each set a reader may be walking is replaced by a new set object and
+        never changed in place, so a walk meets the old set or the new one,
+        and an edge kept on both sides is never missing from either.
+
+        Args:
+            from_file: The including file.
+            to_files: The files its includes now resolve to.
+        """
+        new = set(to_files)
+        old = self._includes.get(from_file, set())
+        for target in old - new:
+            kept = set(self._included_by.get(target, set()))
+            kept.discard(from_file)
+            self._included_by[target] = kept
+        for target in new - old:
+            grown = set(self._included_by.get(target, set()))
+            grown.add(from_file)
+            self._included_by[target] = grown
+        if new:
+            self._includes[from_file] = new
+        else:
+            # A file that includes nothing has no entry, as in a fresh graph.
+            self._includes.pop(from_file, None)
 
     def remove_file(self, f: str) -> None:
         """Drop every edge from or to *f*, a file gone from disk.

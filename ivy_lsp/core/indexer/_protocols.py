@@ -29,6 +29,7 @@ class WorkspaceIndexerHost(Protocol):
     _table_lock: threading.Lock
     _exports_lock: threading.Lock
     _reindex_lock: threading.Lock
+    _scope_recompute_lock: threading.Lock
     _stop_requested: threading.Event
 
     # -- Re-index bookkeeping (guarded by _reindex_lock) --

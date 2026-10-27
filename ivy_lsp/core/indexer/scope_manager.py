@@ -15,7 +15,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 from ivy_lsp.core.analysis.light_mode_extractor import extract_exports_imports_light
 from ivy_lsp.core.analysis.mirror import Mirror, MirrorId, MirrorRole
@@ -810,89 +810,111 @@ class ScopeManagerMixin(_ScopeManagerBase):
         )
 
     def _compute_test_scopes(self, dirty_files: Optional[set] = None) -> None:
-        """Build and register a TestScope for each test entry point and harness.
+        """Make the registered test scopes and mirrors exactly what the rows give.
 
         Every file with an export/import row is judged by ``scope_kind``: a
         file placed as a test whose include closure has exports is a test
         entry point, and an unplaced file with export lines of its own is a
         verification harness. Placement is read on the file's path relative
         to its protocol directory; a file under no protocol directory is read
-        relative to the workspace root. Each scope also gets a mirror; the
-        mirrors are built first and replace the registry's in one hold of its
-        lock, so a reader never sees the registry empty.
+        relative to the workspace root. Each scope also gets a mirror.
+
+        The scopes this recompute produced are all that stay registered: a
+        test gone from the rows, or no longer a test entry point or a
+        verification harness, loses its scope, and a file its test's includes
+        no longer reach in the include graph no longer maps to that test. The
+        scopes are built first and swapped in one hold of the requirement
+        graph's lock, then the mirrors in one hold of the registry's, so a
+        reader never sees either half replaced. Recomputes run one at a time,
+        from reading the rows to both swaps, so the last to swap is the last
+        to have read.
 
         Args:
-            dirty_files: If provided, only invalidate mirror-scope cache
-                entries for files in the transitive scope of dirty files'
-                test scopes. If None, clear the entire cache (full rebuild).
+            dirty_files: If provided, only the mirror-scope cache entries of
+                the files a changed scope touches are cleared: the files of
+                every test whose scope came, went or changed, old and new, and
+                of the dirty files' tests. If None, the whole cache is cleared
+                (full rebuild).
         """
-        real_protocol_dirs = real_protocol_directories(self._workspace_root)
-        mirrors: List[Mirror] = []
-        with self._exports_lock:
-            export_rows = dict(self._file_export_imports)
-        for filepath, info in export_rows.items():
-            closure = {filepath}
-            closure |= self._include_graph.get_transitive_includes(filepath)
-            closure_rows = [export_rows[f] for f in closure if f in export_rows]
-            placed = placed_as_test_in_workspace(
-                self._workspace_root, filepath, real_protocol_dirs=real_protocol_dirs
-            )
-            kind = scope_kind(placed, info, closure_rows)
-            if kind is None:
-                continue
+        graph = self._requirement_graph
+        with self._scope_recompute_lock:
+            real_protocol_dirs = real_protocol_directories(self._workspace_root)
+            scopes: Dict[str, TestScope] = {}
+            mirrors: List[Mirror] = []
+            with self._exports_lock:
+                export_rows = dict(self._file_export_imports)
+            for filepath, info in export_rows.items():
+                closure = {filepath}
+                closure |= self._include_graph.get_transitive_includes(filepath)
+                closure_rows = [export_rows[f] for f in closure if f in export_rows]
+                placed = placed_as_test_in_workspace(
+                    self._workspace_root,
+                    filepath,
+                    real_protocol_dirs=real_protocol_dirs,
+                )
+                kind = scope_kind(placed, info, closure_rows)
+                if kind is None:
+                    continue
 
-            all_exports: list = []
-            all_imports: list = []
-            for f_info in closure_rows:
-                all_exports.extend(f_info.exports)
-                all_imports.extend(f_info.imports)
+                all_exports: list = []
+                all_imports: list = []
+                for f_info in closure_rows:
+                    all_exports.extend(f_info.exports)
+                    all_imports.extend(f_info.imports)
 
-            frozen_closure = frozenset(closure)
-            scope = TestScope(
-                test_file=filepath,
-                include_closure=frozen_closure,
-                exported_actions=frozenset(all_exports),
-                imported_actions=frozenset(all_imports),
-                tester_role=detect_test_role(frozen_closure),
-                kind=kind,
-            )
-            self._requirement_graph.register_test_scope(scope)
-            tester_role = scope.tester_role
-            try:
-                role = MirrorRole(tester_role)
-            except ValueError:
-                role = MirrorRole.UNKNOWN
-            mirror = Mirror(
-                id=MirrorId.from_test_file(filepath, protocol="unknown"),
-                entry_file=filepath,
-                include_closure=frozen_closure,
-                exported_actions=frozenset(all_exports),
-                imported_actions=frozenset(all_imports),
-                role=role,
-            )
-            mirrors.append(mirror)
-        self._mirror_registry.replace_all(mirrors)
+                frozen_closure = frozenset(closure)
+                scope = TestScope(
+                    test_file=filepath,
+                    include_closure=frozen_closure,
+                    exported_actions=frozenset(all_exports),
+                    imported_actions=frozenset(all_imports),
+                    tester_role=detect_test_role(frozen_closure),
+                    kind=kind,
+                )
+                scopes[filepath] = scope
+                tester_role = scope.tester_role
+                try:
+                    role = MirrorRole(tester_role)
+                except ValueError:
+                    role = MirrorRole.UNKNOWN
+                mirror = Mirror(
+                    id=MirrorId.from_test_file(filepath, protocol="unknown"),
+                    entry_file=filepath,
+                    include_closure=frozen_closure,
+                    exported_actions=frozenset(all_exports),
+                    imported_actions=frozenset(all_imports),
+                    role=role,
+                )
+                mirrors.append(mirror)
 
-        # Selective or full cache invalidation
-        if dirty_files is not None:
-            # Use reverse index for O(|dirty|) instead of O(|all_scopes|)
-            affected_tests: set = set()
-            for df in dirty_files:
-                affected_tests |= self._requirement_graph.get_tests_for_file(df)
-            affected_files: set = set()
-            for tf in affected_tests:
-                scope = self._requirement_graph.get_test_scope(tf)
-                if scope:
-                    affected_files |= scope.include_closure
-            for f in affected_files:
-                self._mirror_scope_cache.pop(f, None)
-        else:
-            self._mirror_scope_cache.clear()
+            def clear_mirror_scope_cache(old: Dict[str, TestScope]) -> None:
+                """Clear the cache entries the swap made stale, in its hold."""
+                if dirty_files is None:
+                    self._mirror_scope_cache.clear()
+                    return
+                affected_files: set = set()
+                for test_file in old.keys() | scopes.keys():
+                    before, after = old.get(test_file), scopes.get(test_file)
+                    if before == after:
+                        continue
+                    for changed in (before, after):
+                        if changed is not None:
+                            affected_files |= changed.include_closure
+                # The new map: a dirty file's symbols are in every scope that
+                # holds it now.
+                for df in dirty_files:
+                    for tf in graph.get_tests_for_file(df):
+                        affected_files |= scopes[tf].include_closure
+                for f in affected_files:
+                    self._mirror_scope_cache.pop(f, None)
+
+            graph.replace_test_scopes(scopes.values(), clear_mirror_scope_cache)
+            self._mirror_registry.replace_all(mirrors)
 
         # Build partitioned staging if there are basename collisions.
         if self._resolver.collision_map:
             test_closures = {
                 scope.test_file: scope.include_closure
-                for _, scope in self._requirement_graph.iter_test_scopes()
+                for _, scope in graph.iter_test_scopes()
             }
             self._resolver.build_partitioned_staging(test_closures)

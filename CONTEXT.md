@@ -172,6 +172,12 @@ A file with its own export lines outside the test placement; it is verified, nev
 tester.
 _Avoid_: verification test, test (it is never compiled as a tester).
 
+**Active test**:
+The test entry point or verification harness the editor chose; its test scope filters diagnostics and
+code lenses. While its file has no test scope, nothing is active; the choice stays, and is active again
+when the scope returns.
+_Avoid_: active scope (the scope, not the choice), current test.
+
 **Tester role**:
 The part a test entry point's tester plays against the implementation under test: client, server,
 man-in-the-middle, or peer, the one part both sides of a symmetric protocol such as BGP play. In a
