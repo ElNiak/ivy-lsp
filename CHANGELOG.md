@@ -16,6 +16,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- No tool description makes `ivy_index` a prerequisite of another tool any more. Running it changes
+  nothing that `ivy_coverage`, `ivy_visualize`, `ivy_diagnostics` or `ivy_analysis` read next, on a
+  Language Server's route or the MCP process's, so "Run ivy_index first" leaves `ivy_visualize`'s
+  and `ivy_diagnostics`' descriptions and "Run before ivy_coverage, ivy_visualize, or
+  ivy_diagnostics mode=full" leaves `ivy_index`'s. `ivy_index`'s first line says what it does: it
+  builds or checks a protocol's stored index (.ivy-index/) and never reloads a Language Server's
+  model. `ivy_analysis` names the one case it changes: a .ivy file added since the server started
+  resolves once `ivy_index` has run. `ivy_diagnostics` says its full mode's semantic and coverage
+  layers read the semantic model and the requirement graph. `ivy_coverage` says its requirements
+  come from the protocol directory's saved manifests (`ivy_manifest mode=info`), and
+  `ivy_extract_requirements` that it writes nothing: a manifest's YAML is saved in the protocol
+  directory for `ivy_coverage` to read it. `ivy_readback`'s "run ivy_index first" stays: on the
+  route that reaches it, the stdio MCP process, it is true.
 - A Language Server in a layered workspace whose session selected no workspace no longer
   compiles at start: its active test entry points are every layer's, so the start-up bulk
   compile would build every test of the workspace. It records the run skipped instead: the
