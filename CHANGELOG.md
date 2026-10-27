@@ -16,6 +16,22 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- A Language Server's search and its readings of the test scopes now wait for its deep index. A
+  run of the deep index re-reads the active workspace's test entry points and verification
+  harnesses from the server's start or a Re-index until its thread ends, however it ends (its
+  end, an exception, a refused process pool or a stop). While it runs, `ivy_search`,
+  `ivy_analysis`' scope mode, `ivy_coverage` given a test entry point or a verification harness
+  the run is re-reading, and `ivy_model_info`'s redirect answer that they are still computing
+  (INCOMPLETE `still_computing`; the redirect reads `pending`), naming how many of the run's files
+  it has re-read; `ivy_diagnostics` keeps its coverage hints and adds a coverage-layer note
+  counting the files they can depend on that the run has not read yet. After a run that ended
+  with files unread, those replies carry `deep_index_ended_early: {reread, of}`. A run's state is
+  one record per run (`WorkspaceIndexer.deep_index_window`): a Re-index starts a fresh one, a run
+  it replaced stops at its next file and leaves the new run's window open, and the sidecar's
+  requirement graph reads `building` while the Re-index scans. A run that raised, was refused its
+  process pool or was stopped no longer leaves the deep index marked running, so the coverage
+  record no longer reads `indexing` for good. The stdio MCP process runs no deep index, and its
+  replies are unchanged.
 - Every reading records the keyword a row's declaration is written with (`decl_keyword`: `relation`,
   `var`, `parameter`, `instance`, `derived`, `invariant`, …), one word of a closed vocabulary
   (`DECL_KEYWORDS`). Ivy's parser reads it on the declaration's own line wherever one parser class
