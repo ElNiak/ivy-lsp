@@ -16,6 +16,20 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- `ivy_quality`'s description, its markdown and its suggestions name what each mode actually
+  returns. The description said a suggestion is `{line, severity, message, category}` and the gate
+  returns `failures[]`; neither ever held. Each mode line now names the keys its reply carries
+  (suggestions: `type`, `name`, `protocol`, `file`, `line`, `reason`, `priority`, or `message` for a
+  `pattern_hint`, with `context` and the optional `total` and `truncated`; gate: `checks` with each
+  check's fields and the optional skipped-file keys), and the description names the three suggestion
+  types the tool returns, the three priorities, and that an empty list with `context: null` means the
+  requirement graph is not built yet or its build failed. Every suggestion about an action or a
+  state variable now carries its line, counted from 1 at the tool and from 0 on the Language
+  Server's `ivy/smartSuggestions` request; a `pattern_hint`, or a state variable with no symbol,
+  shows 0. The tool's `line` argument now orders a file's suggestions by distance from it, line 1
+  included. The markdown shows a count by type, a table of the action and state-variable suggestions
+  (type, name, file, line, priority, reason; at most 50 rows) and each hint on its own line, in place
+  of bare `[priority] reason` bullets. The `context` argument, which the tool ignored, is gone.
 - No tool description makes `ivy_index` a prerequisite of another tool any more. Running it changes
   nothing that `ivy_coverage`, `ivy_visualize`, `ivy_diagnostics` or `ivy_analysis` read next, on a
   Language Server's route or the MCP process's, so "Run ivy_index first" leaves `ivy_visualize`'s
