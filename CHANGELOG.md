@@ -785,6 +785,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- The lexer scan nests a dotted `export` or `import` where Ivy's parser does. It nested `export a.b`
+  only under a Module row found by the path `a` from the root, so `import lower.send` under
+  `instance lower : m(…)` stayed whole at its own scope, as did an export under an isolate, one whose
+  prefix the enclosing object declares, and one whose prefix a dotted `instance a.b` names; an
+  export written inside an object whose prefix is declared nowhere stayed in that object, where
+  Ivy's parser puts it at the root. The export's Event row is now placed by the dotted
+  declarations' rule, once they are in place: its prefix is looked up from the export's own scope
+  outward to the root against a same-file row of any kind (an object, module or isolate row winning
+  at a path); found, the row nests there under its last part (`lower > send`); not found, it keeps
+  its whole name at the root, or, inside a module body, in the innermost module's own body. An
+  `instance` row keeps kind Variable. Over the 675 model files only the nine imports and exports of
+  each `tls_test.ivy` move; no stored row changes, so the stored-index format stays. `CONTEXT.md`
+  gains **Instance**.
 - A Language Server that starts from the stored indexes now holds every protocol's requirement
   graph, or does not start from them. The start swapped in each protocol's stored graph in turn,
   so the server kept the last protocol's alone, and it was taken once one protocol had loaded,
