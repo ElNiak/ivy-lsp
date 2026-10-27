@@ -691,6 +691,37 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A server's workspace files follow the disk. A `.ivy` file created after a server's start
+  was no workspace file until a Re-index, an `ivy_index` build or a restart, so its coverage
+  reading answered a vacuous `analysed 0 of 0`, its semantic layer passed silently, and an
+  open of it could not resolve an include of another folder of its layer; a file removed was
+  never dropped. Each walk of the workspace's files now records the folders it read and their
+  modification times, and every MCP tool call the process runs itself, and in a Language
+  Server every open, change and save before its analysis, first looks at those folders (a
+  stat each) and reads the list again only when one moved (a folder changed while the walk
+  ran counts as moved); `resolve()` never looks. In a Language Server a file found added is
+  given the Live re-index an open gives it, without being opened: its own re-index, its
+  analysis from its disk text, and an includer pass over the files that include it by name,
+  publishing to open documents only; a file found gone is forgotten as a Re-index forgets
+  it (model rows, compile result, compile-found actions, cached diagnostics, the analysis
+  record, and now also the index's symbols, cache entry, requirement rows, export/import
+  record and include edges), its diagnostics cleared in the editor and its includers
+  re-indexed. The stdio MCP process lists the files only, dropping its cached walk and
+  basename map but keeping its model and requirement graph, so a file added there is counted
+  and taken as analysed while its tags are credited only once the model is rebuilt after an
+  `ivy_index`. `ivy_index`'s refresh after a build is the same refresh from disk: staging is
+  re-linked in place (its root is never removed), files are added and dropped, and a Language
+  Server follows it up as a look. `ivy_coverage` credits RFC tags only from the workspace
+  files a reading counts, so a tag in a standard-library file, under an excluded path or in
+  an opened file outside every layer is never credited, and it refuses a `relative_path` that
+  names no file (ERROR `file_not_found`, naming each place looked at) or a file that is no
+  workspace file (ERROR `no_files_matched`, naming why: outside every layer's include paths,
+  under an excluded path, or not an `.ivy` file); `ivy_diagnostics`' semantic layer answers a
+  layer error naming the cause for an `.ivy` file that is no workspace file and has no rows.
+  `ivy_analysis`' description no longer says that a file added since the server started
+  resolves once `ivy_index` has run: the next call lists it. The server records its event loop
+  at `initialize` for the follow-up's hand-off from the MCP sidecar's thread. CONTEXT.md gains
+  **Workspace file**.
 - A requirement-graph reader reads the graph build's status, as the semantic model's readers
   do. On the stdio MCP process a reader that found a graph build already running, or queued
   behind another build, waited up to 5 s for it; it now answers at once, and only the call that
