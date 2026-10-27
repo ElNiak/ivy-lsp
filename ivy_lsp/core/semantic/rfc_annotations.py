@@ -692,6 +692,33 @@ def credit_exact_ids(
     return covered_ids, vacuous_ids
 
 
+def no_requirement_tags_warning(tags: list[str], protocol: str) -> str:
+    """Build the one warning for the RFC tags read on a protocol with no requirement.
+
+    It stands in for each tag's :func:`coarse_or_unresolvable_warning`: none of
+    the protocol's requirements manifests lists a requirement, so every tag
+    names none. Every tag site is counted, and each tag's document -- the part
+    before its first ``:``, which ``_RFC_TAG_RE`` guarantees -- is named once,
+    sorted, so the text does not depend on the order a model returns its tags in.
+
+    Args:
+        tags: The tags read, one entry per tag site.
+        protocol: The protocol none of whose manifests lists a requirement.
+
+    Returns:
+        ``"<N> RFC tag sites (<documents>) name no requirement of <protocol>: no
+        requirements manifest of <protocol> lists one."``, in the singular for
+        one site.
+    """
+    documents = ", ".join(sorted({tag.partition(":")[0] for tag in tags}))
+    one = len(tags) == 1
+    sites = f"{len(tags)} RFC tag {'site' if one else 'sites'}"
+    return (
+        f"{sites} ({documents}) {'names' if one else 'name'} no requirement of "
+        f"{protocol}: no requirements manifest of {protocol} lists one."
+    )
+
+
 def coarse_or_unresolvable_warning(tag: str, expanded: set[str]) -> str:
     """Build the coarse-tag / unresolvable-tag warning for a non-exact ``tag``.
 

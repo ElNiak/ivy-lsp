@@ -215,6 +215,19 @@ def _coverage_app(root: Path):
         "    section: '9.1'\n"
         "    level: MUST\n"
     )
+    # One tagged file, so quic's folder, which a call with no path reads, is not
+    # an empty scope: the tag names neither requirement, so both stay uncovered.
+    (quic / "quic_send.ivy").write_text(
+        "#lang ivy1.7\n"
+        "\n"
+        "type cid\n"
+        "\n"
+        "action send(src:cid, dst:cid)\n"
+        "\n"
+        "before send {\n"
+        "    require src ~= dst; # [rfc9000:99.1]\n"
+        "}\n"
+    )
     return _get_mcp_app(requirement_graph=graph, workspace_root=str(root))
 
 

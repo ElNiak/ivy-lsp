@@ -150,8 +150,9 @@ tester. A verification harness, and a test whose behavior files name no part, re
 _Avoid_: role (alone), the implementation's role (the part the tester plays against).
 
 **Scope reading**:
-Which of three things a coverage call's `relative_path` was read as: a test's test scope, a
-directory, or one file; or the whole model when no path is given.
+Which of five things a coverage call read: a test's test scope, a directory, or one file, as its
+`relative_path` names; a protocol's folder when the call has a protocol, named or inferred, and no
+path; or the whole model when it has neither.
 _Avoid_: scope (alone), mirror (the endpoint view built from a scope).
 
 ### Unsaved documents

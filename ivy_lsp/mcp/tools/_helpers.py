@@ -792,6 +792,23 @@ def load_requirements_from_manifests(root: str, protocol: str | None = None) -> 
     return reqs
 
 
+def protocol_folder(root: str, protocol: str | None) -> str | None:
+    """Name a protocol's folder, ``protocol-testing/<protocol>``, when it exists.
+
+    Args:
+        root: The workspace root that holds ``protocol-testing/``.
+        protocol: A protocol name, or None.
+
+    Returns:
+        The folder's root-relative path, or None for no protocol or for a name
+        with no folder directly under ``protocol-testing/``.
+    """
+    if not protocol:
+        return None
+    folder = f"protocol-testing/{protocol}"
+    return folder if os.path.isdir(os.path.join(root, folder)) else None
+
+
 def requirements_manifest_reading(root: str, protocol: str) -> tuple[bool, str]:
     """Say whether a protocol has a requirements manifest that lists a requirement.
 
@@ -856,7 +873,7 @@ def _first_line(text: str) -> str:
 
 @dataclass(frozen=True)
 class ScopeRead:
-    """How ``relative_path`` was read, and which files the reading holds.
+    """How a coverage call's scope was read, and which files the reading holds.
 
     Attributes:
         reading: The reply's ``scope_reading``, ``{path, read_as, files}``.
@@ -865,10 +882,11 @@ class ScopeRead:
             reading credits is :meth:`keep`'s.
         workspace_files: The absolute workspace files the reading holds (see
             :func:`workspace_members`): the discovered files outside
-            ``exclude_paths`` for the whole model, those beneath a directory,
-            the workspace files of a test scope -- never its standard-library
-            files, which ``reading["files"]`` still counts -- and the one file
-            read, a workspace file (any other is refused).
+            ``exclude_paths`` for the whole model, those beneath a directory or
+            a protocol's folder, the workspace files of a test scope -- never
+            its standard-library files, which ``reading["files"]`` still
+            counts -- and the one file read, a workspace file (any other is
+            refused).
     """
 
     reading: dict
@@ -879,6 +897,18 @@ class ScopeRead:
     def is_test_scope(self) -> bool:
         """Whether the path was read as a test's test scope."""
         return self.reading["read_as"] == "test_scope"
+
+    @property
+    def is_protocol(self) -> bool:
+        """Whether the call named no path and a protocol's folder was read."""
+        read_as: str = self.reading["read_as"]
+        return read_as == "protocol"
+
+    @property
+    def is_whole_model(self) -> bool:
+        """Whether the call named no path and no protocol with a folder."""
+        read_as: str = self.reading["read_as"]
+        return read_as == "whole_model"
 
     def keep(self, items: list) -> list:
         """Keep the items whose file is one of the workspace files the reading counts.
@@ -909,17 +939,25 @@ class ScopeRead:
 
 
 async def read_scope(
-    relative_path: str | None, *, ctx: Any, tool: str
+    relative_path: str | None,
+    *,
+    ctx: Any,
+    tool: str,
+    protocol: str | None = None,
 ) -> ScopeRead | dict:
     """Read ``relative_path`` as the scope a coverage reply answers for.
 
-    One parameter, read one of three ways, tried in that order, or as the whole
-    model when it is omitted:
+    One parameter, read one of three ways, tried in that order:
 
     * a **directory** -- everything beneath it;
     * a **file the requirement graph holds a test scope for** (a test entry
       point or a verification harness) -- the files of its test scope;
     * any other file -- that file alone.
+
+    With no path, a call whose protocol (named or inferred) has a folder under
+    ``protocol-testing/`` reads that folder as a directory is read, so its tags
+    are the only ones checked against that protocol's manifests; with neither,
+    the whole model is read. A path, when given, decides the files alone.
 
     A path placed and named as a test that holds no test scope is refused
     rather than read as one file: one file of a test answers a narrower
@@ -947,23 +985,29 @@ async def read_scope(
 
     Args:
         relative_path: The path to read, relative to the workspace root, or
-            None for the whole model.
+            None for a protocol's folder or the whole model.
         ctx: A tool context with ``root``, ``validate_path``,
             ``get_req_graph_status``, ``get_req_graph_or_none`` and
             ``find_ivy_files``.
         tool: The calling tool's bare name, for the refusal's outcome.
+        protocol: The call's effective protocol, or None; read only when no
+            path is given.
 
     Returns:
         A :class:`ScopeRead`, whose ``reading`` is ``{path, read_as, files}``:
-        ``path`` as given (None for the whole model), ``read_as`` one of
-        ``test_scope``, ``directory``, ``file`` and ``whole_model``, and
-        ``files`` the count of what was read -- the test scope's files, 1 for
-        one file, the discovered ``.ivy`` files beneath a directory or in the
-        whole model. Or an ``error_response`` dict: a path that fails
-        validation, the refusal, or the graph's not-ready answer, the last two
-        carrying their outcome.
+        ``path`` as given (the folder's, ``protocol-testing/<protocol>``, for a
+        protocol's folder; None for the whole model), ``read_as`` one of
+        ``test_scope``, ``directory``, ``file``, ``protocol`` and
+        ``whole_model``, and ``files`` the count of what was read -- the test
+        scope's files, 1 for one file, the discovered ``.ivy`` files beneath a
+        directory or a protocol's folder or in the whole model. Or an
+        ``error_response`` dict: a path that fails validation, the refusal, or
+        the graph's not-ready answer, the last two carrying their outcome.
     """
     if not relative_path:
+        folder = protocol_folder(ctx.root, protocol)
+        if folder is not None:
+            return _read_beneath(ctx, folder, ctx.validate_path(folder), "protocol")
         discovered = tuple(path for _, path in _discovered_honouring_exclude_paths(ctx))
         return ScopeRead(
             _scope_reading(None, "whole_model", len(discovered)), None, discovered
@@ -975,13 +1019,7 @@ async def read_scope(
         return error_response(str(exc))
 
     if os.path.isdir(abs_path):
-        prefix = abs_path.rstrip(os.sep) + os.sep
-        beneath = tuple(_discovered_beneath(ctx, abs_path))
-        return ScopeRead(
-            _scope_reading(relative_path, "directory", len(beneath)),
-            lambda f: f.startswith(prefix),
-            beneath,
-        )
+        return _read_beneath(ctx, relative_path, abs_path, "directory")
 
     if not os.path.isfile(abs_path):
         return _names_no_file(ctx.root, relative_path, tool)
@@ -1064,6 +1102,27 @@ def _no_workspace_file(ctx: Any, relative_path: str, abs_path: str, tool: str) -
 def _scope_reading(path: str | None, read_as: str, files: int) -> dict:
     """The ``scope_reading`` a coverage reply names: what was read, as what, how many files."""
     return {"path": path, "read_as": read_as, "files": files}
+
+
+def _read_beneath(ctx: Any, path: str, abs_dir: str, read_as: str) -> ScopeRead:
+    """Read the discovered files beneath a folder, as a directory or a protocol's.
+
+    Args:
+        ctx: A tool context, as :func:`_discovered_beneath` takes.
+        path: The folder as the reading names it, relative to the root.
+        abs_dir: The folder's absolute path.
+        read_as: ``directory`` or ``protocol``.
+
+    Returns:
+        The reading, holding every file beneath the folder.
+    """
+    prefix = abs_dir.rstrip(os.sep) + os.sep
+    beneath = tuple(_discovered_beneath(ctx, abs_dir))
+    return ScopeRead(
+        _scope_reading(path, read_as, len(beneath)),
+        lambda f: f.startswith(prefix),
+        beneath,
+    )
 
 
 def _discovered_beneath(ctx: Any, abs_dir: str) -> list[str]:

@@ -33,6 +33,7 @@ from ivy_lsp.mcp.tools._helpers import (
     get_req_graph_within_build_wait,
     load_requirements_from_manifests,
     one_based_line,
+    protocol_folder,
     read_scope,
     requirements_manifest_reading,
     resolve_effective_protocol,
@@ -115,9 +116,7 @@ def _protocol_manifest_reading(
         names a folder under ``protocol-testing/``, else None: for a name with
         no folder, manifest discovery searched every protocol's.
     """
-    if not protocol or not os.path.isdir(
-        os.path.join(root, "protocol-testing", protocol)
-    ):
+    if protocol is None or protocol_folder(root, protocol) is None:
         return None
     return requirements_manifest_reading(root, protocol)
 
@@ -573,6 +572,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         from ivy_lsp.core.semantic.rfc_annotations import (
             coarse_or_unresolvable_warning,
             exact_manifest_id,
+            no_requirement_tags_warning,
             normalize_tag_to_manifest_ids,
         )
 
@@ -602,7 +602,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             else None
         )
 
-        read = await read_scope(relative_path, ctx=ctx, tool="ivy_coverage")
+        read = await read_scope(
+            relative_path, ctx=ctx, tool="ivy_coverage", protocol=effective_protocol
+        )
         if isinstance(read, dict):
             return read  # error_response, or the no_test_scope refusal
         scope_reading = read.reading
@@ -623,6 +625,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         covered_tags: dict[str, list[dict]] = {}
         exact_covered_ids: set[str] = set()
         warnings: list[str] = []
+        # On a protocol with no requirement every tag names none: one warning
+        # counts them all, in place of a warning each.
+        unlisted_tags: list[str] = []
         for ann in annotations:
             for tag in ann.tags:
                 exact_id = exact_manifest_id(tag, req_ids)
@@ -637,7 +642,10 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                     )
                 else:
                     expanded = normalize_tag_to_manifest_ids(tag, req_ids)
-                    warnings.append(coarse_or_unresolvable_warning(tag, expanded))
+                    if no_requirement is not None:
+                        unlisted_tags.append(tag)
+                    else:
+                        warnings.append(coarse_or_unresolvable_warning(tag, expanded))
                     for rfc_id in expanded:
                         covered_tags.setdefault(rfc_id, []).append(
                             {
@@ -646,6 +654,10 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                                 "exact": False,
                             }
                         )
+        if unlisted_tags and effective_protocol:
+            warnings.append(
+                no_requirement_tags_warning(unlisted_tags, effective_protocol)
+            )
 
         # Requirements loaded and no RFC tag read: say what was read, with no
         # advice. The scope may hold no RFC tag, or the model may still be filling.
@@ -657,10 +669,11 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         # On a protocol none of whose manifests lists a requirement, matrix
         # answers what stats answers for the same call: no obligations for the
-        # whole model or a tagged scope, an empty scope for an analysed scope
-        # with no RFC tag, and the filling window's answer otherwise.
+        # whole model, the protocol's folder or a tagged scope, an empty scope
+        # for an analysed path scope with no RFC tag, and the filling window's
+        # answer otherwise.
         no_obligations = no_requirement is not None and (
-            relative_path is None or bool(annotations)
+            read.is_whole_model or read.is_protocol or bool(annotations)
         )
 
         # Warn if annotations exist but no requirements loaded
@@ -732,7 +745,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         Args:
             relative_path: Optional scope (directory, test entry point or file).
             protocol: Protocol whose manifests to count against; inferred from
-                ``relative_path`` when omitted.
+                ``relative_path`` when omitted. With no ``relative_path``, its
+                folder is the scope read.
             store_baseline: Keep this result's sets as the scope's coverage
                 baseline, an empty scope's result included, unless some of
                 the scope's files are not analysed yet: such a reading never
@@ -762,6 +776,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         from ivy_lsp.core.semantic.rfc_annotations import (
             coarse_or_unresolvable_warning,
             exact_manifest_id,
+            no_requirement_tags_warning,
             normalize_tag_to_manifest_ids,
         )
 
@@ -794,7 +809,10 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         if read is None:
             read_or_error = await read_scope(
-                relative_path, ctx=ctx, tool="ivy_coverage"
+                relative_path,
+                ctx=ctx,
+                tool="ivy_coverage",
+                protocol=effective_protocol,
             )
             if isinstance(read_or_error, dict):
                 # An error_response, or the no_test_scope refusal: either way it
@@ -809,11 +827,25 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         analysed, analysis_advice = _analysed_reading(ctx, read)
         annotations = read.keep(model.get_nodes_by_type(RfcAnnotation))
 
-        # FX2 fix: when relative_path scoping yields no annotations,
-        # return zero coverage instead of counting global requirements.
-        # A scope whose files are not all analysed is not known to be empty:
-        # its counts are read over the analysed files below.
-        if relative_path and not annotations and analysis_advice is None:
+        # No obligations is the reading of the whole model, of a protocol's
+        # folder, or of a scope whose files carry RFC tags. It comes ahead of
+        # the empty scope, so a protocol with no requirement answers it whatever
+        # its folder holds; a path scope with no tag among its analysed files
+        # may yet be empty, so it keeps the empty scope or the window's answer.
+        no_obligations = no_requirement is not None and (
+            read.is_whole_model or read.is_protocol or bool(annotations)
+        )
+
+        # FX2 fix: when a scope -- a path, or a protocol's folder -- yields no
+        # annotations, return zero coverage instead of counting global
+        # requirements. A scope whose files are not all analysed is not known
+        # to be empty: its counts are read over the analysed files below.
+        if (
+            not read.is_whole_model
+            and not annotations
+            and analysis_advice is None
+            and not no_obligations
+        ):
             empty: dict[str, Any] = {
                 "total": 0,
                 "covered": 0,
@@ -850,6 +882,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         covered_tags: set[str] = set()
         coverage_warnings: list[str] = []
         coarse_matches = 0
+        # On a protocol with no requirement every tag names none: one warning
+        # counts them all, in place of a warning each.
+        unlisted_tags: list[str] = []
         for ann in annotations:
             for tag in ann.tags:
                 # This is not a fourth crediting implementation. Both halves
@@ -861,12 +896,19 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 exact_id = exact_manifest_id(tag, req_ids)
                 if exact_id is not None:
                     covered_tags.add(exact_id)
+                elif no_requirement is not None:
+                    coarse_matches += 1
+                    unlisted_tags.append(tag)
                 else:
                     coarse_matches += 1
                     expanded = normalize_tag_to_manifest_ids(tag, req_ids)
                     coverage_warnings.append(
                         coarse_or_unresolvable_warning(tag, expanded)
                     )
+        if unlisted_tags and effective_protocol:
+            coverage_warnings.append(
+                no_requirement_tags_warning(unlisted_tags, effective_protocol)
+            )
 
         # Requirements loaded and no RFC tag read: say what was read, with no
         # advice. The scope may hold no RFC tag, or the model may still be filling.
@@ -882,13 +924,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "RFC annotations found but no requirement manifests loaded. "
                 "Coverage cannot be computed."
             )
-
-        # No obligations is the reading of the whole model or of a scope whose
-        # files carry RFC tags. A path scope with no tag among its analysed
-        # files may yet be empty, so it keeps the filling window's answer.
-        no_obligations = no_requirement is not None and (
-            relative_path is None or bool(annotations)
-        )
 
         # A requirement whose only exact assertions are trivial is not
         # covered. Demote before by_level/by_layer so every derived number
@@ -1016,9 +1051,10 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         """Identify coverage gaps: unguarded state vars, uncovered RFC requirements.
 
         ``relative_path`` is read once, as ``scope_reading`` names it -- a
-        test's test scope, the files beneath a directory, one file, or the
-        whole model -- and ``unguardedStateVars`` and ``orphanRequirements``
-        keep the items whose own file was read.
+        test's test scope, the files beneath a directory, one file, the
+        protocol's folder when no path is given, or the whole model -- and
+        ``unguardedStateVars`` and ``orphanRequirements`` keep the items whose
+        own file was read.
 
         At a test scope, a state variable is guarded and written only by the
         requirements, properties and write sites inside it; at any other
@@ -1037,7 +1073,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         Args:
             relative_path: The scope, relative to the workspace root, or None
-                for the whole model.
+                for the protocol's folder or the whole model.
             protocol: Protocol whose manifests to count against; inferred from
                 ``relative_path`` when omitted.
 
@@ -1060,7 +1096,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         # The one read every list below keeps to. A refusal -- a path that
         # fails validation, or a placed test with no test scope -- is this
         # mode's reply whole, never a dict to read empty keys off.
-        read = await read_scope(relative_path, ctx=ctx, tool="ivy_coverage")
+        read = await read_scope(
+            relative_path, ctx=ctx, tool="ivy_coverage", protocol=effective_protocol
+        )
         if isinstance(read, dict):
             return read
 
@@ -1376,12 +1414,13 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         protocol: Annotated[
             str | None,
             Field(
-                description="Protocol name to scope results (used by "
-                '"matrix", "gaps", "stats", and "diff" modes; "diff" must '
-                'match the protocol passed to the "stats" call that set the '
-                "baseline it compares against). Inferred from relative_path "
-                "when omitted, but a protocol inferred from relative_path "
-                "names no preserved_output home."
+                description="Protocol whose requirement manifests matrix, "
+                "gaps, stats and diff count against; with no relative_path "
+                "only its folder's tags are read (scope_reading "
+                '"protocol"). "diff" must match the protocol passed to the '
+                '"stats" call that set the baseline it compares against. '
+                "Inferred from relative_path when omitted, but a protocol "
+                "inferred from relative_path names no preserved_output home."
             ),
         ] = None,
         compact: Annotated[
@@ -1415,7 +1454,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         analysed.files < analysed.of (a Language Server still analysing) answers INCOMPLETE still_computing over the analysed files only. ivy_index rewrites a protocol's stored index; it never reloads a Language Server's model. Requirements come from the protocol directory's saved manifests (ivy_manifest mode=info).
 
-        IMPORTANT: point relative_path at a test entry point for NCT-aligned results -- a test is read as its test scope, the scope the methodology is defined over. A placed test with no test scope is refused, ERROR no_test_scope. scope_reading {path, read_as, files} names the reading: read_as test_scope, directory, file, or whole_model when no path is given; diff warns when its two readings differ.
+        IMPORTANT: point relative_path at a test entry point for NCT-aligned results -- a test is read as its test scope, the scope the methodology is defined over. A placed test with no test scope is refused, ERROR no_test_scope. scope_reading {path, read_as, files} names the reading: read_as test_scope, directory, file, protocol (no path, a protocol's folder), or whole_model (neither); diff warns when its two readings differ.
 
         Every result also carries preserved_output: the uncut result, before max_items and compact, kept never rotated in the named protocol's preserved-output store ({digest, size, sub_kind, protocol}), or why none was kept.
 

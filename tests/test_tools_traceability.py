@@ -478,9 +478,12 @@ class TestCoverageBaselineProtocolScoping:
         that never had its own baseline set, since both defaulted to the
         same "__global__" key.
         """
-        proto_a_dir = tmp_path / "protocol-testing" / "protoa"
-        proto_a_dir.mkdir(parents=True)
-        (proto_a_dir / "protoa_requirements.yaml").write_text(
+        # One tagged file, so protocol A's folder, which a call with no path
+        # reads, is not an empty scope.
+        _protocol_folder(
+            tmp_path,
+            "protoa",
+            "rfca1:9.9",
             "rfc: RFCA\n"
             "requirements:\n"
             "  protoa:1.1:\n"
@@ -488,7 +491,7 @@ class TestCoverageBaselineProtocolScoping:
             "    section: '1.1'\n"
             "    level: MUST\n"
             "    layer: transport\n"
-            "    testable: true\n"
+            "    testable: true\n",
         )
 
         mcp = get_mcp_app(workspace_root=str(tmp_path))
@@ -752,8 +755,6 @@ class TestCoverageDiffUncoveredCount:
         A stats reply lists at most 50 uncovered IDs. The baseline keeps the
         whole set, and diff counts the IDs uncovered on both sides.
         """
-        proto_dir = tmp_path / "protocol-testing" / "protoa"
-        proto_dir.mkdir(parents=True)
         lines = ["rfc: RFCA", "requirements:"]
         for i in range(1, 61):
             lines += [
@@ -764,7 +765,9 @@ class TestCoverageDiffUncoveredCount:
                 "    layer: transport",
                 "    testable: true",
             ]
-        (proto_dir / "protoa_requirements.yaml").write_text("\n".join(lines) + "\n")
+        # One tagged file, so the protocol's folder, which a call with no path
+        # reads, is not an empty scope.
+        _protocol_folder(tmp_path, "protoa", "rfca1:9.9", "\n".join(lines) + "\n")
         mcp = get_mcp_app(workspace_root=str(tmp_path))
 
         stats = json.loads(
@@ -862,6 +865,31 @@ class TestCoverageDescriptionsStateOneReading:
         relative_path = properties["relative_path"]["description"]
         assert "narrows only for an exact test entry point" not in relative_path
         assert "pattern" not in properties["max_items"]["description"]
+
+    @pytest.mark.asyncio
+    async def test_the_protocol_field_says_it_narrows_the_tags_with_no_path(self):
+        mcp = get_mcp_app()
+        tools = {t.name: t for t in await mcp.list_tools()}
+        properties = tools["ivy_coverage"].inputSchema["properties"]
+
+        assert properties["protocol"]["description"] == (
+            "Protocol whose requirement manifests matrix, gaps, stats and diff "
+            "count against; with no relative_path only its folder's tags are read "
+            '(scope_reading "protocol"). "diff" must match the protocol passed to '
+            'the "stats" call that set the baseline it compares against. Inferred '
+            "from relative_path when omitted, but a protocol inferred from "
+            "relative_path names no preserved_output home."
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_description_names_the_protocol_reading(self):
+        mcp = get_mcp_app()
+        tools = {t.name: t for t in await mcp.list_tools()}
+
+        assert (
+            "read_as test_scope, directory, file, protocol (no path, a protocol's "
+            "folder), or whole_model (neither);"
+        ) in tools["ivy_coverage"].description
 
 
 # ---------------------------------------------------------------------------
@@ -1308,6 +1336,10 @@ _UNRESOLVABLE_DEMO_TAG = (
     "Unresolvable tag [demo1:1.1] does not match any requirement in the "
     "manifest, exactly or by prefix."
 )
+_ONE_DEMO_SITE = (
+    "1 RFC tag site (demo1) names no requirement of demo: no requirements "
+    "manifest of demo lists one."
+)
 _DEMO_TYPES_UNANALYSED = (
     "1 of 2 files in this scope are not analysed, and the counts read the "
     "analysed files only. The server analyses a file when it is opened, or at "
@@ -1397,7 +1429,7 @@ class TestAProtocolWithNoRequirementHasNoObligations:
         ids=["no-manifest", "lists-none"],
     )
     @pytest.mark.parametrize(
-        "scope", [{}, {"relative_path": _DEMO_SEND}], ids=["whole-model", "tagged"]
+        "scope", [{}, {"relative_path": _DEMO_SEND}], ids=["folder", "tagged"]
     )
     async def test_stats_answers_no_obligations(
         self, tmp_path, manifest, detail, scope
@@ -1414,8 +1446,9 @@ class TestAProtocolWithNoRequirementHasNoObligations:
         assert data["total"] == 0
         assert (data["judged"], data["unjudged"]) == (0, 0)
         warnings = data.get("warnings", [])
-        # Each tag keeps its own warning; the two that cannot hold go.
-        assert _UNRESOLVABLE_DEMO_TAG in warnings
+        # One warning counts the tags read; the two that cannot hold go.
+        assert warnings.count(_ONE_DEMO_SITE) == 1
+        assert _UNRESOLVABLE_DEMO_TAG not in warnings
         assert _CANNOT_BE_COMPUTED not in warnings
         assert not any(
             w.startswith("Judged coverage was not computed") for w in warnings
@@ -1606,6 +1639,147 @@ class TestAProtocolWithNoRequirementHasNoObligations:
         )
         assert _DEMO_TYPES_UNANALYSED in data["warnings"]
         assert _NO_DEMO_MANIFEST in data["warnings"]
+
+
+class TestAProtocolWithNoRequirementGetsOneTagWarning:
+    """The tags read on such a protocol are counted in one warning, not one each.
+
+    Every tag site counts, and each tag's document is named, sorted, so the text
+    is the same whichever order a model returns the tags in.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["stats", "matrix"])
+    @pytest.mark.parametrize(
+        "scope", [{}, {"relative_path": _DEMO_SEND}], ids=["folder", "path"]
+    )
+    async def test_one_warning_counts_the_sites_and_names_their_documents(
+        self, tmp_path, mode, scope
+    ):
+        _protocol_folder(tmp_path, "demo", "demo1:1.1, abc2:3.1")
+
+        data = await _reply(
+            get_mcp_app(workspace_root=str(tmp_path)), mode, protocol="demo", **scope
+        )
+
+        warnings = data.get("warnings", [])
+        assert (
+            warnings.count(
+                "2 RFC tag sites (abc2, demo1) name no requirement of demo: no "
+                "requirements manifest of demo lists one."
+            )
+            == 1
+        ), warnings
+        assert not any(w.startswith("Unresolvable tag") for w in warnings), warnings
+        if mode == "stats":
+            assert data["coarse_matches"] == 2
+
+    @pytest.mark.asyncio
+    async def test_a_tag_at_two_sites_counts_twice(self, tmp_path):
+        _protocol_folder(tmp_path, "demo", "demo1:1.1")
+        (tmp_path / "protocol-testing" / "demo" / "demo_recv.ivy").write_text(
+            "#lang ivy1.7\n"
+            "\n"
+            "include demo_types\n"
+            "\n"
+            "action recv(src:cid, dst:cid)\n"
+            "\n"
+            "before recv {\n"
+            "    require src ~= dst; # [demo1:1.1]\n"
+            "}\n"
+        )
+
+        data = await _reply(
+            get_mcp_app(workspace_root=str(tmp_path)), "stats", protocol="demo"
+        )
+
+        assert (
+            data.get("warnings", []).count(
+                "2 RFC tag sites (demo1) name no requirement of demo: no requirements "
+                "manifest of demo lists one."
+            )
+            == 1
+        ), data.get("warnings")
+
+    @pytest.mark.asyncio
+    async def test_an_untagged_folder_has_no_obligations_and_no_tag_warning(
+        self, tmp_path
+    ):
+        _protocol_folder(tmp_path, "demo", None)
+
+        data = await _reply(
+            get_mcp_app(workspace_root=str(tmp_path)), "stats", protocol="demo"
+        )
+
+        assert _status_reason(data) == (_outcome.VACUOUS, "no_obligations")
+        assert not any("RFC tag site" in w for w in data.get("warnings", []))
+
+    @pytest.mark.asyncio
+    async def test_an_untagged_folder_mid_fill_has_no_obligations(self, tmp_path):
+        _protocol_folder(tmp_path, "demo", None)
+        app = _app_with_record(tmp_path, _record_analysing_none)
+
+        data = await _reply(app, "stats", protocol="demo")
+
+        assert _status_reason(data) == (_outcome.VACUOUS, "no_obligations")
+        assert data["scope_reading"]["read_as"] == "protocol"
+
+    @pytest.mark.asyncio
+    async def test_a_protocol_with_requirements_keeps_each_tags_warning(self, tmp_path):
+        """A tag of another document in the folder is warned about on its own."""
+        _protocol_folder(
+            tmp_path,
+            "demo",
+            "demo1:1.1, other9:1.1",
+            _manifest_listing("RFCD", "demo1:1.1"),
+        )
+
+        data = await _reply(
+            get_mcp_app(workspace_root=str(tmp_path)), "stats", protocol="demo"
+        )
+
+        warnings = data.get("warnings", [])
+        assert (
+            "Unresolvable tag [other9:1.1] does not match any requirement in the "
+            "manifest, exactly or by prefix."
+        ) in warnings
+        assert not any("RFC tag site" in w for w in warnings)
+
+
+class TestAnUntaggedFolderOfAProtocolWithRequirements:
+    """With no path, such a folder answers as the directory reading does."""
+
+    @pytest.mark.asyncio
+    async def test_an_analysed_folder_is_an_empty_scope_with_its_baseline(
+        self, tmp_path, monkeypatch
+    ):
+        from ivy_lsp.mcp.tools import traceability
+
+        monkeypatch.setattr(traceability, "_index_freshness", lambda ctx, p: "fresh")
+        _protocol_folder(tmp_path, "demo", None, _manifest_listing("RFCD", "demo1:1.1"))
+        mcp = get_mcp_app(workspace_root=str(tmp_path))
+
+        stats = await _reply(mcp, "stats", protocol="demo")
+        diff = await _reply(mcp, "diff", protocol="demo")
+
+        assert stats["scope_reading"]["read_as"] == "protocol"
+        assert stats["empty_scope"] is True
+        assert _status_reason(stats) == (_outcome.VACUOUS, "empty_scope")
+        assert diff.get("success", True), diff
+        assert diff["summary"] == "Coverage unchanged by 0.0% (no changes)"
+        assert any(
+            w.startswith("The baseline's scope held no") for w in diff["warnings"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_folder_mid_fill_is_still_computing(self, tmp_path):
+        _protocol_folder(tmp_path, "demo", None, _manifest_listing("RFCD", "demo1:1.1"))
+        app = _app_with_record(tmp_path, _record_analysing_none)
+
+        data = await _reply(app, "stats", protocol="demo")
+
+        assert _status_reason(data) == (_outcome.INCOMPLETE, "still_computing")
+        assert "empty_scope" not in data
 
 
 class TestMatrixCountsTheResolvedProtocolsOwnManifests:

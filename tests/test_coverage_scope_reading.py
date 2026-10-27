@@ -1802,3 +1802,233 @@ class TestJudgedCoverageWhereNoStoredIndexIsRead:
         assert data["warnings"].count(warning) == 1, data["warnings"]
         assert not any("ivy_index" in w for w in data["warnings"]), data["warnings"]
         assert (data["judged"], data["unjudged"]) == (0, data["covered"])
+
+
+# ---------------------------------------------------------------------------
+# A protocol and no path: the protocol's own folder
+# ---------------------------------------------------------------------------
+
+BGP_SEND = "protocol-testing/bgp/bgp_stack/bgp_send.ivy"
+QUIC_READING = {"path": QUIC, "read_as": "protocol", "files": 4}
+
+
+@pytest.fixture
+def two_protocols(quic_workspace):
+    """``quic_workspace`` beside a bgp folder whose one file carries ``[rfc4271:4.2]``.
+
+    bgp's own manifest lists that tag: it is bgp's requirement and names
+    nothing of quic's.
+    """
+    root = quic_workspace
+    bgp = root / "protocol-testing" / "bgp"
+    (bgp / "bgp_stack").mkdir(parents=True)
+    (bgp / "bgp_requirements.yaml").write_text(
+        "rfc: RFC4271\n"
+        "requirements:\n"
+        "  rfc4271:4.2:\n"
+        "    text: A speaker MUST send an OPEN first.\n"
+        "    section: '4.2'\n"
+        "    level: MUST\n"
+        "    layer: transport\n"
+        "    testable: true\n"
+    )
+    (root / BGP_SEND).write_text(
+        "#lang ivy1.7\n"
+        "\n"
+        "type peer\n"
+        "\n"
+        "action open(src:peer, dst:peer)\n"
+        "\n"
+        "before open {\n"
+        "    require src ~= dst; # [rfc4271:4.2]\n"
+        "}\n"
+    )
+    return root
+
+
+def _same_figures(one, other):
+    """Assert two stats replies agree on everything their scope readings do not name."""
+    for key in ("total", "covered", "uncovered_ids", "coarse_matches", "analysed"):
+        assert one[key] == other[key], key
+    assert one.get("warnings", []) == other.get("warnings", [])
+    assert (one["outcome"]["status"], one["outcome"]["reason"]) == (
+        other["outcome"]["status"],
+        other["outcome"]["reason"],
+    )
+
+
+class TestAProtocolWithNoPathReadsItsFolder:
+    """A call with a protocol and no path reads ``protocol-testing/<p>/`` alone.
+
+    Another protocol's tags are neither counted nor warned about, the reading is
+    named ``protocol``, and it is the reading of that folder's path in all else.
+    """
+
+    @pytest.mark.asyncio
+    async def test_stats_reads_the_protocols_folder_only(self, two_protocols):
+        app, _ = _app_with_graph(two_protocols, _held_graph(two_protocols))
+
+        data = await _call(app, mode="stats", protocol="quic")
+
+        assert data["scope_reading"] == QUIC_READING
+        assert (data["total"], data["covered"]) == (2, 2)
+        assert data["coarse_matches"] == 0
+        assert not any("rfc4271" in w for w in data.get("warnings", []))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["matrix", "stats", "gaps"])
+    async def test_every_mode_names_the_protocol_reading(self, two_protocols, mode):
+        app, _ = _app_with_graph(two_protocols, _held_graph(two_protocols))
+
+        data = await _call(app, mode=mode, protocol="quic")
+
+        assert data["scope_reading"] == QUIC_READING
+        assert not any("rfc4271" in w for w in data.get("warnings", []))
+
+    @pytest.mark.asyncio
+    async def test_diff_names_the_protocol_reading_on_both_sides(self, two_protocols):
+        app, _ = _app_with_graph(two_protocols, _held_graph(two_protocols))
+        await _call(app, mode="stats", protocol="quic")
+
+        data = await _call(app, mode="diff", protocol="quic")
+
+        assert data["baseline_scope_reading"] == QUIC_READING
+        assert data["current_scope_reading"] == QUIC_READING
+        assert not any("scope reading" in w for w in data.get("warnings", []))
+
+    @pytest.mark.asyncio
+    async def test_diff_warns_when_the_baseline_read_the_whole_model(
+        self, quic_workspace
+    ):
+        """A folder that appears after a stats run named its protocol changes the reading."""
+        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        await _call(app, mode="stats", protocol="newp")
+        newp = quic_workspace / "protocol-testing" / "newp"
+        newp.mkdir()
+        (newp / "newp_requirements.yaml").write_text(
+            "rfc: RFC9000\n"
+            "requirements:\n"
+            "  rfc9000:4.1:\n"
+            "    text: Sender MUST open connection before sending.\n"
+            "    section: '4.1'\n"
+            "    level: MUST\n"
+            "    layer: transport\n"
+            "    testable: true\n"
+        )
+        (newp / "newp_send.ivy").write_text("#lang ivy1.7\n")
+
+        data = await _call(app, mode="diff", protocol="newp")
+
+        assert data["baseline_scope_reading"] == {
+            "path": None,
+            "read_as": "whole_model",
+            "files": 4,
+        }
+        assert data["current_scope_reading"] == {
+            "path": "protocol-testing/newp",
+            "read_as": "protocol",
+            "files": 1,
+        }
+        (warning,) = [w for w in data["warnings"] if "scope reading" in w]
+        assert "(whole_model with 4 files)" in warning
+        assert "(protocol with 1 file)" in warning
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["stdio", "sidecar"])
+    async def test_it_is_the_folders_own_reading(self, two_protocols, route):
+        if route == "stdio":
+            app, _ = _app_with_graph(two_protocols, _held_graph(two_protocols))
+        else:
+            app, server = _sidecar_app(two_protocols, _held_graph(two_protocols))
+            _analyse(server, two_protocols, *WORKSPACE, BGP_SEND)
+
+        by_protocol = await _call(app, mode="stats", protocol="quic")
+        by_path = await _call(app, mode="stats", protocol="quic", relative_path=QUIC)
+
+        assert by_protocol["scope_reading"] == QUIC_READING
+        assert by_path["scope_reading"] == {**QUIC_READING, "read_as": "directory"}
+        _same_figures(by_protocol, by_path)
+
+    @pytest.mark.asyncio
+    async def test_a_server_scoped_to_another_protocol_reads_it_as_its_path(
+        self, two_protocols
+    ):
+        app, server = _sidecar_in_a_workspace(two_protocols, [BGP_SEND], group="bgp")
+        _analyse(server, two_protocols, BGP_SEND, FRAME)
+
+        by_protocol = await _call(app, mode="stats", protocol="quic")
+        by_path = await _call(app, mode="stats", protocol="quic", relative_path=QUIC)
+
+        assert by_protocol["scope_reading"]["read_as"] == "protocol"
+        assert (
+            by_protocol["scope_reading"]["files"] == by_path["scope_reading"]["files"]
+        )
+        _same_figures(by_protocol, by_path)
+
+    @pytest.mark.asyncio
+    async def test_an_inferred_protocol_narrows_as_a_named_one(self, two_protocols):
+        """A workspace context that indexes one protocol names it for the call."""
+        app, ctx = _app_with_graph(two_protocols, _held_graph(two_protocols))
+        ctx.workspace_context = SimpleNamespace(protocol_indexes={"quic": None})
+
+        data = await _call(app, mode="stats")
+
+        assert data["scope_reading"] == QUIC_READING
+        assert not any("rfc4271" in w for w in data.get("warnings", []))
+
+    @pytest.mark.asyncio
+    async def test_a_protocol_naming_no_folder_reads_the_whole_model(
+        self, two_protocols
+    ):
+        app, _ = _app_with_graph(two_protocols, _held_graph(two_protocols))
+
+        data = await _call(app, mode="stats", protocol="nosuch")
+
+        assert data["scope_reading"] == {
+            "path": None,
+            "read_as": "whole_model",
+            "files": 5,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_path_decides_the_files_alone(self, two_protocols):
+        app, _ = _app_with_graph(two_protocols, _held_graph(two_protocols))
+
+        data = await _call(app, mode="stats", protocol="quic", relative_path=STACK)
+
+        assert data["scope_reading"] == {
+            "path": STACK,
+            "read_as": "directory",
+            "files": 2,
+        }
+
+    @pytest.mark.asyncio
+    async def test_read_scope_holds_the_folders_files(self, two_protocols):
+        from ivy_lsp.mcp.tools._helpers import read_scope
+
+        _, ctx = _app_with_graph(two_protocols, _held_graph(two_protocols))
+
+        read = await read_scope(None, ctx=ctx, tool="ivy_coverage", protocol="quic")
+
+        assert read.reading == QUIC_READING
+        assert (read.is_protocol, read.is_whole_model) == (True, False)
+        assert read.holds(str(two_protocols / FRAME))
+        assert not read.holds(str(two_protocols / BGP_SEND))
+        assert set(read.workspace_files) == _absolute(two_protocols, WORKSPACE)
+        assert read.keep([_item(str(two_protocols / BGP_SEND))]) == []
+
+    @pytest.mark.asyncio
+    async def test_read_scope_with_neither_reads_the_whole_model(self, two_protocols):
+        from ivy_lsp.mcp.tools._helpers import read_scope
+
+        _, ctx = _app_with_graph(two_protocols, _held_graph(two_protocols))
+
+        read = await read_scope(None, ctx=ctx, tool="ivy_coverage")
+
+        assert (read.is_protocol, read.is_whole_model) == (False, True)
+        assert read.reading["files"] == 5
+
+    def test_the_banner_names_the_folder_read(self):
+        banner = TestTheBannersScopeLine._banner({"scope_reading": QUIC_READING})
+
+        assert f"**Scope**: {QUIC} (protocol, 4 files)" in banner

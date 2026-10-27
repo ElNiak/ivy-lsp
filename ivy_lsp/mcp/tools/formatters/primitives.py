@@ -119,14 +119,16 @@ _READ_AS_WORDS = {
 
 
 def _scope_part(reading: dict) -> str:
-    """The banner part naming what a coverage call read its path as.
+    """The banner part naming what a coverage call read.
 
     Args:
         reading: A result's ``scope_reading``: ``{path, read_as, files}``.
 
     Returns:
-        ``**Scope**: <path> (<reading>, <n> files)``, or
-        ``**Scope**: whole model (<n> files)`` when no path was given.
+        ``**Scope**: <path> (<reading>, <n> files)`` -- for a protocol's folder,
+        ``**Scope**: protocol-testing/<p> (protocol, <n> files)``, the
+        ``read_as`` word printed as itself -- or ``**Scope**: whole model (<n>
+        files)`` when the call had neither a path nor a protocol's folder.
     """
     files = reading["files"]
     count = f"{files} {'file' if files == 1 else 'files'}"
