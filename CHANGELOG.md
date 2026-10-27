@@ -16,6 +16,25 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- The semantic model takes each node's kind from the keyword its row's declaration is written with, on
+  every reading. A `relation` stays a relation and a `function` a function at every arity (Ivy's
+  parser's rows had made n-ary relations actions and functions individuals with no parameters);
+  `parameter` and `var` make an individual, `definition` and `derived` a function, `module`, `isolate`
+  and `instance` their own kinds (no longer `object`), and `type` and `alias` a type node. A monitor's
+  (`before`, `after`, `around`) or an `implement`'s own row, named by the action it watches, makes no
+  node, so it no longer replaces that action's node and parameters; the action Ivy's parser generates
+  for its body (`send[after3]`) keeps its node and its `MONITORS` edge. A row's detail is read by the
+  reading that made it: a lexer-scan source line with the declaration patterns (three new:
+  `PARAMETER_VAR_RE`, `ALIAS_RE`, `DEFINITION_RE`), only where the line states that row's
+  declaration and its brackets close; Ivy's parser's and the regular-expression scan's
+  `(X:t) : t` otherwise. A function records its range sort as its return sort, an action keeps
+  `returns (…)` as written, a relation records none, a node's arity is the number of parameters
+  read, and an alias's type node records the aliased sort from a lexer-scan line. `RETURNS_TYPE`
+  reads the sort after a return clause's last colon (`pid:endpoint_id` now links `endpoint_id`),
+  and hover's answer from the model writes Ivy's syntax (`action send(x:t) returns
+  (pid:endpoint_id)`, `function f(X:t) : t`, `individual y : t`). Hover's statement readers moved to
+  `ivy_lsp/core/parsing/statements.py`. A row with no recorded keyword converts as before. The
+  stored index moves to format 15.
 - A Language Server's search and its readings of the test scopes now wait for its deep index. A
   run of the deep index re-reads the active workspace's test entry points and verification
   harnesses from the server's start or a Re-index until its thread ends, however it ends (its
