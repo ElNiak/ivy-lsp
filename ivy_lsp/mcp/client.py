@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -83,6 +84,13 @@ _sidecar_host_selection: tuple[int, dict | None] | None = None
 # The engine code a host's /health answer reported, kept with that host's port
 # the same way.
 _sidecar_host_engine: tuple[int, HostEngine] | None = None
+# When the held port's /health first timed out in its current run of timeouts,
+# as (port, a time.monotonic() value); the monitor writes it alone.
+_held_busy_since: tuple[int, float] | None = None
+# The port the session slot names and why the monitor does not hold it (None
+# while it does), or None when no session slot port was read; the monitor
+# writes it alone, at every poll.
+_own_host_status: tuple[int, str | None] | None = None
 
 
 def get_sidecar_client() -> Any | None:
@@ -135,6 +143,75 @@ def sidecar_route_rule(port: int) -> str | None:
     """
     route = _sidecar_route
     return route[1] if route is not None and route[0] == port else None
+
+
+def held_busy_since(port: int) -> float | None:
+    """When the held *port*'s ``/health`` first timed out in its current run.
+
+    Returns:
+        A ``time.monotonic()`` value, or ``None`` when *port* is not busy (or
+        the record is of another port).
+    """
+    record = _held_busy_since
+    return record[1] if record is not None and record[0] == port else None
+
+
+def set_held_busy_since(port: int | None, since: float | None = None) -> None:
+    """Record the first timeout of the held *port*; ``port=None`` forgets it."""
+    global _held_busy_since
+    _held_busy_since = None if port is None or since is None else (port, since)
+
+
+def own_host_status() -> tuple[int, str | None] | None:
+    """The session slot's port and why it is not held, as the monitor last saw.
+
+    Returns:
+        ``(port, reason)``, the reason ``None`` while the port is held by rule
+        own; or ``None`` when the monitor read no session slot port (its
+        parent is not a confirmed Claude Code process, or the slot names none).
+    """
+    return _own_host_status
+
+
+def set_own_host_status(status: tuple[int, str | None] | None) -> None:
+    """Replace the own-host status (the monitor writes it at every poll)."""
+    global _own_host_status
+    _own_host_status = status
+
+
+#: The code a delegated result's warning starts with when another session's
+#: Language Server answered a session that has one of its own.
+SLOT_ANSWER_CODE = "slot_host_answered"
+
+
+def slot_answer_warning(
+    port: int, rule: str | None, host_session_id: str | None
+) -> str | None:
+    """The warning a call answered by another session's Language Server carries.
+
+    Only a session whose session slot names a port has a Language Server of
+    its own; a session without one uses the workspace slot's host as ADR 0003
+    says, with no warning.
+
+    Args:
+        port: The port the call was sent to.
+        rule: The rule *port* was held by at the send.
+        host_session_id: The session id the host's ``/health`` named.
+
+    Returns:
+        ``slot_host_answered: …`` naming the host's session and port, this
+        session's own port and why it was not used; ``None`` when *rule* is
+        not the workspace slot's or the own-host status names no reason.
+    """
+    status = _own_host_status
+    if rule != ROUTE_SLOT or status is None or status[1] is None:
+        return None
+    own_port, reason = status
+    return (
+        f"{SLOT_ANSWER_CODE}: answered by another session's Language Server "
+        f"(session {host_session_id or 'not named'}, port {port}), not this "
+        f"session's own (port {own_port}): its own Language Server {reason}"
+    )
 
 
 def set_sidecar_host_session(port: int | None, session_id: str | None) -> None:
@@ -366,20 +443,46 @@ def read_session_slot(
 
 
 def _fetch_health_sync(port: int) -> dict | None:
-    """Fetch sidecar ``/health`` (synchronous, for use via ``asyncio.to_thread``)."""
+    """Fetch sidecar ``/health`` (synchronous, for use via ``asyncio.to_thread``).
+
+    Returns:
+        The body, or ``None`` when no answer came: the connection was refused
+        or reset, the status was not 200, or the body is not JSON.
+
+    Raises:
+        TimeoutError: No answer within the timeout, whether the connection was
+            taken and the read timed out or the connect itself timed out
+            (``urllib`` wraps that one in a ``URLError``). The host is busy:
+            its port is there, and the loop that serves ``/health`` is held.
+    """
     url = f"http://127.0.0.1:{port}/health"
     try:
         req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=3) as resp:
             if resp.status == 200:
                 return json.loads(resp.read().decode())
-    except Exception:
-        logger.debug("Sidecar health check failed on port %d", port)
+    except TimeoutError:
+        logger.debug("Sidecar health check timed out on port %d (busy host)", port)
+        raise
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            logger.debug(
+                "Sidecar health check timed out connecting to port %d (busy host)",
+                port,
+            )
+            raise TimeoutError(f"/health on port {port} timed out") from exc
+        logger.debug("Sidecar health check failed on port %d: %s", port, exc)
+    except Exception as exc:
+        logger.debug("Sidecar health check failed on port %d: %s", port, exc)
     return None
 
 
 async def _fetch_health(port: int) -> dict | None:
-    """Async wrapper around the synchronous health check."""
+    """Async wrapper around the synchronous health check.
+
+    Raises:
+        TimeoutError: As :func:`_fetch_health_sync` does, for a busy host.
+    """
     return await asyncio.to_thread(_fetch_health_sync, port)
 
 
@@ -392,7 +495,8 @@ async def validate_sidecar_workspace(
 ) -> bool:
     """Check that the sidecar on *port* is one this delegator may hold.
 
-    The answer of :func:`fetch_qualifying_health`, as a yes or no.
+    The answer of :func:`check_sidecar_host`, as a yes or no: a busy host is
+    not one this delegator may adopt.
 
     Args:
         port: The sidecar's port.
@@ -403,18 +507,41 @@ async def validate_sidecar_workspace(
     Returns:
         Whether the sidecar qualifies.
     """
-    health = await fetch_qualifying_health(port, expected_root, owner_pid, quiet=quiet)
-    return health is not None
+    check = await check_sidecar_host(port, expected_root, owner_pid, quiet=quiet)
+    return check.verdict == HOST_QUALIFIES
 
 
-async def fetch_qualifying_health(
+#: What one ``/health`` read says about a sidecar host (:func:`check_sidecar_host`).
+#: Qualifies: it answered with this workspace root (and owner, when asked).
+#: Busy: its port is there and no answer came in time. Wrong: it answered for
+#: another workspace root or Claude Code process. Gone: no answer at all.
+HOST_QUALIFIES = "qualifies"
+HOST_BUSY = "busy"
+HOST_WRONG = "wrong"
+HOST_GONE = "gone"
+
+
+class HostCheck(NamedTuple):
+    """The verdict of one ``/health`` read, and the body when it qualifies.
+
+    Attributes:
+        verdict: :data:`HOST_QUALIFIES`, :data:`HOST_BUSY`, :data:`HOST_WRONG`
+            or :data:`HOST_GONE`.
+        health: The ``/health`` body when the host qualifies, else ``None``.
+    """
+
+    verdict: str
+    health: dict | None = None
+
+
+async def check_sidecar_host(
     port: int,
     expected_root: str,
     owner_pid: int | None = None,
     *,
     quiet: bool = False,
-) -> dict | None:
-    """The ``/health`` body of the sidecar on *port*, if this delegator may hold it.
+) -> HostCheck:
+    """Read the ``/health`` of the sidecar on *port* and judge it for this delegator.
 
     Args:
         port: The sidecar's port.
@@ -429,15 +556,21 @@ async def fetch_qualifying_health(
             later poll that finds it still qualifies.
 
     Returns:
-        The body when the sidecar qualifies, else ``None``.
+        The verdict, with the body when it qualifies. A busy host is one whose
+        ``/health`` timed out (:func:`_fetch_health_sync`); a gone host gave
+        no answer; a wrong one answered without this workspace root, or for
+        another Claude Code process.
     """
-    health = await _fetch_health(port)
+    try:
+        health = await _fetch_health(port)
+    except TimeoutError:
+        return HostCheck(HOST_BUSY)
     if health is None:
-        return None
+        return HostCheck(HOST_GONE)
     sidecar_root = health.get("workspace_root", "")
     if not sidecar_root:
         logger.debug("Sidecar /health missing workspace_root")
-        return None
+        return HostCheck(HOST_WRONG)
     match = os.path.realpath(sidecar_root) == os.path.realpath(expected_root)
     if not match:
         # A sidecar that will not be used is not warned about: the monitor polls
@@ -445,7 +578,7 @@ async def fetch_qualifying_health(
         logger.debug(
             "Workspace mismatch: ours=%s sidecar=%s", expected_root, sidecar_root
         )
-        return None
+        return HostCheck(HOST_WRONG)
     if owner_pid is not None and health.get("claude_code_pid") != owner_pid:
         logger.debug(
             "Sidecar on port %d serves Claude Code process %s, not ours (%d)",
@@ -453,9 +586,9 @@ async def fetch_qualifying_health(
             health.get("claude_code_pid"),
             owner_pid,
         )
-        return None
+        return HostCheck(HOST_WRONG)
     if quiet:
-        return health
+        return HostCheck(HOST_QUALIFIES, health)
     if health.get("model_status") == "error":
         logger.warning(
             "Sidecar on port %d reports its model status as error: %s",
@@ -463,7 +596,7 @@ async def fetch_qualifying_health(
             health.get("model_error"),
         )
     _compare_budgets(port, health.get("budgets"))
-    return health
+    return HostCheck(HOST_QUALIFIES, health)
 
 
 def _compare_budgets(port: int, theirs: Any) -> None:

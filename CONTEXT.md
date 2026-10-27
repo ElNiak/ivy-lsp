@@ -269,6 +269,17 @@ The MCP server a Language Server runs inside its own process, so an editor and a
 index.
 _Avoid_: MCP process (the standalone server the plugin launches).
 
+**Busy host**:
+A sidecar host whose health check gets no answer in time: its port is there, and the loop that would answer
+is running a call. A session keeps holding it, for at most the longest runner deadline plus the delegation
+margin, and does not adopt one it does not already hold.
+_Avoid_: down (it named a busy host and a gone host alike).
+
+**Gone host**:
+A sidecar host whose port refuses the connection, or that gives no readable answer to its health check; a
+session holding it drops it at that check.
+_Avoid_: down.
+
 **Tool line**:
 A line of an `.ivy` file as an MCP tool's result shows it, or as a tool takes it as input: counted
 from 1, as an editor and `Read` count it, in the text and the structured fields alike; 0 means the

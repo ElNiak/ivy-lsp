@@ -10,7 +10,9 @@ hosts an MCP sidecar. At every poll the monitor decides which one it holds:
   workspace root;
 - else none.
 
-A held port that stops qualifying is dropped at that poll. The slot files are
+A held port whose host gives no answer, or answers for another workspace or
+owner, is dropped at that poll; one whose ``/health`` times out is a busy host,
+kept up to the busy bound (``test_sidecar_busy_host.py``). The slot files are
 real files in ``tmp_path``; ``/health`` is answered from a table.
 """
 

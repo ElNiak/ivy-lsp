@@ -369,6 +369,7 @@ from ivy_lsp.mcp.client import (
     sidecar_host_selection,
     sidecar_host_session,
     sidecar_route_rule,
+    slot_answer_warning,
 )
 
 
@@ -707,6 +708,9 @@ async def _try_sidecar_delegation(
         margin,
     )
     record = _DelegationRecord.open(cfg, tool_name, kwargs, port, rule)
+    # Read at the send, with the rule: why this session's own Language Server
+    # did not take a call another session's server answers.
+    warning = slot_answer_warning(port, rule, record.host_session_id)
     # The host writes these ids on its call rows, so the two records of one
     # delegated call join even when the reply is lost (ivy-lsp-performance 04, R5).
     meta = meta_for_caller(record.call_id, record.session.session_id)
@@ -748,6 +752,7 @@ async def _try_sidecar_delegation(
             record.route_fields(),
             fields,
             call=kwargs if call is None else call,
+            warning=warning,
         )
         record.close("returned", **fields)
         return result
@@ -904,6 +909,7 @@ def _stamp_delegated(
     fields: dict,
     *,
     call: dict,
+    warning: str | None = None,
 ) -> Any:
     """Give a host's result this process's ``_context`` and the route, rendered.
 
@@ -915,6 +921,10 @@ def _stamp_delegated(
     result with no structured dict gets the route's banner line in front of
     its text and is otherwise left as sent.
 
+    A *warning* joins the result's ``warnings`` list, and the text shows it
+    once: where the tool's formatter prints ``warnings``, there; otherwise as
+    a line after the banner's line, or first when there is no banner.
+
     Args:
         result: The host's ``CallToolResult``.
         tool_name: The delegated tool.
@@ -924,6 +934,8 @@ def _stamp_delegated(
             ``host_context`` (whether the host sent a block) and, for a
             verify result, ``full_output`` when it carries one.
         call: The call's arguments, for the verify shaping.
+        warning: The ``slot_host_answered:`` warning
+            (:func:`~ivy_lsp.mcp.client.slot_answer_warning`), or ``None``.
 
     Returns:
         The stamped result.
@@ -931,7 +943,7 @@ def _stamp_delegated(
     structured = getattr(result, "structuredContent", None)
     fields["host_context"] = isinstance(structured, dict) and "_context" in structured
     if not isinstance(structured, dict):
-        return _with_route_line(result, route)
+        return _with_route_line(result, route, warning)
     data = dict(structured)
     if tool_name == "ivy_verify":
         kept = _shape_delegated_verify(data, call)
@@ -941,8 +953,12 @@ def _stamp_delegated(
     if tool_name in preserved.PRESERVING_TOOLS and preserved.FIELD not in data:
         data[preserved.FIELD] = preserved.REASON_NO_FIELD
     data["_context"] = {**_context_for(ctx), **route}
+    if warning is not None:
+        _attach_install_warning(tool_name, data, warning)
     rendered = _format_result(tool_name, data)
     text = rendered if isinstance(rendered, str) else json.dumps(data, default=str)
+    if warning is not None and warning not in text:
+        text = _with_warning_line(text, _format_context_banner(data), warning)
     return CallToolResult(
         content=[TextContent(type="text", text=text)],
         structuredContent=data,
@@ -950,26 +966,55 @@ def _stamp_delegated(
     )
 
 
-def _with_route_line(result: Any, route: dict) -> Any:
+def _warning_line(warning: str) -> str:
+    """*warning* as a line of a delegated result's text."""
+    return f"> **Warning**: {warning}"
+
+
+def _with_warning_line(text: str, banner: str, warning: str) -> str:
+    """*text* with *warning*'s line after the banner's line, or first without one.
+
+    Args:
+        text: A rendered result.
+        banner: The banner the result's text opens with, or ``""``.
+        warning: The warning to show.
+
+    Returns:
+        The text with the line added.
+    """
+    # The banner is one line ending in a newline; the warning goes right under it.
+    if banner and text.startswith(banner.rstrip("\n")):
+        first, _, rest = text.partition("\n")
+        return first + "\n" + _warning_line(warning) + "\n" + rest
+    return _warning_line(warning) + "\n" + text
+
+
+def _with_route_line(result: Any, route: dict, warning: str | None = None) -> Any:
     """*result* with the route's banner line in front of its first text block.
 
     Args:
         result: A host's result that carries no structured dict.
         route: ``route`` and ``host_session_id``.
+        warning: A warning shown as a line after the banner's, or first when
+            the banner is switched off (:func:`_with_warning_line`).
 
     Returns:
-        A copy with the line in front, or *result* unchanged when it has no
-        leading text block or the banner is switched off.
+        A copy with the lines in front, or *result* unchanged when it has no
+        leading text block, or when the banner is switched off and there is
+        no warning.
     """
     line = _format_context_banner({"_context": route})
     content = getattr(result, "content", None)
-    if not line or not isinstance(content, list) or not content:
+    if not (line or warning) or not isinstance(content, list) or not content:
         return result
     first = content[0]
     if not isinstance(first, TextContent):
         return result
+    text = line + "\n" + first.text if line else first.text
+    if warning is not None:
+        text = _with_warning_line(text, line, warning)
     return CallToolResult(
-        content=[TextContent(type="text", text=line + "\n" + first.text), *content[1:]],
+        content=[TextContent(type="text", text=text), *content[1:]],
         structuredContent=getattr(result, "structuredContent", None),
         isError=bool(getattr(result, "isError", False)),
     )
@@ -1271,7 +1316,8 @@ def _attach_install_warning(tool_name: str, result: Any, warning: str) -> None:
     Args:
         tool_name: The tool that produced *result*, for the log line.
         result: The tool's result; a dict is mutated in place.
-        warning: The entry :func:`_check_ivy_install` returned.
+        warning: The entry to add: the one :func:`_check_ivy_install`
+            returned, or a delegated result's ``slot_host_answered:`` warning.
     """
     if not isinstance(result, dict):
         logger.warning(

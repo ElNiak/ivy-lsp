@@ -137,3 +137,60 @@ host's lines for one are found in the folder `host_session_id` names. The id is 
 delegator held at the send, read from the host up to one poll earlier. A delegator talking
 to a host started from code older than this addendum names its session as null. A file a
 delegated call produces is not covered here.
+
+## Addendum, 2026-10-27 — a busy host is not a gone one
+
+**Context.** A sidecar host serves `/health` on the event loop that runs its tool calls, and a
+tool's work runs on that loop, so while a host runs a long call its `/health` does not answer the
+delegator's 3 s check. The decision above dropped a held port at the first check it failed: a
+session whose own Language Server spent 12 s on one coverage reading lost it to another session's
+server until the next check, 30 s later, and its next call was answered there, from another
+server's model. Over 1,050 session folders, delegators switched away from their own host 27 times,
+in four sessions, and one call was answered elsewhere.
+
+**Decision.** A delegator tells a busy host from a gone one.
+
+- A host whose `/health` gets no answer in time, whether the read or the connect times out, is
+  busy. A held busy host, own or workspace slot's, is kept until it has been busy for longer than
+  the longest runner deadline plus the delegation margin, read from the configuration so that it
+  follows `tool_timeout_scale` (930 s with the defaults); then it is dropped. A host is never
+  dropped while one of its calls can still be running. A busy host that is not held is not
+  adopted.
+- A host whose port refuses the connection, or that gives no readable answer, is gone; one that
+  answers for another workspace root or Claude Code process does not qualify. Either is dropped
+  at that poll, as before. The decision's "that port's `/health` answers" reads "answers, or is
+  busy within the bound".
+- While its parent is a confirmed Claude Code process and it does not hold its own host, the
+  delegator polls every 2 s: it reads its session slot each time and checks the port the slot
+  names, so a host whose slot is written while a workspace-slot host is held is taken within one
+  poll of its qualifying. It reads a held workspace-slot host again only every 30 s.
+- A call that another session's server answers, in a session whose session slot names a port,
+  carries one warning, `slot_host_answered: …`, naming that server's session and port, this
+  session's own port, and why its own server did not answer: it is not adopted yet, or it failed
+  its last check (gone, busy past the bound, or it answered for another workspace or process).
+  The text shows the warning once. The outcome is unchanged and no call is refused. A session
+  with no session slot port uses the workspace slot's host with no warning.
+- Unchanged: the 3 s health timeout; the 8 s handshake; the host side.
+
+**Refused.**
+
+- *Answering `/health` off the host's tool loop.* It changes the host, so a host started from
+  older code would still be dropped; the delegator's rule covers every host.
+- *Keeping the fallback and adding only the warning and the faster check.* The calls a session
+  makes during its own server's long call would still be answered by another server.
+- *A longer health timeout for one's own host than for a workspace-slot host.* A long enough call
+  still outlasts it.
+- *Dropping a busy host after a few polls, or never.* The first drops a host whose call can still
+  be running; the second keeps a hung host for good.
+- *Keeping only a busy own host.* One rule for any held port.
+- *The banner alone, an outcome qualifier, or refusing an answer from elsewhere.* The banner
+  already named the route and was not what readers caught it by; an answer from another session's
+  server is still an answer.
+- *Checking the own host every 5 s, or every 30 s as before.*
+
+**Consequences.** A session whose own Language Server is running a long call keeps its calls
+there; a call sent while that host stays busy past the 8 s handshake still runs in the MCP
+process, never on a peer's server. A session away from its own host takes it within about 2 s of
+its qualifying, where the decision's consequences say up to 30 s. A hung host is held for up to
+the bound, about 15 minutes with the default deadlines, and each call sent to it in that time runs
+here after its handshake.

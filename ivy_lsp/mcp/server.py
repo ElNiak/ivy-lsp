@@ -81,11 +81,111 @@ def _keep_host_answer(port: int, health: dict) -> None:
     sidecar_client.set_sidecar_host_engine(port, health)
 
 
+#: Why the port a session slot names is not held, as a slot-answered call's
+#: warning says it (:func:`~ivy_lsp.mcp.client.slot_answer_warning`).
+_OWN_NOT_ADOPTED = "is not adopted yet"
+_OWN_GONE = "gone: its /health gave no answer"
+_OWN_WRONG = "it answered for another workspace or process"
+
+
+def _own_failed(why: str) -> str:
+    """The own-host reason for a port that failed its last check."""
+    return f"failed its last check ({why})"
+
+
+def _busy_bound() -> float:
+    """How long a held busy host is kept: the longest runner deadline plus the margin.
+
+    Read from the config at each poll, so it follows ``tool_timeout_scale``:
+    a host is never dropped while one of its calls can still be running.
+    """
+    cfg = get_config()
+    return max(cfg.effective_tool_timeouts().values(), default=0.0) + float(
+        cfg.delegation_margin
+    )
+
+
+def _keep_busy(route: tuple[int, str], now: float, bound: float) -> bool:
+    """Whether a held host whose ``/health`` timed out is still kept.
+
+    The first timeout of a run starts its clock
+    (:func:`~ivy_lsp.mcp.client.set_held_busy_since`); the host is kept until
+    it has been busy for longer than *bound*, then dropped as gone.
+
+    Args:
+        route: The held route whose host timed out.
+        now: This poll's ``time.monotonic()`` value.
+        bound: Seconds a busy host is kept (:func:`_busy_bound`).
+
+    Returns:
+        True to keep holding *route*.
+    """
+    port, rule = route
+    since = sidecar_client.held_busy_since(port)
+    if since is None:
+        sidecar_client.set_held_busy_since(port, now)
+        logger.info(
+            "[SIDECAR-MONITOR] Keeping port %d by rule %s: its /health timed out "
+            "(busy host; dropped after %g s busy)",
+            port,
+            rule,
+            bound,
+        )
+        return True
+    if now - since <= bound:
+        return True
+    logger.info(
+        "[SIDECAR-MONITOR] Dropping port %d by rule %s: busy for %.0f s, past %g s "
+        "(gone host)",
+        port,
+        rule,
+        now - since,
+        bound,
+    )
+    sidecar_client.set_held_busy_since(None)
+    return False
+
+
+def _note_own_host(port: int, verdict: str, *, was_held: bool) -> None:
+    """Record why the session slot's *port* is not held after this poll's check.
+
+    A port that answered for another workspace or process failed its check.
+    One that gave no answer failed it when it was held, or had already failed;
+    otherwise it is not adopted yet (a host still starting). A timeout on a
+    port not held changes no reason it already has.
+
+    Args:
+        port: The port the session slot names.
+        verdict: :func:`~ivy_lsp.mcp.client.check_sidecar_host`'s verdict,
+            not ``qualifies``.
+        was_held: Whether *port* was held by rule own before this poll.
+    """
+    prior = sidecar_client.own_host_status()
+    prior_reason = prior[1] if prior is not None and prior[0] == port else None
+    # A reason other than "not adopted yet" is a check this port has failed.
+    failed = None if prior_reason == _OWN_NOT_ADOPTED else prior_reason
+    if verdict == sidecar_client.HOST_WRONG:
+        reason = _own_failed(_OWN_WRONG)
+    elif verdict == sidecar_client.HOST_GONE:
+        reason = (
+            _own_failed(_OWN_GONE)
+            if was_held or failed is not None
+            else _OWN_NOT_ADOPTED
+        )
+    else:
+        reason = failed if failed is not None else _OWN_NOT_ADOPTED
+    sidecar_client.set_own_host_status((port, reason))
+
+
 async def _qualifying_route(
     ws_hash: str,
     workspace_root: str,
     owner_pid: int | None,
     held: tuple[int, str] | None,
+    *,
+    now: float | None = None,
+    busy_bound: float | None = None,
+    recheck_held_slot: bool = True,
 ) -> tuple[int, str] | None:
     """The sidecar this delegator may hold right now: own first, then the slot.
 
@@ -95,12 +195,21 @@ async def _qualifying_route(
     server whenever it has one. Slot: the workspace slot's port, when its
     ``/health`` answers with this workspace root.
 
+    A busy host is not a gone one. When the held route's ``/health`` times
+    out, its port is there and its loop is running a call, so the route is
+    kept until the host has been busy for longer than *busy_bound*. A busy
+    host that is not held is not adopted. A host that refuses the connection,
+    or answers for another workspace or process, is dropped at that poll.
+
     The session id the qualifying host's ``/health`` names is recorded with
     its port (:func:`~ivy_lsp.mcp.client.set_sidecar_host_session`), so a
     delegated call's rows name the host's Session folder at no extra request;
     so is the selection it states
     (:func:`~ivy_lsp.mcp.client.set_sidecar_host_selection`), which a call is
-    compared against before it is sent.
+    compared against before it is sent. A host kept busy keeps the answer it
+    last gave. Why the session slot's port is not held is recorded too
+    (:func:`~ivy_lsp.mcp.client.set_own_host_status`), for the warning a call
+    answered elsewhere carries.
 
     Args:
         ws_hash: The workspace hash both slots are keyed on.
@@ -109,50 +218,104 @@ async def _qualifying_route(
             process; ``None`` reads no session slot.
         held: The route held now. A candidate equal to it is re-validated
             without its adoption warnings.
+        now: This poll's ``time.monotonic()`` value; read when omitted.
+        busy_bound: Seconds a held busy host is kept; :func:`_busy_bound`
+            when omitted.
+        recheck_held_slot: False keeps a held workspace-slot route without
+            reading its host again when the own host does not qualify; the
+            monitor re-reads it once its held interval has passed.
 
     Returns:
         ``(port, rule)``, or ``None`` when no sidecar qualifies.
     """
+    now = time.monotonic() if now is None else now
+    bound = _busy_bound() if busy_bound is None else busy_bound
+    own_port = None
+    own_busy = False
     if owner_pid is not None:
-        port = sidecar_client.read_session_slot(ws_hash, owner_pid)
-        if port is not None:
-            route = (port, sidecar_client.ROUTE_OWN)
-            health = await sidecar_client.fetch_qualifying_health(
-                port, workspace_root, owner_pid, quiet=route == held
-            )
-            if health is not None:
-                _keep_host_answer(port, health)
+        own_port = sidecar_client.read_session_slot(ws_hash, owner_pid)
+    if own_port is None:
+        sidecar_client.set_own_host_status(None)
+    else:
+        route = (own_port, sidecar_client.ROUTE_OWN)
+        check = await sidecar_client.check_sidecar_host(
+            own_port, workspace_root, owner_pid, quiet=route == held
+        )
+        if check.verdict == sidecar_client.HOST_QUALIFIES:
+            _keep_host_answer(own_port, check.health or {})
+            sidecar_client.set_held_busy_since(None)
+            sidecar_client.set_own_host_status((own_port, None))
+            return route
+        own_busy = check.verdict == sidecar_client.HOST_BUSY
+        if own_busy and route == held:
+            if _keep_busy(route, now, bound):
+                sidecar_client.set_own_host_status((own_port, None))
                 return route
+            sidecar_client.set_own_host_status(
+                (own_port, _own_failed(f"busy past {bound:g} s"))
+            )
+        else:
+            _note_own_host(own_port, check.verdict, was_held=route == held)
+    if (
+        not recheck_held_slot
+        and held is not None
+        and held[1] == sidecar_client.ROUTE_SLOT
+    ):
+        return held
     port = sidecar_client.read_port_file(ws_hash=ws_hash)
-    if port is not None:
+    # The workspace slot can name the port whose /health just timed out; one
+    # wait on it per poll is enough.
+    if port is not None and not (own_busy and port == own_port):
         route = (port, sidecar_client.ROUTE_SLOT)
-        health = await sidecar_client.fetch_qualifying_health(
+        check = await sidecar_client.check_sidecar_host(
             port, workspace_root, quiet=route == held
         )
-        if health is not None:
-            _keep_host_answer(port, health)
+        if check.verdict == sidecar_client.HOST_QUALIFIES:
+            _keep_host_answer(port, check.health or {})
+            sidecar_client.set_held_busy_since(None)
+            return route
+        if (
+            check.verdict == sidecar_client.HOST_BUSY
+            and route == held
+            and _keep_busy(route, now, bound)
+        ):
             return route
         logger.debug(
-            "[SIDECAR-MONITOR] Workspace slot's port %d does not qualify", port
+            "[SIDECAR-MONITOR] Workspace slot's port %d does not qualify (%s)",
+            port,
+            check.verdict,
         )
+    sidecar_client.set_held_busy_since(None)
     return None
 
 
 def _next_poll_interval(
-    route: tuple[int, str] | None, *, elapsed: float, base: float, held: float
+    route: tuple[int, str] | None,
+    *,
+    elapsed: float,
+    base: float,
+    held: float,
+    own_waiting: bool = False,
 ) -> float:
     """How long the monitor sleeps before its next poll.
 
     Args:
         route: The route held after this poll.
         elapsed: Seconds the monitor has slept so far.
-        base: The first minute's interval while no port is held.
+        base: The first minute's interval while no port is held, and the
+            interval while *own_waiting*.
         held: The interval while a port is held.
+        own_waiting: Whether the session is away from its own host: this
+            process's parent is a confirmed Claude Code process and the route
+            held is not its own, so each poll reads the session slot.
 
     Returns:
-        *held* while a port is held; else *base* for the first minute and at
-        least 10 s after it.
+        *base* while the session is away from its own host; else *held* while
+        a port is held; else *base* for the first minute and at least 10 s
+        after it.
     """
+    if own_waiting:
+        return base
     if route is not None:
         return held
     return base if elapsed <= 60 else max(base, 10.0)
@@ -168,19 +331,29 @@ async def _sidecar_monitor(
     _poll_interval: float = 2.0,
     _max_iterations: int = 0,
     _held_interval: float = 30.0,
+    _clock: Callable[[], float] = time.monotonic,
 ) -> None:
     """Background task: hold the sidecar this delegator's calls go to.
 
     At every poll the monitor holds the route :func:`_qualifying_route`
     gives, so an own Language Server is adopted as soon as it qualifies, a
     peer taking the workspace slot does not re-point a delegator that has its
-    own, and a held port that stops qualifying is dropped at that poll.
+    own, a held host that is busy is kept up to the busy bound, and one that
+    refuses the connection or answers wrongly is dropped at that poll.
+
+    While its parent is a confirmed Claude Code process and it does not hold
+    its own host, it polls every *_poll_interval* (2 s), reading the session
+    slot each time, so the session takes its own host within one interval of
+    its qualifying, whether its slot was written before or after a
+    workspace-slot host was held; that held host is read again only once
+    *_held_interval* has passed since its last read.
 
     Args:
         workspace_root: Our workspace root for validation.
         _poll_interval: Override for testing (default 2s).
         _max_iterations: If >0, exit after N iterations (for testing).
         _held_interval: Override for testing (default 30s).
+        _clock: The clock each poll reads once (default ``time.monotonic``).
     """
     if get_config().mcp_disable_upgrade:
         logger.info("[SIDECAR-MONITOR] Upgrade disabled by mcp_disable_upgrade")
@@ -203,6 +376,10 @@ async def _sidecar_monitor(
     elapsed = 0.0
     poll = _poll_interval
     iteration = 0
+    # The busy clock and the own-host status describe this monitor's polls.
+    sidecar_client.set_held_busy_since(None)
+    sidecar_client.set_own_host_status(None)
+    slot_read_at: float | None = None
 
     while True:
         await asyncio.sleep(poll)
@@ -217,8 +394,23 @@ async def _sidecar_monitor(
             if state == CLAUDE_CONFIRMED:
                 owner_pid = parent
 
+        now = _clock()
         held = sidecar_client.get_sidecar_route()
-        route = await _qualifying_route(ws_hash, workspace_root, owner_pid, held)
+        recheck = not (
+            held is not None
+            and held[1] == sidecar_client.ROUTE_SLOT
+            and slot_read_at is not None
+            and now - slot_read_at < _held_interval
+        )
+        route = await _qualifying_route(
+            ws_hash, workspace_root, owner_pid, held, now=now, recheck_held_slot=recheck
+        )
+        if (
+            route is not None
+            and route[1] == sidecar_client.ROUTE_SLOT
+            and (recheck or route != held)
+        ):
+            slot_read_at = now
         if route != held:
             # Only the port and its rule are stored — the connection is made
             # in safe_tool's event loop, per call, to avoid cross-event-loop
@@ -235,8 +427,17 @@ async def _sidecar_monitor(
                     _describe_route(route),
                     _describe_route(held),
                 )
+        # Away from its own host: the session slot is read at every poll, so
+        # one written while another host is held is seen within an interval.
+        own_waiting = owner_pid is not None and (
+            route is None or route[1] != sidecar_client.ROUTE_OWN
+        )
         poll = _next_poll_interval(
-            route, elapsed=elapsed, base=_poll_interval, held=_held_interval
+            route,
+            elapsed=elapsed,
+            base=_poll_interval,
+            held=_held_interval,
+            own_waiting=own_waiting,
         )
 
 
