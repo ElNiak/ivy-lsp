@@ -678,6 +678,29 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_patterns(mode="scaffold")` refusals name their cause, and `available` lists only the
+  patterns scaffold can fill. "No templates found for pattern '<p>' with options" covered a
+  pattern with no pattern template (`include_chain`), an option naming none (serdes with
+  `wire_format` "xml", entity with `role_type` "foo") and a template the catalog names that is
+  missing, unreadable or empty; "Unknown pattern"'s `available` listed `include_chain`, so passing
+  one of `available` could be refused; a catalog that did not parse, or named no pattern, read
+  "pattern_catalog.yaml not found"; and a catalog naming one missing serdes template answered
+  success with the other file alone. Now an unknown pattern reads "Unknown pattern: <p>. Scaffold
+  fills: <patterns>." and a pattern with no template "<p> has no pattern template: analyze and
+  validate detect it, but scaffold has nothing to fill. Scaffold fills: <patterns>.", where
+  `available`, `did_you_mean` and the list are the catalog's patterns that name a pattern
+  template scaffold reads, in catalog order; a catalog pattern scaffold has no reading for is
+  refused as such. An option naming no template names the values the catalog accepts
+  ("wire_format 'xml' names no serdes pattern template: serdes takes wire_format 'binary' or
+  'json'."). The corpus side names the path and what is wrong with it: the patterns folder (does
+  not exist, is not a directory), the catalog (does not exist, is not a regular file, cannot be
+  read as YAML with the parser's first line, names no pattern), a key the call reads that the
+  catalog does not name, and each template the catalog names for the call that does not exist,
+  is a directory, is not a regular file, is unreadable or is empty, one line each in catalog
+  order. One such template refuses the whole call, with no `files`. A template is classified
+  before it is opened, so a FIFO is never read. Every refusal stays ERROR `internal_error`; the
+  singular/plural match ("serde" scaffolds serdes) and shim's reading of any `wire_format` but
+  "tcp" as UDP are unchanged. PyYAML is imported at module load, as elsewhere in the engine.
 - A requirement inside a `before`, `after`, `around` or `implement` block names the action it
   constrains by that action's declared, fully qualified name, as Ivy resolves it from the
   block's scope outward. Ivy's parser gives each such block a mixer action named after its
