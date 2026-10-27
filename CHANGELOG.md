@@ -678,6 +678,27 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_verify(fan_out=True)` with no `isolate=` now runs the isolates Ivy itself would check, under
+  the names Ivy gives them, instead of reading them from the semantic model's isolate rows. Every
+  stored row is named `iso`, which Ivy rejects (`undefined isolate: iso`), so a fan-out over any
+  entry point with an isolate row ran one `isolate=iso` run and answered INCOMPLETE `aborted`
+  having checked nothing; the rows also carried doubled names Ivy rejects and missed isolates Ivy
+  checks, and a Language Server's analysis writes no isolate row at all, so its fan-out ran the
+  whole file. The list now comes from the public-action probe's load of the entry point (the
+  probe the per-action fan-out already reads, cached by the closure's fingerprint, its time taken
+  from `timeout`): every isolate it names but the top-level scope `this`, an `extract` and a
+  `trusted` isolate, in its sorted order, on the stdio route and a Language Server's alike; an
+  isolate Ivy could not create runs like any other, so Ivy's own run reports its error. On
+  `bgp/bgp_tests/speaker_tests/bgp_speaker_test_collision.ivy` that is 16 isolates
+  (`bgp_open_message_serdes.iso`, `bm.idx.iso`, ...). When the probe times out, cannot load the
+  file, or prints no readable result, or uses the whole budget, no check runs and the reply says
+  so, as the per-action fan-out's does (INCOMPLETE `timeout`, FAIL `diagnostic_error` with Ivy's
+  error, ERROR `internal_error`), and nothing is cached or journalled. When it lists no isolate to
+  fan out over, the whole file runs under what the probe left, with `fan_out_skipped_reason`
+  "ivy_check would check no isolate of this file or its includes but the top-level scope", and
+  that run is cached. The fan-out's reply gains `probe_seconds`. The four earlier skip reasons
+  (the model not built, holding no isolate row, a closure not analysed, an unreadable analysis
+  record) are gone with the row read, and so is `detect_isolates_for_file`.
 - `ivy_patterns(mode="scaffold")` refusals name their cause, and `available` lists only the
   patterns scaffold can fill. "No templates found for pattern '<p>' with options" covered a
   pattern with no pattern template (`include_chain`), an option naming none (serdes with
