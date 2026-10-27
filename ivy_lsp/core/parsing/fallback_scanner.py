@@ -5,7 +5,9 @@ module extracts symbol declarations using only PLY lexer tokens.  The result
 is a degraded but useful ``List[IvySymbol]`` with correct nesting for
 ``object`` and ``module`` scopes. A declaration that writes its own name with
 dots (``relation a.r``) is named by the whole name and, where Ivy's parser
-accepts the form, nested where Ivy's parser nests it.
+accepts the form, nested where Ivy's parser nests it. A ``var`` inside an
+action's, a monitor's or an ``implement``'s body is a local variable and gets no
+row, as Ivy's parser gives it none.
 """
 
 from __future__ import annotations
@@ -65,8 +67,16 @@ _KEYWORD_TO_KIND = {
 # Keywords that open a brace-delimited scope for child symbols.
 _SCOPE_OPENERS = {"OBJECT", "MODULE"}
 
-# Keywords that can use ``[label]`` syntax (e.g. ``property [p1] ...``).
-_LABEL_KEYWORDS = {"PROPERTY", "AXIOM", "CONJECTURE"}
+# Keywords of the property family, named by a ``[label]`` (``property [p1] ...``) as
+# Ivy's parser names them. Unlabelled, a ``theorem`` is followed by its own name
+# (``theorem t = ...``); the other four begin a formula, whose first name declares
+# nothing, so they give no row.
+_LABEL_KEYWORDS = {"PROPERTY", "AXIOM", "CONJECTURE", "INVARIANT", "THEOREM"}
+
+# Keywords whose declaration may open a body of statements (``action f = {``,
+# ``after init {``): a ``var`` inside one is a local variable (see
+# ``_opens_statement_body``).
+_STATEMENT_BODY_KEYWORDS = {"ACTION", "BEFORE", "AFTER", "AROUND", "IMPLEMENT"}
 
 # Keywords whose name is a dotted path (e.g. ``before foo.step``,
 # ``attribute stream_pos.cardinality = 4``).
@@ -170,6 +180,48 @@ def _read_dotted_name(tokens: list, start: int) -> Tuple[Optional[str], int]:
             break
 
     return ".".join(parts), i
+
+
+def _after_parentheses(tokens: list, start: int) -> int:
+    """Return the index after the ``)`` that closes the ``(`` at *start*."""
+    depth = 0
+    for i in range(start, len(tokens)):
+        if tokens[i].type == "LPAREN":
+            depth += 1
+        elif tokens[i].type == "RPAREN":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return len(tokens)
+
+
+def _opens_statement_body(tokens: list, start: int) -> bool:
+    """Return True if a declaration's header from *start* ends where its body opens.
+
+    The header may hold a parameter list, ``returns (...)`` and ``=``; a body opens
+    only at a ``{`` right after them. An action declared with no body
+    (``action c(x:t)``) opens none, so a later object's ``{`` is not read as its
+    body.
+
+    Args:
+        tokens: The file's tokens.
+        start: The index of the token after the declared name.
+
+    Returns:
+        True when the token after the header is ``{``.
+    """
+    i = start
+    if i < len(tokens) and tokens[i].type == "LPAREN":
+        i = _after_parentheses(tokens, i)
+    if (
+        i + 1 < len(tokens)
+        and tokens[i].type == "RETURNS"
+        and tokens[i + 1].type == "LPAREN"
+    ):
+        i = _after_parentheses(tokens, i + 1)
+    if i < len(tokens) and tokens[i].type == "EQ":
+        i += 1
+    return i < len(tokens) and tokens[i].type == "LCB"
 
 
 def _line_symbol(
@@ -355,6 +407,9 @@ def fallback_scan(
     dotted_declarations: List[
         Tuple[IvySymbol, List[IvySymbol], Optional[IvySymbol]]
     ] = []
+    # The brace depth at each open action's, monitor's or implement's body, whose
+    # ``var`` is a local variable.
+    body_depths: List[int] = []
     brace_depth = 0
     i = 0
 
@@ -377,9 +432,11 @@ def fallback_scan(
 
         if tok.type == "RCB":
             brace_depth -= 1
-            # Pop any scopes that have closed.
+            # Pop any scopes and bodies that have closed.
             while scope_stack and scope_stack[-1][1] >= brace_depth:
                 scope_stack.pop()
+            while body_depths and body_depths[-1] >= brace_depth:
+                body_depths.pop()
             i += 1
             continue
 
@@ -441,6 +498,8 @@ def fallback_scan(
             parent = attach(event)
             if "." in exported:
                 dotted_exports.append((event, parent))
+            if declares and _opens_statement_body(tokens, after):
+                body_depths.append(brace_depth)
             i = after
             continue
 
@@ -465,8 +524,9 @@ def fallback_scan(
                             i += 1  # skip value token
 
             elif tok.type in _LABEL_KEYWORDS:
-                # PROPERTY / AXIOM / CONJECTURE: may have ``[label]`` or
-                # plain ``PRESYMBOL`` name.
+                # The property family: named by its ``[label]``. Unlabelled, a
+                # THEOREM is named by the name after it; for the other four that
+                # word is the formula's first name, consumed with no row.
                 if (
                     i + 3 < len(tokens)
                     and tokens[i + 1].type == "LB"
@@ -476,6 +536,9 @@ def fallback_scan(
                     name = tokens[i + 2].value
                     i += 4
                 elif i + 1 < len(tokens) and _is_name_token(tokens[i + 1]):
+                    if tok.type != "THEOREM":
+                        i += 2
+                        continue
                     name = tokens[i + 1].value
                     i += 2
                 else:
@@ -515,6 +578,11 @@ def fallback_scan(
             if name is None:
                 continue
 
+            if tok.type == "VAR" and body_depths and brace_depth > body_depths[-1]:
+                # A local variable lives for one call and declares nothing, so no
+                # reading gives it a row.
+                continue
+
             # A row spanning the keyword's line, in the current scope.
             sym = _line_symbol(
                 lines, filename, name, kind, line_no, fallback=keyword_str
@@ -529,6 +597,10 @@ def fallback_scan(
                         modules[-1] if modules else None,
                     )
                 )
+            if tok.type in _STATEMENT_BODY_KEYWORDS and _opens_statement_body(
+                tokens, i
+            ):
+                body_depths.append(brace_depth)
 
             # Scope-opening keywords push onto the stack.
             if tok.type in _SCOPE_OPENERS:

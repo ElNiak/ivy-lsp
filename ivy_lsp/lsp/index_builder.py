@@ -112,7 +112,12 @@ TIER_UNKNOWN = "unknown"
 # it includes, and could hold the rows of a library module's expansion
 # (``vector[X]``) that the second copy placed in the file, which Ivy, reading the
 # file once, places in the standard library instead.
-INDEX_FORMAT_VERSION = 11
+# 12: a file stored below Tier 1 gives a local variable (a ``var`` in an action's,
+# a monitor's or an ``implement``'s body) no row, names an ``invariant`` or a
+# ``theorem`` by its ``[label]``, and gives an unlabelled ``property``, ``axiom``,
+# ``conjecture`` or ``invariant`` no row; a row stored at 11 could name a local
+# variable, or name an unlabelled statement by its formula's first name.
+INDEX_FORMAT_VERSION = 12
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names

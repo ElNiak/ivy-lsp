@@ -11,9 +11,9 @@ It now reads the whole name: after those six keywords it nests the row as Ivy's 
 does, and inside a module body, where Ivy's parser gives no row, a prefix it does not
 find keeps the row in the module's own body. After a keyword Ivy's parser rejects a
 dotted name after (``action``, ``type``, ``object`` and the rest), it keeps the whole
-name at its own scope, as the regular-expression scan (Tier 3) does. ``instantiate``,
-``interpret``, ``invariant`` and the label keywords, whose word after the keyword is
-no declared name, keep reading their first part.
+name at its own scope, as the regular-expression scan (Tier 3) does. ``instantiate``
+and ``interpret``, whose word after the keyword is no declared name, keep reading
+their first part.
 
 Each test compares the dotted declaration's own row, by the names of its parent chain
 and its own name, never the file's whole tree: the readers differ on other rows (a
@@ -170,12 +170,7 @@ REJECTED = {
     "parameter": ("parameter a.p : t", "parameter a.p", ("a.p",), False),
     "destructor": ("destructor a.d : t", "destructor a.d", ("a.d",), False),
     "alias": ("alias a.al = t", "alias a.al", ("a.al",), False),
-    "var, a local in an action body": (
-        "action f = {\n    var a.v : t;\n    a.v := a.v\n}",
-        "var a.v",
-        ("a.v",),
-        False,
-    ),
+    "var": ("var a.v : t", "var a.v", ("a.v",), False),
 }
 
 # Keywords whose word after the keyword is no declared name: unchanged.
@@ -187,7 +182,6 @@ FIRST_PART_KEPT = {
         ("a",),
     ),
     "interpret": ("interpret a.u -> bv[8]", "interpret a.u", ("a",)),
-    "invariant": ("invariant x.y(V) -> x.y(V)", "invariant x.y", ("x",)),
 }
 
 

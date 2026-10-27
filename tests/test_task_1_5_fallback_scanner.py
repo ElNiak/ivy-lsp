@@ -319,22 +319,18 @@ class TestFallbackScanComplex:
         assert symbols[0].name == "cid"
 
     def test_property_without_label(self):
-        """``property r(X,X)`` (no label) uses the first name token."""
+        """``property r(X,X)`` (no label) gives no row: ``r`` is the formula's name."""
         from ivy_lsp.core.parsing.fallback_scanner import fallback_scan
 
         symbols, _error_info = fallback_scan("property r(X,X)", "test.ivy")
-        assert len(symbols) == 1
-        assert symbols[0].name == "r"
-        assert symbols[0].kind == SymbolKind.Property
+        assert symbols == []
 
     def test_axiom_without_label(self):
-        """``axiom r(X,Y) -> r(Y,X)`` (no label) uses the first name token."""
+        """``axiom r(X,Y) -> r(Y,X)`` (no label) gives no row."""
         from ivy_lsp.core.parsing.fallback_scanner import fallback_scan
 
         symbols, _error_info = fallback_scan("axiom r(X,Y) -> r(Y,X)", "test.ivy")
-        assert len(symbols) == 1
-        assert symbols[0].name == "r"
-        assert symbols[0].kind == SymbolKind.Property
+        assert symbols == []
 
     def test_attribute_simple(self):
         """``attribute radix = 16`` produces Constant with name 'radix'."""

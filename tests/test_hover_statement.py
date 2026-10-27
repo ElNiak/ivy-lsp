@@ -92,8 +92,9 @@ LEXER_SCAN_STATEMENTS = {
     "an interpretation": ("interpret t -> bv[8]", ["interpret t -> bv[8]"]),
     "a local in an action body": (
         "individual y:t\naction a = {\n    var x : t;\n    x := y\n}",
-        ["action a", "individual y:t", "var x : t;"],
+        ["action a", "individual y:t"],
     ),
+    "a state variable": ("var w : t", ["var w : t"]),
     "monitors": (
         OBJECT_O + "after o.c {\n}\nbefore o.c {\n}",
         ["action c(x:t)", "after o.c", "before o.c", "object o"],

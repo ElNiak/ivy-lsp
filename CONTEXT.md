@@ -36,6 +36,11 @@ then the prefix resolved as a reference, then its own (`o.a.r` where the enclosi
 `a`, else `a.r`).
 _Avoid_: full name; dotted name (a name written with dots).
 
+**Local variable**:
+A `var` declared inside an action's, a monitor's or an `implement`'s body; it lives for one call and
+declares nothing in the model, so no reading gives it a row.
+_Avoid_: var row, local (alone). A `var` at declaration level is a state variable.
+
 **System model**:
 A model kept under `apt/apt_protocols/<name>/` for the APT tests, most often repeating another
 protocol's files under the same names (quic's, minip's); it belongs to the apt protocol.
