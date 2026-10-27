@@ -16,6 +16,25 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- A delegator keeps a busy sidecar host and drops a gone one. A held host, the session's own
+  Language Server or the workspace slot's, whose `/health` gets no answer in time (the read or the
+  connect times out) is now kept until it has been busy for longer than the longest runner deadline
+  plus the delegation margin, read from the configuration (930 s with the defaults). It was dropped
+  at the first check it missed, so while a session's own server ran a long call, the session's next
+  calls, for up to 30 s, were answered by another session's server. A busy host that is not held is
+  not adopted; a host that refuses the connection, gives no readable answer, or answers for another
+  workspace or process is dropped at that poll, as before. While its parent is a confirmed Claude
+  Code process and it does not hold its own host, the monitor polls every 2 s, reading the session
+  slot each time (it polled every 30 s while another host was held, so a session's own server
+  that started meanwhile waited up to 30 s), and reads a held workspace-slot host again every 30 s.
+  A call that another
+  session's server answers, in a session whose session slot names a port, carries one
+  `slot_host_answered:` warning naming that server's session and port, this session's own port, and
+  why its own server did not answer (`is not adopted yet`, or `failed its last check (…)`); the
+  text shows it once, through the tool's formatter where it prints `warnings`, else as a line after
+  the banner. A reply lost in flight carries none. `check_sidecar_host` replaces
+  `fetch_qualifying_health` and answers `qualifies`, `busy`, `wrong` or `gone`. `CONTEXT.md` defines
+  Busy host and Gone host, and ADR 0003 has an addendum.
 - A protocol's stored index keeps the standard library's declarations apart. Every declaration Ivy
   places in a standard-library file of the protocol's include closure, a library module's expansion
   (`vector[t]`) included, is stored once per protocol in `library_declarations.json`, by library
