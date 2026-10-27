@@ -18,6 +18,7 @@ import pytest
 
 from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
 from ivy_lsp.lsp.index_cache import CachedIndex, classify_files
+from ivy_lsp.lsp.library_index import CachedLibrary
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
 
 pytestmark = pytest.mark.unit
@@ -26,7 +27,10 @@ _TIER_LABELS = {"ast": "ast", "lexer": "lexer", "regex": "regex", "unknown": "un
 
 
 def _cached_for(proto_dir: str, rel: str, tier: str, sha: str) -> CachedIndex:
-    """A CachedIndex holding one fully-populated entry at *tier*."""
+    """A CachedIndex holding one fully-populated entry at *tier*.
+
+    Its library record says the file placed no library declaration.
+    """
     return CachedIndex(
         manifest={
             "version": INDEX_FORMAT_VERSION,
@@ -44,6 +48,15 @@ def _cached_for(proto_dir: str, rel: str, tier: str, sha: str) -> CachedIndex:
         includes_raw={rel: []},
         exports={rel: {}},
         requirements={rel: []},
+        library=CachedLibrary(
+            {},
+            {
+                "libraries": [],
+                "sets": {"0": []},
+                "files": {rel: "0"},
+                "library_files": {},
+            },
+        ),
     )
 
 

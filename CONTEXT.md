@@ -244,6 +244,11 @@ server takes instead of reading the protocol's sources once that record vouches 
 _Avoid_: offline index (the code's name for it), cache (a compile result is cached; a stored index is a
 record of the sources).
 
+**Library declaration**:
+A declaration written in a standard-library file, or placed there when a protocol's type instantiates a library
+module; kept apart from the protocol's own declarations and never counted. Not a requirement.
+_Avoid_: library row.
+
 **Lexer scan**:
 The reading of a file Ivy's parser cannot read, from its tokens alone; each row it gives carries the source line
 its declaration starts on.
@@ -272,7 +277,8 @@ item has no location. The Language Server's own requests and the rows the engine
 _Avoid_: line number (say which count), offset.
 
 **Declaration line**:
-The line on which the keyword declaring a symbol stands (`action`, `method`, `type`, `object`, …); the line its
+The line on which the keyword declaring a symbol stands (`action`, `method`, `type`, `object`, …), and, for a
+declaration Ivy places by instantiating a library module, the instantiating statement's line; the line its
 outline row, its go-to-definition target and its stored row name.
 _Avoid_: body line, first line.
 

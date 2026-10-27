@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Any, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Union
 
 from lsprotocol import types as lsp
 
@@ -18,6 +18,9 @@ from ivy_lsp.infra.utils.symbol_resolver import (
     ensure_deep_parsed,
     lookup_with_dotted_fallback,
 )
+
+if TYPE_CHECKING:
+    from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
 logger = logging.getLogger(__name__)
 # Keywords from the canonical grammar; anchoring and capture shape are local.
@@ -32,6 +35,7 @@ def goto_definition(
     position: lsp.Position,
     source_lines: List[str],
     semantic_model: Any = None,
+    library: Optional["LibraryLookup"] = None,
 ) -> Optional[Union[lsp.Location, List[lsp.Location]]]:
     """Find definition(s) of the symbol at the given position.
 
@@ -43,12 +47,17 @@ def goto_definition(
     found for the full qualified name, falls back to looking up just the
     last component (``ack``).
 
+    The protocol's own declarations come first, ranked by scope; the library
+    declarations the word names follow, one per distinct ``file:line``.
+
     Args:
         indexer: A :class:`WorkspaceIndexer` instance to query.
         filepath: Absolute path to the file being edited.
         position: The cursor position (0-based line and character).
         source_lines: The source file split into lines.
         semantic_model: Optional SemanticModel for fallback lookups.
+        library: The library declarations to resolve into after the
+            protocol's own; None reads none.
 
     Returns:
         A single :class:`lsp.Location` when exactly one definition is found,
@@ -86,6 +95,17 @@ def goto_definition(
     if not results and semantic_model is not None:
         results = _lookup_via_semantic_model(word, semantic_model)
 
+    # Rank results by scope relevance: files in the same endpoint mirror
+    # scope as the requesting file rank first.
+    if len(results) > 1 and hasattr(indexer, "get_scope_files_for_file"):
+        scope_files = indexer.get_scope_files_for_file(filepath)
+        resolver = getattr(indexer, "resolver", None)
+        results = _rank_by_scope(results, filepath, scope_files, resolver=resolver)
+
+    if library is not None:
+        listed = [(sl.filepath, sl.range[0]) for sl in results]
+        results = list(results) + library.find(word, filepath, listed)
+
     if not results:
         # H6: If cursor is on a declaration keyword, return self-location
         if position.line < len(source_lines):
@@ -102,13 +122,6 @@ def goto_definition(
                 )
                 return lsp.Location(uri=uri, range=r)
         return None
-
-    # Rank results by scope relevance: files in the same endpoint mirror
-    # scope as the requesting file rank first.
-    if len(results) > 1 and hasattr(indexer, "get_scope_files_for_file"):
-        scope_files = indexer.get_scope_files_for_file(filepath)
-        resolver = getattr(indexer, "resolver", None)
-        results = _rank_by_scope(results, filepath, scope_files, resolver=resolver)
 
     locations = []
     for sl in results:
@@ -166,6 +179,7 @@ def _lookup_via_semantic_model(word: str, semantic_model: Any) -> list:
 def register(server) -> None:
     """Register the ``textDocument/definition`` feature handler."""
     from ivy_lsp.lsp.navigation._handler import run_navigation_handler
+    from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
     @server.feature(lsp.TEXT_DOCUMENT_DEFINITION)
     async def definition(
@@ -181,6 +195,7 @@ def register(server) -> None:
                 ctx.position,
                 ctx.lines,
                 semantic_model=ctx.model,
+                library=LibraryLookup.of_server(ctx.server),
             ),
             track_active_uri=True,
             trace_method="textDocument/definition",

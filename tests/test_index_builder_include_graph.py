@@ -71,6 +71,10 @@ _FOREIGN = {
     f"../../{STDLIB}/std_lib.ivy",
 }
 _CLOSURE = {_TEST, "p_stack/p_types.ivy"} | _FOREIGN
+# The vouch goes on through the library's own includes, past where the graph
+# stops: std_dep.ivy, which a full parse of P's test pulls in, is vouched for
+# and is in no scope.
+_VOUCHED = _FOREIGN | {f"../../{STDLIB}/std_dep.ivy"}
 
 
 @pytest.fixture(autouse=True)
@@ -199,7 +203,7 @@ def test_the_manifest_vouches_for_every_foreign_file(built):
 
     assert manifest["version"] == INDEX_FORMAT_VERSION
     assert set(manifest["files"]) == _OWN
-    assert set(manifest["foreign_files"]) == _FOREIGN
+    assert set(manifest["foreign_files"]) == _VOUCHED
     p_dir = built / "protocol-testing" / "p"
     for relative, entry in manifest["foreign_files"].items():
         path = os.path.normpath(os.path.join(str(p_dir), relative))
@@ -350,9 +354,9 @@ def test_unchanged_foreign_files_keep_the_protocol_fresh(built):
     builder_view, context_view = _staleness(built)
 
     assert builder_view["status"] == "fresh"
-    assert builder_view["total_files"] == len(_OWN) + len(_FOREIGN)
+    assert builder_view["total_files"] == len(_OWN) + len(_VOUCHED)
     assert context_view.status == "fresh"
-    assert context_view.total_files == len(_OWN) + len(_FOREIGN)
+    assert context_view.total_files == len(_OWN) + len(_VOUCHED)
 
 
 def test_a_removed_foreign_file_makes_the_protocol_stale(built):
@@ -362,7 +366,7 @@ def test_a_removed_foreign_file_makes_the_protocol_stale(built):
 
     assert builder_view["status"] != "fresh"
     assert builder_view["changed_files"] == 1
-    assert builder_view["total_files"] == len(_OWN) + len(_FOREIGN)
+    assert builder_view["total_files"] == len(_OWN) + len(_VOUCHED)
     assert context_view.changed_files == 1
     assert [(c.rel_path, c.reason) for c in context_view.file_changes] == [
         ("../q/q_dep.ivy", "removed")
@@ -401,7 +405,7 @@ def test_an_index_of_another_format_counts_its_foreign_files_as_changed(built):
     assert (
         builder_view["changed_files"]
         == builder_view["total_files"]
-        == len(_OWN) + len(_FOREIGN)
+        == len(_OWN) + len(_VOUCHED)
     )
 
 

@@ -32,7 +32,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 import ivy_lsp
 from ivy_lsp.core.environment import canonical_root_for_workers
@@ -44,6 +44,7 @@ from ivy_lsp.core.workspace.context import (
 )
 from ivy_lsp.core.workspace.detection import detect_ivy_workspace
 from ivy_lsp.infra.utils.hashing import content_unchanged, file_sha256
+from ivy_lsp.lsp.library_index import LibraryRows
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +118,13 @@ TIER_UNKNOWN = "unknown"
 # ``theorem`` by its ``[label]``, and gives an unlabelled ``property``, ``axiom``,
 # ``conjecture`` or ``invariant`` no row; a row stored at 11 could name a local
 # variable, or name an unlabelled statement by its formula's first name.
-INDEX_FORMAT_VERSION = 12
+# 13: a protocol's stored index keeps the declarations Ivy places in the
+# standard-library files of its include closure, a library module's expansion
+# (``vector[X]``) included, apart from its own rows, by library file, with the
+# build's record of the rows each of its files placed; the manifest vouches for
+# every library file of that closure. An index stored at 12 holds no library
+# declaration and vouches only for the library files its own files include.
+INDEX_FORMAT_VERSION = 13
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names
@@ -222,6 +229,7 @@ class FileExtractionResult:
     includes: list = field(default_factory=list)
     exports: dict = field(default_factory=dict)
     requirements: list = field(default_factory=list)
+    library: dict = field(default_factory=dict)
     manifest_entry: dict = field(default_factory=dict)
     tier_label: str = TIER_UNKNOWN
     tier1_errors: list = field(default_factory=list)
@@ -237,6 +245,7 @@ def _extract_one_file(
     parser_timeout: Optional[float],
     precomputed_sha: str = "",
     holder: str = "index",
+    library_dir: Optional[str] = None,
 ) -> FileExtractionResult:
     """Extract symbols, includes, exports, requirements, and manifest data for one file.
 
@@ -258,6 +267,10 @@ def _extract_one_file(
         precomputed_sha: If non-empty, reuse this SHA-256 instead of recomputing.
         holder: Label the parser lock carries during this file's Tier 1 parse.
             A plain string, so it pickles to pool workers.
+        library_dir: The standard library's real directory. When set and Tier 1
+            parsed the file, the library declarations its parse placed are
+            returned too, keyed by library path relative to the protocol
+            directory (:func:`ast_to_symbols.library_declarations`).
 
     Returns:
         :class:`FileExtractionResult` populated with all extracted data.
@@ -270,6 +283,7 @@ def _extract_one_file(
         extract_requirements,
     )
     from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+    from ivy_lsp.core.parsing.ast_to_symbols import library_declarations
     from ivy_lsp.core.parsing.tiered_extractor import TieredExtractor
     from ivy_lsp.infra.utils.path_normalize import remap_node_id
 
@@ -325,6 +339,23 @@ def _extract_one_file(
     # -- Symbols and includes ------------------------------------------------
     symbols = [s.to_dict() for s in result.symbols]
     includes = list(result.includes)
+
+    # -- Library declarations --------------------------------------------------
+    library: Dict[str, list] = {}
+    if result.ast is not None and library_dir:
+        protocol_real = os.path.realpath(protocol_dir)
+        try:
+            placed = library_declarations(
+                result.ast, filepath, library_dir, _library_source
+            )
+            library = {
+                os.path.relpath(path, protocol_real): [s.to_dict() for s in rows]
+                for path, rows in placed.items()
+            }
+        except Exception as exc:
+            logger.warning(
+                "Library declaration extraction failed for %s: %s", rel_path, exc
+            )
 
     # -- Exports / imports ---------------------------------------------------
     try:
@@ -406,12 +437,39 @@ def _extract_one_file(
         includes=includes,
         exports=exports,
         requirements=requirements,
+        library=library,
         manifest_entry=manifest_entry,
         tier_label=tier,
         tier1_errors=tier1_errors,
         sha256=sha,
         error=combined_error,
     )
+
+
+_LIBRARY_SOURCES: Dict[Tuple[str, int, int], str] = {}
+
+
+def _library_source(path: str) -> Optional[str]:
+    """Return a library file's text, read once per process while it is unchanged.
+
+    Args:
+        path: The library file's real path.
+
+    Returns:
+        Its text, or None when it cannot be read.
+    """
+    try:
+        stat = os.stat(path)
+        key = (path, stat.st_mtime_ns, stat.st_size)
+        text = _LIBRARY_SOURCES.get(key)
+        if text is None:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+            _LIBRARY_SOURCES[key] = text
+        return text
+    except OSError as exc:
+        logger.warning("Cannot read the library file %s: %s", path, exc)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -643,6 +701,81 @@ class IndexBuilder:
                 ),
             )
         return include_graph, foreign_rows, foreign_files
+
+    def _library_dir(self, resolver) -> Optional[str]:
+        """Return the standard library's real directory, if inside the root.
+
+        A library file outside the workspace root has no protocol-relative
+        path that a copy of the workspace keeps, so, as the include graph
+        leaves such a file out, no library declaration is stored from it.
+
+        Args:
+            resolver: The protocol's :class:`IncludeResolver`.
+
+        Returns:
+            The real directory, or None.
+        """
+        library = resolver.std_include_dir()
+        if not library:
+            return None
+        real = os.path.realpath(library)
+        root_real = os.path.realpath(self.workspace_root)
+        return real if real.startswith(root_real + os.sep) else None
+
+    def _library_closure(
+        self,
+        protocol_dir: str,
+        resolver,
+        foreign_files: Dict[str, str],
+        library_dir: Optional[str],
+        library_rows: LibraryRows,
+    ) -> Dict[str, str]:
+        """Return every standard-library file of the protocol's include closure.
+
+        The include graph stops at a library file, as a scan does. This walk
+        goes on through each library file's own ``include`` lines, so the
+        manifest vouches for every library file the stored library
+        declarations can come from; a library file a stored row names is added
+        too. Nothing it reaches enters the include graph or a test scope.
+
+        Args:
+            protocol_dir: The protocol directory being built.
+            resolver: The protocol's :class:`IncludeResolver`.
+            foreign_files: The files outside the protocol the graph names.
+            library_dir: The standard library's real directory, or None.
+            library_rows: The library declarations this build stores.
+
+        Returns:
+            Protocol-relative path -> real path, for each library file.
+        """
+        from ivy_lsp.core.patterns import INCLUDE_RE
+
+        if not library_dir:
+            return {}
+        protocol_real = os.path.realpath(protocol_dir)
+
+        def _in_library(path: str) -> bool:
+            return path.startswith(library_dir + os.sep)
+
+        walk = [p for p in foreign_files.values() if _in_library(os.path.realpath(p))]
+        walk.extend(
+            os.path.join(protocol_real, rel) for rel in library_rows.library_paths()
+        )
+        found: Dict[str, str] = {}
+        while walk:
+            path = os.path.realpath(walk.pop())
+            rel = os.path.relpath(path, protocol_real)
+            if rel in found:
+                continue
+            found[rel] = path
+            source = _library_source(path)
+            if source is None:
+                continue
+            for name in INCLUDE_RE.findall(source):
+                target = resolver.resolve(name, path)
+                if target is not None and _in_library(os.path.realpath(target)):
+                    walk.append(target)
+        return found
 
     def _build_models(
         self,
@@ -906,6 +1039,10 @@ class IndexBuilder:
         sha_for_file = cr.sha_for_file
         cache_hits = cr.cache_hits
         cache_misses = cr.cache_misses
+        library_dir = self._library_dir(resolver)
+        library_rows = LibraryRows()
+        for rel_path, rows in cr.library_rows.items():
+            library_rows.add(rel_path, rows)
 
         # -- Phase B: extract cache misses (parallel or sequential) --------
         if self.workers > 1 and len(files_to_extract) > 3:
@@ -919,6 +1056,7 @@ class IndexBuilder:
                 fast=self.fast,
                 parser_timeout=None,
                 sha_for_file=sha_for_file,
+                library_dir=library_dir,
             )
         else:
             extraction_results = [
@@ -929,6 +1067,7 @@ class IndexBuilder:
                     fast=self.fast,
                     parser_timeout=None,
                     precomputed_sha=sha_for_file.get(filepath, ""),
+                    library_dir=library_dir,
                 )
                 for filepath in files_to_extract
             ]
@@ -961,6 +1100,7 @@ class IndexBuilder:
             includes_raw[rel_path] = file_result.includes
             exports_map[rel_path] = file_result.exports
             requirements_map[rel_path] = file_result.requirements
+            library_rows.add(rel_path, file_result.library)
             manifest_files[rel_path] = file_result.manifest_entry
             tier_label = file_result.tier_label
             tier_counts[tier_label] = tier_counts.get(tier_label, 0) + 1
@@ -986,6 +1126,9 @@ class IndexBuilder:
         # -- 5. Build the include graph as the server resolves it ----------
         include_graph, foreign_rows, foreign_files = self._resolve_include_graph(
             protocol_dir, resolver, ivy_files
+        )
+        library_files = self._library_closure(
+            protocol_dir, resolver, foreign_files, library_dir, library_rows
         )
 
         # -- 6-7. Compute test scopes -------------------------------------
@@ -1078,7 +1221,7 @@ class IndexBuilder:
             # extraction candidates and the stored rows' keys.
             "foreign_files": {
                 rel_path: _foreign_manifest_entry(path)
-                for rel_path, path in sorted(foreign_files.items())
+                for rel_path, path in sorted({**foreign_files, **library_files}.items())
             },
         }
 
@@ -1135,6 +1278,8 @@ class IndexBuilder:
             requirements_map=requirements_map,
             semantic_model=semantic_model,
             requirement_graph=requirement_graph,
+            library_declarations=library_rows.stored(),
+            library_contributions=library_rows.record(library_files),
         )
 
         elapsed = (time.monotonic() - t0) * 1000
@@ -1214,6 +1359,7 @@ class IndexBuilder:
         fast: bool,
         parser_timeout: Optional[float],
         sha_for_file: Optional[Dict[str, str]] = None,
+        library_dir: Optional[str] = None,
     ) -> List[FileExtractionResult]:
         """Extract multiple files in parallel using a process pool.
 
@@ -1225,6 +1371,7 @@ class IndexBuilder:
             parser_timeout: Timeout for the Tier 1 parser lock; ``None`` waits
                 the configured ``lock_timeout``.
             sha_for_file: Pre-computed SHA-256 per filepath (avoids double hash).
+            library_dir: Passed to each :func:`_extract_one_file`.
 
         Returns:
             List of :class:`FileExtractionResult`, one per input file.
@@ -1269,6 +1416,7 @@ class IndexBuilder:
                     fast,
                     parser_timeout,
                     precomputed_sha=sha_map.get(fp, ""),
+                    library_dir=library_dir,
                 )
                 for fp in files_to_extract
             ]
@@ -1284,6 +1432,7 @@ class IndexBuilder:
                     fast=fast,
                     parser_timeout=parser_timeout,
                     precomputed_sha=sha_map.get(filepath, ""),
+                    library_dir=library_dir,
                 )
                 future_to_path[future] = filepath
 

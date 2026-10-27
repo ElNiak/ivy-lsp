@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 from ivy_lsp.core.analysis.test_scope import ExportImportInfo
-from ivy_lsp.core.parsing.symbols import IncludeGraph
+from ivy_lsp.core.parsing.symbols import IncludeGraph, IvySymbol, SymbolTable
 from ivy_lsp.core.workspace.active_workspace import (
     ActiveWorkspace,
     restore_session_selection,
@@ -79,6 +79,10 @@ class ProtocolIndex:
     exports: Dict[str, ExportImportInfo] = field(default_factory=dict)
     semantic_model: Optional[Any] = None
     requirement_graph: Optional[Any] = None
+    #: Library declarations by library path (protocol-relative); navigation
+    #: alone reads them, through :attr:`library_table`.
+    library: Dict[str, List[dict]] = field(default_factory=dict)
+    library_table: SymbolTable = field(default_factory=SymbolTable)
     staleness: StalenessInfo = field(
         default_factory=lambda: StalenessInfo(
             status="stale_major", changed_files=0, total_files=0
@@ -290,6 +294,7 @@ class WorkspaceContext:
                 returned.
         """
         from ivy_lsp.lsp.index_builder import INDEX_FORMAT_VERSION
+        from ivy_lsp.lsp.library_index import LIBRARY_DECLARATIONS
 
         # 1. manifest.json (required)
         manifest = _load_json(os.path.join(index_dir, "manifest.json"))
@@ -324,6 +329,12 @@ class WorkspaceContext:
         symbols_raw = _load_json(os.path.join(index_dir, "symbols.json"))
         symbols: Dict[str, List[dict]] = (
             symbols_raw if isinstance(symbols_raw, dict) else {}
+        )
+
+        # 2b. library_declarations.json (optional), read by navigation alone
+        library_raw = _load_json(os.path.join(index_dir, LIBRARY_DECLARATIONS))
+        library: Dict[str, List[dict]] = (
+            library_raw if isinstance(library_raw, dict) else {}
         )
 
         # 3. includes.json (optional)
@@ -381,6 +392,8 @@ class WorkspaceContext:
             exports=exports,
             semantic_model=semantic_model,
             requirement_graph=requirement_graph,
+            library=library,
+            library_table=_library_table(library, protocol_dir, protocol),
             staleness=staleness,
         )
 
@@ -525,9 +538,10 @@ def empty_manifest_status(protocol_dir: str) -> Literal["empty", "stale_major"]:
 def vouched_files(manifest: dict) -> Dict[str, Any]:
     """Return every file a stored index's manifest vouches for.
 
-    The protocol's own files (``files``) and the other protocols' and the
-    standard library's files its stored include graph names
-    (``foreign_files``), by path relative to the protocol directory. A removed
+    The protocol's own files (``files``), and under ``foreign_files`` the
+    other protocols' files its stored include graph names and every
+    standard-library file of its include closure, by path relative to the
+    protocol directory. A removed
     or changed file of either kind makes the stored index out of date, so both
     staleness surfaces count both, in their total as in their changes.
 
@@ -757,3 +771,41 @@ def _load_pickle(path: str, artifact_name: str, protocol: str) -> Optional[Any]:
                 quarantine,
             )
         return None
+
+
+def _library_table(
+    library: Dict[str, List[dict]], protocol_dir: str, protocol: str
+) -> SymbolTable:
+    """Return a symbol table of a protocol's stored library declarations.
+
+    Each row's file is its library file's absolute path. A row that cannot be
+    read is skipped with a warning; the rest load.
+
+    Args:
+        library: Library path (protocol-relative) -> its top-level rows.
+        protocol_dir: The protocol directory the paths are relative to.
+        protocol: The protocol's name, for the warning.
+
+    Returns:
+        A table holding no symbol of the protocol's own.
+    """
+    table = SymbolTable()
+    for library_path, rows in library.items():
+        path = os.path.normpath(os.path.join(protocol_dir, library_path))
+        for row in rows if isinstance(rows, list) else []:
+            try:
+                symbol = IvySymbol.from_dict(row)
+            except (KeyError, TypeError, ValueError):
+                logger.warning(
+                    "Skipping an unreadable library declaration of %s in protocol %s",
+                    library_path,
+                    protocol,
+                )
+                continue
+            stack = [symbol]
+            while stack:
+                each = stack.pop()
+                each.file_path = path
+                stack.extend(each.children)
+            table.add_symbol(symbol)
+    return table

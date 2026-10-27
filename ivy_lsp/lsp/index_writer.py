@@ -1,4 +1,4 @@
-"""Index artifact persistence: write manifest, symbols, includes, exports, requirements."""
+"""Index artifact persistence: write a protocol's stored index files."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import json
 import logging
 import os
 import shutil
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
+from ivy_lsp.lsp.library_index import LIBRARY_CONTRIBUTIONS, LIBRARY_DECLARATIONS
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +23,8 @@ def write_index_artifacts(
     requirements_map: Dict[str, list],
     semantic_model: Any = None,
     requirement_graph: Any = None,
+    library_declarations: Optional[Dict[str, list]] = None,
+    library_contributions: Optional[dict] = None,
 ) -> None:
     """Write all index artifacts to *index_dir*.
 
@@ -28,6 +32,21 @@ def write_index_artifacts(
     and optional pickle files for semantic model and requirement graph.
     A test's scope is stored in the requirement graph alone, so a
     ``scopes/`` an earlier build left in *index_dir* is removed.
+
+    Args:
+        index_dir: The protocol's ``.ivy-index/`` directory.
+        manifest: The manifest (``manifest.json``).
+        symbols_map: Each own file's rows (``symbols.json``).
+        includes_map: The stored include graph's edges (``includes.json``).
+        includes_raw: Each own file's include names (``includes_raw.json``).
+        exports_map: Each own file's export and import rows (``exports.json``).
+        requirements_map: Each own file's requirements (``requirements.json``).
+        semantic_model: The semantic model, pickled when given.
+        requirement_graph: The requirement graph, pickled when given.
+        library_declarations: The protocol's library declarations, by library
+            file (:mod:`ivy_lsp.lsp.library_index`); not written when None.
+        library_contributions: The build's record of them; not written when
+            None.
     """
     os.makedirs(index_dir, exist_ok=True)
 
@@ -37,6 +56,12 @@ def write_index_artifacts(
     _write_json(os.path.join(index_dir, "includes_raw.json"), includes_raw)
     _write_json(os.path.join(index_dir, "exports.json"), exports_map)
     _write_json(os.path.join(index_dir, "requirements.json"), requirements_map)
+    if library_declarations is not None:
+        _write_json(os.path.join(index_dir, LIBRARY_DECLARATIONS), library_declarations)
+    if library_contributions is not None:
+        _write_json(
+            os.path.join(index_dir, LIBRARY_CONTRIBUTIONS), library_contributions
+        )
 
     _remove_scopes_folder(index_dir)
 

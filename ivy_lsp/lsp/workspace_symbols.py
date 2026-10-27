@@ -13,13 +13,16 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.parsing.symbols import IvySymbol
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import make_range
+
+if TYPE_CHECKING:
+    from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +176,7 @@ def compute_workspace_symbols(
     query: str,
     active_filepath: Optional[str] = None,
     active_workspace=None,
+    library: Optional["LibraryLookup"] = None,
 ) -> List[lsp.WorkspaceSymbol]:
     """Query the workspace indexer and return matching LSP WorkspaceSymbols.
 
@@ -184,6 +188,9 @@ def compute_workspace_symbols(
     source files belong to the active layers or are Ivy stdlib files
     (path contains ``ivy/include``).  Symbols with no file path, or whose
     file is not tracked in any layer, are included (fail-open).
+
+    The library declarations matching *query* follow the protocol's own,
+    with a cap of their own, each marked by its ``containerName``.
     """
     if indexer is None:
         return []
@@ -289,7 +296,39 @@ def compute_workspace_symbols(
                     container = os.path.basename(mirrors[0]).replace(".ivy", "")
                     ws.container_name = container
         results.append(ws)
+    if library is not None:
+        results.extend(_library_symbols(library, query, active_filepath))
     return results
+
+
+def _library_symbols(
+    library: "LibraryLookup", query: str, active_filepath: Optional[str]
+) -> List[lsp.WorkspaceSymbol]:
+    """Return the library declarations matching *query*, at most MAX_RESULTS.
+
+    Read from the active file's protocol, else every protocol's, each name at
+    each line once; ordered as the protocol's own are, and marked library.
+    """
+    from ivy_lsp.lsp.navigation.library_lookup import LIBRARY_CONTAINER
+
+    seen = set()
+    flat = []
+    for fs in flatten_symbols(library.symbols(active_filepath)):
+        key = (fs.qualified_name, fs.file_path, fs.range[0])
+        if key not in seen:
+            seen.add(key)
+            flat.append(fs)
+    q_lower = query.lower()
+    matches = sorted(
+        search_symbols(flat, query),
+        key=lambda fs: (_def_boost(fs, q_lower), fs.qualified_name),
+    )[:MAX_RESULTS]
+    symbols = []
+    for fs in matches:
+        ws = to_workspace_symbol(fs)
+        ws.container_name = LIBRARY_CONTAINER
+        symbols.append(ws)
+    return symbols
 
 
 def register(server) -> None:
@@ -344,6 +383,8 @@ def register(server) -> None:
         loop = asyncio.get_running_loop()
         import functools
 
+        from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
+
         result = await loop.run_in_executor(
             None,
             functools.partial(
@@ -352,6 +393,7 @@ def register(server) -> None:
                 params.query or "",
                 active_filepath,
                 active_workspace,
+                library=LibraryLookup.of_server(server),
             ),
         )
 

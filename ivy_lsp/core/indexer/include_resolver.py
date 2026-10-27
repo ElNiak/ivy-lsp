@@ -1485,6 +1485,15 @@ class IncludeResolver:
         result["symlink_failures"] = symlink_failures
         return result
 
+    def std_include_dir(self) -> Optional[str]:
+        """Return the standard library directory this resolver resolves into.
+
+        Returns:
+            The directory :meth:`resolve_stdlib` reads, or None when Ivy
+            cannot say.
+        """
+        return self._get_std_include_dir()
+
     def _get_std_include_dir(self) -> Optional[str]:
         """Locate the Ivy standard library include directory.
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 from lsprotocol import types as lsp
 from lsprotocol.types import SymbolKind
@@ -21,6 +21,9 @@ from ivy_lsp.infra.utils.symbol_resolver import (
     ensure_deep_parsed,
     lookup_with_dotted_fallback,
 )
+
+if TYPE_CHECKING:
+    from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
 logger = logging.getLogger(__name__)
 
@@ -441,14 +444,46 @@ def _enrich_with_mirror_context(
     return content
 
 
+def _hover_from_library(
+    word: str, filepath: str, library: "LibraryLookup"
+) -> Optional[lsp.Hover]:
+    """Build hover info from the first library declaration *word* names."""
+    found = library.find(word, filepath)
+    if not found:
+        return None
+    content = format_hover_content(found[0].symbol)
+    if content is None:
+        return None
+    content += f"\n\n*Library declaration* in `{os.path.basename(found[0].filepath)}`"
+    return lsp.Hover(
+        contents=lsp.MarkupContent(kind=lsp.MarkupKind.Markdown, value=content)
+    )
+
+
 def get_hover_info(
     indexer,
     filepath: str,
     position: lsp.Position,
     source_lines: List[str],
     semantic_model=None,
+    library: Optional["LibraryLookup"] = None,
 ) -> Optional[lsp.Hover]:
-    """Look up symbol at cursor and return formatted Hover."""
+    """Look up the symbol at the cursor and return a formatted Hover.
+
+    The protocol's own declaration answers, else the semantic model's, else a
+    library declaration the word names.
+
+    Args:
+        indexer: The workspace indexer to query.
+        filepath: Absolute path of the file being edited.
+        position: The cursor position (0-based line and character).
+        source_lines: The source file split into lines.
+        semantic_model: Optional SemanticModel for the fallback.
+        library: The library declarations to fall back to; None reads none.
+
+    Returns:
+        The hover, or None when nothing answers.
+    """
     # Demand-driven deep parse for shared modules
     ensure_deep_parsed(indexer, filepath)
 
@@ -462,9 +497,12 @@ def get_hover_info(
         # Fallback: query the SemanticModel directly when the indexer
         # hasn't cached this symbol (e.g., symbols from included files
         # that were indexed but not yet cached by the indexer).
-        return _hover_from_semantic_model(
+        hover = _hover_from_semantic_model(
             word, filepath, position, source_lines, semantic_model
         )
+        if hover is None and library is not None:
+            hover = _hover_from_library(word, filepath, library)
+        return hover
 
     from ivy_lsp.infra.utils.scope_ranking import rank_by_scope
 
@@ -496,6 +534,7 @@ def get_hover_info(
 def register(server) -> None:
     """Register the textDocument/hover feature handler."""
     from ivy_lsp.lsp.navigation._handler import run_navigation_handler
+    from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
     @server.feature(lsp.TEXT_DOCUMENT_HOVER)
     async def hover(params: lsp.HoverParams) -> Optional[lsp.Hover]:
@@ -508,6 +547,7 @@ def register(server) -> None:
                 ctx.position,
                 ctx.lines,
                 ctx.model,
+                library=LibraryLookup.of_server(ctx.server),
             ),
             track_active_uri=True,
             trace_method="textDocument/hover",

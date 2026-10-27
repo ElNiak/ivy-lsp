@@ -9,6 +9,12 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
 from ivy_lsp.infra.utils.hashing import file_sha256 as _file_sha256
+from ivy_lsp.lsp.library_index import (
+    LIBRARY_CONTRIBUTIONS,
+    LIBRARY_DECLARATIONS,
+    CachedLibrary,
+    Rows,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +28,7 @@ class CachedIndex:
     includes_raw: dict | None = None
     exports: dict | None = None
     requirements: dict | None = None
+    library: CachedLibrary | None = None
 
 
 def _load_json(path: str) -> Any:
@@ -41,6 +48,10 @@ def load_cached_index(index_dir: str) -> CachedIndex:
         includes_raw=_load_json(os.path.join(index_dir, "includes_raw.json")),
         exports=_load_json(os.path.join(index_dir, "exports.json")),
         requirements=_load_json(os.path.join(index_dir, "requirements.json")),
+        library=CachedLibrary(
+            _load_json(os.path.join(index_dir, LIBRARY_DECLARATIONS)),
+            _load_json(os.path.join(index_dir, LIBRARY_CONTRIBUTIONS)),
+        ),
     )
 
 
@@ -52,6 +63,7 @@ class ClassifyResult:
     includes_raw: Dict[str, List[str]] = field(default_factory=dict)
     exports_map: Dict[str, dict] = field(default_factory=dict)
     requirements_map: Dict[str, list] = field(default_factory=dict)
+    library_rows: Dict[str, Rows] = field(default_factory=dict)
     manifest_files: Dict[str, dict] = field(default_factory=dict)
     tier_counts: Dict[str, int] = field(default_factory=dict)
     files_to_extract: List[str] = field(default_factory=list)
@@ -109,7 +121,15 @@ def classify_files(
         and cached.manifest.get("version") == INDEX_FORMAT_VERSION
     )
 
-    if force or not caches_valid:
+    # A hit takes back the library declarations its file placed, so the
+    # previous build's must be usable: present, well formed, and placed
+    # against the library files as they are now.
+    if (
+        force
+        or not caches_valid
+        or cached.library is None
+        or not cached.library.usable(protocol_dir)
+    ):
         result.files_to_extract = list(ivy_files)
         result.cache_misses = len(ivy_files)
         return result
@@ -137,6 +157,9 @@ def classify_files(
             and rel_path in cached.requirements
             and rel_path in cached.manifest.get("files", {})
         )
+        library_rows = cached.library.rows_for(rel_path) if cached_hit else None
+        if library_rows is None:
+            cached_hit = False
 
         # A degraded tier records a Tier-1 failure that was often transient
         # (staging torn down mid-build, a parser timeout), not a property of
@@ -156,6 +179,7 @@ def classify_files(
             result.includes_raw[rel_path] = cached.includes_raw[rel_path]
             result.exports_map[rel_path] = cached.exports[rel_path]
             result.requirements_map[rel_path] = cached.requirements[rel_path]
+            result.library_rows[rel_path] = library_rows
             # The SHA proved the content is unchanged, so the cached entry is
             # valid -- but its recorded mtime may predate a checkout or rebase
             # that rewrote the file with identical bytes. _check_staleness()

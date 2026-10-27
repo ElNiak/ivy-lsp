@@ -6,7 +6,7 @@ import asyncio
 import os
 import re
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import TYPE_CHECKING, List, Optional, Set
 
 from lsprotocol import types as lsp
 
@@ -14,6 +14,9 @@ from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import make_range, word_at_position
 from ivy_lsp.infra.utils.scope_ranking import get_layer_scope
+
+if TYPE_CHECKING:
+    from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
 
 def _filter_files_by_layer_scope(
@@ -35,6 +38,7 @@ def find_references(
     position: lsp.Position,
     source_lines: List[str],
     include_declaration: bool = True,
+    library: Optional["LibraryLookup"] = None,
 ) -> List[lsp.Location]:
     """Find all references to the symbol at the given position.
 
@@ -47,6 +51,10 @@ def find_references(
     searched.  Downstream layers that depend on the current layer are
     excluded.
 
+    When declarations are included, the library declarations the word names
+    follow the text matches, one per distinct ``file:line``; a library file's
+    text is not scanned.
+
     Args:
         indexer: The :class:`WorkspaceIndexer` instance providing access to
             the workspace file list via ``indexer.resolver.find_all_ivy_files()``.
@@ -55,7 +63,9 @@ def find_references(
         source_lines: The source of the current document split into lines.
         include_declaration: Whether to include the declaration site itself
             among the returned locations.  When ``False``, the match at the
-            cursor position in the current file is excluded.
+            cursor position in the current file is excluded, and so are the
+            library declarations.
+        library: The library declarations to resolve into; None reads none.
 
     Returns:
         A list of :class:`lsp.Location` objects, one per match found.
@@ -107,6 +117,15 @@ def find_references(
                 r = make_range(line_no, match.start(), line_no, match.end())
                 locations.append(lsp.Location(uri=uri, range=r))
 
+    if include_declaration and library is not None:
+        listed = [(uri_to_path(loc.uri), loc.range.start.line) for loc in locations]
+        for sl in library.find(word, filepath, listed):
+            locations.append(
+                lsp.Location(
+                    uri=Path(sl.filepath).as_uri(), range=make_range(*sl.range)
+                )
+            )
+
     return locations
 
 
@@ -116,6 +135,7 @@ def register(server) -> None:
     Args:
         server: The pygls ``LanguageServer`` instance to register on.
     """
+    from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
     @server.feature(lsp.TEXT_DOCUMENT_REFERENCES)
     async def references(
@@ -130,15 +150,18 @@ def register(server) -> None:
         lines = doc.source.split("\n") if doc.source else []
         filepath = uri_to_path(uri)
         include_decl = params.context.include_declaration if params.context else True
+        library = LibraryLookup.of_server(server)
         loop = asyncio.get_running_loop()
         result = await loop.run_in_executor(
             None,
-            find_references,
-            server.indexer,
-            filepath,
-            params.position,
-            lines,
-            include_decl,
+            lambda: find_references(
+                server.indexer,
+                filepath,
+                params.position,
+                lines,
+                include_decl,
+                library=library,
+            ),
         )
 
         from ivy_lsp.infra.observability import get_tracer

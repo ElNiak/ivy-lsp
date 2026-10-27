@@ -12,7 +12,7 @@ import logging
 import os
 import re
 from bisect import bisect_right
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from lsprotocol.types import SymbolKind
 
@@ -65,6 +65,139 @@ def ast_to_symbols(ivy_obj: Any, filename: str, source: str) -> List[IvySymbol]:
             )
 
     return _reconstruct_hierarchy(flat_symbols)
+
+
+def library_declarations(
+    ivy_obj: Any,
+    filename: str,
+    library_dir: Optional[str],
+    read_source: Callable[[str], Optional[str]],
+) -> Dict[str, List[IvySymbol]]:
+    """Return the standard library's declarations a parse of *filename* placed.
+
+    :func:`ast_to_symbols` keeps the declarations *filename* owns and drops the
+    rest. Of those it drops, a declaration whose own file is in *library_dir*
+    is a library declaration: one written in a library file, or placed there
+    when a protocol type instantiates a library module (``vector[t]``). Each is
+    converted as :func:`ast_to_symbols` converts a file's own, against its
+    library file, so its line is the one Ivy's parse gives.
+
+    Args:
+        ivy_obj: The result of ``ivy_parser.parse()`` (has ``.decls``).
+        filename: The file that was parsed.
+        library_dir: The standard library's directory; None stores nothing.
+        read_source: Returns a library file's text by its real path, or None
+            when it cannot be read.
+
+    Returns:
+        The library files' real paths, each with its top-level symbols.
+    """
+    if ivy_obj is None or not hasattr(ivy_obj, "decls") or not library_dir:
+        return {}
+    library_real = os.path.realpath(library_dir)
+    abs_filename = os.path.abspath(filename) if filename else filename
+    groups: Dict[str, List[Any]] = {}
+    for decl in ivy_obj.decls:
+        try:
+            if not is_from_included_file(decl, abs_filename):
+                continue
+            owner = _library_owner(decl, library_real)
+            if owner is None or is_from_included_file(decl, owner):
+                continue
+            groups.setdefault(owner, []).append(decl)
+        except Exception:
+            logger.debug(
+                "Cannot place declaration %s of %s",
+                type(decl).__name__,
+                filename,
+                exc_info=True,
+            )
+
+    placed: Dict[str, List[IvySymbol]] = {}
+    for owner, decls in groups.items():
+        source = read_source(owner)
+        if source is None:
+            continue
+        declaration_lines = _ActionDeclarationLines(source, owner)
+        flat: List[IvySymbol] = []
+        for decl in decls:
+            try:
+                syms = _convert_decl(decl, owner, source, declaration_lines)
+                _anchor_unlocated_symbols(syms, decl, owner, source)
+                _place_at_instantiation(syms, decl, owner, source)
+                flat.extend(syms)
+            except Exception:
+                logger.warning(
+                    "Failed to convert library declaration %s in %s",
+                    type(decl).__name__,
+                    owner,
+                    exc_info=True,
+                )
+        placed[owner] = _reconstruct_hierarchy(flat)
+    return placed
+
+
+def _place_at_instantiation(
+    syms: List[IvySymbol], decl: Any, owner: str, source: str
+) -> None:
+    """Put a declaration Ivy placed by instantiating a module on that line.
+
+    Ivy gives such a declaration the instantiating statement's location, with
+    a ``reference`` to the module body (``vector[t].append`` at
+    ``collections.ivy:160``, ``instantiate array(domain,range)``). The
+    converters may read another line for it (an action with no ``defines()``
+    location falls to the first ``action append`` in the file's text, the
+    module body's), so the statement's line is set on its symbols. A
+    declaration written in the library carries no reference and keeps its
+    line.
+    """
+    lineno = getattr(decl, "lineno", None)
+    if lineno is None or getattr(lineno, "reference", None) is None:
+        return
+    name = getattr(lineno, "filename", None)
+    if not name or os.path.realpath(name) != owner:
+        return
+    rng = ivy_location_to_range(lineno, source)
+    placed = (rng.start.line, rng.start.character, rng.end.line, rng.end.character)
+    if placed == _NO_RANGE:
+        return
+    for sym in syms:
+        sym.range = placed
+
+
+def _library_owner(decl: Any, library_real: str) -> Optional[str]:
+    """Return the library file a declaration belongs to, by real path, or None.
+
+    Its own location decides (:func:`_own_location_file`). A declaration Ivy
+    gives no location of its own belongs to a library file only when every
+    located descendant lies in the library, as an expansion of ``vector[t]``
+    does; one with a descendant in a protocol file is that file's (a protocol's
+    own ``instance``), and the file's own parse keeps it.
+    """
+    own = _own_location_file(decl)
+    if own is not None:
+        real = os.path.realpath(own)
+        return real if real.startswith(library_real + os.sep) else None
+    counts: Dict[str, int] = {}
+    stack = list(getattr(decl, "args", ()) or ())
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        stack.extend(getattr(node, "args", ()) or ())
+        lineno = getattr(node, "lineno", None)
+        name = getattr(lineno, "filename", None) if lineno is not None else None
+        if not name:
+            continue
+        real = os.path.realpath(name)
+        if not real.startswith(library_real + os.sep):
+            return None
+        counts[real] = counts.get(real, 0) + 1
+    if not counts:
+        return None
+    return max(sorted(counts.items()), key=lambda item: item[1])[0]
 
 
 _NO_RANGE = (0, 0, 0, 0)
@@ -1119,37 +1252,10 @@ def is_from_included_file(decl: Any, abs_filename: Optional[str]) -> bool:
     if abs_filename is None:
         return False
 
-    # Strategy 1: check location from defines() — most reliable
-    try:
-        defs = decl.defines()
-        if defs and len(defs[0]) >= 2:
-            loc = defs[0][1]
-            decl_filename = getattr(loc, "filename", None)
-            if decl_filename is not None:
-                return os.path.abspath(decl_filename) != abs_filename
-    except (AttributeError, IndexError, TypeError, ValueError):
-        pass
-
-    # Strategy 2: check decl.lineno directly
-    lineno = getattr(decl, "lineno", None)
-    if lineno is not None:
-        decl_filename = getattr(lineno, "filename", None)
-        if decl_filename is not None:
-            try:
-                return os.path.abspath(decl_filename) != abs_filename
-            except (TypeError, ValueError):
-                pass
-
-    # Strategy 3: check inner args for lineno (TypeDecl wraps TypeDef)
-    for arg in getattr(decl, "args", ()):
-        lineno = getattr(arg, "lineno", None)
-        if lineno is not None:
-            decl_filename = getattr(lineno, "filename", None)
-            if decl_filename is not None:
-                try:
-                    return os.path.abspath(decl_filename) != abs_filename
-                except (TypeError, ValueError):
-                    pass
+    # Strategies 1-3: the declaration's own location.
+    own = _own_location_file(decl)
+    if own is not None:
+        return os.path.abspath(own) != abs_filename
 
     # Strategy 4: the declaration itself has no location, so ask its body.
     # An ``after``/``before`` mixin inside an included ``object``/``module``
@@ -1160,6 +1266,40 @@ def is_from_included_file(decl: Any, abs_filename: Optional[str]) -> bool:
     # (3844 vs 225 of 4069), so "foreign unless some descendant is local" is
     # exact there and errs toward keeping a symbol elsewhere.
     return _all_located_descendants_foreign(decl, abs_filename)
+
+
+def _own_location_file(decl: Any) -> Optional[str]:
+    """Return the file a declaration's own location names, or None.
+
+    Strategy 1: the location ``defines()`` gives, the most reliable. Strategy
+    2: the declaration's ``lineno``. Strategy 3: an argument's ``lineno`` (a
+    ``TypeDecl`` wraps a ``TypeDef``). A name that cannot be made absolute is
+    passed over for the next.
+    """
+    try:
+        defs = decl.defines()
+        if defs and len(defs[0]) >= 2:
+            name = getattr(defs[0][1], "filename", None)
+            if name is not None:
+                os.path.abspath(name)
+                return name
+    except (AttributeError, IndexError, TypeError, ValueError):
+        pass
+
+    linenos = [getattr(decl, "lineno", None)]
+    linenos.extend(getattr(arg, "lineno", None) for arg in getattr(decl, "args", ()))
+    for lineno in linenos:
+        if lineno is None:
+            continue
+        name = getattr(lineno, "filename", None)
+        if name is None:
+            continue
+        try:
+            os.path.abspath(name)
+        except (TypeError, ValueError):
+            continue
+        return name
+    return None
 
 
 def _all_located_descendants_foreign(decl: Any, abs_filename: str) -> bool:
