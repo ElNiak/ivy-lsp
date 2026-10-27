@@ -678,6 +678,24 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- The lexer scan reads a declaration that writes its own name with dots by the whole name. It
+  took the one token after the keyword as the row's name, so `relation a.r(x:t)` gave a row `a`,
+  `action o.c(x:t)` a Method row `o`, and `export action a.b(x:t)` a Method row `a`. After
+  `relation`, `function`, `derived`, `definition`, `instance` and `schema`, where Ivy's parser
+  accepts the form, the row now nests where Ivy's parser puts it: under the same-file row that
+  holds the whole prefix, looked up from the declaring scope outward to the root (an object,
+  module or isolate row winning over a `type` of one name), else by its whole name at the root;
+  `relation a.r` inside `object o` reads `o > a > r` where `o` declares `a`, `a > r` where only
+  the root does, else `a.r` at the root, and `definition a.d` reads `d` under `a`. Inside a
+  module body, whose rows Ivy's parser does not give, a prefix the scan does not find keeps the
+  row in the module's own body, also when it is declared in an object inside the module. After
+  `action`, `type`, `object`, `module`, `isolate`, `individual`, `parameter`, `destructor`, `var`
+  and `alias`, where Ivy's parser rejects the form, the row keeps its whole name at its own
+  scope, as the regular-expression scan's row does, and a dotted object or module still opens its
+  scope under its row. `instantiate`, which names the module it instantiates, `interpret`,
+  `invariant`, `theorem`, `constructor` and the label keywords read as before. No model file
+  writes such a declaration, so every model file's lexer-scan rows and the stored index are
+  unchanged. `CONTEXT.md`'s **Qualified name** says how such a name is qualified.
 - `ivy_verify(fan_out=True)` with no `isolate=` now runs the isolates Ivy itself would check, under
   the names Ivy gives them, instead of reading them from the semantic model's isolate rows. Every
   stored row is named `iso`, which Ivy rejects (`undefined isolate: iso`), so a fan-out over any
