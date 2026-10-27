@@ -16,6 +16,18 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- `ivy_manifest(mode="validate")` checks each requirement's text against its RFC section. A
+  requirement's text is a copy of one passage of its section, so validate now looks for it in the
+  section's text as `ivy_rfc` serves it for the manifest's `rfc:` document, with whitespace
+  collapsed on both sides and case kept, and compares the served text's content hash with the one
+  the manifest's `metadata:` records. A text not found, a section the RFC lacks or one with no text,
+  and a hash that differs are each a warning, so the manifest is not valid. Each result gains an
+  `info` list for what is information, never a warning and never a pass: "Source unrecorded" when
+  no content hash is recorded, and "Not checked" when the check cannot run (RFC offline mode with
+  nothing served, a fetch that failed) or the document is not an RFC. `validate_manifest()`, which
+  every manifest load calls, stays structural and offline. Staleness asks the RFC Editor about a
+  manifest's document only when its `rfc:` names an RFC; it read the first run of digits, so
+  `MINIP-1` was asked about as RFC 1.
 - A delegator keeps a busy sidecar host and drops a gone one. A held host, the session's own
   Language Server or the workspace slot's, whose `/health` gets no answer in time (the read or the
   connect times out) is now kept until it has been busy for longer than the longest runner deadline
