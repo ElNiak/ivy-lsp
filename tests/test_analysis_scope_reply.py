@@ -206,6 +206,8 @@ class TestNoRequirementGraph:
         assert data["outcome"]["tool"] == "ivy_analysis"
         assert data["outcome"]["status"] == oc.ERROR
         assert data["outcome"]["reason"] == "model_not_ready"
+        # Running ivy_index changes nothing the next call reads here.
+        assert "ivy_index" not in data["message"]
         assert "endpoint_mirrors" not in data
         assert "test_scope" not in data
 

@@ -298,8 +298,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
                         "The requirement graph is unavailable (still building, "
                         "on retry cooldown, failed, or built from files with "
                         "nothing to extract), so no test scope was looked up -- "
-                        "this is not an empty result. Retry shortly, or run "
-                        "ivy_index if the workspace is unindexed."
+                        "this is not an empty result."
                     ),
                     "ivy_analysis",
                     _outcome.ERROR,
