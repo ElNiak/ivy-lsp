@@ -3,7 +3,9 @@
 When the full Ivy parser fails (e.g., on incomplete or broken files), this
 module extracts symbol declarations using only PLY lexer tokens.  The result
 is a degraded but useful ``List[IvySymbol]`` with correct nesting for
-``object`` and ``module`` scopes.
+``object`` and ``module`` scopes. A declaration that writes its own name with
+dots (``relation a.r``) is named by the whole name and, where Ivy's parser
+accepts the form, nested where Ivy's parser nests it.
 """
 
 from __future__ import annotations
@@ -74,6 +76,39 @@ _DOTTED_NAME_KEYWORDS = {"BEFORE", "AFTER", "IMPLEMENT", "AROUND", "ATTRIBUTE"}
 # ``export action f(...)``, which declares ``f`` too. They give the rows Tier 1
 # gives (see ``fallback_scan``).
 _EXPORT_KEYWORDS = {"EXPORT", "IMPORT"}
+
+# Keywords after which Ivy's parser accepts a dotted declared name (``relation a.r``):
+# the scan reads the whole name and nests the row where Ivy's parser does (see
+# ``_nest_dotted_declarations``). ``instance`` lexes as INSTANTIATE; ``instantiate``
+# lexes the same but names the module it instantiates, so it keeps its first part.
+_NESTED_DOTTED_KEYWORDS = {
+    "RELATION",
+    "FUNCTION",
+    "DERIVED",
+    "DEFINITION",
+    "INSTANTIATE",
+    "SCHEMA",
+}
+
+# Keywords after which Ivy's parser rejects a dotted name (``action o.c``): the scan
+# reads the whole name and keeps the row at its own scope, as the regular-expression
+# scan does. ``type`` reads its dotted name in its own branch.
+_WHOLE_DOTTED_KEYWORDS = {
+    "ACTION",
+    "OBJECT",
+    "MODULE",
+    "ISOLATE",
+    "INDIV",
+    "PARAMETER",
+    "DESTRUCTOR",
+    "VAR",
+    "ALIAS",
+}
+
+# Row kinds a dotted name prefers to nest under when several rows share its prefix,
+# as Ivy's parser's rows do: an object, module or isolate row over a ``type`` of one
+# name.
+_CONTAINER_KINDS = {SymbolKind.Module, SymbolKind.Namespace}
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +236,62 @@ def _nest_dotted_exports(
         target.children.append(row)
 
 
+def _nest_dotted_declarations(
+    symbols: List[IvySymbol],
+    dotted: List[Tuple[IvySymbol, List[IvySymbol], Optional[IvySymbol]]],
+) -> None:
+    """Move a dotted declaration's row where Ivy's parser puts it.
+
+    Ivy's parser reads ``relation a.r`` declared inside ``o`` as ``o.a.r`` when ``o``
+    declares ``a`` and as ``a.r`` otherwise, so the whole prefix is looked up from
+    the declaring scope outward to the root, against a same-file row of any kind
+    declared before the row or after it; where several rows share a path, the first
+    object, module or isolate row wins, else the first row. Found, the row nests
+    under that row by its last part. Not found, it keeps its whole name at the root,
+    or, inside a module body, whose rows Ivy's parser does not give, in the
+    innermost module's own body.
+
+    Args:
+        symbols: The scan's root rows, changed in place.
+        dotted: Each dotted declaration's row, the rows of the scopes open at it
+            (outermost first), and the innermost module row among them (None outside
+            a module).
+    """
+    by_path: Dict[str, IvySymbol] = {}
+
+    def index(rows: List[IvySymbol], prefix: str) -> None:
+        for row in rows:
+            path = f"{prefix}.{row.name}" if prefix else row.name
+            held = by_path.get(path)
+            if row.kind != SymbolKind.File and (
+                held is None
+                or (row.kind in _CONTAINER_KINDS and held.kind not in _CONTAINER_KINDS)
+            ):
+                by_path[path] = row
+            index(row.children, path)
+
+    index(symbols, "")
+    for row, scopes, module in dotted:
+        prefix, leaf = row.name.rsplit(".", 1)
+        target = None
+        for depth in range(len(scopes), -1, -1):
+            scope_path = ".".join(scope.name for scope in scopes[:depth])
+            target = by_path.get(f"{scope_path}.{prefix}" if scope_path else prefix)
+            if target is not None:
+                break
+        siblings = scopes[-1].children if scopes else symbols
+        if target is None:
+            home = module.children if module is not None else symbols
+            if home is siblings:
+                continue
+        else:
+            home = target.children
+            row.name = leaf
+        # By identity: two rows can be equal field for field.
+        siblings[:] = [sym for sym in siblings if sym is not row]
+        home.append(row)
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -255,10 +346,15 @@ def fallback_scan(
 
     lines = source.split("\n")
     symbols: List[IvySymbol] = []
-    # Stack of (IvySymbol, brace_depth_when_pushed) for nested scopes.
-    scope_stack: List[Tuple[IvySymbol, int]] = []
+    # Stack of (IvySymbol, brace_depth_when_pushed, is_module_body) for nested scopes.
+    scope_stack: List[Tuple[IvySymbol, int, bool]] = []
     # Each dotted export's row and its scope's row, nested once the scan is done.
     dotted_exports: List[Tuple[IvySymbol, Optional[IvySymbol]]] = []
+    # Each dotted declaration's row, its open scopes' rows and innermost module row,
+    # nested once the scan is done.
+    dotted_declarations: List[
+        Tuple[IvySymbol, List[IvySymbol], Optional[IvySymbol]]
+    ] = []
     brace_depth = 0
     i = 0
 
@@ -310,27 +406,30 @@ def fallback_scan(
         # ``export action f(...)`` declares ``f`` as ``action f(...)`` does (a
         # Method row on the action's line) and exports it (an Event row named
         # ``f``); ``export a.b.c`` gives one Event row named by its whole path.
+        # A dotted ``export action a.b(...)``, which Ivy's parser rejects, names
+        # its Method row by the whole name too, at its own scope.
         # An Event row sits on the line of the name it exports, so a two-line
         # ``export`` / ``action f`` puts both rows on the action's line, as Ivy's
         # parser does, and its detail is the line its statement starts on.
         if tok.type in _EXPORT_KEYWORDS:
             j = i + 1
-            if j < len(tokens) and tokens[j].type == "ACTION":
+            declares = j < len(tokens) and tokens[j].type == "ACTION"
+            if declares:
                 j += 1
-                if j < len(tokens) and _is_name_token(tokens[j]):
-                    attach(
-                        _line_symbol(
-                            lines,
-                            filename,
-                            tokens[j].value,
-                            _KEYWORD_TO_KIND["ACTION"],
-                            tokens[j - 1].lineno,
-                        )
-                    )
             exported, after = _read_dotted_name(tokens, j)
             if exported is None:
                 i = j
                 continue
+            if declares:
+                attach(
+                    _line_symbol(
+                        lines,
+                        filename,
+                        exported,
+                        _KEYWORD_TO_KIND["ACTION"],
+                        tokens[j - 1].lineno,
+                    )
+                )
             event = _line_symbol(
                 lines,
                 filename,
@@ -386,10 +485,11 @@ def fallback_scan(
             elif tok.type == "TYPE":
                 # TYPE can be followed by PRESYMBOL *or* THIS (inside objects,
                 # ``type this`` is a common pattern where ``this`` is a
-                # reserved keyword tokenised as THIS).
-                if i + 1 < len(tokens) and (
-                    tokens[i + 1].type == "PRESYMBOL" or tokens[i + 1].type == "THIS"
-                ):
+                # reserved keyword tokenised as THIS). A dotted ``type a.u``,
+                # which Ivy's parser rejects, keeps its whole name.
+                if i + 1 < len(tokens) and tokens[i + 1].type == "PRESYMBOL":
+                    name, i = _read_dotted_name(tokens, i + 1)
+                elif i + 1 < len(tokens) and tokens[i + 1].type == "THIS":
                     name = tokens[i + 1].value
                     i += 2
                 else:
@@ -397,10 +497,17 @@ def fallback_scan(
                     continue
 
             else:
-                # Generic: keyword + PRESYMBOL
+                # Generic: keyword + PRESYMBOL, read whole where a dotted name
+                # declares the row's own name.
                 if i + 1 < len(tokens) and _is_name_token(tokens[i + 1]):
-                    name = tokens[i + 1].value
-                    i += 2
+                    if (
+                        tok.type in _NESTED_DOTTED_KEYWORDS
+                        and tok.value != "instantiate"
+                    ) or tok.type in _WHOLE_DOTTED_KEYWORDS:
+                        name, i = _read_dotted_name(tokens, i + 1)
+                    else:
+                        name = tokens[i + 1].value
+                        i += 2
                 else:
                     i += 1
                     continue
@@ -413,16 +520,27 @@ def fallback_scan(
                 lines, filename, name, kind, line_no, fallback=keyword_str
             )
             attach(sym)
+            if tok.type in _NESTED_DOTTED_KEYWORDS and "." in name:
+                modules = [row for row, _, is_module in scope_stack if is_module]
+                dotted_declarations.append(
+                    (
+                        sym,
+                        [row for row, _, _ in scope_stack],
+                        modules[-1] if modules else None,
+                    )
+                )
 
             # Scope-opening keywords push onto the stack.
             if tok.type in _SCOPE_OPENERS:
-                scope_stack.append((sym, brace_depth))
+                scope_stack.append((sym, brace_depth, tok.type == "MODULE"))
 
             continue
 
         # -- Unhandled token: skip --------------------------------------
         i += 1
 
+    if dotted_declarations:
+        _nest_dotted_declarations(symbols, dotted_declarations)
     if dotted_exports:
         _nest_dotted_exports(symbols, dotted_exports)
     return symbols, error_info

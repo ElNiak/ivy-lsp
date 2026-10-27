@@ -30,6 +30,10 @@ in the workspace marker).
 The name of a declaration written inside `object`, `isolate`, `class`, `extract` or `module`
 bodies: the enclosing names, outermost first, then its own, joined by dots (`frame.ping.handle`;
 `counter.bump` for a module's own action). Its last part is its leaf name.
+A declaration may write its own name with dots (`relation a.r`), which Ivy accepts only after
+`relation`, `function`, `derived`, `definition`, `instance` and `schema`; its qualified name is
+then the prefix resolved as a reference, then its own (`o.a.r` where the enclosing `o` declares
+`a`, else `a.r`).
 _Avoid_: full name; dotted name (a name written with dots).
 
 **System model**:
