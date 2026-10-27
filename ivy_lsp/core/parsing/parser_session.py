@@ -337,6 +337,10 @@ class IvyParserWrapper:
 
         with ParserSession(timeout=timeout, holder=holder):
             iu.filename = filename
+            # The file being parsed, by real path: Ivy's include guard is by
+            # bare name and never holds it, so an include cycle would read it
+            # a second time.  The resolver answers real paths.
+            root_path = os.path.realpath(filename) if os.path.isfile(filename) else None
 
             def _lsp_importer(name: str):
                 """Resolve and parse an included module."""
@@ -377,6 +381,18 @@ class IvyParserWrapper:
                         None,
                         "module {} not found".format(fname),
                     )
+                if root_path is not None and os.path.realpath(candidate) == root_path:
+                    # An include cycle leads back to the file being parsed: it
+                    # is read once, as itself, as Ivy reads a module a test
+                    # includes.  The empty parse pushes the frame Ivy's include
+                    # rule pops after the importer returns.
+                    logger.debug(
+                        "Include %r from %s is the file being parsed; not read again",
+                        name,
+                        current_file,
+                    )
+                    with iu.SourceFile(candidate):
+                        return ip.parse("", nested=True)
                 with open(candidate) as f:
                     content = f.read()
                 with iu.SourceFile(candidate):
@@ -384,11 +400,12 @@ class IvyParserWrapper:
 
             ip.importer = _lsp_importer
 
-            # Suppress Redefining errors during parse.  Circular
-            # includes (root file not in Ivy's include guard set)
-            # cause harmless symbol redefinitions that would otherwise
-            # abort the parse.  We patch report_error to skip them so
-            # the AST builds successfully.
+            # Suppress Redefining errors during parse.  Ivy raises one
+            # when two files in the include closure each declare the
+            # same name, and it would abort the parse.  We patch
+            # report_error to skip them so the AST builds successfully.
+            # The file being parsed is never one of the two: the importer
+            # above refuses an include of it, so it is read once.
             from ivy.ivy_parser import Redefining
 
             _orig_report_error = ip.report_error

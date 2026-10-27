@@ -80,6 +80,11 @@ looks in the including file's own folder first and can name a different file), d
 layer's dependency layers, or a package's), imports (an Ivy `import` declares an action and reads no
 file).
 
+**Include cycle**:
+A chain of includes that leads from a file back to itself. A file on an include cycle is still read
+once, as itself; its includes never bring in a second copy of it.
+_Avoid_: self-cyclic file (the term names the chain, which a file is on).
+
 **Include graph**:
 The engine's record of which file each `include` names, resolved as the server resolves an include:
 the including file's own folder, then the workspace's layers, then Ivy's standard library. So an edge

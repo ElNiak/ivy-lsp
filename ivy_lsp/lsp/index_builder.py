@@ -106,7 +106,13 @@ TIER_UNKNOWN = "unknown"
 # name a dotted target with its dots turned to underscores, or a monitor
 # written inside an object by the monitor's own path (``x.spec.next`` for
 # ``x.next``).
-INDEX_FORMAT_VERSION = 10
+# 11: a file on an include cycle through itself is parsed once, as itself, and
+# stores each of its own rows once; a file stored at 10 could hold each of its
+# own symbols and requirements twice, the second copy read back through a file
+# it includes, and could hold the rows of a library module's expansion
+# (``vector[X]``) that the second copy placed in the file, which Ivy, reading the
+# file once, places in the standard library instead.
+INDEX_FORMAT_VERSION = 11
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names
