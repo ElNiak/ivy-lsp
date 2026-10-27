@@ -225,19 +225,104 @@ def _opens_statement_body(tokens: list, start: int) -> bool:
     return i < len(tokens) and tokens[i].type == "LCB"
 
 
+# ---------------------------------------------------------------------------
+# Declaration keyword helpers
+# ---------------------------------------------------------------------------
+
+# A declaration token's type is its written keyword in capitals, except these.
+# ``instance`` and its other spelling ``instantiate`` share one token and one word.
+_TOKEN_TYPE_TO_WRITTEN_KEYWORD = {"INDIV": "individual", "INSTANTIATE": "instance"}
+
+# Keywords whose declaration is derived when an ``=`` body follows its signature.
+_DEFINABLE_KEYWORDS = frozenset({"RELATION", "FUNCTION"})
+
+
+def _after_brackets(tokens: list, start: int) -> int:
+    """Return the index after the ``]`` that closes the ``[`` at *start*."""
+    depth = 0
+    for i in range(start, len(tokens)):
+        if tokens[i].type == "LB":
+            depth += 1
+        elif tokens[i].type == "RB":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return len(tokens)
+
+
+def _after_sort(tokens: list, start: int) -> int:
+    """Return the index after the sort that starts at *start*.
+
+    A sort is a dotted name, each part optionally subscripted (``ip.addr``,
+    ``bv[8]``). Two names in a row are never one sort, so a following
+    declaration's first name is left unread.
+    """
+    i = start
+    while i < len(tokens) and _is_name_token(tokens[i]):
+        i += 1
+        if i < len(tokens) and tokens[i].type == "LB":
+            i = _after_brackets(tokens, i)
+        if i < len(tokens) and tokens[i].type == "DOT":
+            i += 1
+        else:
+            break
+    return i
+
+
+def _has_definition(tokens: list, start: int) -> bool:
+    """Return True if an ``=`` follows the signature of the declaration before *start*.
+
+    The signature is an optional parameter list then an optional ``: sort``;
+    an ``=`` further on belongs to whatever is declared next.
+
+    Args:
+        tokens: The file's tokens.
+        start: The index of the token after the declared name.
+
+    Returns:
+        True when the token right after the signature is ``=``.
+    """
+    i = start
+    if i < len(tokens) and tokens[i].type == "LPAREN":
+        i = _after_parentheses(tokens, i)
+    if i < len(tokens) and tokens[i].type == "COLON":
+        i = _after_sort(tokens, i + 1)
+    return i < len(tokens) and tokens[i].type == "EQ"
+
+
+def _declaration_keyword(tok, tokens: list, after_name: int) -> str:
+    """Return the word of ``DECL_KEYWORDS`` a declaration token's row stores.
+
+    Args:
+        tok: The declaration's keyword token.
+        tokens: The file's tokens.
+        after_name: The index of the token after the declared name.
+
+    Returns:
+        The keyword as written, or ``derived`` for a ``relation`` or
+        ``function`` written with an ``=`` body: it defines its value and is
+        no state variable.
+    """
+    if tok.type in _DEFINABLE_KEYWORDS and _has_definition(tokens, after_name):
+        return "derived"
+    return _TOKEN_TYPE_TO_WRITTEN_KEYWORD.get(tok.type, tok.type.lower())
+
+
 def _line_symbol(
     lines: List[str],
     filename: str,
     name: str,
     kind: SymbolKind,
     line_no: int,
+    decl_keyword: str,
     detail_line: Optional[int] = None,
     fallback: str = "",
 ) -> IvySymbol:
     """Build a row spanning the whole of 1-based *line_no*.
 
     Its detail is the stripped source line *detail_line* (default *line_no*), or
-    *fallback* when that line is past the end of the source.
+    *fallback* when that line is past the end of the source; *decl_keyword* is
+    the keyword its declaration is written with.
     """
     line_idx = max(0, line_no - 1)
     line_len = len(lines[line_idx]) if line_idx < len(lines) else 0
@@ -248,6 +333,7 @@ def _line_symbol(
         range=(line_idx, 0, line_idx, line_len),
         file_path=filename,
         detail=lines[detail_idx].strip() if detail_idx < len(lines) else fallback,
+        decl_keyword=decl_keyword,
     )
 
 
@@ -420,6 +506,7 @@ def fallback_scan(
                     range=(line_idx, 0, line_idx, line_len),
                     file_path=filename,
                     detail="include",
+                    decl_keyword="include",
                 )
                 symbols.append(sym)
                 i += 2
@@ -454,6 +541,7 @@ def fallback_scan(
                         exported,
                         _KEYWORD_TO_KIND["ACTION"],
                         tokens[j - 1].lineno,
+                        decl_keyword=f"{tok.type.lower()} action",
                     )
                 )
             event = _line_symbol(
@@ -462,6 +550,7 @@ def fallback_scan(
                 exported,
                 SymbolKind.Event,
                 tokens[j].lineno,
+                decl_keyword=tok.type.lower(),
                 detail_line=tok.lineno,
             )
             attach(event)
@@ -554,7 +643,13 @@ def fallback_scan(
 
             # A row spanning the keyword's line, in the current scope.
             sym = _line_symbol(
-                lines, filename, name, kind, line_no, fallback=keyword_str
+                lines,
+                filename,
+                name,
+                kind,
+                line_no,
+                decl_keyword=_declaration_keyword(tok, tokens, i),
+                fallback=keyword_str,
             )
             attach(sym)
             if tok.type in _NESTED_DOTTED_KEYWORDS and "." in name:

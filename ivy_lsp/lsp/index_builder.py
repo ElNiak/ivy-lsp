@@ -124,7 +124,13 @@ TIER_UNKNOWN = "unknown"
 # build's record of the rows each of its files placed; the manifest vouches for
 # every library file of that closure. An index stored at 12 holds no library
 # declaration and vouches only for the library files its own files include.
-INDEX_FORMAT_VERSION = 13
+# 14: every stored row records the keyword its declaration is written with
+# (``decl_keyword``: ``relation``, ``var``, ``parameter``, ``instance``, ...), a
+# generated name keeps ``synthetic`` when its row is nested, an action Ivy's
+# parser generates for a monitor's body is ``synthetic``, and a ``parameter``
+# with a default holds an individual's detail (``: bool``); a row stored at 13
+# has no keyword, which every loader refuses.
+INDEX_FORMAT_VERSION = 14
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names

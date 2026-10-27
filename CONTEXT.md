@@ -301,6 +301,11 @@ declaration Ivy places by instantiating a library module, the instantiating stat
 outline row, its go-to-definition target and its stored row name.
 _Avoid_: body line, first line.
 
+**Declaration keyword**:
+The keyword a declaration is written with (`relation`, `var`, `parameter`, `instance`, …), which every reading
+records on the row it makes.
+_Avoid_: kind (the editor's symbol kind, which several keywords share).
+
 ### Measuring coverage
 
 **Coverage baseline**:

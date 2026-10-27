@@ -26,6 +26,7 @@ class TestPrecomputedFileData:
                     "detail": None,
                     "file_path": "f.ivy",
                     "synthetic": False,
+                    "decl_keyword": "function",
                 }
             ],
             includes=["bar"],

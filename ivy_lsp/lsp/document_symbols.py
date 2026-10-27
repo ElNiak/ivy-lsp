@@ -55,7 +55,8 @@ def ivy_symbol_to_document_symbol(sym: IvySymbol) -> lsp.DocumentSymbol:
 
     Returns:
         An LSP DocumentSymbol with matching name, kind, range, detail,
-        and recursively-converted children.
+        and recursively-converted children. A row with no detail shows the
+        keyword its declaration is written with (``instance``) as its detail.
     """
     r = make_range(*sym.range)
     children: Optional[List[lsp.DocumentSymbol]] = None
@@ -66,7 +67,7 @@ def ivy_symbol_to_document_symbol(sym: IvySymbol) -> lsp.DocumentSymbol:
         kind=sym.kind,
         range=r,
         selection_range=r,
-        detail=sym.detail,
+        detail=sym.detail or sym.decl_keyword,
         children=children,
     )
 

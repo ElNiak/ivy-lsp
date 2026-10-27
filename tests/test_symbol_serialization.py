@@ -32,6 +32,7 @@ class TestIvySymbolSerialization:
             "file_path": "/tmp/a.ivy",
             "children": [],
             "synthetic": False,
+            "decl_keyword": "function",
         }
         sym = IvySymbol.from_dict(d)
         assert sym.name == "foo"

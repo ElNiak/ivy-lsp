@@ -64,6 +64,7 @@ import re
 _CONTAINER_KW = "object|module|isolate"
 _MONITOR_KW = "before|after|around"
 _STATE_KW = "relation|function|individual|var"
+_DEFINABLE_KW = "relation|function"
 
 # The keywords that introduce a *named, navigable* declaration, published as a
 # fragment rather than a compiled pattern because its one consumer
@@ -190,8 +191,10 @@ RELATION_RE = re.compile(
     r"^[^\S\n]*relation\s+([\w.]+)\s*(?:\(([^)]*)\))?", re.MULTILINE
 )
 
+# Groups: the name, the parameter list, the sort, read whole when dotted
+# (`ip.addr`).
 FUNCTION_RE = re.compile(
-    r"^[^\S\n]*function\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*:\s*(\w+))?",
+    r"^[^\S\n]*function\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*:\s*([\w.]+))?",
     re.MULTILINE,
 )
 
@@ -203,14 +206,29 @@ TYPE_RE = re.compile(r"^[^\S\n]*type\s+([\w.]+)(?:\s*=\s*\{([^}]+)\})?", re.MULT
 # 2026-09-10 -- silently missed the parameterised spelling
 # `individual foo(X:t) : bool`; measured at 3 of the corpus's 174 individual
 # declarations. Both consumers already guarded on a falsy sort, so they were
-# written for this shape before the pattern produced it.
+# written for this shape before the pattern produced it. A dotted sort is read
+# whole (`ip.addr`).
 INDIVIDUAL_RE = re.compile(
-    r"^[^\S\n]*individual\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*:\s*(\w+))?",
+    r"^[^\S\n]*individual\s+([\w.]+)\s*(?:\(([^)]*)\))?(?:\s*:\s*([\w.]+))?",
     re.MULTILINE,
 )
 
 # Union variant over the state-carrying declarations.
 STATE_VAR_RE = re.compile(rf"^[^\S\n]*(?:{_STATE_KW})\s+([\w.]+)", re.MULTILINE)
+
+# A sort as written after `:`: a dotted name, each part optionally subscripted.
+_SORT = r"\w+(?:\[[^\]]*\])?(?:\.\w+(?:\[[^\]]*\])?)*"
+
+# A `relation` or `function` whose signature is directly followed by `=`: the
+# `=` opens the body that defines its value, so the declaration is derived and
+# no state variable. Group 1 is the name and starts where RELATION_RE's and
+# FUNCTION_RE's group 1 starts for the same declaration. An `=` further on
+# belongs to whatever is declared next.
+DEFINABLE_BODY_RE = re.compile(
+    rf"^[^\S\n]*(?:{_DEFINABLE_KW})\s+([\w.]+)\s*(?:\([^)]*\))?"
+    rf"(?:\s*:\s*{_SORT})?\s*=",
+    re.MULTILINE,
+)
 
 
 # ---------------------------------------------------------------------------

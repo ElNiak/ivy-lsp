@@ -26,6 +26,7 @@ from ivy_lsp.core.parsing.symbols import IvySymbol, SymbolReference
 from ivy_lsp.core.patterns import (
     ACTION_SIG_RE,
     CONTAINER_DECL_RE,
+    DEFINABLE_BODY_RE,
     EXPORT_RE,
     FUNCTION_RE,
     IMPORT_RE,
@@ -516,7 +517,12 @@ class TieredExtractor:
     def _try_regex(
         self, source: str, filepath: str
     ) -> Tuple[List[IvySymbol], List[str], List[SymbolReference]]:
-        """Tier 3: Regex-based extraction (always succeeds)."""
+        """Tier 3: Regex-based extraction (always succeeds).
+
+        Every row stores, in ``decl_keyword``, the keyword of the pattern that
+        found it; a relation or function written with an ``=`` body stores
+        ``derived``.
+        """
         symbols: List[IvySymbol] = []
         lines = source.split("\n")
 
@@ -542,6 +548,7 @@ class TieredExtractor:
                     range=rng,
                     detail=detail or "type",
                     file_path=filepath,
+                    decl_keyword="type",
                 )
             )
 
@@ -550,6 +557,8 @@ class TieredExtractor:
         for m in ACTION_SIG_RE.finditer(source):
             name = m.group(1)
             rng = _line_range(m.start())
+            # The match starts with ``export``, ``import`` or ``action``.
+            written = m.group(0).split(None, 1)[0]
             symbols.append(
                 IvySymbol(
                     name=name,
@@ -558,6 +567,9 @@ class TieredExtractor:
                     range=rng,
                     detail=action_signature(m.group(2), m.group(3)) or "action",
                     file_path=filepath,
+                    decl_keyword=(
+                        "action" if written == "action" else f"{written} action"
+                    ),
                 )
             )
 
@@ -577,8 +589,12 @@ class TieredExtractor:
                         range=_line_range(m.start(1)),
                         detail=f"{keyword} {name}",
                         file_path=filepath,
+                        decl_keyword=keyword,
                     )
                 )
+
+        # Where the name of each relation or function with an ``=`` body starts.
+        defined_at = {m.start(1) for m in DEFINABLE_BODY_RE.finditer(source)}
 
         # Relation declarations
         for m in RELATION_RE.finditer(source):
@@ -595,6 +611,9 @@ class TieredExtractor:
                     range=rng,
                     detail=detail,
                     file_path=filepath,
+                    decl_keyword=(
+                        "derived" if m.start(1) in defined_at else "relation"
+                    ),
                 )
             )
 
@@ -602,14 +621,23 @@ class TieredExtractor:
         for m in FUNCTION_RE.finditer(source):
             name = m.group(1)
             rng = _line_range(m.start())
+            params_raw = m.group(2)
             ret_sort = m.group(3)
+            detail_parts = []
+            if params_raw:
+                detail_parts.append("(" + params_raw.strip() + ")")
+            if ret_sort:
+                detail_parts.append(f": {ret_sort}")
             symbols.append(
                 IvySymbol(
                     name=name,
                     kind=SymbolKind.Function,
                     range=rng,
-                    detail=f": {ret_sort}" if ret_sort else "function",
+                    detail=" ".join(detail_parts) or "function",
                     file_path=filepath,
+                    decl_keyword=(
+                        "derived" if m.start(1) in defined_at else "function"
+                    ),
                 )
             )
 
@@ -626,6 +654,7 @@ class TieredExtractor:
                     range=rng,
                     detail=f": {sort_name}" if sort_name else "individual",
                     file_path=filepath,
+                    decl_keyword="individual",
                 )
             )
 
@@ -646,6 +675,7 @@ class TieredExtractor:
                     range=rng,
                     detail=keyword,
                     file_path=filepath,
+                    decl_keyword=keyword,
                 )
             )
 

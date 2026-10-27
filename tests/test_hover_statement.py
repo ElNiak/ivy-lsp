@@ -8,7 +8,9 @@ statement itself, without a keyword and the name written before it:
 ``action o.c after o.c {``. The statement ends before a ``#`` comment; an object's,
 module's, isolate's, action's or monitor's statement ends before its body opens; a
 declaration that continues on the next line reads its first line and `` …``. Every
-other row reads as before.
+other row reads the keyword its declaration is written with, its name and its detail
+(``relation r(X:t)``, ``instance i``); an action, an export and an import read as
+before.
 """
 
 import pytest
@@ -178,29 +180,31 @@ PARSER_STATEMENTS = {
     "an attribute": ("attribute radix=16", ["attribute radix = 16"]),
 }
 
-PARSER_UNCHANGED = {
+# Ivy's parser: every other row reads its declaration keyword; a relation drops the
+# ``: bool`` Ivy's parser writes after it.
+PARSER_DECLARATIONS = {
     "an enum": ("type c = {red, blue}", ["type c = {red, blue}"]),
     "an individual": ("individual y:t", ["individual y : t"]),
-    "a relation": ("relation r(X:t)", ["function r(X:t) : bool"]),
-    "a function": ("function f(X:t) : t", ["individual f(X:t) : t"]),
+    "a relation": ("relation r(X:t)", ["relation r(X:t)"]),
+    "a function": ("function f(X:t) : t", ["function f(X:t) : t"]),
     "an object": (
         "object o = {\n    individual z:t\n}",
         ["individual z : t", "object o"],
     ),
     "a module and an instance": (
         "module m = {\n    individual z:t\n}\ninstance i : m",
-        ["individual z : t", "object i", "object m"],
+        ["individual z : t", "instance i", "module m"],
     ),
     "an isolate": (
         "isolate iso = {\n    individual w:t\n}",
-        ["individual w : t", "object iso"],
+        ["individual w : t", "isolate iso"],
     ),
     "labelled formulas": (
         "individual y:t\naxiom [ax1] y = y\nproperty [p1] y = y",
-        ["individual y : t", "property ax1", "property p1"],
+        ["axiom ax1", "individual y : t", "property p1"],
     ),
-    "a parameter": ("parameter p : t", ["individual p : t"]),
-    "an alias": ("alias a = t", ["individual a"]),
+    "a parameter": ("parameter p : t", ["parameter p : t"]),
+    "an alias": ("alias a = t", ["alias a"]),
     "a trusted isolate": ("trusted isolate iso = this", ["isolate iso"]),
     "one-line actions": (
         "action b(host:t,src:t, dst:t)\naction a(x:t) returns (r:t) = {\n    r := x\n}",
@@ -209,11 +213,12 @@ PARSER_UNCHANGED = {
     "an export action": ("export action h(x:t)", ["action h(x:t)", "export h"]),
 }
 
-REGULAR_EXPRESSION_SCAN_UNCHANGED = {
+# The regular-expression scan: its pattern's keyword; a function keeps its parameters.
+REGULAR_EXPRESSION_SCAN_DECLARATIONS = {
     "an enum": ("type c = {red, blue}", ["type c = {red, blue}"]),
     "an individual": ("individual y:t", ["individual y : t"]),
-    "a relation": ("relation r(X:t)", ["function r(X:t)"]),
-    "a function": ("function f(X:t) : t", ["function f : t"]),
+    "a relation": ("relation r(X:t)", ["relation r(X:t)"]),
+    "a function": ("function f(X:t) : t", ["function f(X:t) : t"]),
     "an object": (
         "object o = {\n    individual z:t\n}",
         ["individual z : t", "object o"],
@@ -254,16 +259,16 @@ class TestIvysParser:
     def test_a_monitor_implement_or_attribute_row_reads_its_statement(self, body, want):
         assert _hovers(_parser_rows(body)) == want
 
-    @_cases(PARSER_UNCHANGED)
-    def test_every_other_row_reads_as_before(self, body, want):
+    @_cases(PARSER_DECLARATIONS)
+    def test_every_other_row_reads_its_declaration_keyword(self, body, want):
         assert _hovers(_parser_rows(body)) == want
 
 
 class TestTheRegularExpressionScan:
-    """The regular-expression scan's rows state no declaration and read as before."""
+    """The regular-expression scan's rows state no declaration and read their keyword."""
 
-    @_cases(REGULAR_EXPRESSION_SCAN_UNCHANGED)
-    def test_every_row_reads_as_before(self, body, want):
+    @_cases(REGULAR_EXPRESSION_SCAN_DECLARATIONS)
+    def test_every_row_reads_its_declaration_keyword(self, body, want):
         assert _hovers(_scan_rows(body, REGULAR_EXPRESSION_SCAN)) == want
 
 

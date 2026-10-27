@@ -13,6 +13,54 @@ from typing import Dict, List, Literal, Optional, Set, Tuple
 
 from lsprotocol.types import SymbolKind
 
+# Every word a row's ``decl_keyword`` may hold: the keyword its declaration is
+# written with. One closed set, so that no reading invents a word. An action's
+# declaring row holds ``action``, ``import action`` or ``export action`` as written;
+# an ``export`` or ``import`` statement's own row holds ``export`` or ``import``; a
+# ``relation`` or ``function`` written with an ``=`` body holds ``derived``; the
+# action Ivy's parser generates for a monitor's body holds its monitor's word.
+# ``local var`` names a ``var`` inside an action or monitor body, a row no reading
+# makes today.
+DECL_KEYWORDS = frozenset(
+    {
+        "relation",
+        "function",
+        "individual",
+        "var",
+        "parameter",
+        "action",
+        "import action",
+        "export action",
+        "local var",
+        "derived",
+        "definition",
+        "export",
+        "import",
+        "include",
+        "type",
+        "object",
+        "module",
+        "isolate",
+        "instance",
+        "alias",
+        "before",
+        "after",
+        "around",
+        "implement",
+        "property",
+        "axiom",
+        "conjecture",
+        "invariant",
+        "theorem",
+        "schema",
+        "interpret",
+        "attribute",
+        "destructor",
+        "constructor",
+        "native",
+    }
+)
+
 
 @dataclass
 class IvySymbol:
@@ -26,6 +74,9 @@ class IvySymbol:
         detail: Optional human-readable signature or type string.
         file_path: Optional originating file path.
         synthetic: Whether this symbol has a compiler-generated name.
+        decl_keyword: The keyword the declaration is written with, a word of
+            ``DECL_KEYWORDS``. Every reading sets it on the rows it makes; it is
+            None only on a row built by hand.
     """
 
     name: str
@@ -35,6 +86,7 @@ class IvySymbol:
     detail: Optional[str] = None
     file_path: Optional[str] = None
     synthetic: bool = False
+    decl_keyword: Optional[str] = None
 
     def to_dict(self) -> dict:
         """Serialize to a plain dictionary for cross-process transfer."""
@@ -46,11 +98,18 @@ class IvySymbol:
             "detail": self.detail,
             "file_path": self.file_path,
             "synthetic": self.synthetic,
+            "decl_keyword": self.decl_keyword,
         }
 
     @classmethod
     def from_dict(cls, d: dict) -> "IvySymbol":
-        """Deserialize from a plain dictionary."""
+        """Deserialize from a plain dictionary.
+
+        Raises:
+            KeyError: When the dictionary, or a child's, lacks ``synthetic`` or
+                ``decl_keyword``: a row written before either field existed is
+                refused, never defaulted.
+        """
         return cls(
             name=d["name"],
             kind=SymbolKind(d["kind"]),
@@ -59,6 +118,7 @@ class IvySymbol:
             detail=d.get("detail"),
             file_path=d.get("file_path"),
             synthetic=d["synthetic"],
+            decl_keyword=d["decl_keyword"],
         )
 
 

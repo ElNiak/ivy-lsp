@@ -14,6 +14,7 @@ from lsprotocol.types import SymbolKind
 
 from ivy_lsp.core.parsing.symbols import IvySymbol
 from ivy_lsp.infra.utils import uri_to_path
+from ivy_lsp.lsp.navigation.hover import detail_with_keyword
 
 logger = logging.getLogger(__name__)
 
@@ -288,7 +289,7 @@ def _dot_access_completions(
                 lsp.CompletionItem(
                     label=child.name,
                     kind=_symbol_kind_to_completion_kind(child.kind),
-                    detail=child.detail,
+                    detail=detail_with_keyword(child),
                 )
             )
     return items[:MAX_COMPLETIONS]
@@ -384,7 +385,7 @@ def _add_symbol_completions(
                 lsp.CompletionItem(
                     label=sym.name,
                     kind=_symbol_kind_to_completion_kind(sym.kind),
-                    detail=sym.detail,
+                    detail=detail_with_keyword(sym),
                 )
             )
     for child in sym.children:

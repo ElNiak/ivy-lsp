@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Tuple
 
 from lsprotocol import types as lsp
 from lsprotocol.types import SymbolKind
@@ -88,6 +88,9 @@ _PATH_RE = re.compile(r"[\w.]+")
 _BODY_KINDS = frozenset({SymbolKind.Module, SymbolKind.Namespace, SymbolKind.Method})
 
 _BRACKETS = (("(", ")"), ("[", "]"), ("{", "}"))
+
+# The sort Ivy's parser writes after a relation's parameters (``(X:t) : bool``).
+_RELATION_SORT_RE = re.compile(r"\s*:\s*bool$")
 
 
 def _relative_path(filepath: str) -> str:
@@ -183,13 +186,79 @@ def _declaration_statement(name: str, detail: str, kind: SymbolKind) -> Optional
     return f"{statement} …" if _continues(statement) else statement
 
 
+def _enum_variants(detail: str) -> str:
+    """Read an ``enum: red, blue`` detail as its braced variants: ``{red, blue}``."""
+    return "{" + detail[len("enum:") :].strip() + "}"
+
+
+def _split_detail_keyword(detail: str) -> Tuple[Optional[str], str]:
+    """Split a detail that starts with a declaration keyword (``relation (X:t)``).
+
+    The regular-expression scan writes its pattern's keyword as a row's whole
+    detail when it reads nothing more (``module``, ``relation``).
+
+    Args:
+        detail: The row's detail.
+
+    Returns:
+        The keyword and the rest of the detail, or None and the detail unchanged.
+    """
+    words = detail.split(maxsplit=1)
+    if words and words[0] in _DETAIL_KEYWORDS:
+        return words[0], words[1] if len(words) > 1 else ""
+    return None, detail
+
+
+def detail_with_keyword(symbol: IvySymbol) -> Optional[str]:
+    """Write a row's detail after the keyword its declaration is written with.
+
+    Completion's item detail: ``relation (X:t) : bool``. A detail that already
+    states its declaration (the lexer scan's source line; Ivy's parser's monitor,
+    ``implement``, attribute, export and import rows) is returned as it is, so the
+    keyword is never written twice; an enum reads as hover renders it
+    (``type = {red, blue}``); a row with no detail reads its keyword alone. A row
+    whose reading recorded no keyword keeps its detail.
+
+    Args:
+        symbol: The row.
+
+    Returns:
+        The detail to show, or None when the row has neither keyword nor detail.
+    """
+    keyword = symbol.decl_keyword
+    detail = symbol.detail
+    if not keyword:
+        return detail
+    if not detail:
+        return keyword
+    if _declaration_statement(symbol.name, detail, symbol.kind) is not None:
+        return detail
+    _, detail = _split_detail_keyword(detail)
+    if detail.startswith("enum:"):
+        return f"{keyword} = {_enum_variants(detail)}"
+    return f"{keyword} {detail}".rstrip()
+
+
+def _hover_keyword(symbol: IvySymbol) -> str:
+    """The keyword hover writes before a row's name.
+
+    The keyword the row's declaration is written with, as its reading recorded
+    it; an action's row keeps ``action``, as the export or import of an action has
+    a row of its own; a row with no recorded keyword reads its kind's word.
+    """
+    if symbol.kind == SymbolKind.Method or not symbol.decl_keyword:
+        return _KIND_TO_KEYWORD.get(symbol.kind, "")
+    return symbol.decl_keyword
+
+
 def _signature(symbol: IvySymbol) -> str:
     """Read a row as the hover's signature line.
 
     In order: an export's or import's row reads as its statement; a lexer-scan
     action row reads its parameter and return lists; a row whose detail states its
-    declaration reads that statement; any other row reads a keyword, its name and
-    its detail.
+    declaration reads that statement; any other row reads the keyword its
+    declaration is written with, its name and its detail. A relation drops the
+    ``: bool`` Ivy's parser writes after it (``relation r(X:t)``).
 
     Args:
         symbol: The row.
@@ -200,7 +269,7 @@ def _signature(symbol: IvySymbol) -> str:
     if symbol.kind == SymbolKind.Event:
         return _export_statement(symbol.name, symbol.detail or "")
 
-    keyword = _KIND_TO_KEYWORD.get(symbol.kind, "")
+    keyword = _hover_keyword(symbol)
     detail = symbol.detail or ""
 
     # A lexer-scan action row's detail is its source line (``action f(x:t) = {``,
@@ -219,16 +288,18 @@ def _signature(symbol: IvySymbol) -> str:
     if statement:
         return statement
 
-    # Check if detail itself is a keyword override (fallback scanner pattern)
-    if detail and detail.split()[0] in _DETAIL_KEYWORDS:
-        keyword = detail.split()[0]
-        detail = " ".join(detail.split()[1:])
+    # A detail led by a keyword (the regular-expression scan's ``module``) gives
+    # that keyword to a row whose reading recorded none.
+    detail_keyword, detail = _split_detail_keyword(detail)
+    if detail_keyword and not symbol.decl_keyword:
+        keyword = detail_keyword
 
+    if keyword == "relation":
+        detail = _RELATION_SORT_RE.sub("", detail)
     if detail.startswith("(") or detail.startswith("returns"):
         return f"{keyword} {symbol.name}{detail}"
     if detail.startswith("enum:"):
-        variants = detail[len("enum:") :].strip()
-        return f"{keyword} {symbol.name} = {{{variants}}}"
+        return f"{keyword} {symbol.name} = {_enum_variants(detail)}"
     if detail:
         return f"{keyword} {symbol.name} {detail}".rstrip()
     return f"{keyword} {symbol.name}"

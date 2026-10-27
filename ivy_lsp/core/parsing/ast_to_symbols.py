@@ -8,10 +8,12 @@ into a parent/child hierarchy via :func:`_reconstruct_hierarchy`.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import re
 from bisect import bisect_right
+from dataclasses import replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from lsprotocol.types import SymbolKind
@@ -49,11 +51,12 @@ def ast_to_symbols(ivy_obj: Any, filename: str, source: str) -> List[IvySymbol]:
     flat_symbols: List[IvySymbol] = []
     abs_filename = os.path.abspath(filename) if filename else filename
     declaration_lines = _ActionDeclarationLines(source, filename)
+    monitors = _monitors_by_body_name(ivy_obj.decls)
     for decl in ivy_obj.decls:
         try:
             if is_from_included_file(decl, abs_filename):
                 continue
-            syms = _convert_decl(decl, filename, source, declaration_lines)
+            syms = _convert_decl(decl, filename, source, declaration_lines, monitors)
             _anchor_unlocated_symbols(syms, decl, abs_filename, source)
             flat_symbols.extend(syms)
         except Exception:
@@ -96,6 +99,9 @@ def library_declarations(
         return {}
     library_real = os.path.realpath(library_dir)
     abs_filename = os.path.abspath(filename) if filename else filename
+    # Over every declaration: a monitor's body and its MixinDecl can fall in
+    # different groups, since the body has no location of its own.
+    monitors = _monitors_by_body_name(ivy_obj.decls)
     groups: Dict[str, List[Any]] = {}
     for decl in ivy_obj.decls:
         try:
@@ -122,7 +128,7 @@ def library_declarations(
         flat: List[IvySymbol] = []
         for decl in decls:
             try:
-                syms = _convert_decl(decl, owner, source, declaration_lines)
+                syms = _convert_decl(decl, owner, source, declaration_lines, monitors)
                 _anchor_unlocated_symbols(syms, decl, owner, source)
                 _place_at_instantiation(syms, decl, owner, source)
                 flat.extend(syms)
@@ -318,29 +324,14 @@ def _reconstruct_hierarchy(flat_symbols: List[IvySymbol]) -> List[IvySymbol]:
                 and existing_child is not sym
                 and existing_child.kind in _CONTAINER_KINDS
             ):
-                child_name = sym.name.rsplit(".", 1)[1]
-                child = IvySymbol(
-                    name=child_name,
-                    kind=sym.kind,
-                    range=sym.range,
-                    children=sym.children,
-                    detail=sym.detail,
-                    file_path=sym.file_path,
-                )
+                # A nested row keeps every field but its name.
+                child = replace(sym, name=sym.name.rsplit(".", 1)[1])
                 existing_child.children.append(child)
                 continue
 
             parent_name = sym.name.rsplit(".", 1)[0]
             if parent_name in by_name:
-                child_name = sym.name.rsplit(".", 1)[1]
-                child = IvySymbol(
-                    name=child_name,
-                    kind=sym.kind,
-                    range=sym.range,
-                    children=sym.children,
-                    detail=sym.detail,
-                    file_path=sym.file_path,
-                )
+                child = replace(sym, name=sym.name.rsplit(".", 1)[1])
                 by_name[parent_name].children.append(child)
                 # Register the child under its full name so deeper
                 # nesting can find it (e.g. "frame.ack" is parent of
@@ -357,15 +348,7 @@ def _reconstruct_hierarchy(flat_symbols: List[IvySymbol]) -> List[IvySymbol]:
             # ``"bit"`` when an ObjectDecl ``"bit"`` is the container).
             parent = by_name[sym.name]
             if parent.kind in _CONTAINER_KINDS:
-                child = IvySymbol(
-                    name=sym.name,
-                    kind=sym.kind,
-                    range=sym.range,
-                    children=sym.children,
-                    detail=sym.detail,
-                    file_path=sym.file_path,
-                )
-                parent.children.append(child)
+                parent.children.append(replace(sym))
                 continue
 
         root_symbols.append(sym)
@@ -383,8 +366,12 @@ def _convert_decl(
     filename: str,
     source: str,
     declaration_lines: Optional[_ActionDeclarationLines] = None,
+    monitors: Optional[Dict[str, Tuple[Any, str]]] = None,
 ) -> List[IvySymbol]:
     """Dispatch a single declaration to the appropriate handler.
+
+    *monitors* is :func:`_monitors_by_body_name` of the declaration list *decl*
+    belongs to; without it a monitor's body stores the kind its name carries.
 
     Returns a (possibly empty) list of flat ``IvySymbol`` instances.
     """
@@ -393,7 +380,7 @@ def _convert_decl(
     if isinstance(decl, ia.ObjectDecl):
         return _convert_object(decl, filename, source)
     if isinstance(decl, ia.ActionDecl):
-        return _convert_action(decl, filename, source, declaration_lines)
+        return _convert_action(decl, filename, source, declaration_lines, monitors)
     if isinstance(decl, ia.TypeDecl):
         return _convert_type(decl, filename, source)
     if isinstance(decl, ia.DefinitionDecl):
@@ -408,7 +395,12 @@ def _convert_decl(
         )
     if isinstance(decl, ia.ConjectureDecl):
         return _convert_labeled(
-            decl, filename, source, SymbolKind.Property, keyword="conjecture"
+            decl,
+            filename,
+            source,
+            SymbolKind.Property,
+            keyword="conjecture",
+            written_as=_CONJECTURE_DECL_KEYWORDS,
         )
     if isinstance(decl, ia.IsolateDecl):
         return _convert_isolate(decl, filename, source)
@@ -427,9 +419,13 @@ def _convert_decl(
     # ConstantDecl check must come after subclass checks (DestructorDecl,
     # ConstructorDecl inherit from ConstantDecl).
     if isinstance(decl, ia.DestructorDecl):
-        return _convert_constant(decl, filename, source, SymbolKind.Field)
+        return _convert_constant(
+            decl, filename, source, SymbolKind.Field, keyword="destructor"
+        )
     if isinstance(decl, ia.ConstructorDecl):
-        return _convert_constant(decl, filename, source, SymbolKind.EnumMember)
+        return _convert_constant(
+            decl, filename, source, SymbolKind.EnumMember, keyword="constructor"
+        )
     if isinstance(decl, ia.ConstantDecl):
         return _convert_constant_or_relation(decl, filename, source)
     if isinstance(decl, ia.InstantiateDecl):
@@ -478,6 +474,7 @@ def _convert_type(decl: Any, filename: str, source: str) -> List[IvySymbol]:
             range=rng,
             detail=detail,
             file_path=filename,
+            decl_keyword="type",
         )
     ]
 
@@ -504,7 +501,13 @@ def _extract_enum_detail(decl: Any) -> Optional[str]:
 
 
 def _convert_object(decl: Any, filename: str, source: str) -> List[IvySymbol]:
-    """Convert an ObjectDecl to SymbolKind.Module."""
+    """Convert an ObjectDecl to SymbolKind.Module.
+
+    The parser builds an ObjectDecl for an ``object``, for an ``isolate``
+    written with a body and for an ``instance`` of a module it can see, so the
+    keyword is read on the declaration's line, and ``object`` stands in when
+    that line cannot answer (a member expanded from an instance).
+    """
     defs = decl.defines()
     if not defs:
         # Fallback: try args[0].relname
@@ -517,12 +520,16 @@ def _convert_object(decl: Any, filename: str, source: str) -> List[IvySymbol]:
                 kind=SymbolKind.Module,
                 range=(0, 0, 0, 0),
                 file_path=filename,
+                decl_keyword="object",
             )
         ]
 
     name = defs[0][0]
     loc = defs[0][1] if len(defs[0]) >= 2 else None
     rng = _loc_to_tuple(loc, source, name=name, keyword="object")
+    written = _keyword_as_written(
+        source, loc, filename, name, tuple(_OBJECT_DECL_KEYWORDS)
+    )
 
     return [
         IvySymbol(
@@ -530,6 +537,7 @@ def _convert_object(decl: Any, filename: str, source: str) -> List[IvySymbol]:
             kind=SymbolKind.Module,
             range=rng,
             file_path=filename,
+            decl_keyword=_OBJECT_DECL_KEYWORDS[written] if written else "object",
         )
     ]
 
@@ -540,6 +548,9 @@ def _convert_object(decl: Any, filename: str, source: str) -> List[IvySymbol]:
 
 
 _DECLARING_KEYWORDS = frozenset({"ACTION", "METHOD"})
+
+# Written right before ``action``, these declare the action that follows.
+_ACTION_QUALIFIERS = frozenset({"EXPORT", "IMPORT"})
 
 
 class _ActionDeclarationLines:
@@ -554,6 +565,9 @@ class _ActionDeclarationLines:
         self._source = source
         self._filename = filename
         self._by_leaf: Optional[Dict[str, List[int]]] = None
+        # ``export action`` or ``import action`` by (leaf, line); any other
+        # declaration is written ``action`` (``method`` is no stored word).
+        self._qualified: Dict[Tuple[str, int], str] = {}
 
     def nearest_at_or_above(self, leaf_name: str, line: int) -> Optional[int]:
         """Return the 1-based line of the nearest keyword declaring *leaf_name*.
@@ -571,6 +585,21 @@ class _ActionDeclarationLines:
         i = bisect_right(lines, line)
         return lines[i - 1] if i else None
 
+    def keyword_at(self, leaf_name: str, line: int) -> str:
+        """Return the keyword of the declaration of *leaf_name* on *line*.
+
+        Args:
+            leaf_name: The action's name after its last dot.
+            line: The 1-based line :meth:`nearest_at_or_above` gave.
+
+        Returns:
+            ``export action`` or ``import action`` when ``export`` or ``import``
+            comes right before that ``action``, else ``action``.
+        """
+        if self._by_leaf is None:
+            self._by_leaf = self._read()
+        return self._qualified.get((leaf_name, line), "action")
+
     def _read(self) -> Dict[str, List[int]]:
         tokens = tokenize_ivy(self._source, self._filename).tokens
         by_leaf: Dict[str, List[int]] = {}
@@ -578,8 +607,18 @@ class _ActionDeclarationLines:
             if tok.type not in _DECLARING_KEYWORDS:
                 continue
             name, _ = _read_dotted_name(tokens, i + 1)
-            if name is not None:
-                by_leaf.setdefault(get_last_component(name), []).append(tok.lineno)
+            if name is None:
+                continue
+            leaf = get_last_component(name)
+            by_leaf.setdefault(leaf, []).append(tok.lineno)
+            if (
+                tok.type == "ACTION"
+                and i > 0
+                and tokens[i - 1].type in _ACTION_QUALIFIERS
+            ):
+                self._qualified[(leaf, tok.lineno)] = (
+                    f"{tokens[i - 1].type.lower()} action"
+                )
         return by_leaf
 
 
@@ -588,6 +627,7 @@ def _convert_action(
     filename: str,
     source: str,
     declaration_lines: Optional[_ActionDeclarationLines] = None,
+    monitors: Optional[Dict[str, Tuple[Any, str]]] = None,
 ) -> List[IvySymbol]:
     """Convert an ActionDecl to SymbolKind.Method with param/return detail.
 
@@ -598,7 +638,13 @@ def _convert_action(
     The row sits on the action's declaration line: Ivy's parser gives a
     declaration its body's line whenever the body has one, and gives an object
     member none, so the line is read from the lexer's tokens instead
-    (:func:`_declaration_line`).
+    (:func:`_declaration_line`). The keyword is the one written there:
+    ``action``, ``export action`` or ``import action``.
+
+    The parser also generates an ActionDecl for each monitor's body, named
+    ``<target>[<kind>N]``. Such a row is synthetic and stores its monitor's
+    keyword (:func:`_monitor_keyword`), never ``action``; without *monitors*
+    it stores the kind its name carries.
     """
     defs = decl.defines()
     if not defs:
@@ -619,6 +665,19 @@ def _convert_action(
         rng = (line - 1, 0, line - 1, len(text))
     detail = _extract_action_detail(decl)
 
+    mixer = MIXER_NAME_RE.search(name)
+    if mixer is not None:
+        monitor = (monitors or {}).get(name)
+        decl_keyword = (
+            _monitor_keyword(monitor[0], monitor[1], source, filename)
+            if monitor is not None
+            else mixer.group(2)
+        )
+    elif line is not None:
+        decl_keyword = declaration_lines.keyword_at(leaf_name, line)
+    else:
+        decl_keyword = "action"
+
     return [
         IvySymbol(
             name=name,
@@ -626,6 +685,8 @@ def _convert_action(
             range=rng,
             detail=detail,
             file_path=filename,
+            synthetic=mixer is not None,
+            decl_keyword=decl_keyword,
         )
     ]
 
@@ -744,19 +805,32 @@ def _extract_constant_detail(atom: Any) -> Optional[str]:
 def _convert_constant_or_relation(
     decl: Any, filename: str, source: str
 ) -> List[IvySymbol]:
-    """Convert a ConstantDecl, detecting relations (bool sort with args)."""
+    """Convert a ConstantDecl, detecting relations (bool sort with args).
+
+    The parser builds a ConstantDecl for ``relation``, ``function``,
+    ``individual`` and ``var`` alike, so the keyword is read on the
+    declaration's line. When that line cannot answer (a member expanded from an
+    instance sits on the ``instance`` line), the shape stands in: ``relation``
+    for a boolean sort with arguments, ``function`` for any other sort with
+    arguments, ``individual`` with none. A ``parameter`` has a class of its own.
+    """
+    import ivy.ivy_ast as ia
+
     defs = decl.defines()
     if not defs:
         return []
 
     name = defs[0][0]
     loc = defs[0][1] if len(defs[0]) >= 2 else None
+    is_parameter = isinstance(decl, ia.ParameterDecl)
 
     # Detect relation: ConstantDecl whose atom has args and bool sort
     kind = SymbolKind.Variable
     detail: Optional[str] = None
+    has_args = False
     try:
-        arg0 = decl.args[0]
+        # A parameter with a default wraps its symbol: ``Definition(q, true)``.
+        arg0 = decl.mysym() if is_parameter else decl.args[0]
         has_args = hasattr(arg0, "args") and len(arg0.args) > 0
         sort = getattr(arg0, "sort", None)
         if has_args and str(sort) == "bool":
@@ -769,6 +843,20 @@ def _convert_constant_or_relation(
     kw = "relation" if kind == SymbolKind.Function else "function"
     rng = _loc_to_tuple(loc, source, name=name, keyword=kw)
 
+    if is_parameter:
+        decl_keyword = "parameter"
+    else:
+        if kind == SymbolKind.Function:
+            by_shape = "relation"
+        elif has_args:
+            by_shape = "function"
+        else:
+            by_shape = "individual"
+        written = _keyword_as_written(
+            source, loc, filename, name, _CONSTANT_DECL_KEYWORDS
+        )
+        decl_keyword = written or by_shape
+
     return [
         IvySymbol(
             name=name,
@@ -776,6 +864,7 @@ def _convert_constant_or_relation(
             range=rng,
             detail=detail,
             file_path=filename,
+            decl_keyword=decl_keyword,
         )
     ]
 
@@ -785,8 +874,12 @@ def _convert_constant(
     filename: str,
     source: str,
     kind: SymbolKind,
+    keyword: str,
 ) -> List[IvySymbol]:
-    """Convert a ConstantDecl subclass (Destructor, Constructor)."""
+    """Convert a ConstantDecl subclass (Destructor, Constructor).
+
+    *keyword* is the one keyword the subclass is written with.
+    """
     defs = decl.defines()
     if not defs:
         return []
@@ -801,6 +894,7 @@ def _convert_constant(
             kind=kind,
             range=rng,
             file_path=filename,
+            decl_keyword=keyword,
         )
     ]
 
@@ -826,6 +920,7 @@ def _convert_alias(decl: Any, filename: str, source: str) -> List[IvySymbol]:
             kind=SymbolKind.Variable,
             range=rng,
             file_path=filename,
+            decl_keyword="alias",
         )
     ]
 
@@ -851,6 +946,7 @@ def _convert_isolate(decl: Any, filename: str, source: str) -> List[IvySymbol]:
             kind=SymbolKind.Namespace,
             range=rng,
             file_path=filename,
+            decl_keyword="isolate",
         )
     ]
 
@@ -876,6 +972,7 @@ def _convert_module(decl: Any, filename: str, source: str) -> List[IvySymbol]:
             kind=SymbolKind.Module,
             range=rng,
             file_path=filename,
+            decl_keyword="module",
         )
     ]
 
@@ -890,9 +987,27 @@ def _convert_labeled(
     filename: str,
     source: str,
     kind: SymbolKind,
-    keyword: Optional[str] = None,
+    keyword: str,
+    written_as: Tuple[str, ...] = (),
 ) -> List[IvySymbol]:
-    """Convert a LabeledDecl (Axiom/Property/Conjecture) to the given kind."""
+    """Convert a LabeledDecl (Axiom/Property/Conjecture) to the given kind.
+
+    Args:
+        decl: The declaration.
+        filename: The file being converted.
+        source: The full source text.
+        kind: The row's kind.
+        keyword: The class's keyword, stored when *written_as* is empty or the
+            declaration's line cannot say which of *written_as* is written.
+        written_as: The keywords the class can be written with (a
+            ConjectureDecl is an ``invariant`` or a ``conjecture``). The one
+            that introduces the row's ``[label]`` is stored, else the one that
+            starts the line's statement after Ivy's modifiers (an unlabelled
+            ``invariant`` is named by Ivy's counter).
+
+    Returns:
+        The declaration's row, or none when it defines no name.
+    """
     defs = decl.defines()
     if not defs:
         return []
@@ -900,6 +1015,13 @@ def _convert_labeled(
     name = defs[0][0]
     loc = defs[0][1] if len(defs[0]) >= 2 else None
     rng = _loc_to_tuple(loc, source, name=name, keyword=keyword)
+    decl_keyword = keyword
+    if written_as:
+        decl_keyword = (
+            _keyword_as_written(source, loc, filename, name, written_as)
+            or _statement_keyword(source, loc, filename, written_as)
+            or keyword
+        )
 
     return [
         IvySymbol(
@@ -907,6 +1029,7 @@ def _convert_labeled(
             kind=kind,
             range=rng,
             file_path=filename,
+            decl_keyword=decl_keyword,
         )
     ]
 
@@ -934,6 +1057,7 @@ def _convert_definition(decl: Any, filename: str, source: str) -> List[IvySymbol
             range=rng,
             file_path=filename,
             synthetic=re.fullmatch(r"def\d+", get_last_component(name)) is not None,
+            decl_keyword="definition",
         )
     ]
 
@@ -960,6 +1084,7 @@ def _convert_derived(decl: Any, filename: str, source: str) -> List[IvySymbol]:
             kind=SymbolKind.Function,
             range=rng,
             file_path=filename,
+            decl_keyword="derived",
         )
     ]
 
@@ -986,6 +1111,7 @@ def _convert_interpret(decl: Any, filename: str, source: str) -> List[IvySymbol]
             range=rng,
             file_path=filename,
             synthetic=True,
+            decl_keyword="interpret",
         )
     ]
 
@@ -1012,6 +1138,7 @@ def _convert_schema(decl: Any, filename: str, source: str) -> List[IvySymbol]:
                 kind=SymbolKind.Interface,
                 range=rng,
                 file_path=filename,
+                decl_keyword="schema",
             )
         )
     return symbols
@@ -1039,6 +1166,7 @@ def _convert_theorem(decl: Any, filename: str, source: str) -> List[IvySymbol]:
                 kind=SymbolKind.Property,
                 range=rng,
                 file_path=filename,
+                decl_keyword="theorem",
             )
         )
     return symbols
@@ -1065,6 +1193,7 @@ def _convert_instantiate(decl: Any, filename: str, source: str) -> List[IvySymbo
             kind=SymbolKind.Variable,
             range=rng,
             file_path=filename,
+            decl_keyword="instance",
         )
     ]
 
@@ -1110,11 +1239,77 @@ def _convert_mixin(decl: Any, filename: str, source: str) -> List[IvySymbol]:
                 detail=detail,
                 file_path=filename,
                 synthetic="[" in mixee_name,
+                decl_keyword=_monitor_keyword(decl, mixee_name, source, filename),
             )
         ]
     except (IndexError, AttributeError):
         logger.debug("Could not convert MixinDecl in %s", filename)
         return []
+
+
+def _monitors_by_body_name(decls: Any) -> Dict[str, Tuple[Any, str]]:
+    """Map the action each MixinDecl attaches to that MixinDecl and its target.
+
+    The parser emits a monitor as two declarations: an ActionDecl that holds
+    the body and a MixinDecl that names it. Only that name ties them together.
+    A ``mixin`` statement yields a MixinDecl too, naming an action the source
+    declares; :func:`_convert_action` consults this map only for a name Ivy
+    generated (``MIXER_NAME_RE``).
+
+    Args:
+        decls: The declaration list of one parse.
+
+    Returns:
+        ``{attached action name: (MixinDecl, monitored action name)}``.
+    """
+    import ivy.ivy_ast as ia
+
+    monitors: Dict[str, Tuple[Any, str]] = {}
+    for decl in decls:
+        if not isinstance(decl, ia.MixinDecl):
+            continue
+        try:
+            mixin_def = decl.args[0]
+            body_name, mixee_name = mixin_def.mixer(), mixin_def.mixee()
+        except (IndexError, AttributeError):
+            logger.debug("Could not read the body and target of a MixinDecl")
+            continue
+        if body_name and mixee_name:
+            monitors[str(body_name)] = (decl, str(mixee_name))
+    return monitors
+
+
+def _monitor_keyword(decl: Any, mixee_name: str, source: str, filename: str) -> str:
+    """Return the keyword a monitor is written with.
+
+    Ivy has no class for ``around``: the parser splits it into a before mixin
+    and an after mixin, both located on the ``around`` line. So the keyword is
+    read on that line, and the mixin's class stands in when the line cannot
+    answer. ``implement`` has a class of its own.
+
+    Args:
+        decl: The monitor's MixinDecl.
+        mixee_name: The name of the action the monitor is attached to.
+        source: The full source text.
+        filename: The file being converted.
+
+    Returns:
+        ``before``, ``after``, ``around`` or ``implement``.
+    """
+    import ivy.ivy_ast as ia
+
+    mixin_def = decl.args[0]
+    if isinstance(mixin_def, ia.MixinImplementDef):
+        return "implement"
+    by_class = "after" if isinstance(mixin_def, ia.MixinAfterDef) else "before"
+    written = _keyword_as_written(
+        source,
+        getattr(decl, "lineno", None),
+        filename,
+        mixee_name,
+        (by_class, "around"),
+    )
+    return written or by_class
 
 
 # ---------------------------------------------------------------------------
@@ -1142,6 +1337,7 @@ def _convert_export(decl: Any, filename: str, source: str) -> List[IvySymbol]:
                     range=rng,
                     detail=f"export {name}",
                     file_path=filename,
+                    decl_keyword="export",
                 )
             )
     return symbols
@@ -1165,6 +1361,7 @@ def _convert_import(decl: Any, filename: str, source: str) -> List[IvySymbol]:
                     range=rng,
                     detail=f"import {name}",
                     file_path=filename,
+                    decl_keyword="import",
                 )
             )
     return symbols
@@ -1197,6 +1394,7 @@ def _convert_native(decl: Any, filename: str, source: str) -> List[IvySymbol]:
                 detail="native",
                 file_path=filename,
                 synthetic=True,
+                decl_keyword="native",
             )
         ]
     except (IndexError, AttributeError):
@@ -1228,6 +1426,7 @@ def _convert_attribute(decl: Any, filename: str, source: str) -> List[IvySymbol]
                 range=rng,
                 detail=f"attribute {name} = {val}",
                 file_path=filename,
+                decl_keyword="attribute",
             )
         ]
     except (IndexError, AttributeError):
@@ -1367,6 +1566,172 @@ def _atom_name(atom: Any) -> Optional[str]:
     rep = getattr(atom, "rep", None)
     if rep:
         return rep
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Declaration keywords read from the source
+# ---------------------------------------------------------------------------
+# Ivy's parser builds one declaration class for several written keywords, and
+# such a class cannot say which keyword declared a symbol. For those classes
+# the keyword is read on the declaration's own source line, and the class
+# decides only when that line cannot answer. The line answers only when the
+# row's name follows a candidate keyword on it, as a declared name or as a
+# ``[label]``.
+
+_CONSTANT_DECL_KEYWORDS = ("relation", "function", "individual", "var")
+
+# Written keyword -> stored word. ``instantiate`` is Ivy's other spelling of
+# ``instance``.
+_OBJECT_DECL_KEYWORDS = {
+    "object": "object",
+    "isolate": "isolate",
+    "instance": "instance",
+    "instantiate": "instance",
+}
+
+_CONJECTURE_DECL_KEYWORDS = ("invariant", "conjecture")
+
+# Words Ivy accepts before a formula's keyword (``explicit axiom [ax2] ...``).
+_FORMULA_MODIFIERS = frozenset({"explicit", "unprovable", "trusted", "temporal"})
+
+_DECLARED_NAME_RE = re.compile(r"\s*([A-Za-z_][\w.]*)")
+_LABEL_RE = re.compile(r"\s*\[\s*([A-Za-z_][\w.]*)\s*\]")
+
+
+@functools.lru_cache(maxsize=1)
+def _source_lines(source: str) -> Tuple[str, ...]:
+    """Split *source* into lines once for a file, not once for each symbol."""
+    return tuple(source.split("\n"))
+
+
+def _same_file(location_file: str, filename: str) -> bool:
+    """Return True if an Ivy location's file is the file being converted.
+
+    A library file is converted under its real path while Ivy keeps the
+    spelling it was given, so the real paths decide when the plain ones differ.
+    """
+    if os.path.abspath(location_file) == os.path.abspath(filename):
+        return True
+    return os.path.realpath(location_file) == os.path.realpath(filename)
+
+
+def _code_on_line(source: str, loc: Any, filename: str) -> Optional[str]:
+    """Return the line *loc* names, without its comment.
+
+    Args:
+        source: The full source text of *filename*.
+        loc: An Ivy location.
+        filename: The file being converted.
+
+    Returns:
+        The line's code, or None when *loc* names no line, a line outside
+        *source*, or another file: a location is never read on a line it does
+        not name.
+    """
+    line_number = getattr(loc, "line", None)
+    if not isinstance(line_number, int) or line_number <= 0:
+        return None
+    lines = _source_lines(source)
+    if line_number > len(lines):
+        return None
+    location_file = getattr(loc, "filename", None)
+    if location_file and filename and not _same_file(location_file, filename):
+        return None
+    return lines[line_number - 1].split("#", 1)[0]
+
+
+def _declared_names(code: str) -> List[str]:
+    """List the names a keyword introduces in *code*, the text that follows it.
+
+    One keyword can introduce several names separated by commas. A comma inside
+    parentheses separates parameters, not names. A nested scope writes only the
+    last component of a dotted name, so that component is what is listed. The
+    line's last name is listed even when a parenthesis it opens closes on a later
+    line (``instance i : m(t,``).
+    """
+    names: List[str] = []
+    depth = 0
+    start = 0
+    for index, char in enumerate(code):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "," and depth == 0:
+            match = _DECLARED_NAME_RE.match(code, start, index)
+            if match:
+                names.append(get_last_component(match.group(1)))
+            start = index + 1
+    match = _DECLARED_NAME_RE.match(code, start)
+    if match:
+        names.append(get_last_component(match.group(1)))
+    return names
+
+
+def _keyword_as_written(
+    source: str, loc: Any, filename: str, name: str, candidates: Tuple[str, ...]
+) -> Optional[str]:
+    """Read which of *candidates* introduces *name* on its declaration's line.
+
+    Args:
+        source: The full source text.
+        loc: The Ivy location of the declaration.
+        filename: The file being converted.
+        name: The declared name, dotted or not.
+        candidates: The keywords one declaration class can be written with.
+
+    Returns:
+        The keyword as written, or None when the line cannot answer (see
+        :func:`_code_on_line`) or no candidate on it introduces *name* as a
+        declared name or a ``[label]``: a member expanded from a module sits on
+        the ``instance`` line, where its name is not written.
+    """
+    code = _code_on_line(source, loc, filename)
+    if code is None:
+        return None
+    leaf = get_last_component(name)
+    # ivy-pattern-exempt: reports WHICH of several keywords is written, anywhere
+    # on one line (a declaration can follow its scope's opening brace) and with
+    # every name it introduces; a canonical pattern captures the first name of
+    # a declaration that starts its line.
+    hits = list(re.finditer(r"\b(?:" + "|".join(candidates) + r")\b", code))
+    for index, hit in enumerate(hits):
+        end = hits[index + 1].start() if index + 1 < len(hits) else len(code)
+        text = code[hit.end() : end]
+        label = _LABEL_RE.match(text)
+        if label is not None and get_last_component(label.group(1)) == leaf:
+            return hit.group(0)
+        if leaf in _declared_names(text):
+            return hit.group(0)
+    return None
+
+
+def _statement_keyword(
+    source: str, loc: Any, filename: str, candidates: Tuple[str, ...]
+) -> Optional[str]:
+    """Return the word of *candidates* that starts the statement on *loc*'s line.
+
+    Ivy's modifiers (``explicit``, ``unprovable``, ``trusted``, ``temporal``)
+    may come first. This reads a formula Ivy names by its counter
+    (``invariant y = y`` is ``invarN``), whose name is not written.
+
+    Args:
+        source: The full source text.
+        loc: The Ivy location of the declaration.
+        filename: The file being converted.
+        candidates: The keywords one declaration class can be written with.
+
+    Returns:
+        The keyword, or None when the line cannot answer or starts otherwise.
+    """
+    code = _code_on_line(source, loc, filename)
+    if code is None:
+        return None
+    for word in code.split():
+        if word in _FORMULA_MODIFIERS:
+            continue
+        return word if word in candidates else None
     return None
 
 

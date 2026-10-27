@@ -486,6 +486,7 @@ class TestIvySymbolSyntheticField:
             "kind": int(lsp.SymbolKind.TypeParameter),
             "range": [0, 0, 0, 8],
             "synthetic": True,
+            "decl_keyword": "interpret",
         }
         sym = IvySymbol.from_dict(d)
         assert sym.synthetic is True
@@ -496,6 +497,7 @@ class TestIvySymbolSyntheticField:
             "name": "cid",
             "kind": int(lsp.SymbolKind.Class),
             "range": [0, 0, 0, 3],
+            "decl_keyword": "type",
         }
         import pytest
 
