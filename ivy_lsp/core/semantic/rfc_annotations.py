@@ -19,12 +19,17 @@ from ivy_lsp.infra.utils.source_masking import mask_non_code
 logger = logging.getLogger(__name__)
 
 # An RFC tag: a document id (lowercase letters then digits), ':', and a section
-# that starts with a digit, e.g. "rfc9000:4.1", "rfc4271:4.2:hold_timer_calc",
-# "minip1:2.1". Any other label is not an RFC tag: a local requirement label
-# such as "8", "1c" or "B:2", or any other shape ("4.1", "frame:ack.sent",
-# "RFC9000:4.1"). ASCII only: a non-ASCII digit or letter never makes an RFC
-# tag.
-_RFC_TAG_RE = re.compile(r"^[a-z]+\d+:\d\w*(?:[.:]\w+)*$", re.ASCII)
+# that is an RFC section's number. That is either a numbered section, a digit
+# first ("rfc9000:4.1", "rfc4271:4.2:hold_timer_calc", "minip1:2.1"), or an
+# appendix id exactly as the RFC parser makes one, one capital letter then
+# ".number" groups ("rfc9002:A", "rfc9002:A.1.1"); named parts may follow
+# either ("rfc4271:E:tcp_md5"). Any other label is not an RFC tag: a local
+# requirement label such as "8", "1c" or "B:2", or any other shape ("4.1",
+# "frame:ack.sent", "RFC9000:4.1", "rfc9002:A1", "rfc9000:TODO"). ASCII only:
+# a non-ASCII digit or letter never makes an RFC tag.
+_RFC_TAG_RE = re.compile(
+    r"^[a-z]+\d+:(?:\d\w*(?:[.:]\w+)*|[A-Z](?:\.\d+)*(?::\w+)*)$", re.ASCII
+)
 # A bracket and its comma-separated labels, anywhere in the scanned text,
 # e.g. "[rfc9000:4.1, rfc9000:8.1]".
 _LABEL_GROUP_RE = re.compile(r"\[([\w:.,\s]+)\]")

@@ -6,6 +6,8 @@ import tempfile
 
 import pytest
 
+from ivy_lsp.core.analysis.lexer_requirement_extractor import extract_requirements_lexer
+from ivy_lsp.core.analysis.requirement_graph import RequirementGraph
 from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
 from ivy_lsp.core.semantic.rfc_annotations import (
     CoverageStats,
@@ -130,9 +132,12 @@ class TestParseRfcTags:
 class TestRfcTagShape:
     """A label is an RFC tag only when it names a document and a section.
 
-    The document id is lowercase letters then digits, and the section starts
-    with a digit. Every other label is not an RFC tag (local requirement
-    labels among them), read from the text alone and kept by neither store.
+    The document id is lowercase letters then digits, and the section is an
+    RFC section's number: a numbered section (a digit first) or an appendix
+    id as the RFC parser makes it (one capital letter, then ``.number``
+    groups), which named parts may follow. Every other label is not an RFC
+    tag (local requirement labels among them), read from the text alone and
+    kept by neither store.
     """
 
     @pytest.mark.parametrize(
@@ -178,12 +183,78 @@ class TestRfcTagShape:
     def test_a_section_may_carry_named_parts(self, tag):
         assert parse_rfc_tags(f"require x > 0; # [{tag}]") == [tag]
 
+    @pytest.mark.parametrize(
+        "tag", ["rfc9002:A", "rfc9002:A.1", "rfc9002:A.1.1", "rfc4271:E:tcp_md5"]
+    )
+    def test_an_appendix_section_is_kept(self, tag):
+        """An appendix id as the RFC parser makes it, named parts and all."""
+        assert parse_rfc_tags(f"require x > 0; # [{tag}]") == [tag]
+
+    @pytest.mark.parametrize(
+        "label", ["rfc9002:A1", "rfc9000:TODO", "rfc9000:Note.x", "rfc9002:a.1"]
+    )
+    def test_an_appendix_look_alike_gives_no_tag(self, label):
+        """The RFC parser makes none: letter and digits joined, a word, lower case."""
+        assert parse_rfc_tags(f"require x > 0; # [{label}]") == []
+
     def test_each_label_of_a_bracket_is_judged_alone(self):
         assert parse_rfc_tags("require x; # [8, rfc9000:4.1]") == ["rfc9000:4.1"]
 
     def test_a_mixed_bracket_before_prose_keeps_its_rfc_tag(self):
         line = "# [8, rfc9000:4.1] an endpoint MUST NOT send data"
         assert parse_rfc_tags(line) == ["rfc9000:4.1"]
+
+
+def _appendix_requirement(req_id: str) -> RfcRequirement:
+    return RfcRequirement(
+        id=req_id,
+        rfc="RFC9002",
+        section=req_id.split(":", 1)[1],
+        text="...",
+        level="MUST",
+    )
+
+
+class TestAnAppendixTagReachesCoverage:
+    """An appendix tag in source text is credited as a numbered one is."""
+
+    def test_an_exact_appendix_tag_credits_and_a_coarse_one_warns(self):
+        source = (
+            "before foo.step {\n"
+            "    require x > 0; # [rfc9002:A.1]\n"
+            "    require y > 0; # [rfc9002:A]\n"
+            "}\n"
+        )
+        anns = parse_file_rfc_annotations(source, "probe.ivy")
+        reqs = {
+            r: _appendix_requirement(r)
+            for r in ("rfc9002:A.1", "rfc9002:A.10", "rfc9002:A1x", "rfc9002:B.1")
+        }
+
+        stats = compute_coverage(anns, reqs)
+
+        assert (stats.total, stats.covered) == (4, 1)
+        assert stats.warnings == [
+            "Coarse tag [rfc9002:A] is not an exact requirement ID; it only "
+            "resolves via prefix expansion to 2 requirement(s), none credited "
+            "as covered: ['rfc9002:A.1', 'rfc9002:A.10']. Use an exact tag "
+            "per requirement."
+        ]
+        assert stats.reached_only_via_prefix == 1
+
+    def test_an_appendix_tag_covers_its_requirement_through_the_graph(self):
+        source = "before foo.step {\n    require x > 0; # [rfc9002:A.1]\n}\n"
+        reqs, writes = extract_requirements_lexer(source, "probe.ivy")
+        graph = RequirementGraph()
+        graph.add_rfc_requirement(_appendix_requirement("rfc9002:A.1"))
+
+        graph.add_file_requirements("probe.ivy", reqs, writes)
+
+        assert graph.get_coverage_stats() == {
+            "total": 1,
+            "covered": 1,
+            "uncovered": 0,
+        }
 
 
 class TestRfcShapedTagAnywhereOnLine:
