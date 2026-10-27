@@ -691,6 +691,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A JSON serdes scaffold now fits a shim scaffold unchanged, and a corpus test pins the fit for
+  both serdes pairs. The JSON pattern templates beside this checkout declared `{prot}_json_ser`
+  and `{prot}_json_deser`, while scaffold writes either pair to `<p>_ser.ivy` and `<p>_deser.ivy`,
+  both shims include `{prot}_ser` and `{prot}_deser`, and the UDP shim passes those names to
+  `serdes`, so a protocol scaffolded with `wire_format="json"` named objects and C++ classes that
+  nothing declared. The corpus now declares `{prot}_ser` and `{prot}_deser` in both pairs, as
+  Ivy object and as class, and the JSON pair's error messages read `{PROT}_ser (JSON): …` and
+  `{PROT}_deser (JSON): …`. The new test in `tests/test_pattern_catalog_corpus.py` scaffolds
+  each serdes pair and both shims, reads them with Ivy's parser, and checks that each pair's
+  objects and the class names its native code backquotes are the UDP shim's serdes arguments,
+  and that both shims include them; Ivy accepts a backquoted class name no declaration backs,
+  so the classes are read as well as the objects. The pair's constructor and destructor are
+  plain C++, which only a compile of a scaffolded protocol reads.
 - A file on an include cycle that leads back to itself is parsed once, as itself. Ivy skips an
   include only when its bare name is already in an `included` set on the parse stack, and the
   file being parsed is never there, so when one of its includes reached it again Ivy spliced a
