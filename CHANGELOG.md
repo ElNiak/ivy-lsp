@@ -705,6 +705,23 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A reader of the requirement graph no longer meets it half rebuilt. Three steps cleared part of
+  the graph and refilled it in separate holds of its lock, so a graph query or snapshot on
+  another thread could land between the two: the deep index removed a test entry file's rows,
+  then extracted and added the full-parse rows, and a reader in between found the file with no
+  requirements; the re-wire cleared the READS, DEPENDS_ON and PROPAGATED_FROM edges, then rebuilt
+  each kind in its own hold, and a reader in between found some or all of them missing; the scope
+  recompute emptied the mirror registry, then registered each mirror again, and a reader in
+  between found no mirror. Now the deep index replaces a file's rows in one `add_file_requirements`
+  call, a failed extraction still leaving the file with none; `RequirementGraph.rewire` clears and
+  rebuilds the three edge kinds in one hold, so a reader that takes the lock waits for it, at
+  most a few hundred milliseconds; and the recompute builds the mirrors first and swaps them in
+  with `MirrorRegistry.replace_all`. The coverage hints' unused-state-variable check read a state
+  variable's incoming edges without the lock and, during a re-wire, could report a variable that
+  is only read as unused; it now reads them through the new locked
+  `RequirementGraph.get_incoming_edges`. Every caller of the re-wire and the recompute takes the
+  change: initialisation, a stored-index load, the deep index's end, an open or save re-index, an
+  includer pass and `forget_files`.
 - A JSON serdes scaffold now fits a shim scaffold unchanged, and a corpus test pins the fit for
   both serdes pairs. The JSON pattern templates beside this checkout declared `{prot}_json_ser`
   and `{prot}_json_deser`, while scaffold writes either pair to `<p>_ser.ivy` and `<p>_deser.ivy`,
