@@ -10,10 +10,12 @@ wire format scaffolds declares, as its Ivy objects and as the C++ classes its na
 code names, what both shims include and what the UDP shim passes to its serdes
 instance. Each template's ``# Author writes:`` section names the author files it
 includes and the names it uses that no pattern declares. The UDP shim's serdes reads
-the message the variants pattern declares, and the symmetric entity reads a serdes
-instance the TCP shim declares. One protocol scaffolded pattern by pattern on the UDP
-path compiles with Ivy's own tool beside the author files those sections list. These
-tests read the corpus co-located with this checkout and skip without it.
+the message the variants pattern declares; the symmetric entity reads a serdes
+instance the TCP shim declares, and the TCP shim hands what arrives to the entity's
+Ivy instance. Each shim depends on exactly the patterns whose files it includes. One
+protocol scaffolded pattern by pattern on each path, UDP and TCP, compiles with Ivy's
+own tool beside the author files those sections list. These tests read the corpus
+co-located with this checkout and skip without it.
 """
 
 import json
@@ -86,12 +88,20 @@ _UDP_PATTERNS = (
     {"pattern": "shim", "wire_format": "udp", "variant_names": ["message"]},
 )
 
+# The scaffold calls of the TCP path besides its serdes pair. No call passes roles, so
+# the shim and the entity leave {role} unfilled alike.
+_TCP_PATTERNS = (
+    {"pattern": "variants", "variant_names": ["message"]},
+    {"pattern": "entity", "role_type": "symmetric", "variant_names": ["message"]},
+    {"pattern": "shim", "wire_format": "tcp", "variant_names": ["message"]},
+)
+
 # The author files of a protocol scaffolded on the UDP path, at their least: what the
 # UDP set's sections list, declaring what those sections name and what the template
 # placeholders left unfilled stand for. The test entry is the author's too: it
 # includes the author files first, then each scaffolded file, the entity after the
 # shim, which includes Ivy's ip before it.
-_AUTHOR_FILES = {
+_UDP_AUTHOR_FILES = {
     "demo_types": "#lang ivy1.7\n\ntype x_id_type\ntype x_msg_type_enum = {msg_a, msg_b}\n",
     "demo_application": "#lang ivy1.7\n",
     "demo_packet": (
@@ -103,7 +113,7 @@ _AUTHOR_FILES = {
         "instance stream_data : array(stream_pos, byte)\n"
     ),
 }
-_TEST_ENTRY = """#lang ivy1.7
+_UDP_TEST_ENTRY = """#lang ivy1.7
 
 include demo_types
 include demo_application
@@ -120,8 +130,43 @@ action socket_endpoint(host:endpoint_id, s:net.socket) returns (src:ip.endpoint)
 
 export demo_message_event
 """
+
+# The author files of a protocol scaffolded on the TCP path, at their least: what the
+# TCP set's sections list. Its types file also declares the byte stream, which the
+# UDP path's packet file declares. The entry includes them as the UDP entry does; the
+# shim itself includes the entity after its network instance.
+_TCP_AUTHOR_FILES = {
+    "demo_types": (
+        "#lang ivy1.7\n\n"
+        "include collections\n\n"
+        "type x_id_type\n"
+        "type x_msg_type_enum = {msg_a, msg_b}\n"
+        "type byte\n"
+        "interpret byte -> bv[8]\n"
+        "instance stream_pos : unbounded_sequence\n"
+        "instance stream_data : array(stream_pos, byte)\n"
+    ),
+    "demo_application": "#lang ivy1.7\n",
+}
+_TCP_TEST_ENTRY = """#lang ivy1.7
+
+include demo_types
+include demo_application
+include demo_message
+include demo_ser
+include demo_deser
+include demo_shim
+include demo_endpoint
+
+action socket_endpoint(s:net.socket) returns (src:x_id_type) = {
+    src := demo_impl_instance.demoid;
+}
+
+export demo_message_event
+"""
+
 # The names the author files and the test entry declare for the templates to use,
-# besides what the placeholder stand-ins name.
+# besides what the placeholder stand-ins name; the same on both paths.
 _AUTHOR_NAMES = ("socket_endpoint", "stream_data")
 
 
@@ -455,7 +500,7 @@ async def test_every_template_names_the_author_files_it_includes_and_the_names_i
     Ivy's library does not hold: every one is listed, and every file listed is one.
     Every other entry is a name the template uses, read with Ivy's parser from
     scaffold's replies. Whether a section names every name its author must declare
-    only a compile shows; the UDP set's compile test shows it for that set.
+    only a compile shows; the UDP and TCP sets' compile tests show it for those sets.
     """
     parser = _include_answering_parser(tmp_path_factory)
     mcp = get_mcp_app(workspace_root=str(corpus_workspace))
@@ -521,32 +566,186 @@ async def test_the_udp_shim_reads_the_message_the_variants_pattern_declares(
     ), "the UDP shim's include of the variants file"
 
 
+def _implementation(module, action: str) -> list:
+    """Read the actions a parsed file declares to implement *action*.
+
+    Ivy names an ``implement`` block's action after the implemented one with a
+    bracketed suffix, and ties the two with a mixin declaration.
+
+    Args:
+        module: A parsed file.
+        action: The implemented action's name, such as ``net.recv_tcp``.
+
+    Returns:
+        The implementing actions' declarations.
+    """
+    mixers = {
+        decl.args[0].mixer()
+        for decl in module.decls
+        if isinstance(decl, ivy_ast.MixinDecl)
+        and isinstance(decl.args[0], ivy_ast.MixinImplementDef)
+        and decl.args[0].mixee() == action
+    }
+    return [
+        decl
+        for decl in module.decls
+        if isinstance(decl, ivy_ast.ActionDecl) and decl.args[0].args[0].rep in mixers
+    ]
+
+
+def _behavior_owners(module) -> list[str]:
+    """Read the instances a parsed entity file gives a ``behavior`` action.
+
+    Ivy's parser expands each module instance into its own actions, named after the
+    instance.
+
+    Args:
+        module: A parsed file.
+
+    Returns:
+        The instance names, sorted.
+    """
+    return sorted(
+        decl.args[0].args[0].rep.rsplit(".", 1)[0]
+        for decl in module.decls
+        if isinstance(decl, ivy_ast.ActionDecl)
+        and decl.args[0].args[0].rep.endswith(".behavior")
+    )
+
+
 @pytest.mark.asyncio
-async def test_the_symmetric_entity_reads_a_serdes_instance_the_tcp_shim_declares(
+async def test_the_tcp_shim_and_the_symmetric_entity_read_each_others_names(
     corpus_workspace, tmp_path_factory
 ):
-    """The symmetric entity deserializes with a serdes instance the TCP shim declares.
+    """The TCP shim and the symmetric entity meet by name.
 
-    Read with Ivy's parser from scaffold's replies, names only. The TCP path does not
-    compile yet: its shim leaves the variants file's include to its author.
+    The entity deserializes with a serdes instance the shim declares; the shim's
+    ``net.recv_tcp`` hands what arrives to the ``behavior`` of the entity's Ivy
+    instance; and the entity declares both instances, the Ivy tester's and the
+    implementation's. Read with Ivy's parser from scaffold's replies, names only. The
+    TCP set's compile test reads the rest, but not the receive handler's call, which
+    Ivy compiles whether or not it is there.
     """
     parser = _include_answering_parser(tmp_path_factory)
     mcp = get_mcp_app(workspace_root=str(corpus_workspace))
-    (shim,) = await _scaffolded_files(
-        mcp, {"pattern": "shim", "wire_format": "tcp", "variant_names": ["message"]}
-    )
-    (entity,) = await _scaffolded_files(
-        mcp,
-        {"pattern": "entity", "role_type": "symmetric", "variant_names": ["message"]},
-    )
-    entity_names = _used_names(_parsed(entity, parser))
+    entity, shim = [
+        (await _scaffolded_files(mcp, options))[0] for options in _TCP_PATTERNS[1:]
+    ]
+    entity_module = _parsed(entity, parser)
+    shim_module = _parsed(shim, parser)
+    entity_names = _used_names(entity_module)
     read = [
         name
-        for name, _ in _serdes_instances(_parsed(shim, parser))
+        for name, _ in _serdes_instances(shim_module)
         if f"{name}.from_bytes" in entity_names
     ]
+    received = _used_names(_implementation(shim_module, "net.recv_tcp"))
 
     assert read, "the TCP shim's serdes instance the symmetric entity reads"
+    assert "demo_ivy_instance.behavior" in received, "the TCP receive handler's call"
+    assert _behavior_owners(entity_module) == [
+        "demo_impl_instance",
+        "demo_ivy_instance",
+    ], "the symmetric entity's instances"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", _SHIM_TRANSPORTS)
+async def test_each_shim_depends_on_exactly_the_patterns_whose_files_it_includes(
+    corpus_workspace, tmp_path_factory, transport
+):
+    """Scaffold's ``dependencies`` for a shim name the patterns whose files it includes.
+
+    Every other template-bearing pattern is scaffolded to learn the files it writes;
+    the shim's includes, read with Ivy's parser, name the patterns it needs, and the
+    reply names exactly those, by their catalog keys.
+    """
+    parser = _include_answering_parser(tmp_path_factory)
+    mcp = get_mcp_app(workspace_root=str(corpus_workspace))
+    writers = {}
+    for options, _ in _SCAFFOLD_CALLS.values():
+        if options["pattern"] != "shim":
+            for generated in await _scaffolded_files(mcp, options):
+                writers[Path(generated["target"]).stem] = options["pattern"]
+    result = await mcp.call_tool(
+        "ivy_patterns",
+        {
+            "protocol": "demo",
+            "mode": "scaffold",
+            "pattern": "shim",
+            "wire_format": transport,
+        },
+    )
+    data = json.loads(extract_text(result))
+    assert data["success"] is True, data
+    (shim,) = data["files"]
+    needed = {
+        writers[stem] for stem in _parsed(shim, parser).included if stem in writers
+    }
+
+    assert sorted(data["dependencies"]) == sorted(needed)
+
+
+def _compiled_beside_author_files(
+    folder: Path, scaffolded: list[dict], author_files: dict[str, str], entry: str
+) -> subprocess.CompletedProcess:
+    """Write a scaffolded set beside its author files and entry, and run Ivy on it.
+
+    Ivy's ``ivy_to_cpp target=test build=false`` turns the entry into C++: Ivy's parse,
+    type check and code emission, with no C++ compiler.
+
+    Args:
+        folder: An empty folder to write the files into and run Ivy in.
+        scaffolded: The scaffold replies' ``files`` entries.
+        author_files: Each author file's stem and text.
+        entry: The test entry's text, written as ``demo_test.ivy``.
+
+    Returns:
+        Ivy's finished run.
+    """
+    for generated in scaffolded:
+        (folder / Path(generated["target"]).name).write_text(_filled(generated))
+    for stem, text in author_files.items():
+        (folder / f"{stem}.ivy").write_text(text)
+    (folder / "demo_test.ivy").write_text(entry)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("PANTHER_", "IVY_", "PYTHON"))
+    }
+    return subprocess.run(
+        [
+            *_ivy_entry_command("ivy_to_cpp", "main"),
+            "target=test",
+            "build=false",
+            "demo_test.ivy",
+        ],
+        cwd=folder,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+
+
+def _listed_author_files_and_names(
+    scaffolded: list[dict], parser: IvyParserWrapper
+) -> tuple[list[str], list[str]]:
+    """Read the author files and names a scaffolded set's sections list.
+
+    Args:
+        scaffolded: The scaffold replies' ``files`` entries.
+        parser: A parser whose include callback answers every include.
+
+    Returns:
+        The listed author files and the listed names, each sorted.
+    """
+    listed_files, listed_names = set(), set()
+    for generated in scaffolded:
+        module = _parsed(generated, parser)
+        for entry in _author_writes(generated["content"]) or []:
+            (listed_files if entry in module.included else listed_names).add(entry)
+    return sorted(listed_files), sorted(listed_names)
 
 
 @requires_ivy
@@ -568,37 +767,46 @@ async def test_a_udp_protocol_scaffolded_pattern_by_pattern_compiles_beside_its_
     scaffolded = []
     for options in (*_UDP_PATTERNS, {"pattern": "serdes", "wire_format": wire_format}):
         scaffolded += await _scaffolded_files(mcp, options)
-    for generated in scaffolded:
-        (tmp_path / Path(generated["target"]).name).write_text(_filled(generated))
-    for stem, text in _AUTHOR_FILES.items():
-        (tmp_path / f"{stem}.ivy").write_text(text)
-    (tmp_path / "demo_test.ivy").write_text(_TEST_ENTRY)
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(("PANTHER_", "IVY_", "PYTHON"))
-    }
-    run = subprocess.run(
-        [
-            *_ivy_entry_command("ivy_to_cpp", "main"),
-            "target=test",
-            "build=false",
-            "demo_test.ivy",
-        ],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=300,
+    run = _compiled_beside_author_files(
+        tmp_path, scaffolded, _UDP_AUTHOR_FILES, _UDP_TEST_ENTRY
     )
 
     assert run.returncode == 0, run.stdout + run.stderr
     assert (tmp_path / "demo_test.cpp").stat().st_size > 0, "the emitted C++"
-    parser = _include_answering_parser(tmp_path_factory)
-    listed_files, listed_names = set(), set()
-    for generated in scaffolded:
-        module = _parsed(generated, parser)
-        for entry in _author_writes(generated["content"]) or []:
-            (listed_files if entry in module.included else listed_names).add(entry)
-    assert sorted(listed_files) == sorted(_AUTHOR_FILES), "the author files listed"
-    assert sorted(listed_names) == sorted(_AUTHOR_NAMES), "the author names listed"
+    listed_files, listed_names = _listed_author_files_and_names(
+        scaffolded, _include_answering_parser(tmp_path_factory)
+    )
+    assert listed_files == sorted(_UDP_AUTHOR_FILES), "the author files listed"
+    assert listed_names == sorted(_AUTHOR_NAMES), "the author names listed"
+
+
+@requires_ivy
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wire_format", _SERDES_FORMATS)
+async def test_a_tcp_protocol_scaffolded_pattern_by_pattern_compiles_beside_its_author_files(
+    corpus_workspace, tmp_path, tmp_path_factory, wire_format
+):
+    """The TCP set, scaffolded through the tool, compiles beside its author files.
+
+    The variants file, the symmetric entity, the serdes pair and the TCP shim are
+    written at scaffold's file names beside the author files and the test entry, and
+    Ivy's ``ivy_to_cpp target=test build=false`` turns the entry into C++, as for the
+    UDP set. The author files, and the names they and the entry declare, are the ones
+    the TCP set's ``# Author writes:`` sections list, so the compile also shows those
+    sections name enough.
+    """
+    mcp = get_mcp_app(workspace_root=str(corpus_workspace))
+    scaffolded = []
+    for options in (*_TCP_PATTERNS, {"pattern": "serdes", "wire_format": wire_format}):
+        scaffolded += await _scaffolded_files(mcp, options)
+    run = _compiled_beside_author_files(
+        tmp_path, scaffolded, _TCP_AUTHOR_FILES, _TCP_TEST_ENTRY
+    )
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert (tmp_path / "demo_test.cpp").stat().st_size > 0, "the emitted C++"
+    listed_files, listed_names = _listed_author_files_and_names(
+        scaffolded, _include_answering_parser(tmp_path_factory)
+    )
+    assert listed_files == sorted(_TCP_AUTHOR_FILES), "the author files listed"
+    assert listed_names == sorted(_AUTHOR_NAMES), "the author names listed"
