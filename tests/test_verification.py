@@ -9,7 +9,6 @@ import pytest
 
 from ivy_lsp.core import verification
 from ivy_lsp.core.verification import (
-    detect_isolates_for_file,
     resolve_staging_path,
     run_ivy_check,
     run_ivy_compile,
@@ -43,24 +42,6 @@ def test_resolve_staging_path_file_not_in_staging(tmp_path):
     staging.mkdir()
     result = resolve_staging_path("/tmp/other.ivy", staging_dir=str(staging))
     assert result == "/tmp/other.ivy"
-
-
-def test_detect_isolates_empty():
-    """No symbols returns empty list."""
-    assert detect_isolates_for_file(None) == []
-    assert detect_isolates_for_file([]) == []
-
-
-def test_detect_isolates_filters_correctly():
-    """Only isolate kinds are returned; no producer emits an extract kind."""
-    symbols = [
-        {"name": "my_isolate", "kind": "isolate"},
-        {"name": "my_extract", "kind": "extract"},
-        {"name": "my_action", "kind": "action"},
-        {"name": "my_type", "kind": "type"},
-    ]
-    result = detect_isolates_for_file(symbols)
-    assert result == ["my_isolate"]
 
 
 @pytest.mark.asyncio

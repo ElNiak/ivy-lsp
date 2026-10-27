@@ -32,7 +32,6 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from ivy_lsp.infra.utils.ivy_output import find_ivy_files
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.tools import verification
@@ -96,7 +95,10 @@ def _register(tmp_path, *, probe_cache=None, isolates=(), source="#lang ivy1.7\n
 
     ``probe_cache``, when given, is the dict the handler uses as its probe
     cache: the patch is active while the tools register, and the handler keeps
-    the dict it closed over after the patch exits.
+    the dict it closed over after the patch exits. ``isolates``, when given,
+    are isolate rows the context's built semantic model holds for the entry;
+    the isolate fan-out never reads them, since it takes Ivy's own list from
+    the public-action probe.
     """
     entry = tmp_path / "entry.ivy"
     entry.write_text(source)
@@ -111,11 +113,6 @@ def _register(tmp_path, *, probe_cache=None, isolates=(), source="#lang ivy1.7\n
 
         ctx.get_model = _get_model
         ctx.get_model_status = lambda: {"state": "ready"}
-        # The MCP process's discovery, which isolate detection reads to know
-        # the workspace files (the dataclass default takes no root); the
-        # default analysis record answers every file analysed, as that
-        # process's is.
-        ctx.find_ivy_files = find_ivy_files
     mcp = _FakeMcp()
     if probe_cache is None:
         verification.register_verification_tools(mcp, ctx)
@@ -312,7 +309,19 @@ async def test_a_whole_file_call_forwards_its_seed(tmp_path):
 
 async def test_every_isolate_fan_out_sub_run_receives_the_seed(tmp_path):
     """Ruling 16, the existing isolate fan-out's sub-runs included."""
-    ivy_verify, abs_path = _register(tmp_path, isolates=("iso_a", "iso_b"))
+    cache = vc.create_probe_cache()
+    ivy_verify, abs_path = _register(tmp_path, probe_cache=cache)
+    await _seed_probe(
+        cache,
+        abs_path,
+        _probe(
+            {
+                "iso_a": _checkable("iso_a.go"),
+                "iso_b": _checkable("iso_b.go"),
+                "this": _checkable("iso_a.go", "iso_b.go"),
+            }
+        ),
+    )
 
     async def _run(**kwargs):
         return _check_run(kwargs["isolate"])

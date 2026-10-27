@@ -825,8 +825,16 @@ def test_the_rank_table_is_r8s_order():
 
 
 async def test_an_empty_isolate_takes_the_isolate_fan_out_exactly_as_none(tmp_path):
-    """``fan_out=True, isolate=""`` never runs the probe: it is no isolate."""
-    ivy_verify, _ = _register(tmp_path, isolates=("iso_a", "iso_b"))
+    """``fan_out=True, isolate=""`` is the isolate fan-out: it is no isolate.
+
+    Both read the same fresh cached probe, so neither runs one.
+    """
+    listing = {
+        "iso_a": _checkable("iso_a.go"),
+        "iso_b": _checkable("iso_b.go"),
+        "this": _checkable("iso_a.go", "iso_b.go"),
+    }
+    ivy_verify, _, _ = await _registered_with_probe(tmp_path, listing)
     seen = {}
     for isolate in ("", None):
         stub = AsyncMock(side_effect=lambda **kw: _check_run(kw["isolate"]))
@@ -849,7 +857,7 @@ async def test_an_empty_isolate_takes_the_isolate_fan_out_exactly_as_none(tmp_pa
 
     # One key, too: on a fresh handler (an empty cache), an isolate="" fan-out
     # answers a later isolate=None one.
-    ivy_verify, _ = _register(tmp_path, isolates=("iso_a", "iso_b"))
+    ivy_verify, _, _ = await _registered_with_probe(tmp_path, listing)
     stub = AsyncMock(side_effect=lambda **kw: _check_run(kw["isolate"]))
     first = await _fan_out(ivy_verify, stub, isolate="", use_cache=True)
     hit = await _fan_out(ivy_verify, stub, isolate=None, use_cache=True)

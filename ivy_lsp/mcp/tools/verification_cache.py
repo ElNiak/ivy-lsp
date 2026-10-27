@@ -59,16 +59,19 @@ VerifyKey = tuple[str, str | None, str | None, int]
 
 #: The isolate slot a fan-out's merged result is keyed under, so it can never be
 #: served to a caller who asked for the whole file -- or the reverse. The two are
-#: different verifications over different scopes: a fan-out runs each declared
-#: isolate and never attempts the top-level scope (``detect_isolates_for_file``
-#: cannot return ``this``, which is not a declared symbol), while a whole-file
+#: different verifications over different scopes: a fan-out runs each isolate
+#: Ivy's whole-file check would check and never attempts the top-level scope
+#: (it drops ``this`` from the public-action probe's list), while a whole-file
 #: run attempts everything. Sharing ``(abs_path, None)`` between them answered a
 #: plain request with a fan-out's PASS for a scope nobody had checked.
 #:
 #: The leading ``*`` is what makes this safe rather than a convention:
 #: ``validate_ivy_param`` confines an isolate name to ``[a-zA-Z0-9_.]``, so no
 #: real isolate can ever produce this slot -- the same injectivity argument
-#: `_encode_key` makes for the empty string.
+#: `_encode_key` makes for the empty string. A fan-out's sub-runs are cached
+#: under the names Ivy gives its isolates, which that check never sees (they can
+#: hold brackets, as ``vector[tls.cipher_suite].domain.iso`` does), and Ivy's
+#: names hold no ``*`` either.
 FAN_OUT_CACHE_SLOT = "*fan_out"
 
 #: The **action** slot a per-action fan-out's merged result is keyed under:

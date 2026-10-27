@@ -122,7 +122,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
     "the deepening of one verification run": frozenset(
         {
             ("ivy_lsp.mcp.tools.verification", "_STATUS_RANK"),
-            ("ivy_lsp.mcp.tools.verification", "_detect_isolates"),
             ("ivy_lsp.mcp.tools.verification", "_fold_action_fan_out_outcome"),
             ("ivy_lsp.mcp.tools.verification", "_fold_fan_out_outcome"),
             ("ivy_lsp.mcp.tools.verification", "_record_fingerprint"),

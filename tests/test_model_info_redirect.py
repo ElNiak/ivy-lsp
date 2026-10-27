@@ -7,8 +7,7 @@ used to swallow every failure: a raise, or a requirement graph that was never
 built, looked exactly like "no test entry point includes this file". These
 tests pin how a failed lookup is reported instead: it logs a WARNING and adds
 ``redirect: "failed (...)"`` to the result, and every other outcome adds no
-``redirect`` key. They also pin the sibling silent handler in
-``_detect_isolates`` and the formatter line that renders the reason.
+``redirect`` key. They also pin the formatter line that renders the reason.
 """
 
 import logging
@@ -22,13 +21,11 @@ from ivy_lsp.core.analysis.test_scope import (  # noqa: E402
     ScopedRequirementModel,
     TestScope,
 )
-from ivy_lsp.infra.utils.ivy_output import find_ivy_files  # noqa: E402
 from ivy_lsp.mcp.context import ToolContext  # noqa: E402
 from ivy_lsp.mcp.tools import verification  # noqa: E402
 from ivy_lsp.mcp.tools.formatters.verification import (  # noqa: E402
     _format_ivy_model_info,
 )
-from ivy_lsp.mcp.tools.verification_cache import IncludeClosure  # noqa: E402
 
 pytestmark = pytest.mark.unit
 
@@ -38,14 +35,6 @@ _LOGGER = "ivy_lsp.mcp.tools.verification"
 # ---------------------------------------------------------------------------
 # Harness
 # ---------------------------------------------------------------------------
-
-
-class _Node:
-    """A stand-in for a semantic-model SymbolNode."""
-
-    def __init__(self, name: str, kind: str) -> None:
-        self.name = name
-        self.kind = kind
 
 
 class _FakeMcp:
@@ -289,52 +278,6 @@ async def test_an_explicit_isolate_skips_the_lookup(tmp_path):
     assert show.await_args.kwargs["isolate"] == "foo"
     assert "redirect" not in data
     assert "redirected_to" not in data
-
-
-# ---------------------------------------------------------------------------
-# _detect_isolates: a file the model cannot read is named
-# ---------------------------------------------------------------------------
-
-
-async def test_detect_isolates_warns_on_a_path_it_cannot_read(tmp_path, caplog):
-    """One unreadable path is warned about by name; the rest are still read."""
-    bad = str(tmp_path / "bad.ivy")
-    good = str(tmp_path / "good.ivy")
-    bad_forms = {bad, os.path.realpath(bad)}
-    good_forms = {good, os.path.realpath(good)}
-
-    class _Model:
-        def get_nodes_in_file(self, path: str) -> list:
-            if path in bad_forms:
-                raise RuntimeError("unreadable")
-            if path in good_forms:
-                return [_Node("iso_ok", "isolate")]
-            return []
-
-    model = _Model()
-    ctx = ToolContext(root=str(tmp_path))
-    # The MCP process's discovery (the dataclass default takes no root); the
-    # default analysis record answers every file analysed, as that process's is.
-    ctx.find_ivy_files = find_ivy_files
-    ctx.get_model_status = lambda: {"state": "ready"}
-
-    async def _get_model():
-        return model
-
-    ctx.get_model = _get_model
-
-    with caplog.at_level(logging.WARNING, logger=_LOGGER):
-        names = await verification._detect_isolates(
-            ctx, bad, IncludeClosure(mtimes={good: 0.0})
-        )
-
-    assert names is not None and "iso_ok" in names
-    assert any(
-        any(form in rec.getMessage() for form in bad_forms)
-        and rec.exc_info
-        and isinstance(rec.exc_info[1], RuntimeError)
-        for rec in _warnings(caplog)
-    ), [rec.getMessage() for rec in caplog.records]
 
 
 # ---------------------------------------------------------------------------

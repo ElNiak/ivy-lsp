@@ -130,19 +130,6 @@ def resolve_staging_path(
     return staging_target_for(filepath, staging_dir, resolver)[0]
 
 
-def detect_isolates_for_file(
-    symbols: list[dict[str, Any]] | None = None,
-) -> list[str]:
-    """Detect available isolates from a symbol list.
-
-    If symbols are provided (from an indexer), extract isolate names.
-    Otherwise returns empty list.
-    """
-    if not symbols:
-        return []
-    return [s["name"] for s in symbols if s.get("kind") == "isolate"]
-
-
 async def run_ivy_check(
     filepath: str,
     isolate: str | None = None,
