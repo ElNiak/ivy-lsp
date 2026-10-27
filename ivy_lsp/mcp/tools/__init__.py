@@ -1187,6 +1187,30 @@ class _CallRecord:
         )
 
 
+async def _follow_workspace_files(ctx: Any) -> None:
+    """Bring the workspace-file list of the process running a tool to the disk.
+
+    Run before every tool body this process runs itself, never in a process
+    that delegates the call. It looks at the folders the last walk of the
+    workspace's files read (a stat each) and reads the list again only when
+    one moved, off the event loop. A failed look is logged and the call goes
+    on with the list it has.
+
+    Args:
+        ctx: The tool context, or None for a tool registered without one.
+    """
+    follow = getattr(ctx, "follow_workspace_files", None)
+    if follow is None:
+        return
+    try:
+        await asyncio.to_thread(follow)
+    except Exception:
+        logger.warning(
+            "The look at the workspace's folders before a tool call failed",
+            exc_info=True,
+        )
+
+
 def _check_ivy_install(tool_name: str) -> tuple[CallToolResult | None, str | None]:
     """Apply *tool_name*'s Ivy-install gate against this process's record.
 
@@ -1664,6 +1688,9 @@ def safe_tool(_fn=None, *, ctx=None):
                 )
                 return install_refusal
 
+            # --- The workspace files, as the disk holds them now ---
+            await _follow_workspace_files(ctx)
+
             sem = _ensure_semaphore()
             cfg = get_config()
             record = _CallRecord.open(tool_name, args, kwargs, caller)
@@ -1953,6 +1980,7 @@ def safe_tool(_fn=None, *, ctx=None):
             "_runner_deadline": _runner_deadline,
             "_render_timeout": _render_timeout,
             "_check_ivy_install": _check_ivy_install,
+            "_follow_workspace_files": _follow_workspace_files,
             "_attach_install_warning": _attach_install_warning,
             "_with_install_warning": _with_install_warning,
             "_verify_call": _verify_call,

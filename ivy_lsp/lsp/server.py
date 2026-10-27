@@ -156,6 +156,9 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
         self._diagnostic_cache: DiagnosticCache = DiagnosticCache()
         # Set while a refresh request is scheduled and not yet sent.
         self._pull_refresh_pending: bool = False
+        # The loop pygls serves the client on, from initialize on: a thread of
+        # this process (the MCP sidecar's tool calls) schedules work there.
+        self.event_loop: Optional[asyncio.AbstractEventLoop] = None
         self._mcp_sidecar_thread: Optional[Any] = None
         self._mcp_sidecar_port: int = 0
         self._mcp_sidecar_port_file: Optional[str] = None
@@ -633,7 +636,8 @@ class IvyLanguageServer(BulkOrchestrationMixin, ServerSetupMixin, LanguageServer
             logger.info("initialize request received (process startup complete)")
             # The first handler on pygls's loop: from here its default
             # executor runs each job in its submitter's context (R13).
-            use_context_copying_default_executor(asyncio.get_running_loop())
+            self.event_loop = asyncio.get_running_loop()
+            use_context_copying_default_executor(self.event_loop)
             opts = params.initialization_options or {}
             if isinstance(opts, dict):
                 code_lens_opts = opts.get("codeLens", {})

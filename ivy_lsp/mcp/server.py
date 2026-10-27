@@ -779,6 +779,22 @@ class McpServerState:
         if self._basename_cache_obj is not None:
             self._basename_cache_obj.invalidate()
 
+    def follow_workspace_files(self) -> None:
+        """Bring this process's workspace files to the disk, before a tool call.
+
+        The resolver looks at the folders its last walk read and, only when
+        one moved, reads the files again. A file added or removed then also
+        drops the cached file walk and the basename map, so a whole-model or
+        directory reading counts what the resolver lists. The model and the
+        requirement graph are kept: this process builds them whole, and
+        rebuilds them after an ``ivy_index``.
+        """
+        if self._resolver is None:
+            return
+        refresh = self._resolver.refresh_if_moved()
+        if refresh is not None and (refresh.added or refresh.removed):
+            self._drop_file_caches()
+
     def _write_protocol_models(self, models):
         # Runs on the model build's thread, from build_mcp_model's one write site. One generation
         # check per call, before the per-protocol loop. The window between this check and the
@@ -1191,6 +1207,7 @@ class McpServerState:
         ctx.tool_executor = self._tool_executor
         ctx.compiler_manager = self.compiler_manager
         ctx.invalidate_caches = self.invalidate_caches
+        ctx.follow_workspace_files = self.follow_workspace_files
 
         # Wire up RFC service
         from ivy_lsp.core.rfc.service import RfcService

@@ -2326,6 +2326,8 @@ class TestTheCountedTextIsComparedWithTheDisk:
         indexer, _script = _make_indexer()
         indexer._workspace_root = root
         indexer.requirement_graph = None
+        # The one workspace file: a coverage reading credits only the files it counts.
+        indexer.resolver.find_all_ivy_files.return_value = [path]
         server, handlers = _server_with(indexer)
         server._indexer = indexer
         server._workspace_context = SimpleNamespace(unsaved_overlay=UnsavedOverlay())

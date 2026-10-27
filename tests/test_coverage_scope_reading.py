@@ -321,17 +321,21 @@ def _item(file):
 
 class TestReadScope:
     @pytest.mark.asyncio
-    async def test_no_path_keeps_every_item_even_one_with_no_file(self, quic_workspace):
+    async def test_no_path_credits_the_counted_files_items_only(self, quic_workspace):
+        """Credit follows the count: an item from no counted file is never kept."""
         _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
-        items = [_item(str(quic_workspace / FRAME)), _item("")]
+        counted = _item(str(quic_workspace / FRAME))
+        excluded = quic_workspace / QUIC / "build" / "loose.ivy"
+        excluded.parent.mkdir()
+        excluded.write_text("#lang ivy1.7\n")
+        items = [counted, _item(str(excluded)), _item("")]
 
         read = await _read(ctx, None)
 
         assert read.holds is None
         assert read.reading["read_as"] == "whole_model"
         assert read.is_test_scope is False
-        assert read.keep(items) == items
-        assert read.keep(items) is not items
+        assert read.keep(items) == [counted]
 
     @pytest.mark.asyncio
     async def test_a_directory_holds_the_files_beneath_it_only(self, quic_workspace):
@@ -479,14 +483,22 @@ class TestTheWorkspaceFilesAReadingHolds:
         assert read.workspace_files == (str(quic_workspace / FRAME),)
 
     @pytest.mark.asyncio
-    async def test_a_file_outside_the_workspace_files_holds_none(self, quic_workspace):
+    async def test_a_file_that_is_no_workspace_file_is_refused(self, quic_workspace):
+        """Read as one file it would credit nothing and count nothing: vacuous."""
         _, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        path = f"{QUIC}/quic_requirements.yaml"
 
-        read = await _read(ctx, f"{QUIC}/quic_requirements.yaml")
+        refused = await _read(ctx, path)
 
-        assert read.reading["read_as"] == "file"
-        assert read.reading["files"] == 1
-        assert read.workspace_files == ()
+        outcome = refused["outcome"]
+        assert (outcome["status"], outcome["reason"]) == (
+            _outcome.ERROR,
+            "no_files_matched",
+        )
+        assert outcome["detail"] == (
+            f"{path} is not an .ivy file, so no workspace file, so a coverage "
+            "reading of it would pass vacuously."
+        )
 
     def test_a_reading_built_without_them_holds_none(self):
         from ivy_lsp.mcp.tools._helpers import ScopeRead
@@ -1607,16 +1619,95 @@ class TestEdgesOfTheWindow:
 
     @pytest.mark.asyncio
     async def test_a_scope_holding_no_workspace_file_is_complete(self, quic_workspace):
-        """A file that is no workspace file leaves nothing to analyse."""
+        """A directory holding no workspace file leaves nothing to analyse."""
+        (quic_workspace / QUIC / "quic_docs").mkdir()
+        app, _ = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+
+        data = await _call(app, mode="stats", relative_path=f"{QUIC}/quic_docs")
+
+        assert data["scope_reading"]["read_as"] == "directory"
+        assert data["empty_scope"] is True
+        _assert_complete(data, 0)
+
+
+# ---------------------------------------------------------------------------
+# A path that names no file, or no workspace file, is refused
+# ---------------------------------------------------------------------------
+
+
+class TestAPathThatNamesNoWorkspaceFile:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", COVERAGE_MODES)
+    async def test_a_path_naming_no_file_is_refused_naming_each_place(
+        self, quic_workspace, mode
+    ):
+        app, _ = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+
+        data = await _mode(app, mode, OTHER)
+
+        outcome = data["outcome"]
+        assert (outcome["status"], outcome["reason"]) == (
+            _outcome.ERROR,
+            "file_not_found",
+        )
+        assert "scope_reading" not in data
+        assert str(quic_workspace / OTHER) in outcome["detail"]
+        assert str(quic_workspace / "protocol-testing" / OTHER) in outcome["detail"]
+
+    @pytest.mark.asyncio
+    async def test_a_listed_file_deleted_since_is_refused_the_same_way(
+        self, quic_workspace
+    ):
+        app, _ = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
+        assert (await _call(app, mode="stats", relative_path=FRAME))["scope_reading"]
+        (quic_workspace / FRAME).unlink()
+
+        data = await _call(app, mode="stats", relative_path=FRAME)
+
+        assert data["outcome"]["reason"] == "file_not_found"
+
+    @pytest.mark.asyncio
+    async def test_a_non_ivy_file_is_refused_on_the_sidecar_too(self, quic_workspace):
         app, _ = _sidecar_app(quic_workspace, _held_graph(quic_workspace))
 
         data = await _call(
             app, mode="stats", relative_path=f"{QUIC}/quic_requirements.yaml"
         )
 
-        assert data["scope_reading"]["read_as"] == "file"
-        assert data["empty_scope"] is True
-        _assert_complete(data, 0)
+        assert data["outcome"]["reason"] == "no_files_matched"
+        assert "is not an .ivy file" in data["outcome"]["detail"]
+
+
+# ---------------------------------------------------------------------------
+# The stdio process lists what the disk holds; its model stays as built
+# ---------------------------------------------------------------------------
+
+
+class TestTheStdioProcessAfterAnAdd:
+    @pytest.mark.asyncio
+    async def test_it_counts_a_new_file_its_kept_model_never_read(self, quic_workspace):
+        """Pinned as shipped: a file added after the stdio model's build is counted.
+
+        The stdio process builds its model whole and keeps it until an
+        ``ivy_index`` rebuild, while its list follows the disk: a file added since
+        is counted and taken as analysed, and its tags are not in the model, so
+        the reading credits none of them.
+        """
+        app, ctx = _app_with_graph(quic_workspace, _held_graph(quic_workspace))
+        before = await _call(app, mode="stats")
+        new = quic_workspace / QUIC / "quic_stack" / "quic_late.ivy"
+        new.write_text(
+            "#lang ivy1.7\n\naction late(x:cid)\n\nbefore late {\n"
+            "    require x ~= x; # [rfc9000:8.1]\n}\n"
+        )
+
+        after = await _call(app, mode="stats")
+
+        of = before["analysed"]["of"]
+        assert after["analysed"] == {"files": of + 1, "of": of + 1}
+        model = await ctx.get_model_or_none()
+        assert model is not None
+        assert model.get_nodes_in_file(str(new)) == []
 
 
 # ---------------------------------------------------------------------------

@@ -1367,7 +1367,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "point or a verification harness) covers its test scope, "
                 "NCT-aligned; any other file covers itself. A path placed and "
                 "named as a test that holds no test scope is refused (ERROR "
-                "no_test_scope). Every reply names its reading in "
+                "no_test_scope). A path that names no file is refused (ERROR "
+                "file_not_found), and a file that is no workspace file (ERROR "
+                "no_files_matched). Every reply names its reading in "
                 "scope_reading. Used by every mode."
             ),
         ] = None,

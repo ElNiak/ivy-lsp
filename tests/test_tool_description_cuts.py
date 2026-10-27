@@ -98,9 +98,6 @@ For RFC coverage stats (not per-action), use ivy_coverage mode=stats instead."""
 
 # What each tool that once advised running ivy_index first says instead.
 _INDEX_ADVICE_SENTENCES = {
-    "ivy_analysis": (
-        "A .ivy file added since the server started resolves once ivy_index has run."
-    ),
     "ivy_index": (
         "Builds or checks a protocol's stored index (.ivy-index/); it never reloads "
         "a Language Server's model."
@@ -628,9 +625,10 @@ class TestVerbatimTexts:
         """No registered text makes ivy_index a prerequisite of another tool.
 
         Running ivy_index changes nothing those tools read next, so each one that
-        carried the advice says instead what is true: what ivy_index builds, the one
-        case in which it changes a later read, and where coverage's requirements
-        come from.
+        carried the advice says instead what is true: what ivy_index builds and
+        where coverage's requirements come from. A .ivy file added since the server
+        started is listed at the next call's look at the folders, so ivy_analysis
+        names ivy_index for it no more.
         """
         tools = {t.name: t for t in await app.list_tools()}
         for tool in tools.values():
@@ -643,6 +641,9 @@ class TestVerbatimTexts:
                 assert "Run before ivy_coverage" not in text, tool.name
         for name, sentence in _INDEX_ADVICE_SENTENCES.items():
             assert sentence in tools[name].description, name
+        analysis = tools["ivy_analysis"].description
+        assert "ivy_index" not in analysis
+        assert "added since the server started" not in analysis
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("tool_name", _CUT_TOOLS)

@@ -16,6 +16,7 @@ from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
     graph_still_building,
     mark_includes_unchecked,
+    no_workspace_file_cause,
     read_req_graph,
     req_graph_state,
     validated_path_or_error,
@@ -23,6 +24,27 @@ from ivy_lsp.mcp.tools._helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _no_workspace_file_error(relative_path: str, cause: str) -> str:
+    """The semantic layer's error for an ``.ivy`` file that is no workspace file.
+
+    Only for such a file with no rows: no pass analyses it, so a tag check
+    would find nothing and pass. A file an open analysed has rows, and keeps
+    its check.
+
+    Args:
+        relative_path: The file as the call named it.
+        cause: Why it is no workspace file (``no_workspace_file_cause``).
+
+    Returns:
+        The error text.
+    """
+    return (
+        f"{relative_path} is no workspace file ({cause}), so no analysis pass "
+        "covers it and its RFC tags were not checked; a Language Server analyses "
+        "it when it is opened"
+    )
 
 
 def _not_analysed_error(relative_path: str, record: dict) -> str:
@@ -243,6 +265,20 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                         {
                             "layer": "semantic",
                             "error": _not_analysed_error(relative_path, record),
+                        }
+                    )
+                elif (
+                    model is not None
+                    and abs_path.endswith(".ivy")
+                    and not model.get_nodes_in_file(abs_path)
+                    and not workspace_members(ctx, [abs_path])
+                ):
+                    layer_errors.append(
+                        {
+                            "layer": "semantic",
+                            "error": _no_workspace_file_error(
+                                relative_path, no_workspace_file_cause(ctx, abs_path)
+                            ),
                         }
                     )
                 elif model is not None:

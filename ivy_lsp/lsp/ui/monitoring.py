@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional
 from lsprotocol import types as lsp
 
 from ivy_lsp import __version__
+from ivy_lsp.core.indexer.include_resolver import DiskRefresh
 from ivy_lsp.core.ivy_run import readiness
 from ivy_lsp.core.protocols import IvyServerProtocol
 
@@ -157,10 +158,23 @@ def handle_clear_cache(
         return {"success": False, "message": str(e)}
 
 
-def _forget_removed_files(server: IvyServerProtocol, removed: List[str]) -> None:
-    """Drop files gone from disk from the model, the record and the caches."""
+def _forget_removed_files(server: IvyServerProtocol, removed: List[str]) -> List[str]:
+    """Drop files gone from disk from the index, the model, the record and the caches.
+
+    The one forget for a Re-index, the look at the workspace's folders and
+    ``ivy_index``'s refresh. The index's own rows of a gone file go too
+    (``forget_files``): a Re-index has already left them out by then, and
+    nothing else rebuilds the index after a look or a refresh.
+
+    Returns:
+        The files that included a gone file, which its includer pass owes a
+        re-index; none after a Re-index.
+    """
     if not removed:
-        return
+        return []
+    includers = (
+        server.indexer.forget_files(removed) if server.indexer is not None else []
+    )
     model = server.semantic_model
     manager = server.compiler_manager
     diagnostics = getattr(server, "diagnostic_cache", None)
@@ -176,6 +190,52 @@ def _forget_removed_files(server: IvyServerProtocol, removed: List[str]) -> None
             diagnostics.invalidate(Path(path).as_uri())
     if server.analysis_pipeline is not None:
         server.analysis_pipeline.invalidate_files(set(removed))
+    return includers
+
+
+def follow_disk_refresh(
+    server: Any,
+    refresh: DiskRefresh,
+    own: Optional[str] = None,
+    loop: Optional[asyncio.AbstractEventLoop] = None,
+) -> None:
+    """Bring the server's view to a refresh of its workspace files from disk.
+
+    The one follow-up of the look at the workspace's folders, at a tool call
+    or a document event, and of ``ivy_index``'s refresh. Each removed file is
+    forgotten as a Re-index forgets it and cleared in the editor. The files
+    that included one, and each added file but *own*, are re-indexed on the
+    server's event loop by the entry the diagnostics publisher registers
+    (``reindex_after_disk_refresh``): an added file gets the Live re-index an
+    open gives it, without being opened. Nothing here waits for that.
+
+    Args:
+        server: The language server.
+        refresh: What the refresh found added and removed.
+        own: The file of the document event that looked, which that event
+            analyses itself.
+        loop: The server's event loop; ``server.event_loop`` when not given.
+    """
+    loop = loop if loop is not None else getattr(server, "event_loop", None)
+    removed = sorted(refresh.removed)
+    includers = _forget_removed_files(server, removed)
+    if removed:
+        if loop is None or _running_loop() is loop:
+            _publish_empty(server, removed)
+        else:
+            loop.call_soon_threadsafe(_publish_empty, server, removed)
+    added = sorted(path for path in refresh.added if path != own)
+    entry = getattr(server, "reindex_after_disk_refresh", None)
+    if entry is not None and (added or includers):
+        entry(added, removed, includers, loop)
+
+
+def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
+    """The event loop running in this thread, or None."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
 
 
 def _publish_empty(server: Any, paths: List[str]) -> None:

@@ -11,7 +11,7 @@ import time
 import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from ivy_lsp.core.analysis.light_mode_extractor import (
     extract_exports_imports_light,
@@ -972,6 +972,54 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
             self._analysis_pipeline.restart_tracking()
         self.index_workspace()
         return refresh
+
+    def forget_files(self, paths: Iterable[str]) -> List[str]:
+        """Forget files gone from disk as a full rebuild of the index would.
+
+        Each file's symbols and cache entry, its requirement rows, its
+        export/import record, the record of what the index last read from it
+        and its include edges go; the requirement graph is wired and the test
+        scopes recomputed once. The files that included a gone file are
+        returned, not re-indexed: their includes of it now resolve to nothing,
+        and the caller re-indexes them as a pass of its event
+        (:meth:`reindex_named`), since the edges that led to them are gone.
+
+        Args:
+            paths: The files gone from disk.
+
+        Returns:
+            The remaining files that included any of them, sorted.
+        """
+        gone = sorted({os.path.abspath(p) for p in paths})
+        includers: Set[str] = set()
+        for path in gone:
+            includers |= self._include_graph.get_included_by(path)
+        # A Re-index forgets through here after its rebuild, which already
+        # left these files out: nothing to drop, and no wiring to redo.
+        gone = [
+            path
+            for path in gone
+            if self._cache.get(path) is not None
+            or path in self._file_export_imports
+            or self._include_graph.get_transitive_includes(path)
+            or self._include_graph.get_included_by(path)
+        ]
+        if not gone:
+            return []
+        with self._reindex_lock:
+            for path in gone:
+                self._write_parsed_file(path, None)
+                self._indexed_read.pop(path, None)
+                self._indexed_content_hash.pop(path, None)
+                self._last_read_hash.pop(path, None)
+        for path in gone:
+            self._requirement_graph.remove_file(path)
+            with self._exports_lock:
+                self._file_export_imports.pop(path, None)
+            self._include_graph.remove_file(path)
+        self._wire_requirement_graph()
+        self._compute_test_scopes(dirty_files={*gone, *includers})
+        return sorted(includers - set(gone))
 
     def detect_stale_files(self) -> List[str]:
         """Return indexed file paths that no longer exist on disk."""

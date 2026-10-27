@@ -212,6 +212,11 @@ class ToolContext:
     include_resolver: Any = _IncludeResolverDescriptor()  # type: ignore[assignment]
     _basename_cache_invalidate: Callable[[], None] = field(default=lambda: None)
     invalidate_caches: Callable[[], None] = field(default=lambda: None)
+    # Brings the workspace-file list to the disk before a tool body runs (the
+    # tool-call wrapper calls it): a look at the folders the last walk read,
+    # and a re-read of the list only when one moved. Each route wires its own
+    # (build_tool_context, from_lsp_server); a context with none checks nothing.
+    follow_workspace_files: Callable[[], None] = field(default=lambda: None)
     # Workspace-relative ``exclude_paths`` behind the file counts (see
     # ``files_honouring_exclude_paths``); read live so a resolver swap is seen.
     get_exclude_paths: Callable[[], tuple[str, ...]] = field(default=lambda: ())
@@ -411,6 +416,21 @@ class ToolContext:
                 _basename_cache_obj.invalidate()
             return _basename_cache_obj.get()
 
+        def _follow_workspace_files() -> None:
+            # The server's own resolver, its own look at the folders: a file
+            # added or removed since is analysed or forgotten by the server,
+            # without waiting for this call, and the basename map is read again.
+            r = _get_live_resolver()
+            if r is None:
+                return
+            refresh = r.refresh_if_moved()
+            if refresh is None or not (refresh.added or refresh.removed):
+                return
+            _basename_cache_obj.invalidate()
+            from ivy_lsp.lsp.ui.monitoring import follow_disk_refresh
+
+            follow_disk_refresh(server, refresh)
+
         # Initial workspace root — may be empty if indexer not ready yet
         ws_root = _get_live_ws_root()
 
@@ -428,6 +448,8 @@ class ToolContext:
         ctx.find_ivy_files = _find_files
         ctx.get_exclude_paths = _get_exclude_paths
         ctx.discovery_filtered_to_active = _discovery_filtered_to_active
+        ctx.follow_workspace_files = _follow_workspace_files
+        ctx._basename_cache_invalidate = _basename_cache_obj.invalidate
         ctx._lsp_server_ref = server
         # Load workspace context from offline .ivy-index/ artifacts.
         # The standalone MCP path loads this via a background prewarm

@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
@@ -165,6 +166,14 @@ class IncludeResolver:
         self._staging_strategy: Optional["FlatStagingStrategy"] = None
         # Currently active layers (empty set = all layers active)
         self._active_layers: set = set()
+        # Each folder the last walk of the workspace's files read, with the
+        # modification time it read there (None: the folder changed while the
+        # walk ran, so the walk may have missed a file). Swapped whole, never
+        # changed in place, so a check reads one walk's record.
+        self._folder_mtimes: Dict[str, Optional[int]] = {}
+        # One refresh from disk at a time: a check and a Re-index, or two
+        # checks, never walk and swap the maps together.
+        self._refresh_lock = threading.RLock()
 
     @property
     def collision_map(self) -> Dict[str, List[str]]:
@@ -544,7 +553,33 @@ class IncludeResolver:
                 return True
         return False
 
-    def _find_source_files(self, search_root: Optional[str] = None) -> List[str]:
+    @staticmethod
+    def _note_folder(
+        folders: Dict[str, Optional[int]], dirpath: str, walk_start: int
+    ) -> None:
+        """Put *dirpath*'s modification time on *folders*, as a walk read it.
+
+        A folder changed since *walk_start* is put down as None, never with
+        its time: the walk listed it in that window and may have missed an
+        entry, so the next check must find it moved.
+
+        Args:
+            folders: The walk's folder record, filled in place.
+            dirpath: A folder the walk has just listed.
+            walk_start: ``time.time_ns()`` read before the walk began.
+        """
+        try:
+            mtime = os.stat(dirpath).st_mtime_ns
+        except OSError:
+            folders[dirpath] = None
+            return
+        folders[dirpath] = mtime if mtime < walk_start else None
+
+    def _find_source_files(
+        self,
+        search_root: Optional[str] = None,
+        folders: Optional[Dict[str, Optional[int]]] = None,
+    ) -> List[str]:
         """Walk the directory tree and return all .ivy file paths, sorted.
 
         When ``include_paths`` is set and no explicit *search_root* is given,
@@ -555,6 +590,9 @@ class IncludeResolver:
         Args:
             search_root: Directory to search. Defaults to workspace_root
                 (or each include_path when set).
+            folders: When given, each folder the flat walk lists is put on it
+                with its modification time (see :meth:`_note_folder`). A
+                layered walk records its folders itself.
 
         Returns:
             Sorted list of absolute paths to .ivy files.
@@ -578,6 +616,7 @@ class IncludeResolver:
             roots = [self._workspace_root]
 
         result: List[str] = []
+        walk_start = time.time_ns()
         for root in roots:
             if not os.path.isdir(root):
                 logger.warning("Include path does not exist: %s", root)
@@ -585,6 +624,8 @@ class IncludeResolver:
             for dirpath, dirnames, filenames in os.walk(root):
                 if self._prune_walk_dirs(dirpath, dirnames):
                     continue
+                if folders is not None:
+                    self._note_folder(folders, dirpath, walk_start)
                 for fn in filenames:
                     if fn.endswith(".ivy"):
                         result.append(os.path.join(dirpath, fn))
@@ -641,7 +682,9 @@ class IncludeResolver:
         from ivy_lsp.core.staging.flat import FlatStagingStrategy
 
         self._staging_strategy = FlatStagingStrategy()
-        source_files = self._find_source_files()
+        folders: Dict[str, Optional[int]] = {}
+        source_files = self._find_source_files(folders=folders)
+        self._folder_mtimes = {**self._folder_mtimes, **folders}
         result = self._staging_strategy.prepare(source_files, self._workspace_root)
         self._staging_dir = result.staging_dir
         self._staged_files = dict(result.staged_files)
@@ -946,15 +989,21 @@ class IncludeResolver:
             Mapping of layer_id -> list of absolute .ivy file paths.
         """
         _layers = layers if layers is not None else self._workspace_layers
-        layer_files, file_to_layer = self._walk_layers(_layers)
+        folders: Dict[str, Optional[int]] = {}
+        layer_files, file_to_layer = self._walk_layers(_layers, folders)
         self._file_to_layer.update(file_to_layer)
+        self._folder_mtimes = {**self._folder_mtimes, **folders}
         return layer_files
 
-    def _walk_layers(self, layers: List) -> Tuple[Dict[str, List[str]], Dict[str, str]]:
+    def _walk_layers(
+        self, layers: List, folders: Optional[Dict[str, Optional[int]]] = None
+    ) -> Tuple[Dict[str, List[str]], Dict[str, str]]:
         """Walk each layer's include paths as they read on disk now.
 
         Args:
             layers: The layers to scan.
+            folders: When given, each folder the walk lists is put on it with
+                its modification time (see :meth:`_note_folder`).
 
         Returns:
             ``(layer_files, file_to_layer)``: layer_id -> its sorted absolute
@@ -963,6 +1012,7 @@ class IncludeResolver:
         """
         layer_files: Dict[str, List[str]] = {}
         file_to_layer: Dict[str, str] = {}
+        walk_start = time.time_ns()
         for layer in layers:
             roots = [
                 os.path.join(self._workspace_root, ip) for ip in layer.include_paths
@@ -979,6 +1029,8 @@ class IncludeResolver:
                 for dirpath, dirnames, filenames in os.walk(root):
                     if self._prune_walk_dirs(dirpath, dirnames):
                         continue
+                    if folders is not None:
+                        self._note_folder(folders, dirpath, walk_start)
                     for fn in filenames:
                         if fn.endswith(".ivy"):
                             filepath = os.path.realpath(os.path.join(dirpath, fn))
@@ -1208,57 +1260,149 @@ class IncludeResolver:
         a compile running in them meanwhile never finds a kept name missing,
         and names gone from disk are removed last. The file maps that
         :meth:`resolve` and the staging lookup read are then swapped in whole,
-        under the staging lock. Scope partitions are left to the next index.
+        under the staging lock, with the record of the folders the walk read
+        (:meth:`folders_moved` compares the disk against it). Scope partitions
+        are left to the next index. One refresh runs at a time.
 
         Returns:
             The files added and removed, as :meth:`find_all_ivy_files`
             reports them before and after.
         """
-        before = set(self.find_all_ivy_files())
-        std_dir = self._get_std_include_dir()
-        if self._workspace_layers:
-            layer_files, file_to_layer = self._walk_layers(self._workspace_layers)
-            source_files = sorted(file_to_layer)
-        else:
-            layer_files, file_to_layer = {}, {}
-            source_files = self._find_source_files()
-
-        staged = None
-        if self._staging_strategy is not None and self._staging_dir:
-            staged = self._staging_strategy.relink(
-                source_files, self._stdlib_links(std_dir)
-            )
-        directories: Dict[str, str] = {}
-        if self._workspace_layers and self._staging_dir and self._partition_staging:
-            deps_valid = True
-            if any(layer.depends_on for layer in self._workspace_layers):
-                deps_valid = self._validate_layer_deps()
-            directories = self._relink_layers(
-                self._workspace_layers, layer_files, deps_valid, std_dir
-            )
-
-        with self._staging_lock:
-            if staged is not None:
-                self._staged_files = dict(staged.staged_files)
-                self._collision_map = dict(staged.collision_map)
+        with self._refresh_lock:
+            folders: Dict[str, Optional[int]] = {}
+            before = set(self.find_all_ivy_files())
+            std_dir = self._get_std_include_dir()
             if self._workspace_layers:
-                self._file_to_layer = file_to_layer
-            if directories:
-                self._partition_staging = directories
-                self._file_to_partition = dict(file_to_layer)
-                self._layer_by_id = {
-                    layer.id: layer for layer in self._workspace_layers
-                }
+                layer_files, file_to_layer = self._walk_layers(
+                    self._workspace_layers, folders
+                )
+                source_files = sorted(file_to_layer)
+            else:
+                layer_files, file_to_layer = {}, {}
+                source_files = self._find_source_files(folders=folders)
 
-        after = set(self.find_all_ivy_files())
-        logger.info(
-            "Workspace files read again from disk: %d added, %d removed",
-            len(after - before),
-            len(before - after),
-        )
-        return DiskRefresh(
-            added=frozenset(after - before), removed=frozenset(before - after)
-        )
+            staged = None
+            if self._staging_strategy is not None and self._staging_dir:
+                staged = self._staging_strategy.relink(
+                    source_files, self._stdlib_links(std_dir)
+                )
+            directories: Dict[str, str] = {}
+            if self._workspace_layers and self._staging_dir and self._partition_staging:
+                deps_valid = True
+                if any(layer.depends_on for layer in self._workspace_layers):
+                    deps_valid = self._validate_layer_deps()
+                directories = self._relink_layers(
+                    self._workspace_layers, layer_files, deps_valid, std_dir
+                )
+
+            with self._staging_lock:
+                self._folder_mtimes = folders
+                if staged is not None:
+                    self._staged_files = dict(staged.staged_files)
+                    self._collision_map = dict(staged.collision_map)
+                if self._workspace_layers:
+                    self._file_to_layer = file_to_layer
+                if directories:
+                    self._partition_staging = directories
+                    self._file_to_partition = dict(file_to_layer)
+                    self._layer_by_id = {
+                        layer.id: layer for layer in self._workspace_layers
+                    }
+
+            after = set(self.find_all_ivy_files())
+            logger.info(
+                "Workspace files read again from disk: %d added, %d removed",
+                len(after - before),
+                len(before - after),
+            )
+            return DiskRefresh(
+                added=frozenset(after - before), removed=frozenset(before - after)
+            )
+
+    def folders_moved(self) -> bool:
+        """Say whether a folder the last walk read has changed on disk since.
+
+        Adding, removing or renaming a file changes its folder's modification
+        time, so this is the one look a caller needs before trusting
+        :meth:`find_all_ivy_files`: a stat of each folder, no walk. A folder
+        that is gone, or that the walk put down as changed while it ran, has
+        moved. Before any walk is recorded nothing has moved: a resolver with
+        no layers and no staging walks the disk at every listing.
+
+        Returns:
+            True when at least one recorded folder no longer reads as it did.
+        """
+        for path, recorded in self._folder_mtimes.items():
+            if recorded is None:
+                return True
+            try:
+                if os.stat(path).st_mtime_ns != recorded:
+                    return True
+            except OSError:
+                return True
+        return False
+
+    def refresh_if_moved(self) -> Optional[DiskRefresh]:
+        """Read the workspace's files again from disk if a folder has moved.
+
+        The look is taken again under the refresh lock, so of two callers that
+        both saw a folder move, the second finds the first's refresh and walks
+        nothing. Never called from :meth:`resolve`: it may walk the workspace.
+
+        Returns:
+            The refresh's added and removed files, or None when no folder had
+            moved.
+        """
+        with self._refresh_lock:
+            if not self.folders_moved():
+                return None
+            return self.refresh_from_disk()
+
+    @property
+    def has_layers(self) -> bool:
+        """Whether the workspace's files are walked layer by layer."""
+        return bool(self._workspace_layers)
+
+    def excluded_by(self, path: str) -> Optional[str]:
+        """Name the excluded folder that keeps *path* out of every walk.
+
+        A path beneath one of the walk's roots (each layer's include paths, or
+        the workspace's include paths or its root) is left out when a folder
+        between that root and the path is pruned, by name or as one of
+        ``exclude_paths``, as :meth:`_prune_walk_dirs` decides.
+
+        Args:
+            path: An absolute path.
+
+        Returns:
+            The pruning folder, relative to the workspace root, or None when
+            no walk root holds *path* or none of its folders is pruned.
+        """
+        real = os.path.realpath(path)
+        if self._workspace_layers:
+            rels = [
+                ip for layer in self._workspace_layers for ip in layer.include_paths
+            ]
+        else:
+            rels = self._include_paths or [""]
+        for rel in rels:
+            root = os.path.realpath(os.path.join(self._workspace_root, rel))
+            if not real.startswith(root + os.sep):
+                continue
+            current = root
+            parts = os.path.relpath(os.path.dirname(real), root).split(os.sep)
+            for part in [""] + [p for p in parts if p not in ("", ".")]:
+                if part:
+                    current = os.path.join(current, part)
+                    if part in _EXCLUDED_DIR_BASENAMES or any(
+                        fnmatch.fnmatch(part, pat) for pat in _EXCLUDED_DIR_PATTERNS
+                    ):
+                        return os.path.relpath(current, self._workspace_root)
+                rel_dir = os.path.relpath(current, self._workspace_root)
+                for ep in self._exclude_paths:
+                    if is_excluded_path(rel_dir, [ep]):
+                        return ep
+        return None
 
     def set_active_workspace(self, active_layers: set) -> None:
         """Set which workspace layers are visible to :meth:`resolve`.

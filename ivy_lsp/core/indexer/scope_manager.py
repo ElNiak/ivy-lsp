@@ -15,7 +15,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 from ivy_lsp.core.analysis.light_mode_extractor import extract_exports_imports_light
 from ivy_lsp.core.analysis.mirror import Mirror, MirrorId, MirrorRole
@@ -415,11 +415,91 @@ class ScopeManagerMixin(_ScopeManagerBase):
                 previous rows.
         """
         abs_path = os.path.abspath(filepath)
-        includers = self._transitive_includers(abs_path)
+        return self._reindex_listed(
+            abs_path, self._transitive_includers(abs_path), generation
+        )
+
+    def reindex_named(
+        self, filepath: str, paths: Sequence[str], generation: int
+    ) -> ReindexPass:
+        """Re-index the files *paths* names and the files that include them.
+
+        The includer pass of a file the include graph cannot walk from: a file
+        that has just arrived, which the files including it by name had no
+        edge to when they were last read, or a file now gone, whose edges went
+        with it. The named files come first, then, breadth-first, the files
+        that include them; their compile results go before. The pass is
+        :meth:`reindex_includers`' otherwise.
+
+        Args:
+            filepath: The file the event named. It is not re-indexed here.
+            paths: The files that include *filepath* directly.
+            generation: The generation :meth:`next_reindex_generation` gave
+                the event.
+
+        Returns:
+            What the pass did, with the files it wrote.
+
+        Raises:
+            TimeoutError: The parser lock stayed busy for the whole wait.
+        """
+        abs_path = os.path.abspath(filepath)
+        named = [f for f in (os.path.abspath(p) for p in paths) if f != abs_path]
+        files = list(dict.fromkeys(named))
+        for f in named:
+            files.extend(g for g in self._transitive_includers(f) if g not in files)
+        files = [f for f in files if f != abs_path]
+        compiler_mgr = self._get_compiler_manager()
+        if compiler_mgr is not None:
+            for f in files:
+                compiler_mgr.invalidate(f)
+        return self._reindex_listed(abs_path, files, generation)
+
+    def includers_by_name(self, filepath: str) -> List[str]:
+        """Return the workspace files whose include of a module resolves to *filepath*.
+
+        Read from each workspace file's text on disk, not from the include
+        graph, which holds no edge into a file that did not exist when its
+        includers were read. It reads every workspace file, so it runs only
+        when a file arrives.
+
+        Args:
+            filepath: A workspace file.
+
+        Returns:
+            The including files, sorted.
+        """
+        abs_path = os.path.abspath(filepath)
+        name = os.path.splitext(os.path.basename(abs_path))[0]
+        found: List[str] = []
+        for f in self._resolver.find_all_ivy_files():
+            if f == abs_path:
+                continue
+            source = self._read_source(f)
+            if source is None or name not in self._extract_includes(source):
+                continue
+            resolved = self._resolver.resolve(name, f)
+            if resolved is not None and os.path.realpath(resolved) == os.path.realpath(
+                abs_path
+            ):
+                found.append(f)
+        return sorted(found)
+
+    def _reindex_listed(
+        self, abs_path: str, files: Sequence[str], generation: int
+    ) -> ReindexPass:
+        """Re-index *files* in order, as a pass of *abs_path*'s event.
+
+        The pass stops between two files once a newer event of *abs_path*
+        exists. A pass that wrote at least one file wires the requirement
+        graph and recomputes the test scopes before it returns or raises,
+        unless it was superseded, in which case the newer event's pass does
+        so.
+        """
         written: List[str] = []
         superseded = False
         try:
-            for f in includers:
+            for f in files:
                 outcome = self._reindex_one(f, abs_path, generation)
                 if outcome is _FileOutcome.SUPERSEDED:
                     superseded = True
@@ -429,7 +509,7 @@ class ScopeManagerMixin(_ScopeManagerBase):
         finally:
             if written and not superseded:
                 self._wire_requirement_graph()
-                self._compute_test_scopes(dirty_files={abs_path, *includers})
+                self._compute_test_scopes(dirty_files={abs_path, *files})
         return ReindexPass(superseded=superseded, written=tuple(written))
 
     def reindex_file_with_dependents(

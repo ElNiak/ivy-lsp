@@ -191,6 +191,17 @@ class IncludeGraph:
         self._includes[from_file].add(to_file)
         self._included_by[to_file].add(from_file)
 
+    def remove_file(self, f: str) -> None:
+        """Drop every edge from or to *f*, a file gone from disk.
+
+        A gone file includes nothing, and an include of it resolves to nothing
+        until it is back, so neither side keeps an edge.
+        """
+        for target in self._includes.pop(f, set()):
+            self._included_by.get(target, set()).discard(f)
+        for source in self._included_by.pop(f, set()):
+            self._includes.get(source, set()).discard(f)
+
     def get_included_by(self, f: str) -> Set[str]:
         """Files that directly include *f*."""
         return set(self._included_by.get(f, set()))

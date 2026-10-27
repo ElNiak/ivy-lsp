@@ -554,6 +554,33 @@ async def test_a_file_outside_the_workspace_draws_no_analysis_error(tmp_path):
     assert [d["code"] for d in result["diagnostics"]] == ["ivy.rfc.orphanedTag"]
 
 
+async def test_a_file_outside_the_workspace_with_no_rows_says_why_it_went_unchecked(
+    tmp_path,
+):
+    """No pass analyses it and no open has: a tag check would pass on nothing."""
+    ivy_file = tmp_path / "build" / "x.ivy"
+    ivy_file.parent.mkdir()
+    ivy_file.write_text(_TAGGED_SOURCE)
+    ctx, _pipeline = _language_server_context(
+        tmp_path, _model_with_an_orphaned_tag(tmp_path / "elsewhere.ivy")
+    )
+
+    result = await _semantic_layer(ctx, "build/x.ivy")
+
+    assert result["layer_errors"] == [
+        {
+            "layer": "semantic",
+            "error": (
+                "build/x.ivy is no workspace file (it lies under the excluded "
+                "path build), so no analysis pass covers it and its RFC tags "
+                "were not checked; a Language Server analyses it when it is "
+                "opened"
+            ),
+        }
+    ]
+    assert result["diagnostics"] == []
+
+
 def test_shadow_declaration_detected():
     model = SemanticModel()
     sym1 = SymbolNode(

@@ -680,14 +680,20 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                 "Republishing the includers of %s failed", filepath, exc_info=True
             )
 
-    def _start_includer_pass(filepath: str, generation: int, unchanged: bool) -> None:
+    def _start_includer_pass(
+        filepath: str, generation: int, unchanged: bool, arrived: bool = False
+    ) -> None:
         """Start the background pass over the files that include *filepath*.
 
         When the event's file holds the content the index had last read from
         it, the includers saw nothing new: only the open ones are published
-        again.
+        again. When it has just become a workspace file, the files that include
+        it are found by name (``_arrival_includer_pass``).
         """
-        work = _skip_includer_pass if unchanged else _includer_pass
+        if arrived:
+            work = _arrival_includer_pass
+        else:
+            work = _skip_includer_pass if unchanged else _includer_pass
         task = asyncio.get_running_loop().create_task(work(filepath, generation))
         _includer_passes.add(task)
         task.add_done_callback(_includer_passes.discard)
@@ -777,7 +783,7 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         return True
 
     async def _publish_for_event(
-        uri: str, filepath: str, source: str, trigger: str
+        uri: str, filepath: str, source: str, trigger: str, arrived: bool = False
     ) -> Optional[List[lsp.Diagnostic]]:
         """Run one open or save through to its publish.
 
@@ -798,6 +804,8 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
             source: The buffer text the event arrived with.
             trigger: The analysis trigger, ``"change"`` for an open and
                 ``"save"`` for a save.
+            arrived: Whether the event's file has just become a workspace
+                file (``_follow_the_disk``).
 
         Returns:
             The diagnostics published, or None when the event stopped first.
@@ -879,7 +887,7 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                 and landed is not None
                 and indexer.is_current_generation(filepath, landed)
             ):
-                _start_includer_pass(filepath, landed, unchanged)
+                _start_includer_pass(filepath, landed, unchanged, arrived)
 
     def _note_set_up(uri: str) -> None:
         """Mark *uri* when its event starts while set-up runs; clear the mark otherwise.
@@ -984,6 +992,212 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         future.add_done_callback(_log_replay_failure)
         return future
 
+    async def _named_pass(filepath: str, named: List[str], generation: int) -> None:
+        """Re-index *named* and the files that include them, as *filepath*'s pass.
+
+        The includer pass of a file the include graph holds no edge to: one
+        that has just arrived, or one now gone. The open documents among the
+        files it wrote are published again. A lost parser lock leaves those
+        files their rows until their own next event.
+        """
+        loop = asyncio.get_running_loop()
+        try:
+            async with _reindex_lock(filepath):
+                if not server.indexer.is_current_generation(filepath, generation):
+                    _record_superseded(filepath, generation, "includer pass")
+                    return
+                result = await _run_in_worker(
+                    loop, server.indexer.reindex_named, filepath, named, generation
+                )
+        except TimeoutError as exc:
+            logger.warning(
+                "includer pass of %s lost the parser lock (%s); its includers "
+                "keep their rows until their next event",
+                filepath,
+                exc,
+            )
+            return
+        if result.superseded:
+            _record_superseded(filepath, generation, "includer pass")
+            return
+        if result.written:
+            await _republish(result.written)
+
+    async def _arrive(filepath: str) -> None:
+        """Give a file that became a workspace file, unopened, an open's Live re-index.
+
+        Its own re-index, then its analysis from its disk text, as a closed
+        document's re-read analyses it, then the includer pass over the files
+        that include it by name. No document shows the file, so nothing is
+        published for it; its includers' open documents are published again.
+        An open or a save of the file meanwhile takes over at the next step.
+        """
+        loop = asyncio.get_running_loop()
+        indexer = server.indexer
+        generation = indexer.next_reindex_generation(filepath)
+        own_file = await _reindex_own_file(loop, filepath, generation)
+        if own_file not in (_OwnFile.LANDED, _OwnFile.LANDED_UNCHANGED):
+            return
+        disk = await _run_in_worker(loop, _disk_text, filepath)
+        if disk is None or not indexer.is_current_generation(filepath, generation):
+            return
+        reading = indexer.reindex_clock()
+        handed = indexer.indexed_parse(filepath, disk)
+        pipeline_result = await _run_in_worker(
+            loop, _run_pipeline, disk, filepath, "change", handed
+        )
+        if not indexer.is_current_generation(filepath, generation):
+            return
+        _note_analysis(filepath, disk, reading, pipeline_result)
+        await _arrival_includer_pass(filepath, generation)
+
+    async def _arrival_includer_pass(filepath: str, generation: int) -> None:
+        """The includer pass of a file that has just become a workspace file.
+
+        The files that include it are found by name, since none had an edge
+        to it when last read; they and the files that include them are
+        re-indexed, as an includer pass re-indexes a file's includers.
+        """
+        try:
+            named = await _run_in_worker(
+                asyncio.get_running_loop(), server.indexer.includers_by_name, filepath
+            )
+            if named:
+                await _named_pass(filepath, named, generation)
+        except Exception:
+            logger.warning("Includer pass failed for %s", filepath, exc_info=True)
+
+    async def _follow_disk(
+        added: List[str], removed: List[str], includers: List[str]
+    ) -> None:
+        """Re-index what a refresh of the workspace files owes, file by file."""
+        if server.indexer is None:
+            return
+        if removed and includers:
+            event = removed[0]
+            try:
+                await _named_pass(
+                    event, includers, server.indexer.next_reindex_generation(event)
+                )
+            except Exception:
+                logger.warning(
+                    "Re-indexing the includers of %s failed", event, exc_info=True
+                )
+        for path in added:
+            try:
+                await _arrive(path)
+            except Exception:
+                logger.warning(
+                    "The Live re-index of %s on its arrival failed",
+                    path,
+                    exc_info=True,
+                )
+
+    def _log_follow_failure(future: "concurrent.futures.Future[None]") -> None:
+        """Log the exception a scheduled follow-up of a refresh ended with, if any."""
+        if future.cancelled():
+            return
+        exc = future.exception()
+        if exc is not None:
+            logger.warning("A refresh's re-index failed", exc_info=exc)
+
+    def reindex_after_disk_refresh(
+        added: List[str],
+        removed: List[str],
+        includers: List[str],
+        loop: Optional[asyncio.AbstractEventLoop] = None,
+    ) -> Optional["concurrent.futures.Future[None]"]:
+        """Schedule the re-index a refresh of the workspace files owes, on the event loop.
+
+        Each added file gets an open's Live re-index without being opened, and
+        the files that included a removed file are re-indexed. Called on the
+        event loop (a document event's look) or from another thread (a tool
+        call's look, ``ivy_index``'s refresh); nothing waits for the work.
+
+        Args:
+            added: The files the refresh found added, but the one a document
+                event analyses itself.
+            removed: The files it found removed, already forgotten.
+            includers: The files that included a removed file.
+            loop: The server's event loop; ``server.event_loop`` when not given.
+
+        Returns:
+            The scheduled work's future when scheduled from another thread,
+            else None.
+        """
+        try:
+            running: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        target = loop or getattr(server, "event_loop", None) or running
+        if target is None:
+            logger.warning(
+                "A refresh's re-index of %d added and %d including files was not "
+                "scheduled: no event loop is known",
+                len(added),
+                len(includers),
+            )
+            return None
+        work = _follow_disk(list(added), list(removed), list(includers))
+        if running is target:
+            task = target.create_task(work)
+            _includer_passes.add(task)
+            task.add_done_callback(_includer_passes.discard)
+            return None
+        try:
+            future = asyncio.run_coroutine_threadsafe(work, target)
+        except RuntimeError:
+            work.close()
+            logger.warning("A refresh's re-index was not scheduled", exc_info=True)
+            return None
+        future.add_done_callback(_log_follow_failure)
+        return future
+
+    server.reindex_after_disk_refresh = reindex_after_disk_refresh
+
+    async def _follow_the_disk(filepath: str, own: bool) -> bool:
+        """Bring the workspace files to the disk before a document event's analysis.
+
+        A look at the folders the last walk read, on the loop; only when one
+        moved are the files read again, in a worker, and the refresh followed
+        up (``follow_disk_refresh``). A failed look is logged and the event
+        goes on.
+
+        Args:
+            filepath: The event's file.
+            own: Whether the event re-indexes its file itself (an open, a
+                save), so the follow-up leaves it to the event.
+
+        Returns:
+            True when the event's own file is one the refresh found added:
+            its includer pass then finds the files that include it by name.
+        """
+        indexer = getattr(server, "indexer", None)
+        resolver = getattr(indexer, "resolver", None) if indexer is not None else None
+        if resolver is None:
+            return False
+        loop = asyncio.get_running_loop()
+        try:
+            if not resolver.folders_moved():
+                return False
+            refresh = await _run_in_worker(loop, resolver.refresh_if_moved)
+            if refresh is None or not (refresh.added or refresh.removed):
+                return False
+            from ivy_lsp.lsp.ui.monitoring import follow_disk_refresh
+
+            event_file = os.path.abspath(filepath) if own else None
+            await _run_in_worker(
+                loop, follow_disk_refresh, server, refresh, event_file, loop
+            )
+            return event_file is not None and event_file in refresh.added
+        except Exception:
+            logger.warning(
+                "The look at the workspace's folders before %s's analysis failed",
+                filepath,
+                exc_info=True,
+            )
+            return False
+
     def _forget_change_analysis(uri: str, analysis: asyncio.Future[Any]) -> None:
         """Drop *analysis* from *uri*'s running change analyses: it has ended."""
         running = _change_analyses.get(uri)
@@ -1048,13 +1262,17 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                 ws_ctx.unsaved_overlay.note_open(filepath, doc)
             except Exception:
                 logger.debug("Overlay notification failed on open", exc_info=True)
+        # A file created since the last walk is listed before its own
+        # re-index resolves its includes.
+        arrived = await _follow_the_disk(filepath, own=True)
         if (
-            filepath.endswith(".ivy")
+            not arrived
+            and filepath.endswith(".ivy")
             and server.indexer is not None
             and await _publish_unchanged_open(uri, filepath, source)
         ):
             return
-        await _publish_for_event(uri, filepath, source, "change")
+        await _publish_for_event(uri, filepath, source, "change", arrived)
 
     @server.feature(lsp.TEXT_DOCUMENT_DID_CHANGE)
     async def did_change(params: lsp.DidChangeTextDocumentParams) -> None:
@@ -1095,6 +1313,7 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
                 await asyncio.sleep(get_config().debounce_delay)
                 doc = server.workspace.get_text_document(uri)
                 filepath = uri_to_path(uri)
+                await _follow_the_disk(filepath, own=False)
                 source = doc.source or ""
                 loop = asyncio.get_running_loop()
                 analysis = loop.run_in_executor(
@@ -1149,7 +1368,8 @@ def register(server) -> Callable[[], Optional["concurrent.futures.Future[None]"]
         if pending is not None and not pending.done():
             _record_superseded(filepath, None, "change job")
         _cancel_task(_debounce_tasks, uri)
-        diags = await _publish_for_event(uri, filepath, source, "save")
+        arrived = await _follow_the_disk(filepath, own=True)
+        diags = await _publish_for_event(uri, filepath, source, "save", arrived)
         if diags is None:
             # The save stopped before its publish. A newer save runs its own
             # deep check, and a newer version of the document makes this one's moot.

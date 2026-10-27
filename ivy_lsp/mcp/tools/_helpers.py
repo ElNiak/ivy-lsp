@@ -861,14 +861,14 @@ class ScopeRead:
     Attributes:
         reading: The reply's ``scope_reading``, ``{path, read_as, files}``.
         holds: Whether an item's own absolute file is among the files read, or
-            None for the whole model, which keeps every item -- including one
-            whose file is empty -- rather than the discovered files only.
+            None for the whole model. What a view shows; what a coverage
+            reading credits is :meth:`keep`'s.
         workspace_files: The absolute workspace files the reading holds (see
             :func:`workspace_members`): the discovered files outside
             ``exclude_paths`` for the whole model, those beneath a directory,
             the workspace files of a test scope -- never its standard-library
-            files, which ``reading["files"]`` still counts -- and one file
-            when it is a workspace file.
+            files, which ``reading["files"]`` still counts -- and the one file
+            read, a workspace file (any other is refused).
     """
 
     reading: dict
@@ -881,19 +881,31 @@ class ScopeRead:
         return self.reading["read_as"] == "test_scope"
 
     def keep(self, items: list) -> list:
-        """Keep the items whose file the reading holds.
+        """Keep the items whose file is one of the workspace files the reading counts.
+
+        Credit follows the count: an item from any other file -- a file
+        outside every layer that an open analysed, a standard-library file, a
+        file under an excluded path -- is never credited. Files are compared
+        by real path.
 
         Args:
             items: The items to keep or drop, each naming its absolute file
                 in ``file``.
 
         Returns:
-            A new list of the kept items, in their order; every item when
-            ``holds`` is None.
+            A new list of the kept items, in their order.
         """
-        if self.holds is None:
-            return list(items)
-        return [a for a in items if self.holds(a.file)]
+        counted = {os.path.realpath(f) for f in self.workspace_files}
+        real: dict[str, str] = {}
+        kept = []
+        for item in items:
+            if not item.file:
+                continue
+            if item.file not in real:
+                real[item.file] = os.path.realpath(item.file)
+            if real[item.file] in counted:
+                kept.append(item)
+        return kept
 
 
 async def read_scope(
@@ -918,6 +930,12 @@ async def read_scope(
     no graph to read, the answer is the graph's own not-ready one
     (:func:`req_graph_unavailable`): INCOMPLETE ``still_computing`` while it
     builds, ERROR ``model_not_ready`` once its build failed.
+
+    Two more refusals keep a reading from passing vacuously: a path that
+    names no file (nothing there, and not a directory) is ERROR
+    ``file_not_found``, naming each place looked at; a file that is no
+    workspace file (not an ``.ivy``, under an excluded path, or outside every
+    layer's include paths) is ERROR ``no_files_matched``, naming which.
 
     This used to be two parameters, ``test_file`` and ``relative_path``, with the
     former documented as winning when both were set. That precedence was real for
@@ -965,6 +983,9 @@ async def read_scope(
             beneath,
         )
 
+    if not os.path.isfile(abs_path):
+        return _names_no_file(ctx.root, relative_path, tool)
+
     graph, graph_status = await read_req_graph(ctx)
     get_test_scope = getattr(graph, "get_test_scope", None)
     scope = get_test_scope(abs_path) if get_test_scope is not None else None
@@ -988,11 +1009,56 @@ async def read_scope(
             )
         return _no_test_scope(tool, relative_path, _missing_test_scope_cause(graph))
 
+    members = workspace_members(ctx, [abs_path])
+    if not members:
+        return _no_workspace_file(ctx, relative_path, abs_path, tool)
     return ScopeRead(
         _scope_reading(relative_path, "file", 1),
         lambda f: f == abs_path,
-        workspace_members(ctx, [abs_path]),
+        members,
     )
+
+
+def no_workspace_file_cause(ctx: Any, abs_path: str) -> str:
+    """Say why an existing ``.ivy`` file is no workspace file.
+
+    Args:
+        ctx: A tool context, its ``include_resolver`` optional.
+        abs_path: The file, which no walk of the workspace's files lists.
+
+    Returns:
+        ``"it lies under the excluded path <path>"`` when an excluded folder
+        keeps it out of the walk, else ``"it lies outside every layer's include
+        paths"`` (``"the workspace's include paths"`` when the workspace has no
+        layers).
+    """
+    resolver = getattr(ctx, "include_resolver", None)
+    excluded_by = getattr(resolver, "excluded_by", None)
+    excluded = excluded_by(abs_path) if excluded_by is not None else None
+    if excluded:
+        return f"it lies under the excluded path {excluded}"
+    if getattr(resolver, "has_layers", False):
+        return "it lies outside every layer's include paths"
+    return "it lies outside the workspace's include paths"
+
+
+def _no_workspace_file(ctx: Any, relative_path: str, abs_path: str, tool: str) -> dict:
+    """Refuse a coverage reading of an existing file that is no workspace file.
+
+    No pass analyses such a file and no reading counts it, so a reading of it
+    would pass vacuously.
+
+    Returns:
+        An ``error_response`` typed ERROR ``no_files_matched``, its detail
+        naming why the file is no workspace file.
+    """
+    if not abs_path.endswith(".ivy"):
+        head = f"{relative_path} is not an .ivy file, so no workspace file"
+    else:
+        cause = no_workspace_file_cause(ctx, abs_path)
+        head = f"{relative_path} is no workspace file: {cause}"
+    detail = f"{head}, so a coverage reading of it would pass vacuously."
+    return _typed(error_response(detail), tool, _outcome.ERROR, "no_files_matched")
 
 
 def _scope_reading(path: str | None, read_as: str, files: int) -> dict:

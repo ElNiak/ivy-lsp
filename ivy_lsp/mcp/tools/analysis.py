@@ -562,8 +562,7 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         - includes: include dependency graph → {file, includes, included_by, transitive_includes} (single-file) or {total_files, entry_points, most_included} (summary)
         - scope: a file's test scope, or the tests that hold it → {file, test_scope, endpoint_mirrors, endpoint_mirror_count, mirror_roles, partition, collision_report}; test_scope is {path, kind} and tester_role, include_closure, include_closure_size, exported_actions and imported_actions appear only for a file with its own test scope; a stack file gets its tests' roles in mirror_roles, test_scope null
 
-        A .ivy file added since the server started resolves once ivy_index has run. For workspace-level
-        collisions, use ivy_diagnostics mode=collisions.
+        For workspace-level collisions, use ivy_diagnostics mode=collisions.
         """
         if mode == "includes":
             result = await _include_graph_impl(relative_path, detail, limit, ctx)
@@ -722,20 +721,9 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
             summaries, [named_dir] if named_dir else protocol_directories(ctx.root)
         )
 
-        # Refresh staging directory so ivy_verify/ivy_compile pick up
-        # renamed or newly added .ivy files without a server restart.
-        resolver = ctx.include_resolver
-        if resolver is not None:
-            try:
-                resolver.cleanup_staging()
-                new_staging = resolver.create_staging_directory()
-                if hasattr(resolver, "build_layered_staging") and getattr(
-                    resolver, "_workspace_layers", None
-                ):
-                    resolver.build_layered_staging()
-                logger.info("Refreshed staging directory: %s", new_staging)
-            except Exception:
-                logger.debug("Staging refresh failed", exc_info=True)
+        # Refresh staging so ivy_verify/ivy_compile pick up renamed or newly
+        # added .ivy files without a server restart.
+        refresh_workspace_files_after_build(ctx)
 
         # The status=True returns above are a staleness report, not a build,
         # and keep default_outcome's PASS -- see its ivy_index comment.
@@ -743,6 +731,37 @@ def register_analysis_tools(mcp: Any, ctx: Any) -> None:
         build_result["outcome"] = _outcome.compute_index_outcome(build_result)
         inject_counted_text(build_result, ctx.counted_text_report())
         return _tc.finish(build_result)
+
+
+def refresh_workspace_files_after_build(ctx: Any) -> None:
+    """Read the workspace's files again from disk after an index build.
+
+    The resolver walks the workspace again and re-links its staging in place:
+    the staging root keeps its path, files added since are linked and files
+    gone are dropped (``refresh_from_disk``). In a Language Server the refresh
+    is then followed up as the look at the folders before a tool call is: an
+    added file gets the Live re-index an open gives it, and a removed one is
+    forgotten as a Re-index forgets it. A failed refresh is logged at DEBUG.
+
+    Args:
+        ctx: The tool context of the process that ran the build.
+    """
+    resolver = ctx.include_resolver
+    if resolver is None:
+        return
+    try:
+        refresh = resolver.refresh_from_disk()
+    except Exception:
+        logger.debug("Staging refresh failed", exc_info=True)
+        return
+    if not (refresh.added or refresh.removed):
+        return
+    ctx._basename_cache_invalidate()
+    server = getattr(ctx, "_lsp_server_ref", None)
+    if server is not None:
+        from ivy_lsp.lsp.ui.monitoring import follow_disk_refresh
+
+        follow_disk_refresh(server, refresh)
 
 
 def _name_the_full_build(summaries: list[dict], protocol_dirs: list[str]) -> None:
