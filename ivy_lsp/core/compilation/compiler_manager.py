@@ -16,6 +16,11 @@ each takes an order when it is asked for, and one that would register after a
 later-asked one is delivered ``superseded`` without compiling. Every delivered
 result carries its ``submission_order``.
 
+The manager's shutdown marks every compile it holds ``cancelled`` before it
+kills any, so a running one is delivered ``cancelled``, never ``crashed``, and a
+queued one never starts; every submission after it is delivered ``cancelled``
+without compiling. A second shutdown only says who called it.
+
 Thread-safe for concurrent ``compile_async`` calls (semaphore-guarded).
 Cache reads and writes are protected by an internal lock; the closure walks
 run outside it. Used by AnalysisPipeline for Tier 3 analysis and by bulk
@@ -25,6 +30,7 @@ compilation for background model enrichment.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -56,6 +62,12 @@ _OCCUPANT_GRACE_S = 10.0
 
 # How often compile_sync looks whether its queued submission has started.
 _START_POLL_S = 0.1
+
+# Who withdrew a started compile, by its marker: the end of its one error.
+_WITHDRAWN_BY = {
+    "superseded": "a newer submission",
+    "cancelled": "the compiler manager's shutdown",
+}
 
 
 def _failure_reason(ir: CompiledModuleIR) -> str:
@@ -379,6 +391,9 @@ class CompilerManager:
         # newer one that has already finished. Both written under self._lock.
         self._next_order = 0
         self._newest_order: Dict[str, int] = {}
+        # Set by shutdown(), under self._lock: every submission after it is
+        # withdrawn cancelled where it would register.
+        self._shut_down = False
         # The started submissions holding a slot, superseded ones included
         # (those leave _active): the stall clock's occupants.
         self._slot_holders: Set[_Submission] = set()
@@ -409,11 +424,13 @@ class CompilerManager:
         whichever ends its walk first: an older one that would register
         after a newer one registered or was served is delivered
         ``superseded`` on a thread of its own, without compiling, and so is a
-        cache hit asked for before it. A served cache hit -- an entry stored
-        under the same closure -- supersedes a running or queued submission
-        of the same file, as a compile does, then calls *callback* on the
-        calling thread. Every other result -- success, compile error, crash,
-        compile timeout, queue stall, superseded -- is delivered once, on the
+        cache hit asked for before it. After the manager's ``shutdown``, every
+        submission is delivered ``cancelled`` the same way, without compiling.
+        A served cache hit -- an entry stored under the same closure --
+        supersedes a running or queued submission of the same file, as a
+        compile does, then calls *callback* on the calling thread. Every other
+        result -- success, compile error, crash, compile timeout, queue stall,
+        superseded, cancelled -- is delivered once, on the
         submission's waiter thread, after its slot (if it won one) is
         released. The closure is walked again before delivery, and the result
         says ``closure_changed`` when that walk no longer matches the digest
@@ -503,7 +520,9 @@ class CompilerManager:
             with self._lock:
                 withdrawn, superseded = self._claim_newest(filepath, order)
             if withdrawn:
-                return self._deliver_withdrawn(filepath, staging, order, callback)
+                return self._deliver_withdrawn(
+                    filepath, staging, order, callback, withdrawn
+                )
             self._kill_superseded(superseded)
             log_phase(
                 logger,
@@ -571,7 +590,9 @@ class CompilerManager:
             # Never started: its pipe and its process go unused.
             parent_conn.close()
             child_conn.close()
-            return self._deliver_withdrawn(filepath, staging, order, callback)
+            return self._deliver_withdrawn(
+                filepath, staging, order, callback, withdrawn
+            )
         # Outside the lock: the join may wait.
         self._kill_superseded(superseded)
         try:
@@ -831,7 +852,8 @@ class CompilerManager:
                 sub.started_mono = started_mono
                 self._slot_holders.add(sub)
         if marker is not None:
-            # Superseded while still queued: the compile is skipped.
+            # Marked while still queued (superseded, or cancelled by the
+            # shutdown): the compile is skipped.
             _log_marked(filepath, marker, sub.staging)
             skipped = CompiledModuleIR.empty(
                 filepath,
@@ -852,9 +874,9 @@ class CompilerManager:
         with self._lock:
             marker = sub.marker
         if marker is not None:
-            # Superseded while start() ran: the superseding submission found
-            # no live process to kill, so the kill is made here and the end
-            # of pipe reads as marked.
+            # Marked while start() ran: the superseding submission or the
+            # shutdown found no live process to kill, so the kill is made
+            # here and the end of pipe reads as marked.
             proc.kill()
         child_conn.close()
         if parent_conn.poll(self._timeout):
@@ -915,7 +937,7 @@ class CompilerManager:
             _log_marked(filepath, marker, staging)
             withdrawn = CompiledModuleIR.empty(
                 filepath,
-                errors=[f"Compilation {marker} by a newer submission"],
+                errors=[f"Compilation {marker} by {_WITHDRAWN_BY[marker]}"],
                 duration=time.monotonic() - started_mono,
                 marker=marker,
             )
@@ -977,11 +999,12 @@ class CompilerManager:
 
         The wait ends on the submission's delivery. While the submission is
         queued, the queue's stall clock bounds it, so no clock of this
-        method's own runs. Four deliveries never start a compile: a served
+        method's own runs. Five deliveries never start a compile: a served
         cache hit (delivered before this method waits), a stall
-        (``queue_timeout``), a supersession while queued, and a withdrawal
-        behind a newer submission of the same file, which a cache hit can be
-        too; the last two carry the ``superseded`` marker. When one of two
+        (``queue_timeout``), a supersession or a shutdown while queued, a
+        withdrawal behind a newer submission of the same file, which a cache
+        hit can be too, and a refusal after the manager's shutdown; the last
+        three carry the ``superseded`` or ``cancelled`` marker. When one of two
         concurrent calls on one file is withdrawn, it is the one that asked
         first.
         Once the compile starts, the compile budget bounds it; as a safety
@@ -1124,9 +1147,43 @@ class CompilerManager:
                 self.invalidate(includer)
 
     def shutdown(self) -> None:
-        """Kill all active compilation subprocesses and remove the scratch dir."""
+        """Withdraw every compile, kill the started ones, remove the scratch dir.
+
+        Every registered compile, running or still queued, is marked
+        ``cancelled`` under the lock before any kill: a running one's waiter
+        reads its end of pipe as ``cancelled``, never ``crashed``, and a
+        queued one never starts. Every submission after the shutdown is
+        withdrawn ``cancelled`` where it would register, and starts no child.
+
+        A second call kills nothing and removes nothing: it writes one INFO
+        line naming its caller and returns.
+        """
+        with self._lock:
+            again = self._shut_down
+            self._shut_down = True
+        if again:
+            # Before the try below, whose finally would remove the scratch
+            # dir a second time.
+            frame = inspect.currentframe()
+            caller = frame.f_back if frame is not None else None
+            name = (
+                f"{caller.f_globals.get('__name__', '?')}.{caller.f_code.co_name}"
+                if caller is not None
+                else "an unknown caller"
+            )
+            del frame, caller
+            logger.info(
+                "Compiler manager shutdown called again by %s; nothing to do", name
+            )
+            return
         try:
             with self._lock:
+                for record in self._active.values():
+                    # Marked before any kill, as _claim_newest marks a
+                    # superseded one: a running compile's waiter reads its end
+                    # of pipe as cancelled, never crashed, and a queued one
+                    # never starts.
+                    record.marker = "cancelled"
                 procs = [record.proc for record in self._active.values()]
                 for proc in procs:
                     if proc.pid is None:
@@ -1229,26 +1286,31 @@ class CompilerManager:
 
     def _claim_newest(
         self, filepath: str, order: int
-    ) -> Tuple[bool, Optional[_Submission]]:
-        """Make *order* the newest submission of *filepath*, unless a later one is.
+    ) -> Tuple[Optional[str], Optional[_Submission]]:
+        """Make *order* the newest submission of *filepath*, unless it is withdrawn.
 
-        The caller holds ``self._lock``. A submission asked for later that
-        has registered or been served wins: this one is withdrawn, and it
-        supersedes nothing. Otherwise *order* becomes the file's newest, and
-        an older registration still queued or running leaves ``_active``
-        marked ``superseded``.
+        The caller holds ``self._lock``. After the manager's shutdown every
+        submission is withdrawn ``cancelled``, and it takes no order and
+        supersedes nothing. Otherwise a submission asked for later that has
+        registered or been served wins: this one is withdrawn ``superseded``,
+        and it supersedes nothing. Otherwise *order* becomes the file's
+        newest, and an older registration still queued or running leaves
+        ``_active`` marked ``superseded``.
 
         Args:
             filepath: The file the submission is for.
             order: The submission's order, taken when the caller asked.
 
         Returns:
-            Whether this submission is withdrawn, and the registration it
-            superseded, if any, for the caller to kill outside the lock.
+            The marker this submission is withdrawn with, or None when it
+            stands, and the registration it superseded, if any, for the
+            caller to kill outside the lock.
         """
+        if self._shut_down:
+            return "cancelled", None
         newest = self._newest_order.get(filepath)
         if newest is not None and newest > order:
-            return True, None
+            return "superseded", None
         self._newest_order[filepath] = order
         record = self._active.pop(filepath, None)
         if record is not None:
@@ -1256,7 +1318,7 @@ class CompilerManager:
             # pipe as superseded, never crashed -- and a queued one never
             # starts.
             record.marker = "superseded"
-        return False, record
+        return None, record
 
     def _kill_superseded(self, record: Optional[_Submission]) -> None:
         """Kill and join *record*'s process if it runs; called outside the lock."""
@@ -1275,19 +1337,22 @@ class CompilerManager:
         staging: str,
         order: int,
         callback: Callable[[CompiledModuleIR], None],
+        marker: str,
     ) -> _Submission:
-        """Deliver a submission withdrawn behind a newer one, on a thread of its own.
+        """Deliver a withdrawn submission's result, on a thread of its own.
 
-        The submission never registers and never starts. Its ``superseded``
-        result is delivered once, without waiting for a slot, on a thread
-        named as a waiter is, so the caller's thread never reads it as a
-        cache hit.
+        The submission never registers and never starts. Its result, marked
+        *marker* (``superseded`` behind a newer submission of its file,
+        ``cancelled`` after the manager's shutdown), is delivered once,
+        without waiting for a slot, on a thread named as a waiter is, so the
+        caller's thread never reads it as a cache hit.
 
         Args:
             filepath: The file the submission was for.
             staging: The staging lookup's label, for the log record.
             order: The submission's order.
             callback: Receives the one result.
+            marker: The marker ``_claim_newest`` withdrew it with.
 
         Returns:
             The submission's record, unregistered, so that ``compile_sync``
@@ -1299,17 +1364,17 @@ class CompilerManager:
             staging=staging,
             submitted_at=time.time(),
             position=0,
-            marker="superseded",
+            marker=marker,
         )
         withdrawn = CompiledModuleIR.empty(
             filepath,
-            errors=["Compilation superseded before it started"],
-            marker="superseded",
+            errors=[f"Compilation {marker} before it started"],
+            marker=marker,
         )
 
         def _deliver() -> None:
             try:
-                _log_marked(filepath, "superseded", staging)
+                _log_marked(filepath, marker, staging)
             finally:
                 # Whatever the log does: a wait on a record that never starts
                 # has no deadline.

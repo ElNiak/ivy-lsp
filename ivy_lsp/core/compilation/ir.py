@@ -28,7 +28,8 @@ COMPILE_CAUSES: tuple[str, ...] = (
 # never a cause and COMPILE_CAUSES is never widened to hold one.  The bulk run
 # counts a marked result as its own ``stale``.  ``superseded`` is set when a
 # newer submission of the same file replaces this one; ``cancelled`` is set by
-# a later task's cancel path (nothing sets it yet).
+# the manager's shutdown, on every compile it holds, running or queued, and on
+# every submission made after it.
 COMPILE_MARKERS: tuple[str, ...] = ("superseded", "cancelled")
 
 

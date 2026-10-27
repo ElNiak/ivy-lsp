@@ -114,7 +114,8 @@ layer's dependency layers, or a package's).
 A compile result from which no enrichment is taken: its include closure changed while it compiled,
 or its own file on disk no longer holds the text it compiled, when it held it at submission, or
 the compile manager withdrew it (superseded by a submission of the same file asked for later, or
-cancelled). Re-analysing a file, or holding unsaved text, never makes a compile result stale.
+cancelled by its own shutdown). Re-analysing a file, or holding unsaved text, never makes a
+compile result stale.
 _Avoid_: generation (the re-index's event counter), outdated.
 
 **Compile-found action**:
