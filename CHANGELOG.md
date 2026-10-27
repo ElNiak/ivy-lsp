@@ -16,6 +16,21 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- An `ivy_coverage` call that names a protocol, or infers one, and gives no `relative_path` now
+  reads only that protocol's folder, `protocol-testing/<p>/`, as `relative_path="protocol-testing/<p>"`
+  reads it, in every mode and on both routes, and names the reading `scope_reading`
+  `{path: "protocol-testing/<p>", read_as: "protocol", files}` (the banner's
+  "**Scope**: protocol-testing/<p> (protocol, <n> files)"). It read the whole model, so
+  `ivy_coverage(mode="stats", protocol="quic")` checked every BGP `rfc4271` tag against quic's
+  manifest and warned about each. A protocol that names no folder, a call with a path, and a call
+  with neither read as before. On a protocol with requirements the folder answers as a directory
+  does: VACUOUS `empty_scope` with its baseline once it is analysed and holds no RFC tag,
+  INCOMPLETE while it fills. On a protocol none of whose manifests lists a requirement it answers
+  VACUOUS `no_obligations` whatever its tags or analysis window, and the tags such a protocol's
+  readings hold give one warning in place of one each: "<N> RFC tag sites (<documents>) name no
+  requirement of <p>: no requirements manifest of <p> lists one.", the documents sorted and one
+  site in the singular; `coarse_matches` still counts every site. The `protocol` field and the tool
+  description name the new reading.
 - `ivy_quality`'s description, its markdown and its suggestions name what each mode actually
   returns. The description said a suggestion is `{line, severity, message, category}` and the gate
   returns `failures[]`; neither ever held. Each mode line now names the keys its reply carries
