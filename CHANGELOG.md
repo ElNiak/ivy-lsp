@@ -731,6 +731,20 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A Language Server that starts from the stored indexes now holds every protocol's requirement
+  graph, or does not start from them. The start swapped in each protocol's stored graph in turn,
+  so the server kept the last protocol's alone, and it was taken once one protocol had loaded,
+  while the background load could still be reading the others. Now every protocol's stored graph
+  is merged by the rule the stdio route already used, all protocols or none
+  (`merge_stored_requirement_graphs`, shared by both routes): one protocol with no stored graph,
+  or one whose graph is stale or was not built at Tier 1 in the current format, leaves the stored
+  start unused, and the server scans the workspace with nothing stored filled in. The stored start
+  is taken only once the load has returned (`WorkspaceContext.indexes_loaded`); a load that raised
+  is never marked returned. A start that scans logs one line saying why: the stored indexes still
+  loading, no stored index, or each refused protocol with its reason. `populate_from_offline_index`
+  takes the merged graph as the required keyword `requirement_graph` and installs it once. The
+  stdio route's skip line names a manifest refusal as "not a Tier 1 index of format N" instead of
+  the protocol's staleness.
 - The lexer scan gives a local variable no row, names an `invariant` or a `theorem` by its
   label, and gives an unlabelled `property`, `axiom`, `conjecture` or `invariant` no row. It gave
   every `var` a Variable row, so a `var` inside an action's (an `export action`'s included), a
