@@ -76,6 +76,20 @@ _STATUS_RANK = {
     _outcome.PASS: 4,
 }
 
+
+def _holds_nothing_to_prove(out: dict) -> bool:
+    """Whether a sub-run's outcome says Ivy found nothing to prove in its unit.
+
+    Such a unit is named in the fold's ``witness``, never ranked (317's R2 and
+    R4): it is no obstacle to a PASS over its neighbours, and a fold is VACUOUS
+    for it only when every unit is empty. It is no error either, so a merge
+    leaves it out of ``error_summary`` (339's P1).
+    """
+    return out.get("status") == _outcome.VACUOUS and out.get("reason") == (
+        "no_obligations"
+    )
+
+
 #: The ``mode`` of the per-action fan-out's verdict (map #9's 33 ruling 5),
 #: beside the isolate fan-out's ``"fan_out"`` and one action's ``"action"``.
 #: Every envelope that fan-out returns carries it, with the isolate as
@@ -561,10 +575,14 @@ def _unevaluated_entry(isolate: str) -> dict:
     """A check-results summary entry for an isolate that evaluated nothing.
 
     Shaped like ``parse_check_results`` output, including the ``by_type`` map
-    ``extract_error_summary`` indexes into. Zero passed and zero failed is how
-    the rest of the stack already spells "listed but never evaluated": it is
-    what ``check_evaluated`` tests, so the journal writes no verdict for it and
+    ``extract_error_summary`` indexes into. Zero passed and zero failed is what
+    ``check_evaluated`` tests, so the journal writes no verdict for it and
     ``unevaluated_isolates`` names it.
+
+    In a run's own summary a zero-check entry means Ivy entered the isolate and
+    found nothing to prove (317's R3). These entries never reach that reading:
+    they live only in the merged dict, whose outcome is the fold's and is never
+    re-derived from it (`_with_verify_outcome` returns a fan-out unchanged).
 
     Args:
         isolate: The isolate that produced no verdict.
@@ -586,6 +604,12 @@ def _fold_fan_out_outcome(
     -- is named in ``evidence.unevaluated``, so a PASS or a FAIL can never be
     read as a statement about isolates nobody checked.
 
+    An isolate Ivy found nothing to prove in is not ranked (317's R2): it is
+    named under ``witness[WITNESS_NO_OBLIGATIONS]`` and in the detail's closing
+    clause (339's P2), so the fold is PASS over the isolates that discharged
+    checks, and VACUOUS ``no_obligations`` only when every isolate that ran is
+    empty. A skipped tail still makes it INCOMPLETE.
+
     Args:
         per_isolate: ``(isolate, outcome)`` for each isolate that ran.
         skipped: Isolates the budget never reached.
@@ -601,6 +625,8 @@ def _fold_fan_out_outcome(
     evaluated = discharged = refuted = checks_skipped = 0
     subjects: list[str] = []
     unevaluated: list[str] = []
+    empty: list[str] = []
+    empty_runs = 0
     details: list[str] = []
     status = _outcome.PASS
     reason: str | None = None
@@ -617,6 +643,13 @@ def _fold_fan_out_outcome(
         for name in ev.get("unevaluated") or []:
             if name not in unevaluated:
                 unevaluated.append(name)
+        if _holds_nothing_to_prove(out):
+            empty_runs += 1
+            witness = ev.get("witness") or {}
+            for name in witness.get(_outcome.WITNESS_NO_OBLIGATIONS) or [_name]:
+                if name not in empty:
+                    empty.append(name)
+            continue
         sub_status = out.get("status")
         # An unknown status ranks as the most severe, incoming or held, so it
         # is never overwritten and `validate` refuses the fold below. The held
@@ -628,9 +661,10 @@ def _fold_fan_out_outcome(
             details.append(f"{_name}: {out.get('reason')}")
 
     # Second pass: an isolate whose own run named it nowhere evaluated nothing.
-    # Done after the first so a later isolate's subjects still count.
+    # Done after the first so a later isolate's subjects still count. A name
+    # under the witness was reached: Ivy found nothing to prove in it.
     for name, _out in per_isolate:
-        if name not in subjects and name not in unevaluated:
+        if name not in subjects and name not in unevaluated and name not in empty:
             unevaluated.append(name)
     for name in skipped:
         if name not in unevaluated:
@@ -655,6 +689,13 @@ def _fold_fan_out_outcome(
         # true thing -- part of the scope was never reached -- and its action,
         # retry_with_budget, is exactly the right one here.
         status, reason = _outcome.INCOMPLETE, "timeout"
+    elif status == _outcome.PASS and empty_runs == len(per_isolate):
+        # Every isolate that ran held nothing to prove (317's R2): no verdict
+        # on any of them, so the fold has none either. After the skipped tail,
+        # which outranks it.
+        status, reason = _outcome.VACUOUS, "no_obligations"
+    if empty:
+        details.append(_outcome.nothing_to_prove_clause(empty, "isolate"))
 
     out = _outcome.make(
         "ivy_verify",
@@ -669,6 +710,7 @@ def _fold_fan_out_outcome(
             skipped=checks_skipped,
             subjects=subjects,
             unevaluated=unevaluated,
+            witness={_outcome.WITNESS_NO_OBLIGATIONS: empty} if empty else None,
         ),
         mode="fan_out",
     )
@@ -718,7 +760,7 @@ def _merge_fan_out(
         raw = sub.get("raw_output") or ""
         if raw:
             raw_parts.append(f"=== isolate {isolate} ===\n{raw}")
-        if out["status"] != _outcome.PASS:
+        if out["status"] != _outcome.PASS and not _holds_nothing_to_prove(out):
             error_bits.append(f"{isolate}: {out.get('detail') or out['status']}")
         if out["status"] == _outcome.INCOMPLETE:
             summary.append(_unevaluated_entry(isolate))
@@ -787,6 +829,11 @@ def _fold_action_fan_out_outcome(
       all-PASS fold says initialization and properties were not checked (map
       #9's 33 ruling 5; the period is Ruling 11's).
 
+    An action Ivy found nothing to prove for takes the isolate fold's rule
+    (317's R4): named by its action under ``witness[WITNESS_NO_OBLIGATIONS]``
+    (R10) and in a clause after the caveat or the reasons (339's P2), never
+    ranked, and VACUOUS ``no_obligations`` only when every action that ran is.
+
     Args:
         isolate: The isolate whose actions were checked.
         per_action: ``(action, outcome)`` for each action that ran, each
@@ -803,6 +850,7 @@ def _fold_action_fan_out_outcome(
     evaluated = discharged = refuted = checks_skipped = 0
     subjects: list[str] = []
     unevaluated: list[str] = []
+    empty: list[str] = []
     details: list[str] = []
     status = _outcome.PASS
     reason: str | None = None
@@ -814,6 +862,10 @@ def _fold_action_fan_out_outcome(
         refuted += ev.get("refuted", 0)
         checks_skipped += ev.get("skipped", 0)
         action = out.get("subject") or run_action
+        if _holds_nothing_to_prove(out):
+            if action not in empty:
+                empty.append(action)
+            continue
         if isolate in (ev.get("subjects") or []):
             if action not in subjects:
                 subjects.append(action)
@@ -840,6 +892,10 @@ def _fold_action_fan_out_outcome(
     elif skipped and status == _outcome.PASS:
         # Actions nobody checked cannot ride the PASS of the ones that ran.
         status, reason = _outcome.INCOMPLETE, "timeout"
+    elif status == _outcome.PASS and len(empty) == len(per_action):
+        # Every action that ran held nothing to prove: the fold has no verdict.
+        status, reason = _outcome.VACUOUS, "no_obligations"
+    clause = _outcome.nothing_to_prove_clause(empty, "action") if empty else None
 
     scope = _action_fold_scope(isolate)
     if status == _outcome.PASS:
@@ -847,8 +903,11 @@ def _fold_action_fan_out_outcome(
             f"{scope} preserve the invariants; "
             "initialization and properties were not checked."
         )
+        if clause:
+            detail += f" {clause}"
     else:
-        detail = f"{scope}: " + ("; ".join(details) or str(reason))
+        reasons = details + ([clause] if clause else [])
+        detail = f"{scope}: " + ("; ".join(reasons) or str(reason))
 
     out = _outcome.make(
         "ivy_verify",
@@ -863,6 +922,7 @@ def _fold_action_fan_out_outcome(
             skipped=checks_skipped,
             subjects=subjects,
             unevaluated=unevaluated,
+            witness={_outcome.WITNESS_NO_OBLIGATIONS: empty} if empty else None,
         ),
         mode=_ACTION_FAN_OUT_MODE,
         subject=isolate,
@@ -921,7 +981,7 @@ def _merge_action_fan_out(
         raw = sub.get("raw_output") or ""
         if raw:
             raw_parts.append(f"=== action {action} ===\n{raw}")
-        if out["status"] != _outcome.PASS:
+        if out["status"] != _outcome.PASS and not _holds_nothing_to_prove(out):
             # The per-action detail already names the action and the isolate.
             error_bits.append(out.get("detail") or f"action {action}: {out['status']}")
         if out["status"] == _outcome.INCOMPLETE:
@@ -1556,10 +1616,10 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
         fan_out: Annotated[
             bool,
             Field(
-                description="When True, verify in separate runs that share "
+                description="When True, verify in separate runs sharing "
                 "timeout fairly: each isolate ivy_check checks (no isolate=), "
-                "or each public action of isolate=. The result names each run "
-                "that reached no verdict."
+                "or each public action of isolate=. Names runs with no verdict "
+                "and units with nothing to prove."
             ),
         ] = False,
         protocol: Annotated[
@@ -2102,6 +2162,10 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
             # Ruling 19), and its merged fold never: with no sub-run at all,
             # there is no row to write (Ruling 10), never one whole-isolate
             # row for the fold.
+            #
+            # A sub-run Ivy found nothing to prove in writes no row either: its
+            # warning names its isolate or action (317's R7), and the names
+            # differ, so the dedupe below keeps one per empty sub-run.
             journal_warnings: list[str] = []
             if runs or action_fan_out:
                 for name, _budget, sub in runs:
@@ -2114,10 +2178,17 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                             protocol,
                             action=name,
                             seed=seed_arg,
+                            fan_out_sub_run=True,
                         )
                     else:
                         sub_warnings = verify_journal.journal_verify_result(
-                            ctx, relative_path, name, sub, protocol, seed=seed_arg
+                            ctx,
+                            relative_path,
+                            name,
+                            sub,
+                            protocol,
+                            seed=seed_arg,
+                            fan_out_sub_run=True,
                         )
                     journal_warnings.extend(sub_warnings)
                     # The writer records what it wrote on the sub-run dict it

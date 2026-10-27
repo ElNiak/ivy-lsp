@@ -138,8 +138,9 @@ def verify_result_events(
         status when the run reached no per-isolate verdict -- under
         ``requested_isolate`` when one was named, under :data:`ALL_ISOLATES`
         when the run was un-narrowed; a trailing ``VACUOUS`` when the
-        requested isolate was never evaluated; an empty list when the run
-        completed but evaluated nothing. A run that reached no verdict never
+        requested isolate was never evaluated (``empty_scope``) or held
+        nothing to prove (``no_obligations``, 317's R7); an empty list when
+        the run completed but evaluated nothing. A run that reached no verdict never
         has its partial summary mined: a PASS derived from partial output
         would close an open counterexample falsely. An isolate whose checks
         never ran (``passed`` and ``failed`` both zero) yields no event for
@@ -168,10 +169,15 @@ def verify_result_events(
             events.append(_payload(FAIL, name, "check_failed", action, seed))
         else:
             events.append(_payload(PASS, name, None, action, seed))
-    # The requested isolate was listed but never reached. Recording the scope
-    # problem is the point: staying silent about it is how a run over the
-    # wrong scope reads as "no news".
-    if status == VACUOUS and reason == "empty_scope" and requested_isolate:
+    # The requested isolate was never reached, or Ivy entered it and found
+    # nothing to prove (317's R7). Recording either is the point: staying
+    # silent about it is how a run over the wrong scope reads as "no news". A
+    # fan-out's sub-run is the exception, and `_journal` keeps it out.
+    if (
+        status == VACUOUS
+        and reason in ("empty_scope", "no_obligations")
+        and requested_isolate
+    ):
         events.append(_payload(VACUOUS, requested_isolate, reason, action, seed))
     return events
 
@@ -218,6 +224,7 @@ def journal_verify_result(
     *,
     action: str | None = None,
     seed: int | None = None,
+    fan_out_sub_run: bool = False,
 ) -> list[str]:
     """Append the run's ``verify_result`` events when a workflow is active.
 
@@ -237,6 +244,11 @@ def journal_verify_result(
             keeps its meaning. The run's bare ``action=`` name; every event
             it writes carries it. See :func:`verify_result_events`.
         seed: Keyword-only. The run's solver seed; carried when non-zero.
+        fan_out_sub_run: Keyword-only. The run is one sub-run of a fan-out,
+            isolate or per-action. Such a sub-run on a unit Ivy found nothing
+            to prove in writes no row, and the warnings name its isolate or
+            action (317's R7); a single run on such an isolate writes its
+            VACUOUS ``no_obligations`` row as usual.
 
     Returns:
         Warnings explaining why nothing (or less) was journalled; empty when
@@ -254,6 +266,7 @@ def journal_verify_result(
             protocol,
             action=action,
             seed=seed,
+            fan_out_sub_run=fan_out_sub_run,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning(
@@ -273,7 +286,20 @@ def _journal(
     *,
     action: str | None = None,
     seed: int | None = None,
+    fan_out_sub_run: bool = False,
 ) -> None:
+    if fan_out_sub_run:
+        outcome = _verify_outcome(result, requested_isolate, requested_action=action)
+        if outcome.get("status") == VACUOUS and outcome.get("reason") == (
+            "no_obligations"
+        ):
+            unit = (
+                f"action {action} of isolate {requested_isolate}"
+                if action
+                else f"isolate {requested_isolate!r}"
+            )
+            warnings.append(f"{_NOT_JOURNALLED}{unit} holds nothing to prove")
+            return
     events = verify_result_events(result, requested_isolate, action=action, seed=seed)
     unevaluated = unevaluated_isolates(result, requested_isolate)
     if unevaluated:

@@ -42,7 +42,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "69ac726ce35bd3a9846dcde2fd0fda3e74b6e321e934e3b224fe025918c37db2"
+    "deb6405fa457cebcfd6f4546b95e5265f7d8e371f0850867fec5b460399ee632"
 )
 
 PASS = "PASS"
@@ -222,6 +222,58 @@ def is_cacheable(outcome: dict) -> bool:
     return outcome.get("reason") in _CACHEABLE_REASONS
 
 
+#: The ``evidence.witness`` key naming what a verification found nothing to prove
+#: in: isolates Ivy entered and saw no property, invariant or assertion in, or, in
+#: the per-action fold, actions (317's R3 and R10). A completed run's entry with
+#: no check goes here, never in ``unevaluated``, which keeps its one meaning.
+WITNESS_NO_OBLIGATIONS = "no_obligations"
+
+#: 317's R11, the detail of a run on an isolate Ivy found nothing to prove in.
+_NOTHING_TO_PROVE_ISOLATE = (
+    "isolate {isolate!r} holds nothing to prove: Ivy checked it and found no "
+    "property, invariant or assertion"
+)
+
+#: 317's R11, a per-action run's base detail; :func:`label_action_scoped` puts
+#: ``action A of isolate I: `` before it.
+_NOTHING_TO_PROVE_ACTION = "Ivy found nothing to prove for this action"
+
+
+def nothing_to_prove_clause(
+    names: Sequence[str], unit: str, limit: int | None = None
+) -> str:
+    """The one sentence naming the units a verification found nothing to prove in.
+
+    Both fan-out folds end their ``detail`` with it, every name (339's P2). The
+    plugin's verdict line builds it from the same witness, cut at three (317's
+    R12), through its byte-vendored copy of this module, so the engine and the
+    hook can never word it apart.
+
+    Args:
+        names: The units in run order: isolates, or actions in the per-action
+            fold.
+        unit: ``"isolate"`` or ``"action"``.
+        limit: How many names to print; the rest are counted as ``+k more``.
+            None prints every name.
+
+    Returns:
+        ``N <unit>(s) held nothing to prove: a, b, c``, ending ``, +k more``
+        when cut.
+
+    Raises:
+        ContractViolation: When *names* is empty or *limit* is below 1.
+    """
+    if not names:
+        raise ContractViolation("a nothing-to-prove clause names at least one unit")
+    if limit is not None and limit < 1:
+        raise ContractViolation(f"a clause shows at least one name, got {limit!r}")
+    shown = list(names) if limit is None else list(names)[:limit]
+    clause = f"{len(names)} {unit}(s) held nothing to prove: " + ", ".join(shown)
+    if len(names) > len(shown):
+        clause += f", +{len(names) - len(shown)} more"
+    return clause
+
+
 def evidence(
     kind: str = "none",
     evaluated: int = 0,
@@ -244,9 +296,12 @@ def evidence(
         refuted: How many were disproved.
         skipped: How many were listed but deliberately not attempted.
         subjects: Names actually evaluated.
-        unevaluated: Names listed but never evaluated. This is the field
-            that makes "56 passed, 0 failed" self-refuting when the isolate
-            the caller asked about is in here.
+        unevaluated: Names listed but never reached -- a timed-out or skipped
+            isolate, or the top-level scope a fan-out never attempts. This is
+            the field that makes "56 passed, 0 failed" self-refuting when the
+            isolate the caller asked about is in here. A name Ivy entered and
+            found nothing to prove in is not unreached: ivy_verify names it
+            under ``witness[WITNESS_NO_OBLIGATIONS]`` instead.
         witness: Per-family detail; see the spec's section 6.
 
     Returns:
@@ -573,6 +628,10 @@ def compute_verify_outcome(
     out = _unknown_action_outcome(result, requested_action, known_actions)
     if out is None:
         out = _isolate_verify_outcome(result, requested_isolate)
+        if out["status"] == VACUOUS and out["reason"] == "no_obligations":
+            # 317's R11: the action's own words, not the isolate's. The base
+            # detail is replaced here; the relabel adds "action A of isolate I: ".
+            out = _validated(dict(out, detail=_NOTHING_TO_PROVE_ACTION))
     return label_action_scoped(out, action=requested_action, isolate=requested_isolate)
 
 
@@ -748,9 +807,11 @@ def _isolate_verify_outcome(result: dict, requested_isolate: str | None) -> dict
 
     entries = isolate_summary(result)
     subjects = [e["name"] for e in entries if e.get("name") and check_evaluated(e)]
-    unevaluated = [
-        e["name"] for e in entries if e.get("name") and not check_evaluated(e)
-    ]
+    # A completed run's entry with no check is an isolate Ivy entered -- the
+    # entry is created on its `Isolate X:` header -- and found nothing to prove
+    # in (317's R3). It is named under the witness, never in `unevaluated`,
+    # which keeps its one meaning: listed, and never reached.
+    empty = [e["name"] for e in entries if e.get("name") and not check_evaluated(e)]
     evaluated = sum(
         e.get("passed", 0) + e.get("failed", 0) for e in entries if check_evaluated(e)
     )
@@ -761,7 +822,7 @@ def _isolate_verify_outcome(result: dict, requested_isolate: str | None) -> dict
         discharged=evaluated - refuted,
         refuted=refuted,
         subjects=subjects,
-        unevaluated=unevaluated,
+        witness={WITNESS_NO_OBLIGATIONS: empty} if empty else None,
     )
 
     # `subject` is carried only where `evidence` cannot answer "what did the
@@ -771,7 +832,23 @@ def _isolate_verify_outcome(result: dict, requested_isolate: str | None) -> dict
     # is the one stated exception: `evidence.subjects` names the isolate, so it
     # cannot say which action was asked about, and `label_action_scoped`
     # carries the action as `subject` on every status (67 R7).
+    if requested_isolate and requested_isolate in empty:
+        # 317's R1: Ivy entered the requested isolate and found no property,
+        # invariant or assertion -- no verdict on it, never its pass, and
+        # never an isolate the run did not reach.
+        return _validated(
+            make(
+                "ivy_verify",
+                VACUOUS,
+                reason="no_obligations",
+                detail=_NOTHING_TO_PROVE_ISOLATE.format(isolate=requested_isolate),
+                evidence_=ev,
+                subject=requested_isolate,
+            )
+        )
     if requested_isolate and requested_isolate not in subjects:
+        # A name no summary entry carries: Ivy never entered it (an `extract`
+        # prints no header, and so does a misspelt name).
         return _validated(
             make(
                 "ivy_verify",

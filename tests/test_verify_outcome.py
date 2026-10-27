@@ -20,6 +20,11 @@ def test_library_isolates_only_is_vacuous_not_pass():
     BGP reported '56 passed, 0 failed' for four months while the protocol
     isolate `this` had zero checks. All 56 were library isolates, so there was
     never anything for `this` to pass.
+
+    Ivy entered `this` (its summary entry is made on the header) and found
+    nothing to prove in it, so the reason is ``no_obligations`` and `this` is
+    named under the witness, not in ``unevaluated`` (317's R1 and R3; it read
+    ``empty_scope`` until then).
     """
     result = _summary(
         {"name": "order", "passed": 30, "failed": 0},
@@ -29,8 +34,9 @@ def test_library_isolates_only_is_vacuous_not_pass():
     result["success"] = True
     out = oc.compute_verify_outcome(result, requested_isolate="this")
     assert out["status"] == oc.VACUOUS
-    assert out["reason"] == "empty_scope"
-    assert "this" in out["evidence"]["unevaluated"]
+    assert out["reason"] == "no_obligations"
+    assert out["evidence"]["witness"][oc.WITNESS_NO_OBLIGATIONS] == ["this"]
+    assert "this" not in out["evidence"]["subjects"]
     assert oc.next_action(out["status"]) == "fix_scope"
     oc.validate(out)
 
@@ -267,7 +273,8 @@ async def test_handler_attaches_the_vacuous_outcome(monkeypatch, tmp_path):
     data = await _verify(mcp)
 
     assert data["outcome"]["status"] == oc.VACUOUS
-    assert data["outcome"]["reason"] == "empty_scope"
+    # `this` is listed with no check: Ivy found nothing to prove (317's R1).
+    assert data["outcome"]["reason"] == "no_obligations"
     assert data["outcome"]["subject"] == "this"
 
 

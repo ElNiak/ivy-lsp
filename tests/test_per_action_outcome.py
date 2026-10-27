@@ -78,8 +78,15 @@ _SHAPES = {
         oc.FAIL,
         False,
     ),
-    # The isolate is listed but its checks never ran.
+    # The isolate is in no summary entry: Ivy never entered it.
     "empty_scope": (
+        _summary({"name": "iso_a", "passed": 3, "failed": 0}),
+        oc.VACUOUS,
+        False,
+    ),
+    # The isolate is listed with no check: Ivy entered it and found nothing to
+    # prove (317's R1). This fixture was "empty_scope" until then.
+    "no_obligations": (
         _summary(
             {"name": "iso_a", "passed": 3, "failed": 0},
             {"name": ISOLATE, "passed": 0, "failed": 0},
@@ -170,9 +177,15 @@ def test_the_action_relabels_the_isolate_verdict_and_changes_nothing_else(shape)
     oc.validate(labelled)
 
 
-@pytest.mark.parametrize("shape", sorted(s for s in _SHAPES if s != "pass"))
+@pytest.mark.parametrize(
+    "shape", sorted(s for s in _SHAPES if s not in ("pass", "no_obligations"))
+)
 def test_a_non_pass_keeps_its_detail_behind_the_action_prefix(shape):
-    """FAIL, VACUOUS and INCOMPLETE name the action and keep the detail (R7)."""
+    """FAIL, VACUOUS and INCOMPLETE name the action and keep the detail (R7).
+
+    ``no_obligations`` is left out: 317's R11 gives an action Ivy found nothing
+    to prove for its own sentence behind the prefix (pinned below).
+    """
     result, _status, _partial = _SHAPES[shape]
     plain = oc.compute_verify_outcome(result, ISOLATE)
     labelled = oc.compute_verify_outcome(result, ISOLATE, requested_action=ACTION)
@@ -190,7 +203,20 @@ def test_a_per_action_empty_scope_names_the_action_as_its_subject():
     assert (out["status"], out["reason"]) == (oc.VACUOUS, "empty_scope")
     assert out["subject"] == ACTION
     assert out["detail"].startswith(PREFIX)
-    assert ISOLATE in out["evidence"]["unevaluated"]
+    assert ISOLATE not in out["evidence"]["subjects"]
+
+
+def test_a_per_action_run_with_nothing_to_prove_names_the_action_as_its_subject():
+    """317's R11: the action's own sentence, the isolate under the witness."""
+    result, _status, _partial = _SHAPES["no_obligations"]
+
+    out = oc.compute_verify_outcome(result, ISOLATE, requested_action=ACTION)
+
+    assert (out["status"], out["reason"]) == (oc.VACUOUS, "no_obligations")
+    assert out["subject"] == ACTION
+    assert out["detail"] == PREFIX + "Ivy found nothing to prove for this action"
+    assert out["evidence"]["witness"][oc.WITNESS_NO_OBLIGATIONS] == [ISOLATE]
+    assert ISOLATE not in out["evidence"]["unevaluated"]
 
 
 @pytest.mark.parametrize("shape", sorted(_SHAPES))

@@ -136,6 +136,12 @@ An `export` makes an action one the environment calls; an `import` makes one the
 `export f` exports an action declared elsewhere.
 _Avoid_: event (the editor's kind for an export's row).
 
+**Nothing to prove**:
+What a check finds in an isolate, or for an action, whose part of the model asks for no proof: no property,
+invariant or assertion, as in an isolate holding only native-code actions. Ivy reports it OK; a verification reads
+it as no verdict on that isolate, never as its pass and never as an isolate the run did not reach.
+_Avoid_: empty scope, never evaluated (a requested isolate the run never entered).
+
 ### Tests
 
 **Test entry point**:

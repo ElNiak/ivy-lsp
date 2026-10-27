@@ -671,7 +671,20 @@ def test_requested_isolate_never_evaluated_journals_vacuous() -> None:
     """The scope problem is recorded rather than left silent.
 
     ``compute_verify_outcome`` says VACUOUS / empty_scope for exactly this
-    run; the journal used to emit nothing at all for the requested isolate.
+    run: no summary entry carries the requested name, so Ivy never entered it.
+    The journal used to emit nothing at all for the requested isolate.
+    """
+    summary = [{"name": "iso_a", "passed": 2, "failed": 0, "by_type": {}}]
+    assert verify_result_events(_result(summary), "iso_b") == [
+        {"status": "PASS", "isolate": "iso_a"},
+        {"status": "VACUOUS", "isolate": "iso_b", "reason": "empty_scope"},
+    ]
+
+
+def test_requested_isolate_with_nothing_to_prove_journals_no_obligations() -> None:
+    """A requested isolate listed with no check held nothing to prove (317's R7).
+
+    This shape journalled ``empty_scope`` until 317's R1 told the two apart.
     """
     summary = [
         {"name": "iso_a", "passed": 2, "failed": 0, "by_type": {}},
@@ -679,7 +692,7 @@ def test_requested_isolate_never_evaluated_journals_vacuous() -> None:
     ]
     assert verify_result_events(_result(summary), "iso_b") == [
         {"status": "PASS", "isolate": "iso_a"},
-        {"status": "VACUOUS", "isolate": "iso_b", "reason": "empty_scope"},
+        {"status": "VACUOUS", "isolate": "iso_b", "reason": "no_obligations"},
     ]
 
 
