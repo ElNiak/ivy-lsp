@@ -115,18 +115,40 @@ def write_linep(root: Path, *, unmonitored_export: bool = False) -> None:
         write_protocol_file(root, "linep", "linep_send.ivy", UNMONITORED_EXPORT_SOURCE)
 
 
+def write_pattern_catalog(
+    root: Path, catalog: str, templates: dict[str, str | bytes]
+) -> Path:
+    """Write a patterns folder: a catalog's text and the template files given.
+
+    Args:
+        root: The workspace root.
+        catalog: The text of ``pattern_catalog.yaml``.
+        templates: Each template's path under the patterns folder, with its
+            text, or its bytes for a file that is not UTF-8.
+
+    Returns:
+        The patterns folder.
+    """
+    patterns = root / "protocol-testing" / "patterns"
+    patterns.mkdir(parents=True, exist_ok=True)
+    for relative, content in templates.items():
+        path = patterns / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content)
+    (patterns / "pattern_catalog.yaml").write_text(catalog)
+    return patterns
+
+
 def write_pattern_templates(root: Path) -> None:
     """Write a pattern catalog and the templates it names.
 
     Args:
         root: The workspace root.
     """
-    patterns = root / "protocol-testing" / "patterns"
-    for relative, text in _TEMPLATES.items():
-        path = patterns / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
-    (patterns / "pattern_catalog.yaml").write_text(_CATALOG)
+    write_pattern_catalog(root, _CATALOG, dict(_TEMPLATES))
 
 
 def pattern_call(root: Path, mode: str) -> dict:

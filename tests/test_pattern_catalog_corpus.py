@@ -2,7 +2,7 @@
 
 ``protocol-testing/patterns/pattern_catalog.yaml`` names each pattern's template
 files, and scaffold loads a template only when the path the catalog gives is a file
-in that folder; otherwise every pattern answers "No templates found". The files end
+in that folder; otherwise the call is refused, naming that path. The files end
 in ``.ivy.template`` so that the indexer skips them, and the catalog must spell them
 so. Each template's header declares exactly the placeholders the template uses, and
 scaffold names, per file, the ones its call leaves unfilled. These tests read the
