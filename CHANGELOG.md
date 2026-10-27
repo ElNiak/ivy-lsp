@@ -16,6 +16,24 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- Every reading records the keyword a row's declaration is written with (`decl_keyword`: `relation`,
+  `var`, `parameter`, `instance`, `derived`, `invariant`, …), one word of a closed vocabulary
+  (`DECL_KEYWORDS`). Ivy's parser reads it on the declaration's own line wherever one parser class
+  covers several keywords (`relation`, `function`, `individual` and `var`; `object`, a bodied `isolate`
+  and `instance`; `invariant` and `conjecture`; an `around`'s two halves; `action`, `export action` and
+  `import action`), and otherwise takes its class's word; the lexer scan stores the word it scanned,
+  and the regular-expression scan its pattern's. A `relation` or `function` written with an `=` body
+  stores `derived` on every reading. The action Ivy's parser generates for a monitor's body
+  (`o_c[after5]`) stores its monitor's word and is marked synthetic, and a generated name nested
+  under its container (`defN`, `interpN`) stays synthetic. Hover writes the keyword where it wrote
+  the editor kind's word (`relation slept`, not `individual slept : bool`; `instance client`, not
+  `object client`; `parameter bot_addr : ip.addr`); an action, an export, an import and a row read as
+  its statement read as before. The outline shows the keyword as the detail of a row with none, and
+  completion writes it before the detail (`relation (X:t) : bool`) unless the detail already states
+  its declaration. A `parameter` with a default gets an individual's detail instead of a garbled one,
+  and the regular-expression scan's function keeps its parameters and reads a dotted sort whole
+  (`(X:t) : ip.addr`). `IvySymbol.from_dict` requires the field: the stored index moves to format
+  14, and a cached row without the keyword is read as a miss.
 - `ivy_manifest(mode="validate")` checks each requirement's text against its RFC section. A
   requirement's text is a copy of one passage of its section, so validate now looks for it in the
   section's text as `ivy_rfc` serves it for the manifest's `rfc:` document, with whitespace
