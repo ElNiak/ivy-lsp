@@ -59,6 +59,12 @@ leaves it in place and names it in its reply.
 _Avoid_: bare "placeholder" (it also names a non-numeric variant tag and panther_ivy's `@{service_name:ip:decimal}`
 network placeholders), "variable", "parameter" (scaffold's parameters fill placeholders; they are not placeholders).
 
+**Author file**:
+A file of a scaffolded protocol that no pattern template writes: its types, application and packet
+layers, its utilities, and its test entry. Each pattern template's `# Author writes:` section names the
+author files it includes and the names it uses from them.
+_Avoid_: stub, user file, hand-written layer.
+
 ### Running Ivy
 
 **Ivy run**:

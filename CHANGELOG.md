@@ -552,6 +552,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Added
 
+- A corpus test compiles one protocol scaffolded pattern by pattern on the UDP path.
+  `tests/test_pattern_catalog_corpus.py` scaffolds the variants file, the asymmetric entity,
+  either serdes pair and the UDP shim through `ivy_patterns`, writes them beside three author
+  files and a test entry, and runs Ivy's `ivy_to_cpp target=test build=false` on the entry: Ivy's
+  parse, type check and C++ emission, with no C++ compiler (Ivy's `udp_impl` includes Linux
+  headers). Three more tests read the corpus with Ivy's parser: each pattern template's new
+  `# Author writes:` section lists every author file the template includes, and only names the
+  template uses; the UDP shim's serdes reads the message the variants file declares, and the shim
+  includes that file; the symmetric entity reads a serdes instance the TCP shim declares. The
+  glossary gains **Author file**.
 - The session's `events.jsonl` records where a request, a call, a phase and a process
   spend their time and memory. Every row carries its writer's `pid`. A Language Server
   request writes `request_start` at dispatch and `request_end` when its response is sent
