@@ -5,7 +5,8 @@ module extracts symbol declarations using only PLY lexer tokens.  The result
 is a degraded but useful ``List[IvySymbol]`` with correct nesting for
 ``object`` and ``module`` scopes. A declaration that writes its own name with
 dots (``relation a.r``) is named by the whole name and, where Ivy's parser
-accepts the form, nested where Ivy's parser nests it. A ``var`` inside an
+accepts the form, nested where Ivy's parser nests it; a dotted ``export`` or
+``import`` (``import lower.send``) is nested by the same rule. A ``var`` inside an
 action's, a monitor's or an ``implement``'s body is a local variable and gets no
 row, as Ivy's parser gives it none.
 """
@@ -89,7 +90,7 @@ _EXPORT_KEYWORDS = {"EXPORT", "IMPORT"}
 
 # Keywords after which Ivy's parser accepts a dotted declared name (``relation a.r``):
 # the scan reads the whole name and nests the row where Ivy's parser does (see
-# ``_nest_dotted_declarations``). ``instance`` lexes as INSTANTIATE; ``instantiate``
+# ``_nest_dotted_rows``). ``instance`` lexes as INSTANTIATE; ``instantiate``
 # lexes the same but names the module it instantiates, so it keeps its first part.
 _NESTED_DOTTED_KEYWORDS = {
     "RELATION",
@@ -250,64 +251,28 @@ def _line_symbol(
     )
 
 
-def _nest_dotted_exports(
-    symbols: List[IvySymbol],
-    dotted_exports: List[Tuple[IvySymbol, Optional[IvySymbol]]],
-) -> None:
-    """Move a dotted export's row under the object or module its path names.
-
-    Tier 1 nests ``export frame.ack.handle`` under ``frame.ack`` as ``handle``
-    whenever the file declares that object, before the export or after it, so
-    this runs once the scan is done. A path to an object declared elsewhere
-    keeps the row whole at its own scope.
-
-    Args:
-        symbols: The scan's root rows, changed in place.
-        dotted_exports: Each dotted export's row with the row of the scope it
-            was added to (None at the root).
-    """
-    containers: Dict[str, IvySymbol] = {}
-
-    def index(rows: List[IvySymbol], prefix: str) -> None:
-        for row in rows:
-            path = f"{prefix}.{row.name}" if prefix else row.name
-            if row.kind == SymbolKind.Module:
-                containers.setdefault(path, row)
-            index(row.children, path)
-
-    index(symbols, "")
-    for row, parent in dotted_exports:
-        path, leaf = row.name.rsplit(".", 1)
-        target = containers.get(path)
-        if target is None:
-            continue
-        # By identity: two rows can be equal field for field.
-        siblings = parent.children if parent is not None else symbols
-        siblings[:] = [sym for sym in siblings if sym is not row]
-        row.name = leaf
-        target.children.append(row)
+# A dotted row as the scan recorded it: the row, the rows of the scopes open at it
+# (outermost first), and the innermost module row among them (None outside a module).
+_DottedRow = Tuple[IvySymbol, List[IvySymbol], Optional[IvySymbol]]
 
 
-def _nest_dotted_declarations(
-    symbols: List[IvySymbol],
-    dotted: List[Tuple[IvySymbol, List[IvySymbol], Optional[IvySymbol]]],
-) -> None:
-    """Move a dotted declaration's row where Ivy's parser puts it.
+def _nest_dotted_rows(symbols: List[IvySymbol], dotted: List[_DottedRow]) -> None:
+    """Move a dotted declaration's or export's row where Ivy's parser puts it.
 
     Ivy's parser reads ``relation a.r`` declared inside ``o`` as ``o.a.r`` when ``o``
-    declares ``a`` and as ``a.r`` otherwise, so the whole prefix is looked up from
-    the declaring scope outward to the root, against a same-file row of any kind
-    declared before the row or after it; where several rows share a path, the first
-    object, module or isolate row wins, else the first row. Found, the row nests
-    under that row by its last part. Not found, it keeps its whole name at the root,
-    or, inside a module body, whose rows Ivy's parser does not give, in the
-    innermost module's own body.
+    declares ``a`` and as ``a.r`` otherwise, and places ``import lower.send`` under
+    ``lower`` whatever the kind of ``lower``'s row (an instance's included), so the
+    whole prefix is looked up from the row's own scope outward to the root, against a
+    same-file row of any kind declared before the row or after it; where several rows
+    share a path, the first object, module or isolate row wins, else the first row.
+    Found, the row nests under that row by its last part. Not found, it keeps its
+    whole name at the root, or, inside a module body, whose rows Ivy's parser does
+    not give, in the innermost module's own body.
 
     Args:
         symbols: The scan's root rows, changed in place.
-        dotted: Each dotted declaration's row, the rows of the scopes open at it
-            (outermost first), and the innermost module row among them (None outside
-            a module).
+        dotted: Each dotted row as the scan recorded it, with its open scopes' rows
+            and its innermost module row.
     """
     by_path: Dict[str, IvySymbol] = {}
 
@@ -400,26 +365,29 @@ def fallback_scan(
     symbols: List[IvySymbol] = []
     # Stack of (IvySymbol, brace_depth_when_pushed, is_module_body) for nested scopes.
     scope_stack: List[Tuple[IvySymbol, int, bool]] = []
-    # Each dotted export's row and its scope's row, nested once the scan is done.
-    dotted_exports: List[Tuple[IvySymbol, Optional[IvySymbol]]] = []
-    # Each dotted declaration's row, its open scopes' rows and innermost module row,
-    # nested once the scan is done.
-    dotted_declarations: List[
-        Tuple[IvySymbol, List[IvySymbol], Optional[IvySymbol]]
-    ] = []
+    # Each dotted declaration's and each dotted export's row as recorded, nested once
+    # the scan is done: the declarations first, then the exports, whose prefix can
+    # name a declaration the first pass moved.
+    dotted_declarations: List[_DottedRow] = []
+    dotted_exports: List[_DottedRow] = []
     # The brace depth at each open action's, monitor's or implement's body, whose
     # ``var`` is a local variable.
     body_depths: List[int] = []
     brace_depth = 0
     i = 0
 
-    def attach(sym: IvySymbol) -> Optional[IvySymbol]:
-        """Add *sym* to the current scope and return that scope's row (None at the root)."""
+    def attach(sym: IvySymbol) -> None:
+        """Add *sym* to the current scope."""
         if scope_stack:
             scope_stack[-1][0].children.append(sym)
-            return scope_stack[-1][0]
-        symbols.append(sym)
-        return None
+        else:
+            symbols.append(sym)
+
+    def record_dotted(sym: IvySymbol, dotted: List[_DottedRow]) -> None:
+        """Record *sym* with its open scopes' rows and innermost module row."""
+        modules = [row for row, _, is_module in scope_stack if is_module]
+        scopes = [row for row, _, _ in scope_stack]
+        dotted.append((sym, scopes, modules[-1] if modules else None))
 
     while i < len(tokens):
         tok = tokens[i]
@@ -462,9 +430,10 @@ def fallback_scan(
         # -- EXPORT / IMPORT: the rows Tier 1 gives ----------------------
         # ``export action f(...)`` declares ``f`` as ``action f(...)`` does (a
         # Method row on the action's line) and exports it (an Event row named
-        # ``f``); ``export a.b.c`` gives one Event row named by its whole path.
+        # ``f``); ``export a.b.c`` gives one Event row, nested once the scan is
+        # done as a dotted declaration is (see ``_nest_dotted_rows``).
         # A dotted ``export action a.b(...)``, which Ivy's parser rejects, names
-        # its Method row by the whole name too, at its own scope.
+        # its Method row by the whole name, at its own scope.
         # An Event row sits on the line of the name it exports, so a two-line
         # ``export`` / ``action f`` puts both rows on the action's line, as Ivy's
         # parser does, and its detail is the line its statement starts on.
@@ -495,9 +464,9 @@ def fallback_scan(
                 tokens[j].lineno,
                 detail_line=tok.lineno,
             )
-            parent = attach(event)
+            attach(event)
             if "." in exported:
-                dotted_exports.append((event, parent))
+                record_dotted(event, dotted_exports)
             if declares and _opens_statement_body(tokens, after):
                 body_depths.append(brace_depth)
             i = after
@@ -589,14 +558,7 @@ def fallback_scan(
             )
             attach(sym)
             if tok.type in _NESTED_DOTTED_KEYWORDS and "." in name:
-                modules = [row for row, _, is_module in scope_stack if is_module]
-                dotted_declarations.append(
-                    (
-                        sym,
-                        [row for row, _, _ in scope_stack],
-                        modules[-1] if modules else None,
-                    )
-                )
+                record_dotted(sym, dotted_declarations)
             if tok.type in _STATEMENT_BODY_KEYWORDS and _opens_statement_body(
                 tokens, i
             ):
@@ -612,7 +574,7 @@ def fallback_scan(
         i += 1
 
     if dotted_declarations:
-        _nest_dotted_declarations(symbols, dotted_declarations)
+        _nest_dotted_rows(symbols, dotted_declarations)
     if dotted_exports:
-        _nest_dotted_exports(symbols, dotted_exports)
+        _nest_dotted_rows(symbols, dotted_exports)
     return symbols, error_info

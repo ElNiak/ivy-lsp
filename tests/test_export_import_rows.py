@@ -6,7 +6,8 @@ the export's or import's ``Event`` row, both named by the action and both on its
 line. The lexer scan (Tier 2) gave one ``Event`` row named ``action`` and no ``Method`` row,
 and named a dotted ``export frame.ack.handle`` by its first part; the regex tier (Tier 3)
 gave no export or import row at all. Both now give Tier 1's rows: Tier 2 names and nests
-them as Tier 1 does, and Tier 3 keeps every row a root, as it keeps every other. Hover reads
+them as Tier 1 does, a dotted one under the same-file row its prefix names, an instance's
+included, and Tier 3 keeps every row a root, as it keeps every other. Hover reads
 an ``Event`` row as its statement on every tier, and a lexer-scan action row, whose detail
 is its source line, as Tier 1's action row reads.
 """
@@ -75,6 +76,10 @@ FORMS = {
         "export other.thing",
         [("other.thing", E)],
     ),
+    "a dotted import and export of a same-file instance": (
+        "instance lower : m\nimport lower.send\nexport lower.recv",
+        [("lower.send", E), ("lower.recv", E)],
+    ),
 }
 
 # What an Event row's hover reads, by tier where the tiers differ: Tier 1 qualifies a
@@ -99,6 +104,10 @@ EVENT_HOVER = {
     },
     "a dotted export of an object declared elsewhere": {
         "other.thing": "export other.thing"
+    },
+    "a dotted import and export of a same-file instance": {
+        "lower.send": "import lower.send",
+        "lower.recv": "export lower.recv",
     },
 }
 
@@ -134,6 +143,20 @@ def _rows(symbols):
         for name, sym in _walk(symbols)
         if sym.kind in (M, E)
     )
+
+
+def _nesting(symbols, parents=()):
+    """The action and export rows, as sorted ``(parent chain, name, kind, line)``.
+
+    ``_rows``' qualified names read a whole ``lower.send`` at the root and a ``send``
+    under ``lower`` alike; this tells them apart.
+    """
+    found = []
+    for sym in symbols:
+        if sym.kind in (M, E):
+            found.append((parents, sym.name, sym.kind, sym.range[0]))
+        found.extend(_nesting(sym.children, parents + (sym.name,)))
+    return sorted(found)
 
 
 def _sig(sym):
@@ -192,6 +215,11 @@ class TestTier2GivesTier1sRows:
     def test_tier_2_rows_equal_tier_1s(self, form):
         source = _source(FORMS[form][0])
         assert _rows(_lower(source, 2)) == _rows(_tier1(source))
+
+    @pytest.mark.parametrize("form", list(FORMS), ids=list(FORMS))
+    def test_tier_2_nests_every_row_under_tier_1s_parents(self, form):
+        source = _source(FORMS[form][0])
+        assert _nesting(_lower(source, 2)) == _nesting(_tier1(source))
 
     @pytest.mark.parametrize("form", list(FORMS), ids=list(FORMS))
     def test_no_tier_2_row_is_named_action(self, form):

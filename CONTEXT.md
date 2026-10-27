@@ -36,6 +36,13 @@ then the prefix resolved as a reference, then its own (`o.a.r` where the enclosi
 `a`, else `a.r`).
 _Avoid_: full name; dotted name (a name written with dots).
 
+**Instance**:
+An `instance x : m(…)` declaration: an object `x` holding a copy of module `m`'s members. Ivy
+expands it only where it can read `m` through the file's includes; a reading that cannot gives `x`
+alone, with none of `m`'s members.
+_Avoid_: instantiation (`instantiate m` places `m`'s members in the enclosing scope and declares no
+object).
+
 **Local variable**:
 A `var` declared inside an action's, a monitor's or an `implement`'s body; it lives for one call and
 declares nothing in the model, so no reading gives it a row.

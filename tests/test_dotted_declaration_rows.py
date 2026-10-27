@@ -15,9 +15,15 @@ name at its own scope, as the regular-expression scan (Tier 3) does. ``instantia
 and ``interpret``, whose word after the keyword is no declared name, keep reading
 their first part.
 
-Each test compares the dotted declaration's own row, by the names of its parent chain
-and its own name, never the file's whole tree: the readers differ on other rows (a
-schema's body, an instance's members).
+A dotted ``export`` or ``import`` (``import lower.send``) gives an ``Event`` row that
+Ivy's parser places by the same lookup, whatever the kind of the row its prefix names:
+an object's, an instance's, an isolate's. The lexer scan nested one only under an object
+or module row found from the root; it now places it by that lookup too, once the dotted
+declarations are in place.
+
+Each test compares the dotted declaration's or export's own row, by the names of its
+parent chain and its own name, never the file's whole tree: the readers differ on other
+rows (a schema's body, an instance's members).
 """
 
 import pytest
@@ -184,6 +190,72 @@ FIRST_PART_KEPT = {
     "interpret": ("interpret a.u -> bv[8]", "interpret a.u", ("a",)),
 }
 
+INSTANCE_EXPORTS = "instance lower : m\nimport lower.send\nexport lower.recv"
+
+# Dotted exports and imports Ivy's parser reads: (source, the statement's text, its Event
+# row's path). ``m`` is declared nowhere, so Ivy's parser does not expand ``lower``.
+DOTTED_EXPORTS = {
+    "an import under an instance": (
+        INSTANCE_EXPORTS,
+        "import lower.send",
+        ("lower", "send"),
+    ),
+    "an export under an instance": (
+        INSTANCE_EXPORTS,
+        "export lower.recv",
+        ("lower", "recv"),
+    ),
+    "an export under an instance of a same-file module": (
+        "module m = {\n    action send(x:t)\n}\ninstance lower : m\nexport lower.send",
+        "export lower.send",
+        ("lower", "send"),
+    ),
+    "an export under an isolate": (
+        "isolate iso = {\n    action b(x:t) = {}\n}\nexport iso.b",
+        "export iso.b",
+        ("iso", "b"),
+    ),
+    "inside an object, the prefix declared at the root": (
+        "object a = {}\nobject o = {\n    export a.b\n}",
+        "export a.b",
+        ("a", "b"),
+    ),
+    "inside an object that declares the prefix": (
+        "object o = {\n    object a = {}\n    export a.b\n}",
+        "export a.b",
+        ("o", "a", "b"),
+    ),
+    "inside an object, no prefix declared": (
+        "object o = {\n    export a.b\n}",
+        "export a.b",
+        ("a.b",),
+    ),
+    "under an instance a dotted declaration moved out of an object": (
+        "object a = {}\nobject o = {\n    instance a.b : m\n}\nexport a.b.send",
+        "export a.b.send",
+        ("a", "b", "send"),
+    ),
+    "an object wins over a type of one name": (
+        "type a\nobject a = {}\nexport a.b",
+        "export a.b",
+        ("a", "b"),
+    ),
+}
+
+# Dotted exports in a module body, where Ivy's parser gives no row: the lexer scan's own.
+DOTTED_EXPORTS_IN_MODULE_BODIES = {
+    "no prefix declared": (
+        "module m = {\n    export a.b\n}",
+        "export a.b",
+        ("m", "a.b"),
+    ),
+    "inside an object in the module, no prefix declared": (
+        "module m = {\n    object o = {\n        export a.b\n    }\n}",
+        "export a.b",
+        ("m", "a.b"),
+    ),
+}
+
 
 def _source(body):
     return HEAD + body + "\n"
@@ -325,6 +397,46 @@ class TestTheLexerScanKeepsARejectedFormWhole:
         rows = _lower(source, 2)
         assert _paths_on(rows, line, M) == [("a.b",)]
         assert _paths_on(rows, line, E) == [("a", "b")]
+
+
+class TestADottedExportIsPlacedByTheSameLookup:
+    """A dotted export's or import's Event row nests where Ivy's parser nests it."""
+
+    @pytest.mark.parametrize("form", sorted(DOTTED_EXPORTS))
+    def test_ivys_parser_places_the_row(self, form):
+        body, text, path = DOTTED_EXPORTS[form]
+        source = _source(body)
+        assert _paths_on(_tier1(source), _line(source, text), E) == [path]
+
+    @pytest.mark.parametrize("form", sorted(DOTTED_EXPORTS))
+    def test_the_row_is_ivys_parsers(self, form):
+        body, text, path = DOTTED_EXPORTS[form]
+        source = _source(body)
+        line = _line(source, text)
+        assert _paths_on(_lower(source, 2), line, E) == _paths_on(
+            _tier1(source), line, E
+        )
+        assert _paths_on(_lower(source, 2), line, E) == [path]
+
+    @pytest.mark.parametrize("form", sorted(DOTTED_EXPORTS_IN_MODULE_BODIES))
+    def test_ivys_parser_gives_no_row_in_a_module_body(self, form):
+        body, text, _ = DOTTED_EXPORTS_IN_MODULE_BODIES[form]
+        source = _source(body)
+        assert _paths_on(_tier1(source), _line(source, text), E) == []
+
+    @pytest.mark.parametrize("form", sorted(DOTTED_EXPORTS_IN_MODULE_BODIES))
+    def test_in_a_module_body(self, form):
+        body, text, path = DOTTED_EXPORTS_IN_MODULE_BODIES[form]
+        source = _source(body)
+        assert _paths_on(_lower(source, 2), _line(source, text), E) == [path]
+
+    @pytest.mark.parametrize("tier", [1, 2])
+    def test_the_instance_row_holding_it_stays_a_variable(self, tier):
+        source = _source(INSTANCE_EXPORTS)
+        rows = _tier1(source) if tier == 1 else _lower(source, 2)
+        parent = _parent_of(rows, _line(source, "import lower.send"))
+        assert parent is not None
+        assert (parent.name, parent.kind) == ("lower", SymbolKind.Variable)
 
 
 class TestUnchanged:
