@@ -317,13 +317,14 @@ section.
 _Avoid_: section number (the id that names a section, not the section), heading (the line that opens a section).
 
 **RFC tag**:
-A bracket label on a line of an `.ivy` file that names one requirement by its document id and section, such
-as `[rfc9000:4.1]`, `[rfc4271:4.2:hold_timer_calc]` or `[minip1:2.1]`: the document id is lowercase letters
-then digits, and the section starts with a digit. Each label of a bracket is read alone, from its text, never
-from a manifest. A coverage count credits a requirement only through an RFC tag that names it exactly; one
-that names no requirement of a requirements manifest of its protocol is still an RFC tag, and coverage warns
-about it. On an assertion, an RFC tag claims that the assertion checks that requirement; an assertion that
-only relates to a requirement carries none.
+A bracket label on a line of an `.ivy` file that names one requirement by its document id and section, such as
+`[rfc9000:4.1]`, `[rfc4271:4.2:hold_timer_calc]`, `[minip1:2.1]` or `[rfc9002:A.1]`: the document id is
+lowercase letters then digits, and the section is an RFC section's number, a numbered section such as 4.1 or
+an appendix such as A or A.1, which named parts may follow. Each label of a bracket is read alone, from its
+text, never from a manifest. A coverage count credits a requirement only through an RFC tag that names it
+exactly; one that names no requirement of a requirements manifest of its protocol is still an RFC tag, and
+coverage warns about it. On an assertion, an RFC tag claims that the assertion checks that requirement; an
+assertion that only relates to a requirement carries none.
 _Avoid_: bracket tag (any bracket label, local ones included), annotation (a line carrying RFC tags), bare
 tag (a bare number is never an RFC tag).
 
