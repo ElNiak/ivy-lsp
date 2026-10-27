@@ -839,6 +839,24 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_verify` reads an isolate Ivy finds nothing to prove in as such. Ivy can enter an isolate
+  (it prints the isolate's `Isolate X:` header) and find no property, invariant or assertion in
+  it, as in bgp's five `*_serdes.iso` isolates of native-code serializers. A run on one read
+  VACUOUS `empty_scope`, "never evaluated", so bgp's collision test fanned out answered VACUOUS,
+  `success` false, though 61 checks were discharged and none refuted. Now a run on such an
+  isolate reads VACUOUS `no_obligations`, `isolate 'X' holds nothing to prove: Ivy checked it and
+  found no property, invariant or assertion` (a per-action run: `action A of isolate I: Ivy found
+  nothing to prove for this action`), with its name under `outcome.evidence.witness.no_obligations`,
+  and journals a VACUOUS `no_obligations` row under it; `empty_scope` stays for a name Ivy never
+  entered (an `extract`, a misspelt name). A whole-file run names its zero-check entries under the
+  same key, never in `evidence.unevaluated`. Both fan-outs pass over such a unit: the fold is PASS
+  over the units that discharged checks and VACUOUS `no_obligations` only when every unit is
+  empty (a refutation, an error, a timeout and a skipped tail still outrank it), names the units in
+  the witness and in one clause closing its detail, `N isolate(s) held nothing to prove: a, b`
+  (`action(s)` in the per-action fold), leaves them out of `error_summary`, and journals no row
+  for such a sub-run, whose warning names it. `ivy_lsp/mcp/outcome.py` gains
+  `WITNESS_NO_OBLIGATIONS` and `nothing_to_prove_clause`; its hash and the plugin's vendored copy
+  move with it. `CONTEXT.md` gains **Nothing to prove** under "Running Ivy".
 - The structural lint reads a declaration's name written with dots whole. `relation a.r` was
   read as `a`, so it was reported `'a' is never initialized` even when `after init` assigned
   `a.r`, and `relation a.r` beside `relation a.s` (or beside `type a`) was reported as a
