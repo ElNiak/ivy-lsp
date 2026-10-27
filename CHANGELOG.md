@@ -858,6 +858,18 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A scope recompute leaves exactly the test scopes it produced. A Language Server kept every test
+  scope it had ever registered, so a deleted test, a test entry point or verification harness whose
+  exports were removed, and a file the test's includes no longer reach in the include graph kept
+  their scope, and a file kept naming its old test, until a Re-index or a restart: the editor's
+  active test, `ivy/listTests`, the deep index's file list and `ivy_analysis(mode="scope")` could
+  name a deleted file. Each recompute now builds its scope table and file-to-tests map first and
+  swaps both in one hold of the requirement graph's lock, clearing the cached answers of every scope
+  that came, went or changed; recomputes run one at a time, so the last to swap is the last to have
+  read the files. A live re-index now replaces a file's include edges with the ones its text names,
+  so a removed `include` line no longer keeps its edge, and its place in the test's scope, until the
+  included file is deleted. While its file has no test scope the active test reads none, and it is
+  active again once the scope returns.
 - `ivy_verify` reads an isolate Ivy finds nothing to prove in as such. Ivy can enter an isolate
   (it prints the isolate's `Isolate X:` header) and find no property, invariant or assertion in
   it, as in bgp's five `*_serdes.iso` isolates of native-code serializers. A run on one read
