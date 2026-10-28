@@ -186,7 +186,17 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
 
         This is a case-insensitive SUBSTRING match, in corpus order. It does
         not rank, stem, tokenise or correct spelling -- "holdtimer" will not
-        find "hold timer". Search for a phrase that would literally appear.
+        find "hold timer". Search for a word or name that would literally
+        appear.
+
+        formula_text has two forms. Where the lexer scan read a file, it is
+        the statement as written. Wherever Ivy's parser read it -- a Language
+        Server's test entry points and verification harnesses, every file a
+        stored index or this MCP process's own build could parse -- it is
+        Ivy's printed form: `src = x` reads `=('fml:src', 'x')`. A name
+        matches both; a formula with an operator or arguments may miss. The
+        printed form is not Ivy source: read the file at the record's
+        file:line before reusing it.
 
         Not to be confused with ivy_rfc(mode="search"), which searches
         published RFC documents on the IETF Datatracker. This one never

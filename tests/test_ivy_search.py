@@ -12,6 +12,8 @@ if str(IVY_ROOT) not in sys.path:
 
 from ivy_lsp.core.analysis.requirement_graph import RequirementGraph, RequirementNode
 from ivy_lsp.core.semantic.nodes import RfcRequirement
+from ivy_lsp.mcp.context import ToolContext
+from ivy_lsp.mcp.server import create_mcp_app
 from ivy_lsp.mcp.tools.search import build_corpus, lexical_search, register_search_tools
 
 RECORDS = [
@@ -413,3 +415,43 @@ async def test_a_query_is_matched_literally_with_no_fuzzy_fallback():
     assert (await tool_fn(q="holdtimer"))["count"] == 0
     assert (await tool_fn(q="timer hold"))["count"] == 0
     assert (await tool_fn(q="hold time"))["count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# The description: which records carry Ivy's printed form
+# ---------------------------------------------------------------------------
+
+
+async def _registered_description() -> str:
+    """Return ivy_search's registered description, one space per whitespace run.
+
+    The text is read as the MCP app registers it (dedented); its line breaks
+    are the docstring's wrapping, not part of what it says.
+    """
+    app = create_mcp_app(ToolContext(root="/tmp/test-ivy-search-description"))
+    tools = {t.name: t for t in await app.list_tools()}
+    return " ".join(tools["ivy_search"].description.split())
+
+
+@pytest.mark.mcp
+async def test_the_description_says_a_record_ivys_parser_read_holds_its_printed_form():
+    """A record Ivy's parser read holds Ivy's printed formula, not the source.
+
+    The printer quotes names and numerals and writes a comparison as a
+    prefix call, so a query written as Ivy source can miss such a record,
+    and a result cannot be pasted back as Ivy. The description shows one
+    printed formula and says it is not Ivy source.
+    """
+    description = await _registered_description()
+
+    assert "`src = x` reads `=('fml:src', 'x')`" in description
+    assert "The printed form is not Ivy source" in description
+
+
+@pytest.mark.mcp
+async def test_the_description_asks_for_a_word_or_name_rather_than_a_phrase():
+    """A name matches both forms of formula text; a phrase of Ivy may not."""
+    description = await _registered_description()
+
+    assert "Search for a word or name that would literally appear." in description
+    assert "Search for a phrase that would literally appear." not in description
