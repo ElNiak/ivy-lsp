@@ -897,6 +897,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A Language Server's requirement-graph readers no longer read the graph's tables while the deep
+  index rewrites them. The coverage hints, completion, the code lens, the requirement diagnostics,
+  `ivy_search`'s corpus, `ivy_coverage`'s extraction tiers and gaps, the property details and the
+  `ivy/modelReady` counts read the tables with no lock while a re-index replaced a file's rows, so a
+  reader could miss that file's rows or raise `RuntimeError: dictionary changed size during
+  iteration`. Each now reads one copy of the graph per call and takes every table and edge from it;
+  the copy hands out each node's edges as a list of its own. The monitor code lens's scoped counts
+  read under the graph's lock. `ivy/verify` computes the document's diagnostics on a worker thread,
+  as published diagnostics are, so their wait for a writer never holds the event loop. The graph's
+  `outgoing` and `incoming` properties, which handed out its live adjacency maps, are gone.
 - `ivy_quality`'s gate and `ivy_diagnostics` read FAIL when their check finds a failure, where all
   three read PASS. A gate with a check that did not pass reads FAIL `gate_failed`, its evidence kind
   `checks` counting the checks run, passed and failed and its detail naming the failed checks; an
