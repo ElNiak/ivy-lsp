@@ -7,6 +7,7 @@ relationships.
 
 from __future__ import annotations
 
+import threading
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Literal, Optional, Set, Tuple
@@ -239,17 +240,55 @@ class IncludeGraph:
 
     Tracks both forward (``includes``) and reverse (``included_by``)
     edges and supports cycle-safe transitive traversal.
+
+    Readers walk the per-file sets with no lock, so no writer ever changes a
+    set a reader may hold: it puts a new set in its place, and a walk meets
+    the old set or the new one. The writers hold a lock of their own, which
+    no reader takes and no writer holds while calling outside this class, so
+    two writers on one file never lose each other's edge. A file whose set
+    empties has no entry, as in a graph built fresh.
     """
 
     def __init__(self) -> None:
         """Initialize empty forward and reverse include mappings."""
-        self._includes: Dict[str, Set[str]] = defaultdict(set)
-        self._included_by: Dict[str, Set[str]] = defaultdict(set)
+        self._includes: Dict[str, Set[str]] = {}
+        self._included_by: Dict[str, Set[str]] = {}
+        self._write_lock = threading.Lock()
+
+    @staticmethod
+    def _replace_set(
+        table: Dict[str, Set[str]], key: str, member: str, *, present: bool
+    ) -> None:
+        """Put a new set under *key*, with *member* added or discarded.
+
+        The set a reader may hold is never changed. A set already as wanted
+        stays in place, and a set that would be empty takes its key with it.
+        Called only with the writers' lock held.
+
+        Args:
+            table: The forward or the reverse mapping.
+            key: The file whose set changes.
+            member: The file added to that set or discarded from it.
+            present: True to add *member*, False to discard it.
+        """
+        old = table.get(key)
+        if present:
+            if old is None or member not in old:
+                table[key] = (old or set()) | {member}
+            return
+        if old is None or member not in old:
+            return
+        kept = old - {member}
+        if kept:
+            table[key] = kept
+        else:
+            table.pop(key, None)
 
     def add_edge(self, from_file: str, to_file: str) -> None:
         """Record that *from_file* includes *to_file*."""
-        self._includes[from_file].add(to_file)
-        self._included_by[to_file].add(from_file)
+        with self._write_lock:
+            self._replace_set(self._includes, from_file, to_file, present=True)
+            self._replace_set(self._included_by, to_file, from_file, present=True)
 
     def replace_includes(self, from_file: str, to_files: Iterable[str]) -> None:
         """Make *from_file*'s outgoing edges exactly *to_files*.
@@ -264,20 +303,17 @@ class IncludeGraph:
             to_files: The files its includes now resolve to.
         """
         new = set(to_files)
-        old = self._includes.get(from_file, set())
-        for target in old - new:
-            kept = set(self._included_by.get(target, set()))
-            kept.discard(from_file)
-            self._included_by[target] = kept
-        for target in new - old:
-            grown = set(self._included_by.get(target, set()))
-            grown.add(from_file)
-            self._included_by[target] = grown
-        if new:
-            self._includes[from_file] = new
-        else:
-            # A file that includes nothing has no entry, as in a fresh graph.
-            self._includes.pop(from_file, None)
+        with self._write_lock:
+            old = self._includes.get(from_file, set())
+            for target in old - new:
+                self._replace_set(self._included_by, target, from_file, present=False)
+            for target in new - old:
+                self._replace_set(self._included_by, target, from_file, present=True)
+            if new:
+                self._includes[from_file] = new
+            else:
+                # A file that includes nothing has no entry, as in a fresh graph.
+                self._includes.pop(from_file, None)
 
     def remove_file(self, f: str) -> None:
         """Drop every edge from or to *f*, a file gone from disk.
@@ -285,10 +321,11 @@ class IncludeGraph:
         A gone file includes nothing, and an include of it resolves to nothing
         until it is back, so neither side keeps an edge.
         """
-        for target in self._includes.pop(f, set()):
-            self._included_by.get(target, set()).discard(f)
-        for source in self._included_by.pop(f, set()):
-            self._includes.get(source, set()).discard(f)
+        with self._write_lock:
+            for target in self._includes.pop(f, set()):
+                self._replace_set(self._included_by, target, f, present=False)
+            for source in self._included_by.pop(f, set()):
+                self._replace_set(self._includes, source, f, present=False)
 
     def get_included_by(self, f: str) -> Set[str]:
         """Files that directly include *f*."""
