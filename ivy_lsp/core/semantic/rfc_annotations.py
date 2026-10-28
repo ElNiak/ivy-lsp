@@ -766,9 +766,9 @@ def credit_exact_ids(
 def no_requirement_tags_warning(tags: list[str], protocol: str) -> str:
     """Build the one warning for the RFC tags read on a protocol with no requirement.
 
-    It stands in for each tag's :func:`coarse_or_unresolvable_warning`: none of
-    the protocol's requirements manifests lists a requirement, so every tag
-    names none. Every tag site is counted, and each tag's document -- the part
+    It stands in for the tags' :func:`coarse_and_unresolvable_tag_warnings`:
+    none of the protocol's requirements manifests lists a requirement, so every
+    tag names none. Every tag site is counted, and each tag's document -- the part
     before its first ``:``, which ``_RFC_TAG_RE`` guarantees -- is named once,
     sorted, so the text does not depend on the order a model returns its tags in.
 
@@ -790,34 +790,81 @@ def no_requirement_tags_warning(tags: list[str], protocol: str) -> str:
     )
 
 
-def coarse_or_unresolvable_warning(tag: str, expanded: set[str]) -> str:
-    """Build the coarse-tag / unresolvable-tag warning for a non-exact ``tag``.
+def coarse_and_unresolvable_tag_warnings(
+    tags: Iterable[str], manifest_keys: set[str], credited: set[str]
+) -> List[str]:
+    """Build one warning per distinct coarse or unresolvable tag of a reading.
 
-    Two distinct, deliberately differently-worded messages -- callers
-    already know ``tag`` is not an exact match (see ``exact_manifest_id``);
-    ``expanded`` is the full prefix/section-expansion result from
-    ``normalize_tag_to_manifest_ids`` for the same tag:
+    Callers already know no tag in *tags* is an exact match (see
+    ``exact_manifest_id``). Two distinct, deliberately differently-worded
+    messages follow from ``normalize_tag_to_manifest_ids``:
 
-    - ``expanded`` non-empty: a "coarse tag" warning naming every entry it
-      resolves to, none of which it credits.
-    - ``expanded`` empty: a distinctly-worded "unresolvable tag" warning --
-      this tag matches nothing at all, exact or by prefix, which is a
+    - a tag that reaches requirements by prefix expansion gets a "coarse tag"
+      warning naming every entry it resolves to, none of which it credits;
+    - a tag that reaches none gets a distinctly-worded "unresolvable tag"
+      warning -- it matches nothing at all, exact or by prefix, which is a
       different defect than being merely imprecise.
+
+    Each distinct tag gets one warning, naming how many sites carry it, and
+    the warnings are sorted by tag, so the same files give the same warnings
+    whatever order the model returns their tags in. A coarse tag's warning
+    tells the entries no tag in the reading credits from those an exact tag
+    elsewhere in the reading credits, and when it reaches only credited
+    entries it says the tag adds no coverage.
 
     Shared by ``compute_coverage()`` here and by the exact-match counting
     in ``mcp/tools/traceability.py`` (stats and matrix modes) so the
     wording -- and the matching logic behind it -- is defined once.
+
+    Args:
+        tags: The reading's tags that credit nothing, one entry per tag site.
+        manifest_keys: Manifest requirement ids, for prefix expansion.
+        credited: The ids the same reading credits as covered, after the
+            trivial-witness demotion, so a warning never calls credited an
+            id the reading counts as uncovered.
+
+    Returns:
+        One warning per distinct tag, sorted by tag.
     """
-    if expanded:
+    sites: Dict[str, int] = {}
+    for tag in tags:
+        sites[tag] = sites.get(tag, 0) + 1
+    return [
+        _tag_warning(
+            tag, count, normalize_tag_to_manifest_ids(tag, manifest_keys), credited
+        )
+        for tag, count in sorted(sites.items())
+    ]
+
+
+def _tag_warning(tag: str, sites: int, expanded: set[str], credited: set[str]) -> str:
+    """Word one tag's warning for :func:`coarse_and_unresolvable_tag_warnings`."""
+    head = f"[{tag}] ({sites} {'site' if sites == 1 else 'sites'})"
+    if not expanded:
         return (
-            f"Coarse tag [{tag}] is not an exact requirement ID; it only "
-            f"resolves via prefix expansion to {len(expanded)} "
-            "requirement(s), none credited as covered: "
-            f"{sorted(expanded)}. Use an exact tag per requirement."
+            f"Unresolvable tag {head} does not match any requirement in the "
+            "manifest, exactly or by prefix."
+        )
+    lead = (
+        f"Coarse tag {head} is not an exact requirement ID; it only resolves "
+        f"via prefix expansion to {len(expanded)} requirement(s), "
+    )
+    elsewhere = sorted(expanded & credited)
+    nowhere = sorted(expanded - credited)
+    if not elsewhere:
+        return (
+            f"{lead}none credited as covered: {nowhere}. Use an exact tag per "
+            "requirement."
+        )
+    if not nowhere:
+        return (
+            f"{lead}each already credited by an exact tag elsewhere in this "
+            f"reading: {elsewhere}. This tag adds no coverage."
         )
     return (
-        f"Unresolvable tag [{tag}] does not match any "
-        "requirement in the manifest, exactly or by prefix."
+        f"{lead}none credited by this tag. Credited by no tag in this reading: "
+        f"{nowhere}; credited by an exact tag elsewhere in this reading: "
+        f"{elsewhere}. Use an exact tag per requirement."
     )
 
 
@@ -835,10 +882,11 @@ def compute_coverage(
     entries -- counts as covering none of them; it produces a "coarse tag"
     warning naming those entries instead. A tag that resolves to nothing at
     all, exact or prefix, produces a distinctly worded "unresolvable tag"
-    warning. This mirrors -- but is deliberately stricter than --
-    ``normalize_tag_to_manifest_ids``, which orphan detection
-    (``is_tag_covered``) uses to ask "does this tag resolve to anything at
-    all".
+    warning. Each distinct such tag gets one warning, naming its sites
+    (:func:`coarse_and_unresolvable_tag_warnings`). This mirrors -- but is
+    deliberately stricter than -- ``normalize_tag_to_manifest_ids``, which
+    orphan detection (``is_tag_covered``) uses to ask "does this tag resolve
+    to anything at all".
     """
     manifest_keys = set(requirements.keys())
 
@@ -856,15 +904,17 @@ def compute_coverage(
     # credit, to say why. A tag reaching several requirements by prefix
     # expansion is a distinct defect from one matching nothing at all, and both
     # are worth telling the author about even though neither earns coverage.
-    warnings: List[str] = []
     prefix_only_ids: set[str] = set()
+    non_exact_tags: List[str] = []
     for ann in annotations:
         for tag in ann.tags:
             if exact_manifest_id(tag, manifest_keys) is not None:
                 continue
-            expanded = normalize_tag_to_manifest_ids(tag, manifest_keys)
-            prefix_only_ids.update(expanded)
-            warnings.append(coarse_or_unresolvable_warning(tag, expanded))
+            prefix_only_ids.update(normalize_tag_to_manifest_ids(tag, manifest_keys))
+            non_exact_tags.append(tag)
+    warnings = coarse_and_unresolvable_tag_warnings(
+        non_exact_tags, manifest_keys, covered_ids
+    )
 
     prefix_only_ids -= covered_ids
     total = len(requirements)

@@ -697,9 +697,9 @@ class TestSectionTagReachesItsNamedEntries:
         assert data["covered"] == 1  # only rfc9000:8.1, exact
         warnings = data.get("warnings", [])
         assert (
-            "Coarse tag [rfc9000:4.6] is not an exact requirement ID; it only "
-            "resolves via prefix expansion to 2 requirement(s), none credited "
-            f"as covered: {self.NAMED}. Use an exact tag per requirement."
+            "Coarse tag [rfc9000:4.6] (1 site) is not an exact requirement ID; it "
+            "only resolves via prefix expansion to 2 requirement(s), none "
+            f"credited as covered: {self.NAMED}. Use an exact tag per requirement."
         ) in warnings
         assert not any(w.startswith("Unresolvable tag") for w in warnings)
 
@@ -713,7 +713,8 @@ class TestSectionTagReachesItsNamedEntries:
 
         assert data["total_requirements"] == 3
         assert data["covered"] == 1
-        assert data["coarse_matches"] == 2
+        # One tag site credits nothing, though it reaches two entries.
+        assert data["coarse_matches"] == 1
         by_id = {row["id"]: row for row in data["matrix"]}
         for rid in self.NAMED:
             assert by_id[rid]["covered"] is False
@@ -1333,8 +1334,8 @@ _CANNOT_BE_COMPUTED = (
     "Coverage cannot be computed."
 )
 _UNRESOLVABLE_DEMO_TAG = (
-    "Unresolvable tag [demo1:1.1] does not match any requirement in the "
-    "manifest, exactly or by prefix."
+    "Unresolvable tag [demo1:1.1] (1 site) does not match any requirement in "
+    "the manifest, exactly or by prefix."
 )
 _ONE_DEMO_SITE = (
     "1 RFC tag site (demo1) names no requirement of demo: no requirements "
@@ -1671,8 +1672,7 @@ class TestAProtocolWithNoRequirementGetsOneTagWarning:
             == 1
         ), warnings
         assert not any(w.startswith("Unresolvable tag") for w in warnings), warnings
-        if mode == "stats":
-            assert data["coarse_matches"] == 2
+        assert data["coarse_matches"] == 2
 
     @pytest.mark.asyncio
     async def test_a_tag_at_two_sites_counts_twice(self, tmp_path):
@@ -1740,8 +1740,8 @@ class TestAProtocolWithNoRequirementGetsOneTagWarning:
 
         warnings = data.get("warnings", [])
         assert (
-            "Unresolvable tag [other9:1.1] does not match any requirement in the "
-            "manifest, exactly or by prefix."
+            "Unresolvable tag [other9:1.1] (1 site) does not match any requirement "
+            "in the manifest, exactly or by prefix."
         ) in warnings
         assert not any("RFC tag site" in w for w in warnings)
 

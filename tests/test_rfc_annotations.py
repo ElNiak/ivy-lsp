@@ -235,10 +235,11 @@ class TestAnAppendixTagReachesCoverage:
 
         assert (stats.total, stats.covered) == (4, 1)
         assert stats.warnings == [
-            "Coarse tag [rfc9002:A] is not an exact requirement ID; it only "
-            "resolves via prefix expansion to 2 requirement(s), none credited "
-            "as covered: ['rfc9002:A.1', 'rfc9002:A.10']. Use an exact tag "
-            "per requirement."
+            "Coarse tag [rfc9002:A] (1 site) is not an exact requirement ID; it "
+            "only resolves via prefix expansion to 2 requirement(s), none "
+            "credited by this tag. Credited by no tag in this reading: "
+            "['rfc9002:A.10']; credited by an exact tag elsewhere in this "
+            "reading: ['rfc9002:A.1']. Use an exact tag per requirement."
         ]
         assert stats.reached_only_via_prefix == 1
 

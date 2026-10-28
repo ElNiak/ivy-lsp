@@ -88,8 +88,15 @@ class TestCoarseTagWarnsAndDoesNotCover:
 
         assert stats.covered == 1  # only rfc4271:5.1, via the exact tag
         assert stats.total == 2
-        # The coarse tag warning still fires for [rfc4271:5].
-        assert any(w.startswith("Coarse tag [rfc4271:5]") for w in stats.warnings)
+        # The coarse tag warning still fires for [rfc4271:5], and tells the
+        # requirement the exact tag credits from the one no tag credits.
+        assert stats.warnings == [
+            "Coarse tag [rfc4271:5] (1 site) is not an exact requirement ID; it "
+            "only resolves via prefix expansion to 2 requirement(s), none "
+            "credited by this tag. Credited by no tag in this reading: "
+            "['rfc4271:5.2']; credited by an exact tag elsewhere in this "
+            "reading: ['rfc4271:5.1']. Use an exact tag per requirement."
+        ]
         # rfc4271:5.2 is the only requirement that lost prefix-credit.
         assert stats.reached_only_via_prefix == 1
 
@@ -107,10 +114,10 @@ class TestSectionTagWhoseEntriesCarryNames:
         assert stats.covered == 0
         assert stats.total == 2
         assert stats.warnings == [
-            "Coarse tag [rfc9000:4.6] is not an exact requirement ID; it only "
-            "resolves via prefix expansion to 2 requirement(s), none credited "
-            "as covered: ['rfc9000:4.6:a', 'rfc9000:4.6:b']. Use an exact tag "
-            "per requirement."
+            "Coarse tag [rfc9000:4.6] (1 site) is not an exact requirement ID; it "
+            "only resolves via prefix expansion to 2 requirement(s), none "
+            "credited as covered: ['rfc9000:4.6:a', 'rfc9000:4.6:b']. Use an "
+            "exact tag per requirement."
         ]
 
 

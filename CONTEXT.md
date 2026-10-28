@@ -421,6 +421,17 @@ assertion that only relates to a requirement carries none.
 _Avoid_: bracket tag (any bracket label, local ones included), annotation (a line carrying RFC tags), bare
 tag (a bare number is never an RFC tag).
 
+**Coarse tag**:
+An RFC tag that names no requirement exactly but reaches one or more by its id's prefix: a section whose
+requirements continue it with `.` or `:`, such as `[rfc4271:6.8]` reaching `rfc4271:6.8.1` to `rfc4271:6.8.5`. It
+credits none of them.
+_Avoid_: section tag, prefix tag.
+
+**Unresolvable tag**:
+An RFC tag that reaches no requirement of its protocol's requirements manifests, exactly or by its prefix, such as
+`[rfc4271:1.1]` on bgp. It credits nothing.
+_Avoid_: orphan tag ("orphan" already names an assertion whose monitored action is missing).
+
 **Requirements manifest**:
 A file of a protocol that lists one document's requirements, each by its id, section, text and level; a
 protocol has none, one or several, and coverage credits a requirement only if one of them lists it.

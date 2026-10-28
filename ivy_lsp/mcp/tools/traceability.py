@@ -576,7 +576,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
         from ivy_lsp.core.semantic.rfc_annotations import (
-            coarse_or_unresolvable_warning,
+            coarse_and_unresolvable_tag_warnings,
             exact_manifest_id,
             no_requirement_tags_warning,
             normalize_tag_to_manifest_ids,
@@ -631,6 +631,10 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         covered_tags: dict[str, list[dict]] = {}
         exact_covered_ids: set[str] = set()
         warnings: list[str] = []
+        # Every tag site that credits nothing, one entry each, as stats keeps
+        # them: coarse_matches counts them, and their warnings wait for the
+        # credit to be settled.
+        non_exact_tags: list[str] = []
         # On a protocol with no requirement every tag names none: one warning
         # counts them all, in place of a warning each.
         unlisted_tags: list[str] = []
@@ -651,7 +655,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                     if no_requirement is not None:
                         unlisted_tags.append(tag)
                     else:
-                        warnings.append(coarse_or_unresolvable_warning(tag, expanded))
+                        non_exact_tags.append(tag)
                     for rfc_id in expanded:
                         covered_tags.setdefault(rfc_id, []).append(
                             {
@@ -660,6 +664,20 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                                 "exact": False,
                             }
                         )
+
+        # A requirement whose only exact assertions are trivial is not
+        # covered. The assertion records stay visible, like coarse matches:
+        # the annotation work exists, it just does not discharge anything.
+        trivial_sites, vacuous_ids = _trivial_assertion_witness(annotations, req_ids)
+        covered_raw = len(exact_covered_ids)
+        exact_covered_ids -= set(vacuous_ids)
+        # After the demotion, so a warning never calls credited a requirement
+        # this reply counts as uncovered.
+        warnings.extend(
+            coarse_and_unresolvable_tag_warnings(
+                non_exact_tags, req_ids, exact_covered_ids
+            )
+        )
         if unlisted_tags and effective_protocol:
             warnings.append(
                 no_requirement_tags_warning(unlisted_tags, effective_protocol)
@@ -690,13 +708,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             )
         if analysis_advice is not None and not no_obligations:
             warnings.append(analysis_advice)
-
-        # A requirement whose only exact assertions are trivial is not
-        # covered. The assertion records stay visible, like coarse matches:
-        # the annotation work exists, it just does not discharge anything.
-        trivial_sites, vacuous_ids = _trivial_assertion_witness(annotations, req_ids)
-        covered_raw = len(exact_covered_ids)
-        exact_covered_ids -= set(vacuous_ids)
 
         matrix = []
         for req in requirements:
@@ -732,9 +743,7 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             "vacuous_requirements": vacuous_ids,
             "index_freshness": _index_freshness(ctx, effective_protocol),
             "model_state": model_state,
-            "coarse_matches": sum(
-                1 for recs in covered_tags.values() for r in recs if not r["exact"]
-            ),
+            "coarse_matches": len(non_exact_tags) + len(unlisted_tags),
         }
         if warnings:
             result["warnings"] = warnings
@@ -787,10 +796,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
         from ivy_lsp.core.semantic.rfc_annotations import (
-            coarse_or_unresolvable_warning,
+            coarse_and_unresolvable_tag_warnings,
             exact_manifest_id,
             no_requirement_tags_warning,
-            normalize_tag_to_manifest_ids,
         )
 
         effective_protocol = resolve_effective_protocol(
@@ -894,7 +902,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         req_ids = {r.id for r in requirements}
         covered_tags: set[str] = set()
         coverage_warnings: list[str] = []
-        coarse_matches = 0
+        # Every tag site that credits nothing, one entry each: coarse_matches
+        # counts them, and their warnings wait for the credit to be settled.
+        non_exact_tags: list[str] = []
         # On a protocol with no requirement every tag names none: one warning
         # counts them all, in place of a warning each.
         unlisted_tags: list[str] = []
@@ -910,14 +920,23 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 if exact_id is not None:
                     covered_tags.add(exact_id)
                 elif no_requirement is not None:
-                    coarse_matches += 1
                     unlisted_tags.append(tag)
                 else:
-                    coarse_matches += 1
-                    expanded = normalize_tag_to_manifest_ids(tag, req_ids)
-                    coverage_warnings.append(
-                        coarse_or_unresolvable_warning(tag, expanded)
-                    )
+                    non_exact_tags.append(tag)
+        coarse_matches = len(non_exact_tags) + len(unlisted_tags)
+
+        # A requirement whose only exact assertions are trivial is not
+        # covered. Demote before by_level/by_layer so every derived number
+        # in this result -- and the gaps and diff modes that read them --
+        # agrees with the headline count, and before the tag warnings, so a
+        # warning never calls credited a requirement this result counts as
+        # uncovered.
+        trivial_sites, vacuous_ids = _trivial_assertion_witness(annotations, req_ids)
+        covered_raw = len(covered_tags)
+        covered_tags -= set(vacuous_ids)
+        coverage_warnings.extend(
+            coarse_and_unresolvable_tag_warnings(non_exact_tags, req_ids, covered_tags)
+        )
         if unlisted_tags and effective_protocol:
             coverage_warnings.append(
                 no_requirement_tags_warning(unlisted_tags, effective_protocol)
@@ -937,14 +956,6 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "RFC annotations found but no requirement manifests loaded. "
                 "Coverage cannot be computed."
             )
-
-        # A requirement whose only exact assertions are trivial is not
-        # covered. Demote before by_level/by_layer so every derived number
-        # in this result -- and the gaps and diff modes that read them --
-        # agrees with the headline count.
-        trivial_sites, vacuous_ids = _trivial_assertion_witness(annotations, req_ids)
-        covered_raw = len(covered_tags)
-        covered_tags -= set(vacuous_ids)
 
         by_level: dict[str, dict] = {}
         by_layer: dict[str, dict] = {}

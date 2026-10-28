@@ -356,6 +356,33 @@ class TestFeatureStatus:
         assert "summaryLine" not in coverage
         assert "warnings" not in coverage
 
+    def test_rfc_coverage_gives_one_warning_per_coarse_tag_naming_its_sites(self):
+        """The panel shows the grouped warnings ivy_coverage gives."""
+        from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
+
+        requirements = [
+            RfcRequirement(
+                id=rid, rfc="RFC9000", section=rid.split(":")[1], text="t", level="MUST"
+            )
+            for rid in ("rfc9000:6.1", "rfc9000:6.2", "rfc9000:8.1")
+        ]
+        annotations = [
+            RfcAnnotation(id="a:0:0", file="a.ivy", line=0, tags=["rfc9000:6"]),
+            RfcAnnotation(id="a:1:0", file="a.ivy", line=1, tags=["rfc9000:8.1"]),
+            RfcAnnotation(id="a:2:0", file="a.ivy", line=2, tags=["rfc9000:6"]),
+        ]
+        server = self._make_server_with_real_model(annotations, requirements)
+
+        result = handle_feature_status(server)
+        rfc_feature = next(f for f in result["features"] if f["id"] == "rfcCoverage")
+
+        assert rfc_feature["coverage"]["warnings"] == [
+            "Coarse tag [rfc9000:6] (2 sites) is not an exact requirement ID; it "
+            "only resolves via prefix expansion to 2 requirement(s), none credited "
+            "as covered: ['rfc9000:6.1', 'rfc9000:6.2']. Use an exact tag per "
+            "requirement."
+        ]
+
 
 class TestAnalysisPipelineDetail:
     """Tests for the ivy/analysisPipelineDetail endpoint handler."""
