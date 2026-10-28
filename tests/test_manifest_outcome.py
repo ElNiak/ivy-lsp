@@ -175,6 +175,71 @@ class TestValidateOutcome:
         assert outcome["detail"] == "1 of 1 manifest(s) not valid"
 
     @pytest.mark.asyncio
+    async def test_a_level_synonym_is_information_and_a_pass(self, manifest_tool):
+        payload = await manifest_tool(
+            {"a": _manifest(_requirement("rfc9999:1:a", FOUND, level="SHALL"))},
+            {"mode": "validate"},
+        )
+        (result,) = payload["results"]
+        assert result["warnings"] == []
+        assert result["info"] == [
+            "Level normalized: rfc9999:1:a: 'SHALL' reads as 'MUST'"
+        ]
+        assert result["valid"] is True
+        outcome = payload["outcome"]
+        assert (outcome["status"], outcome["reason"]) == ("PASS", None)
+        assert outcome["detail"] == "1 manifest(s) valid"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "level_line",
+        ["", "    level:\n", "    level: ''\n"],
+        ids=["missing", "null", "empty"],
+    )
+    async def test_a_missing_level_is_a_fail(self, manifest_tool, level_line):
+        requirement = (
+            f"  rfc9999:1:a:\n    text: {json.dumps(FOUND)}\n    section: '1'\n"
+            + level_line
+        )
+        payload = await manifest_tool(
+            {"a": _manifest(requirement)}, {"mode": "validate"}
+        )
+        (result,) = payload["results"]
+        assert result["warnings"] == ["rfc9999:1:a: missing or empty 'level' field"]
+        outcome = payload["outcome"]
+        assert (outcome["status"], outcome["reason"]) == ("FAIL", "check_failed")
+        assert outcome["detail"] == "1 of 1 manifest(s) not valid"
+
+    @pytest.mark.asyncio
+    async def test_a_manifest_with_no_rfc_still_names_its_level_synonym(
+        self, manifest_tool
+    ):
+        manifest = f"{RECORD}requirements:\n" + _requirement(
+            "rfc9999:1:a", FOUND, level="SHALL"
+        )
+        payload = await manifest_tool({"a": manifest}, {"mode": "validate"})
+        (result,) = payload["results"]
+        assert result["warnings"] == ["Missing or empty 'rfc' field"]
+        assert result["info"] == [
+            "Level normalized: rfc9999:1:a: 'SHALL' reads as 'MUST'"
+        ]
+        assert payload["outcome"]["status"] == "FAIL"
+
+    @pytest.mark.asyncio
+    async def test_requirements_not_a_mapping_is_a_fail_with_no_level_line(
+        self, manifest_tool
+    ):
+        payload = await manifest_tool(
+            {"a": f"rfc: RFC9999\n{RECORD}requirements:\n  - 1\n  - 2\n"},
+            {"mode": "validate"},
+        )
+        (result,) = payload["results"]
+        assert result["warnings"] == ["'requirements' field is not a mapping"]
+        assert result["info"] == []
+        outcome = payload["outcome"]
+        assert (outcome["status"], outcome["reason"]) == ("FAIL", "check_failed")
+
+    @pytest.mark.asyncio
     async def test_every_manifest_valid_is_a_pass_counting_manifests(
         self, manifest_tool
     ):

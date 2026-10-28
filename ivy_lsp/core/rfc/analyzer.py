@@ -13,10 +13,15 @@ from typing import List
 from ivy_lsp.core.rfc.parser import RfcSection, clean_rfc_text
 from ivy_lsp.core.rfc.types import CrossReference, NormativeStatement
 
+# The BCP 14 keywords (RFC 2119 sections 1-5). A sentence that holds several
+# takes the one listed first, so every negative ranks above every positive. A
+# phrase precedes any phrase it begins with ("MUST NOT" before "MUST"), since the
+# regex below tries them in this order.
 _KEYWORD_PRIORITY = [
     "MUST NOT",
     "SHALL NOT",
     "SHOULD NOT",
+    "NOT RECOMMENDED",
     "MUST",
     "SHALL",
     "REQUIRED",

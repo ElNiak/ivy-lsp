@@ -85,6 +85,30 @@ class TestManifestSectionIdentity:
             assert r["keyword"] == "MUST"
 
 
+NOT_RECOMMENDED_TEXT = "It is NOT RECOMMENDED that a peer reuse the key."
+
+
+class TestNotRecommendedLevel:
+    """The extractor writes ``NOT RECOMMENDED`` at level SHOULD NOT, never SHOULD.
+
+    RFC 2119 section 4: NOT RECOMMENDED is SHOULD NOT's synonym.
+    """
+
+    @pytest.mark.asyncio
+    async def test_structured_mode_reads_should_not(self):
+        result = await _ivy_extract_requirements_logic(
+            NOT_RECOMMENDED_TEXT, rfc_name="RFC9999"
+        )
+        (req,) = result["requirements"]
+        assert (req["keyword"], req["level"]) == ("NOT RECOMMENDED", "SHOULD NOT")
+        assert result["by_level"] == {"SHOULD NOT": 1}
+
+    @pytest.mark.asyncio
+    async def test_the_generated_manifest_writes_should_not(self):
+        result = await _ivy_generate_manifest("RFC9999", NOT_RECOMMENDED_TEXT, "x")
+        assert "    level: SHOULD NOT\n" in result["yaml"]
+
+
 class TestSplitSentencesAbbreviations:
     """Property 3 from the task brief.
 

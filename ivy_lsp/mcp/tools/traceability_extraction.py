@@ -18,6 +18,7 @@ from typing import Any, Literal
 from ivy_lsp.core.rfc.analyzer import RfcAnalyzer
 from ivy_lsp.core.rfc.parser import RfcSection, parse_rfc_text
 from ivy_lsp.core.rfc.service import RfcOfflineError
+from ivy_lsp.core.semantic.rfc_annotations import canonical_level
 from ivy_lsp.infra.observability import ToolTraceContext
 from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, safe_tool
@@ -33,19 +34,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Extraction / manifest logic (no ctx dependency)
 # ---------------------------------------------------------------------------
-
-_LEVEL_NORMALIZATION = {
-    "SHALL": "MUST",
-    "REQUIRED": "MUST",
-    "SHALL NOT": "MUST NOT",
-    "RECOMMENDED": "SHOULD",
-    "OPTIONAL": "MAY",
-}
-
-
-def _normalize_level(keyword: str) -> str:
-    """Normalize an RFC 2119 keyword to its canonical requirement level."""
-    return _LEVEL_NORMALIZATION.get(keyword, keyword)
 
 
 def _sections_for_text(rfc_text: str, base_section: str) -> list[RfcSection]:
@@ -94,7 +82,7 @@ def _extract_normative_requirements(
                     "id": req_id,
                     "section": sec,
                     "keyword": stmt.keyword,
-                    "level": _normalize_level(stmt.keyword),
+                    "level": canonical_level(stmt.keyword),
                     "text": stmt.text,
                 }
             )
@@ -558,6 +546,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
 
         from ivy_lsp.core.semantic.rfc_annotations import (
             find_manifests,
+            level_notes,
             load_manifest_with_metadata,
             validate_manifest,
         )
@@ -646,6 +635,9 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                 not_run = ""
                 if isinstance(data, dict):
                     warnings = validate_manifest(data)
+                    # A level synonym is information, whatever else the
+                    # manifest lacks, so it is named before the text check.
+                    info = level_notes(data)
                     # The texts are read against their RFC here, never in
                     # validate_manifest(), which every manifest load calls.
                     reqs = data.get("requirements")
@@ -663,7 +655,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                             rfc_service=ctx.rfc_service,
                         )
                         warnings = warnings + texts.warnings
-                        info = texts.info
+                        info = info + texts.info
                         not_run = texts.not_run
                 else:
                     warnings = ["Not a mapping"]

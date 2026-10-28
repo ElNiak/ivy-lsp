@@ -636,6 +636,26 @@ requirements:
         stats = compute_coverage(anns, result.requirements)
         assert stats.by_level == {"NONE": {"total": 1, "covered": 1}}
 
+    def test_by_level_reads_one_bucket_for_a_keyword_and_its_spellings(self, tmp_path):
+        """Coverage counts ``SHALL``, ``must`` and ``MUST`` in one ``MUST`` bucket.
+
+        The loader stores a level as its canonical BCP 14 keyword.
+        """
+        pytest.importorskip("yaml")
+        path = tmp_path / "x_requirements.yaml"
+        path.write_text(
+            'rfc: "RFC9000"\n'
+            "requirements:\n"
+            "  rfc9000:1:\n    text: t\n    section: '1'\n    level: SHALL\n"
+            "  rfc9000:2:\n    text: t\n    section: '2'\n    level: must\n"
+            "  rfc9000:3:\n    text: t\n    section: '3'\n    level: MUST\n",
+            encoding="utf-8",
+        )
+        reqs = load_requirement_manifest(str(path))
+        anns = [RfcAnnotation(id="a:0:0", file="a.ivy", line=0, tags=["rfc9000:1"])]
+        stats = compute_coverage(anns, reqs)
+        assert stats.by_level == {"MUST": {"total": 3, "covered": 1}}
+
     def test_load_nonexistent_returns_empty(self):
         reqs = load_requirement_manifest("/nonexistent/path.yaml")
         assert reqs == {}

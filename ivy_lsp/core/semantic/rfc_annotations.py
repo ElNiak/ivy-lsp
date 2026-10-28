@@ -355,7 +355,7 @@ def load_requirement_manifest(path: str) -> Dict[str, RfcRequirement]:
             rfc=str(rfc_name),
             section=str(req_data.get("section", "")),
             text=str(req_data.get("text", "")),
-            level=cast(Any, str(req_data.get("level", "MUST"))),
+            level=cast(Any, canonical_level(req_data.get("level"))),
             layer=str(req_data.get("layer", "")),
             testable=bool(req_data.get("testable", True)),
         )
@@ -437,13 +437,82 @@ def load_manifest_with_metadata(path: str) -> ManifestLoadResult:
 
 # NONE: the requirement's RFC sentence carries no BCP 14 keyword.
 _VALID_LEVELS = {"MUST", "MUST NOT", "SHOULD", "SHOULD NOT", "MAY", "NONE"}
+# BCP 14's equivalent keywords (RFC 2119, sections 1-5), each with the keyword it
+# reads as. The loader, validate and the requirement extractor all read this table.
 _LEVEL_SYNONYMS: Dict[str, str] = {
     "SHALL": "MUST",
     "SHALL NOT": "MUST NOT",
     "REQUIRED": "MUST",
     "RECOMMENDED": "SHOULD",
+    "NOT RECOMMENDED": "SHOULD NOT",
     "OPTIONAL": "MAY",
 }
+# What a requirement with no level loads as; validate_manifest warns about it.
+_DEFAULT_LEVEL = "MUST"
+
+
+def _written_level(written: object) -> str:
+    """Return a level as written, upper-cased, or "" when there is none.
+
+    A YAML null (``level:``, ``~``) is no level, never ``NONE``.
+    """
+    if written is None:
+        return ""
+    return str(written).upper()
+
+
+def canonical_level(written: object) -> str:
+    """Read a requirement's level as its canonical BCP 14 keyword.
+
+    Case is ignored, and a BCP 14 synonym reads as the keyword it stands for
+    (``SHALL`` as ``MUST``, ``NOT RECOMMENDED`` as ``SHOULD NOT``). A missing,
+    empty or null level reads as ``MUST``, which ``validate_manifest`` warns
+    about. Any other value is returned upper-cased, as written.
+
+    Args:
+        written: The requirement's ``level`` as the YAML loaded it, or ``None``
+            when it has none; also an RFC keyword the analyzer found.
+
+    Returns:
+        The canonical level, upper-case.
+    """
+    level = _written_level(written)
+    if not level:
+        return _DEFAULT_LEVEL
+    return _LEVEL_SYNONYMS.get(level, level)
+
+
+def level_notes(data: object) -> List[str]:
+    """Name each requirement whose level is written as a BCP 14 synonym.
+
+    Each line reads ``Level normalized: <id>: '<written>' reads as
+    '<canonical>'``. They are information, never warnings: the manifest stays
+    valid. A level that differs from its canonical keyword only in case gets no
+    line.
+
+    Args:
+        data: The parsed YAML manifest.
+
+    Returns:
+        The lines in the manifest's order; empty when ``requirements`` is
+        missing or not a mapping.
+    """
+    if not isinstance(data, dict):
+        return []
+    reqs = data.get("requirements")
+    if not isinstance(reqs, dict):
+        return []
+    notes: List[str] = []
+    for req_id, req_data in reqs.items():
+        if not isinstance(req_data, dict):
+            continue
+        written = req_data.get("level")
+        if _written_level(written) in _LEVEL_SYNONYMS:
+            notes.append(
+                f"Level normalized: {req_id}: '{written}' reads as "
+                f"'{canonical_level(written)}'"
+            )
+    return notes
 
 
 def validate_manifest(data: dict) -> List[str]:
@@ -452,8 +521,10 @@ def validate_manifest(data: dict) -> List[str]:
     Checks:
     - ``rfc`` key is present and non-empty
     - ``requirements`` key is present and is a dict
-    - Each requirement has ``text``, ``section``, ``level``
-    - Levels are valid (or synonyms that will be normalized)
+    - Each requirement has ``text``, ``section``, ``level``: a missing, empty
+      or null level is a warning (the loader reads it as ``MUST``)
+    - Levels are valid: a canonical BCP 14 keyword or one of its synonyms, case
+      ignored. A synonym is no warning; ``level_notes`` names it as information
     - No duplicate requirement IDs (YAML allows overwrite)
     """
     warnings: List[str] = []
@@ -489,15 +560,10 @@ def validate_manifest(data: dict) -> List[str]:
         if not req_data.get("section"):
             warnings.append(f"{str_id}: missing or empty 'section' field")
 
-        raw_level = req_data.get("level", "")
-        # A YAML null (``level:``, ``~``) is no level: never upper-case it to NONE.
-        level = raw_level.upper() if isinstance(raw_level, str) else str(raw_level)
-        if level in _LEVEL_SYNONYMS:
-            warnings.append(
-                f"{str_id}: level '{req_data.get('level')}' will be "
-                f"normalized to '{_LEVEL_SYNONYMS[level]}'"
-            )
-        elif level and level not in _VALID_LEVELS:
+        level = _written_level(req_data.get("level"))
+        if not level:
+            warnings.append(f"{str_id}: missing or empty 'level' field")
+        elif level not in _VALID_LEVELS and level not in _LEVEL_SYNONYMS:
             warnings.append(
                 f"{str_id}: invalid level '{req_data.get('level')}'. "
                 f"Valid levels: {sorted(_VALID_LEVELS)}"

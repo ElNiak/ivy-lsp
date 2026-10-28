@@ -83,6 +83,34 @@ class TestNormativeExtraction:
         assert stmts == []
 
 
+class TestNotRecommended:
+    """``NOT RECOMMENDED`` is SHOULD NOT's synonym, never ``RECOMMENDED``.
+
+    RFC 2119 section 4; ``RECOMMENDED`` is its opposite.
+    """
+
+    @staticmethod
+    def _keywords(text: str) -> list[str]:
+        section = RfcSection(number="9.1", title="Test", start_line=0, text=text)
+        stmts = RfcAnalyzer().extract_normative_statements(section, rfc="rfc9999")
+        return [s.keyword for s in stmts]
+
+    def test_not_recommended_reads_whole(self):
+        keywords = self._keywords("It is NOT RECOMMENDED that a peer reuse the key.")
+        assert keywords == ["NOT RECOMMENDED"]
+
+    def test_not_recommended_outranks_a_positive_keyword(self):
+        # Every negative ranks above every positive, as SHOULD NOT above MUST.
+        keywords = self._keywords(
+            "A sender MUST pad, and short pads are NOT RECOMMENDED."
+        )
+        assert keywords == ["NOT RECOMMENDED"]
+
+    def test_recommended_alone_still_reads_recommended(self):
+        keywords = self._keywords("It is RECOMMENDED that a peer rotate the key.")
+        assert keywords == ["RECOMMENDED"]
+
+
 class TestCrossReferenceExtraction:
     def setup_method(self):
         self.analyzer = RfcAnalyzer()
