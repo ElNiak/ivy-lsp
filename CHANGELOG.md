@@ -945,6 +945,18 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- Hover reads no model node by the hovered word's bare name. Its *Params*, *Returns*, *Sort* and
+  *References* lines came from the first model node carrying that name over the whole model, which
+  was another declaration's for most stored rows (bgp's `handle` at `bgp_error_code.ivy:52` showed
+  another `handle`'s parameters) and, on a live start, a tier-2 action node with Ivy's `fml:` names
+  (`send` read `*Params:* (fml:src:cid, fml:dst:cid)`); *References* counted every edge of that
+  node, structure included, not usages. Those four lines are removed. Hover's only line from the
+  model is now the RFC requirement of an annotation on the cursor's line, and the model fallback
+  keeps its signature without repeating the node's parameters and return under it.
+  `_enrich_with_semantic_model` takes `(content, filepath, position, semantic_model)`, the
+  fallback no longer takes `source_lines`, `_enrich_with_mirror_context` no longer takes the
+  `symbol_name` it never read, and `node_filters.first_node_of_type`, left with no caller, is
+  removed.
 - A completion item's detail is its row's alone (`detail_with_keyword`). The completion handler
   passed the server's semantic model, and completion appended the `(params) -> return` of the first
   model node carrying the item's bare name to whatever the row's detail said: on a stored start that
