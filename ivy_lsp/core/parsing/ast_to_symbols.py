@@ -21,7 +21,7 @@ from lsprotocol.types import SymbolKind
 from ivy_lsp.core.parsing.fallback_scanner import _read_dotted_name
 from ivy_lsp.core.parsing.symbols import IvySymbol, SymbolReference
 from ivy_lsp.core.parsing.token_stream import tokenize_ivy
-from ivy_lsp.core.patterns import MIXER_NAME_RE
+from ivy_lsp.core.patterns import IVY_NUMBERED_LABEL_RE, MIXER_NAME_RE
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import ivy_location_to_range
 
@@ -207,6 +207,33 @@ def _library_owner(decl: Any, library_real: str) -> Optional[str]:
 
 
 _NO_RANGE = (0, 0, 0, 0)
+
+
+def _is_generated_name(name: str) -> bool:
+    """Return whether Ivy's parser invented *name* rather than reading it.
+
+    Ivy's parser names a declaration its source leaves unnamed from a counter:
+    the whole last dot-separated part is a counter prefix and digits
+    (``prop27``, ``vector[t].impl.native104``), or the name ends with a bracketed
+    kind and digits (``append[after133]``). The test reads
+    ``IVY_NUMBERED_LABEL_RE`` from the end of the name, since a written name can
+    hold brackets with dots inside (``vector[tls.cipher_suite].domain.next``).
+
+    Args:
+        name: A row's name, as Ivy's parse gave it.
+
+    Returns:
+        True when the pattern's last match ends the name and, for a counter
+        prefix, starts the name or follows a ``.``.
+    """
+    last = None
+    for last in IVY_NUMBERED_LABEL_RE.finditer(name):
+        pass
+    if last is None or last.end() != len(name):
+        return False
+    if last.group(2) is None:
+        return True
+    return last.start() == 0 or name[last.start() - 1] == "."
 
 
 def _anchor_unlocated_symbols(
@@ -685,7 +712,7 @@ def _convert_action(
             range=rng,
             detail=detail,
             file_path=filename,
-            synthetic=mixer is not None,
+            synthetic=_is_generated_name(name),
             decl_keyword=decl_keyword,
         )
     ]
@@ -981,6 +1008,14 @@ def _convert_module(decl: Any, filename: str, source: str) -> List[IvySymbol]:
 # Labeled declarations (Axiom, Property, Conjecture)
 # ---------------------------------------------------------------------------
 
+# The keyword an unlabelled formula's counter prefix names.
+_COUNTER_PREFIX_KEYWORDS = {
+    "axiom": "axiom",
+    "conj": "conjecture",
+    "invar": "invariant",
+    "prop": "property",
+}
+
 
 def _convert_labeled(
     decl: Any,
@@ -997,13 +1032,17 @@ def _convert_labeled(
         filename: The file being converted.
         source: The full source text.
         kind: The row's kind.
-        keyword: The class's keyword, stored when *written_as* is empty or the
-            declaration's line cannot say which of *written_as* is written.
+        keyword: The class's keyword, stored when neither the declaration's
+            line nor the name's counter prefix says the keyword: an unlabelled
+            formula's counter prefix (``invar`` in ``invar3``) gives the keyword
+            when the line cannot say it (e.g. a formula expanded at an
+            ``instance`` line), with or without *written_as*.
         written_as: The keywords the class can be written with (a
             ConjectureDecl is an ``invariant`` or a ``conjecture``). The one
             that introduces the row's ``[label]`` is stored, else the one that
             starts the line's statement after Ivy's modifiers (an unlabelled
-            ``invariant`` is named by Ivy's counter).
+            ``invariant`` is named by Ivy's counter), else the one the
+            counter prefix names when the line cannot say it.
 
     Returns:
         The declaration's row, or none when it defines no name.
@@ -1015,13 +1054,20 @@ def _convert_labeled(
     name = defs[0][0]
     loc = defs[0][1] if len(defs[0]) >= 2 else None
     rng = _loc_to_tuple(loc, source, name=name, keyword=keyword)
-    decl_keyword = keyword
+    prefix_keyword = None
+    if _is_generated_name(name) and not name.endswith("]"):
+        prefix_keyword = _COUNTER_PREFIX_KEYWORDS.get(
+            get_last_component(name).rstrip("0123456789")
+        )
     if written_as:
         decl_keyword = (
             _keyword_as_written(source, loc, filename, name, written_as)
             or _statement_keyword(source, loc, filename, written_as)
+            or prefix_keyword
             or keyword
         )
+    else:
+        decl_keyword = prefix_keyword or keyword
 
     return [
         IvySymbol(
@@ -1029,6 +1075,7 @@ def _convert_labeled(
             kind=kind,
             range=rng,
             file_path=filename,
+            synthetic=_is_generated_name(name),
             decl_keyword=decl_keyword,
         )
     ]
@@ -1056,7 +1103,7 @@ def _convert_definition(decl: Any, filename: str, source: str) -> List[IvySymbol
             kind=SymbolKind.Function,
             range=rng,
             file_path=filename,
-            synthetic=re.fullmatch(r"def\d+", get_last_component(name)) is not None,
+            synthetic=_is_generated_name(name),
             decl_keyword="definition",
         )
     ]
@@ -1110,7 +1157,7 @@ def _convert_interpret(decl: Any, filename: str, source: str) -> List[IvySymbol]
             kind=SymbolKind.TypeParameter,
             range=rng,
             file_path=filename,
-            synthetic=True,
+            synthetic=_is_generated_name(name),
             decl_keyword="interpret",
         )
     ]
@@ -1238,7 +1285,7 @@ def _convert_mixin(decl: Any, filename: str, source: str) -> List[IvySymbol]:
                 range=rng,
                 detail=detail,
                 file_path=filename,
-                synthetic="[" in mixee_name,
+                synthetic=_is_generated_name(mixee_name),
                 decl_keyword=_monitor_keyword(decl, mixee_name, source, filename),
             )
         ]
@@ -1393,7 +1440,7 @@ def _convert_native(decl: Any, filename: str, source: str) -> List[IvySymbol]:
                 range=rng,
                 detail="native",
                 file_path=filename,
-                synthetic=True,
+                synthetic=_is_generated_name(name),
                 decl_keyword="native",
             )
         ]

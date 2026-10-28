@@ -141,7 +141,14 @@ TIER_UNKNOWN = "unknown"
 # replaced node leaves no by-type entry; a model stored at 15 could hold one
 # node for two rows of one name on one line, and a by-type entry for a node it
 # no longer holds.
-INDEX_FORMAT_VERSION = 16
+# 17: a row is ``synthetic`` exactly when Ivy's parser invented its name: an
+# unlabelled formula's counter name (``prop27``) is, a monitor's or an
+# ``implement``'s own row is only when its target's name is, and an unlabelled
+# formula placed at an ``instance`` line stores the keyword its counter names; a
+# row stored at 16 could mark a monitor of a library module's expansion
+# (``vector[t].get``), leave an unlabelled formula unmarked and store
+# ``conjecture`` for an expanded ``invariant``.
+INDEX_FORMAT_VERSION = 17
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names

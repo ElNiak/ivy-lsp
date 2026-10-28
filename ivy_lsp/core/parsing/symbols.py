@@ -74,7 +74,9 @@ class IvySymbol:
         children: Nested symbols (e.g., fields inside an object).
         detail: Optional human-readable signature or type string.
         file_path: Optional originating file path.
-        synthetic: Whether this symbol has a compiler-generated name.
+        synthetic: Whether Ivy's parser invented this row's name (a generated
+            name: a monitor's or an ``implement``'s body, an unlabelled formula,
+            definition, interpretation or native block).
         decl_keyword: The keyword the declaration is written with, a word of
             ``DECL_KEYWORDS``. Every reading sets it on the rows it makes; it is
             None only on a row built by hand.

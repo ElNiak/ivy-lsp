@@ -141,6 +141,13 @@ An `implement` block names an action, its target, and gives it its body; like a 
 its own. (`implement type t with u` is a separate statement, about a type.)
 _Avoid_: implementation (the whole action).
 
+**Generated name**:
+A name Ivy's parser makes up for a declaration its source leaves unnamed: a monitor's or `implement`'s body
+(`send[after12]`) and an unlabelled formula, definition, interpretation or native block (`prop27`, `def12`). Its
+number comes from a counter over the whole parse, so one declaration is numbered differently in each parse. A name
+written in the source is never one, even with brackets (`vector[t].get`).
+_Avoid_: synthetic name, mixer name.
+
 **Export**:
 An `export` makes an action one the environment calls; an `import` makes one the model calls in its environment.
 `export action f` and `import action f` declare the action and export or import it in one statement; a bare

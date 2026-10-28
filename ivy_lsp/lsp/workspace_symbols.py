@@ -82,7 +82,7 @@ class FlatSymbol:
         kind: LSP symbol kind.
         file_path: Originating file path, or ``None``.
         range: 0-based ``(start_line, start_col, end_line, end_col)`` span.
-        synthetic: Whether this symbol has a compiler-generated name.
+        synthetic: Whether Ivy's parser invented this symbol's name.
     """
 
     qualified_name: str

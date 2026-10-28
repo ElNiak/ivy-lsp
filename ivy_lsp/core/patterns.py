@@ -173,13 +173,14 @@ IMPLEMENT_BLOCK_RE = re.compile(
 MIXER_NAME_RE = re.compile(r"^(.+)\[(before|after|around|implement)(\d+)\]$")
 
 # The labels in a declaration's name that Ivy numbers from the same counter: a
-# mixer's suffix (and an assertion's), and the generated name of a definition,
-# an interpretation, a native block, a property and an invariant
-# (``append[after133]``, ``def107``). Groups: the bracketed kind, else the
+# mixer's suffix (and an assertion's ``asrt``), and the generated name of a
+# definition, an interpretation, a native block, a property, an axiom, a
+# conjecture, an invariant, a schema and a theorem (``append[after133]``,
+# ``def107``): Ivy's whole prefix list. Groups: the bracketed kind, else the
 # name's kind. One declaration parsed twice in a process carries two numbers.
 IVY_NUMBERED_LABEL_RE = re.compile(
     r"\[(before|after|around|implement|asrt)\d+\]"
-    r"|\b(def|interp|native|prop|invar)\d+\b"
+    r"|\b(axiom|conj|def|interp|invar|native|prop|sch|thm)\d+\b"
 )
 
 
