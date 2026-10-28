@@ -370,8 +370,8 @@ _Avoid_: empty directory, no files.
 
 **Analysed file**:
 A file whose rows the server's semantic model holds for the text it last read: from an analysis (an
-open, a change, a save, the bulk pass, the deep index on a test entry point) or from a stored index
-that vouches for it. A coverage reply counts only analysed files and says when its scope holds others.
+open, a change, a save, a start's or a Re-index's Tier 1 pass over its covered files, the bulk pass,
+the deep index on a test entry point) or from a stored index that vouches for it. A coverage reply counts only analysed files and says when its scope holds others.
 _Avoid_: ready, loaded, filled.
 
 **Analysis tier**:

@@ -529,6 +529,9 @@ class _Server:
         self.analysis_pipeline = None
         self.state_tracker = ServerStateTracker()
 
+    def start_tier1_sweep(self) -> None:
+        """The Re-index's Tier 1 sweep is tests/test_tier1_sweep.py's."""
+
 
 class TestTheEditorsRequests:
     def test_a_reindex_restarts_the_pipelines_record(self, ws):

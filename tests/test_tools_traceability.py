@@ -1527,7 +1527,11 @@ class TestAProtocolWithNoRequirementHasNoObligations:
     async def test_it_comes_ahead_of_the_analysis_window(
         self, tmp_path, mode, total_key
     ):
-        """The zero is read from the manifests, so no file left to analyse can move it."""
+        """The zero is read from the manifests, so no file left to analyse can move it.
+
+        The reply still carries the window's advice, as any reply in the window
+        does (engine-landing 383, 382's R3).
+        """
         _protocol_folder(tmp_path, "demo", "demo1:1.1")
         app = _app_with_record(tmp_path, _record_leaving_unanalysed("demo_types.ivy"))
 
@@ -1537,7 +1541,7 @@ class TestAProtocolWithNoRequirementHasNoObligations:
         assert _status_reason(data) == (_outcome.VACUOUS, "no_obligations")
         assert data["outcome"]["detail"] == _NO_DEMO_MANIFEST
         assert data[total_key] == 0
-        assert _DEMO_TYPES_UNANALYSED not in data.get("warnings", [])
+        assert data.get("warnings", []).count(_DEMO_TYPES_UNANALYSED) == 1
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("mode", ["stats", "matrix"])

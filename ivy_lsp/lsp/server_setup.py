@@ -660,7 +660,11 @@ class ServerSetupMixin(_SetupBase):
             self._semantic_model = model
 
     def _setup_analysis_pipeline(self) -> None:
-        """Set up semantic model, adapters, compiler manager, and analysis pipeline."""
+        """Set up semantic model, adapters, compiler manager, and analysis pipeline.
+
+        Then start the Tier 1 sweep of the covered files beside the deep index
+        (:meth:`start_tier1_sweep`), which needs the pipeline.
+        """
         try:
             from ivy_lsp.core.adapters.null_adapter import (
                 NullAstEnrichmentAdapter,
@@ -797,3 +801,7 @@ class ServerSetupMixin(_SetupBase):
                     "Hover enrichment, RFC code lenses, and semantic diagnostics unavailable.",
                 )
             )
+        # Here, and never where the deep index starts: _create_indexer starts it
+        # before this method builds the pipeline, and a sweep without one never
+        # runs. Outside the try, so a sweep is never reported as a failed set-up.
+        self.start_tier1_sweep()

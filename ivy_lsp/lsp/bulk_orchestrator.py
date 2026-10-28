@@ -548,6 +548,50 @@ class BulkOrchestrationMixin(_BulkBase):
 
         self._start_worker(_run, "ivy-bulk-analysis")
 
+    def start_tier1_sweep(self) -> None:
+        """Give every covered file Tier 1 on a worker of its own, beside the deep index.
+
+        A start calls it once its analysis pipeline exists, and a Re-index once
+        it has cleared the pipeline's record. Coverage and the semantic layer
+        of diagnostics read Tier 1 only, so the sweep closes their analysis
+        window long before the deep index ends and starts the bulk pass. The
+        sweep is the pipeline's own pass with Tier 2 left out (``sweep=True``):
+        a bulk pass that starts during it takes it over, and it gives way to a
+        pass already running. It opens no progress bar, sends no
+        ``ivy/modelReady`` and leaves the bulk pass's stage counts alone.
+
+        Nothing runs when the analysis pass is turned off
+        (``IVY_LSP_BULK_ANALYSIS=0``), or before the indexer and the pipeline
+        exist. It never raises: a failure is logged, as the bulk pass's is.
+        """
+        if not get_config().bulk_analysis:
+            return
+        indexer, pipeline = self._indexer, self._analysis_pipeline
+        if indexer is None or pipeline is None:
+            return
+        cancel = self._bulk_analysis_cancel
+
+        def _sweep() -> None:
+            try:
+                pipeline.run_bulk_t1_t2(
+                    indexer.covered_files(),
+                    cancel_event=cancel,
+                    include_t2=False,
+                    sweep=True,
+                )
+            except RuntimeError as exc:
+                msg = str(exc).lower()
+                if "shutdown" in msg or "interpreter" in msg:
+                    logger.debug("Tier 1 sweep interrupted by interpreter shutdown")
+                else:
+                    logger.exception("Tier 1 sweep failed")
+            except Exception:
+                if self._shutdown_event.is_set():
+                    return
+                logger.exception("Tier 1 sweep failed")
+
+        self._start_worker(_sweep, "ivy-tier1-sweep")
+
     def _start_worker(self, target: Callable[[], None], thread_name: str) -> None:
         """Run *target* off the calling thread.
 

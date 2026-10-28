@@ -134,6 +134,8 @@ def _server(ws: _Workspace) -> SimpleNamespace:
         published=[],
         features=features,
         feature=feature,
+        # The Re-index's Tier 1 sweep is tests/test_tier1_sweep.py's.
+        start_tier1_sweep=lambda: None,
     )
 
 

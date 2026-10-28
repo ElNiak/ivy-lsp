@@ -97,7 +97,9 @@ def handle_reindex(
     A file found gone from disk leaves the semantic model, the analysis
     pipeline's record, the compile cache, the diagnostic cache and the
     requirement graph's compile-found actions; the removed paths are then
-    handed to *on_removed*, which clears them in the editor.
+    handed to *on_removed*, which clears them in the editor. Once the record
+    is cleared, the covered files are swept through Tier 1 beside the new deep
+    index, as at a start.
 
     Args:
         server: The language server.
@@ -115,6 +117,7 @@ def handle_reindex(
         refresh = server.indexer.reindex()
         removed = sorted(refresh.removed)
         _forget_removed_files(server, removed)
+        server.start_tier1_sweep()
         duration = time.time() - start
         server.state_tracker.set_indexed(duration)
         if removed and on_removed is not None:

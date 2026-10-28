@@ -207,6 +207,25 @@ def render_bulk_summary(data: Dict[str, Any]) -> str:
     )
 
 
+def render_sweep_summary(data: Dict[str, Any]) -> str:
+    """Render the human line of a Tier 1 sweep's record from its ``data``.
+
+    A start or a Re-index sweeps its covered files through Tier 1 beside the
+    deep index; its line names the sweep, so it is never read as the bulk pass.
+
+    Args:
+        data: The record's data: ``total``, ``t1_completed``, ``failed`` and
+            ``cancelled``.
+
+    Returns:
+        The ``Tier 1 sweep finished: ...`` line: T1 over ``total``.
+    """
+    return (
+        f"Tier 1 sweep finished: T1 {data['t1_completed']}/{data['total']}, "
+        f"{data['failed']} errors, cancelled={data['cancelled']}"
+    )
+
+
 def render_bulk_t3_summary(data: Dict[str, Any]) -> str:
     """Render the human line of the bulk T3 record from its ``data``.
 
@@ -885,6 +904,7 @@ class AnalysisPipeline:
         progress_callback: Optional[Callable[[int, int, Optional[str]], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         include_t2: bool = True,
+        sweep: bool = False,
     ) -> BulkAnalysisResult:
         """Run T1 (and optionally T2) analysis on a batch of files.
 
@@ -902,7 +922,8 @@ class AnalysisPipeline:
         because the Ivy parser may have global state.
 
         One pass runs at a time: a pass asked for while another runs cancels
-        it, and waits for it to leave its loop before choosing its files.
+        it, and waits for it to leave its loop before choosing its files. A
+        sweep is the exception: it gives way to the running pass instead.
 
         Args:
             filepaths: Absolute paths to ``.ivy`` files.
@@ -911,21 +932,34 @@ class AnalysisPipeline:
                 it too.
             include_t2: When *False*, only T1 runs (~5x faster), on every
                 given file.
+            sweep: When *True*, the pass is a start's or a Re-index's Tier 1
+                sweep, run beside the deep index with *include_t2* False. Asked
+                for while another pass runs, it gives way: it analyses
+                nothing, leaves the record and its failures alone, and logs no
+                row. Its row and summary are named ``tier1_sweep``, so a start
+                still logs one ``run_bulk_t1_t2`` row.
 
         Returns:
             A :class:`BulkAnalysisResult` summarising outcomes. Its failures
             of the files it could not give Tier 1 stay on record after the
-            pass (:meth:`failed_files`), replacing the previous pass's.
+            pass (:meth:`failed_files`), replacing the previous pass's. A
+            sweep that gave way returns an empty result.
         """
         own_cancel = threading.Event()
         left = threading.Event()
-        self._take_over_bulk_pass(own_cancel, left)
+        if not self._take_over_bulk_pass(own_cancel, left, give_way=sweep):
+            logger.info(
+                "Tier 1 sweep not started: an analysis pass is running, and it "
+                "covers the files"
+            )
+            return BulkAnalysisResult()
         try:
             return self._run_bulk_pass(
                 filepaths,
                 progress_callback,
                 _EitherSet(own_cancel, cancel_event),
                 include_t2,
+                sweep,
             )
         finally:
             left.set()
@@ -934,15 +968,28 @@ class AnalysisPipeline:
                     self._bulk_pass = None
 
     def _take_over_bulk_pass(
-        self, cancel: threading.Event, left: threading.Event
-    ) -> None:
-        """Make this pass the running one; stop and wait for the one it replaces."""
+        self, cancel: threading.Event, left: threading.Event, give_way: bool = False
+    ) -> bool:
+        """Make this pass the running one; stop and wait for the one it replaces.
+
+        Args:
+            cancel: The event that stops this pass.
+            left: Set once this pass has left its loop.
+            give_way: When *True*, a pass already running is left to run, and
+                this one does not become the running one.
+
+        Returns:
+            Whether this pass is now the running one.
+        """
         with self._bulk_pass_lock:
             previous = self._bulk_pass
+            if previous is not None and give_way:
+                return False
             self._bulk_pass = (cancel, left)
         if previous is not None:
             previous[0].set()
             previous[1].wait()
+        return True
 
     def _run_bulk_pass(
         self,
@@ -950,14 +997,15 @@ class AnalysisPipeline:
         progress_callback: Optional[Callable[[int, int, Optional[str]], None]],
         cancel_event: _CancelSignal,
         include_t2: bool,
+        sweep: bool,
     ) -> BulkAnalysisResult:
-        """One bulk T1/T2 pass; :meth:`run_bulk_t1_t2` describes it."""
+        """One bulk T1/T2 pass or Tier 1 sweep; :meth:`run_bulk_t1_t2` describes it."""
         started = time.monotonic()
         with timed_phase(
             logger,
             category=LogCategory.PERFORMANCE,
-            phase="bulk",
-            name="run_bulk_t1_t2",
+            phase="sweep" if sweep else "bulk",
+            name="tier1_sweep" if sweep else "run_bulk_t1_t2",
             channel="analysis",
             payload={"files": len(filepaths), "include_t2": include_t2},
         ):
@@ -1027,8 +1075,8 @@ class AnalysisPipeline:
         log_phase(
             logger,
             category=LogCategory.MILESTONE,
-            phase="bulk",
-            message=render_bulk_summary(data),
+            phase="sweep" if sweep else "bulk",
+            message=render_sweep_summary(data) if sweep else render_bulk_summary(data),
             data=data,
             level=summary_level(result.failed),
         )

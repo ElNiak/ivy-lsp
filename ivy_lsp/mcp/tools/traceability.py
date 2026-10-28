@@ -706,7 +706,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                 "RFC annotations found but no requirement manifests loaded. "
                 "Coverage cannot be computed."
             )
-        if analysis_advice is not None and not no_obligations:
+        # Any reply in the window carries its advice, a no-obligations one too:
+        # its zero stands, and the advice says which files are not yet read.
+        if analysis_advice is not None:
             warnings.append(analysis_advice)
 
         matrix = []
@@ -1012,7 +1014,9 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
         )
         if readback_warning:
             coverage_warnings.append(readback_warning)
-        if analysis_advice is not None and not no_obligations:
+        # As in the matrix mode: a no-obligations reply in the window carries
+        # the advice too.
+        if analysis_advice is not None:
             coverage_warnings.append(analysis_advice)
 
         result: dict[str, Any] = {

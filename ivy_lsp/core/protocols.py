@@ -62,6 +62,10 @@ class IvyServerProtocol(Protocol):
         """Return the cancellation event for bulk analysis."""
         ...
 
+    def start_tier1_sweep(self) -> None:
+        """Start the Tier 1 sweep of the covered files on a worker of its own."""
+        ...
+
     _client_supports_work_done_progress: bool
     state_tracker: ServerStateTracker
     workspace: Any
