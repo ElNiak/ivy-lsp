@@ -871,6 +871,18 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_quality`'s gate and `ivy_diagnostics` read FAIL when their check finds a failure, where all
+  three read PASS. A gate with a check that did not pass reads FAIL `gate_failed`, its evidence kind
+  `checks` counting the checks run, passed and failed and its detail naming the failed checks; an
+  unknown `gate_level` is refused, where it ran the minimal checks. `ivy_diagnostics`' structural and
+  full modes read FAIL `diagnostic_error` on an error-severity diagnostic, whatever else did not run;
+  full mode counts one `checks` unit per layer run, names each layer that did not run under
+  `evidence.unevaluated`, reads INCOMPLETE `still_computing` when only layers still building were
+  asked and ERROR `internal_error` when none ran otherwise, and refuses a `layers` list naming anything
+  but its five layers. Collisions mode reads FAIL `diagnostic_error` on a collision within one layer,
+  counted by staged basename, INCOMPLETE `resolver_unavailable` with no include resolver (it read
+  ERROR `internal_error`) and ERROR `no_files_matched` with nothing staged. Warnings, infos and hints
+  stay findings on a PASS. `ivy_diagnostics`' description names each mode's reply keys.
 - Two declarations of one name on one line each keep their own node in the semantic model built
   from a protocol's rows (a stored index's model, and the one the MCP server merges from them).
   Ivy's parser places a module instance's members on the instance's line, so an instance and the
