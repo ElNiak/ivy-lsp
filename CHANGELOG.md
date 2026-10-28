@@ -16,6 +16,24 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- `ivy_coverage`'s `coarse_matches` counts one unit in `stats` and `matrix` alike: one per RFC tag site
+  that credits nothing, a coarse tag (it names no requirement exactly but reaches some by its id's prefix)
+  or an unresolvable one (it reaches none), and on a protocol with no requirement every tag site. `matrix`
+  counted coarse links instead, the requirements each coarse site reached, so bgp's matrix read 196 where
+  `stats` read 34; it now reads 34, and a protocol with no requirement counts its tag sites in `matrix`
+  too (apt 25, was 0). The matrix rows keep their coarse assertion records. Each distinct coarse or
+  unresolvable tag of a reading gets one warning in place of one per site, naming its site count right
+  after the bracketed tag ("(1 site)", "(15 sites)"), the warnings sorted by tag (bgp: 6 in place of 34).
+  A coarse tag's warning tells the requirements it reaches that no tag in the reading credits from those
+  an exact tag elsewhere in the same reading credits ("none credited by this tag. Credited by no tag in
+  this reading: [...]; credited by an exact tag elsewhere in this reading: [...]"), and a tag every one of
+  whose requirements is already credited reads "each already credited by an exact tag elsewhere in this
+  reading: [...]. This tag adds no coverage." "Credited" is the reply's own covered set, after a trivial
+  assertion's demotion, so a requirement credited only by `require true`, or only in a file outside a
+  file-scoped call's reading, is listed as credited by no tag. The Language Server's monitoring panel
+  shows the same warnings. A reading whose only such tags are unresolvable now carries the outcome's
+  `coarse_tag_match` qualifier in `matrix` too, as in `stats`. The glossary defines **Coarse tag** and
+  **Unresolvable tag**.
 - `ivy_search`'s description says which records carry Ivy's printed form. A record's
   `formula_text` is the statement as written where the lexer scan read its file, and Ivy's printed
   form wherever Ivy's parser read it: a Language Server's test entry points and verification
