@@ -29,6 +29,7 @@ from ivy_lsp.infra.utils.symbol_resolver import (
 )
 
 if TYPE_CHECKING:
+    from ivy_lsp.core.semantic.nodes import TypeNode
     from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
 logger = logging.getLogger(__name__)
@@ -286,6 +287,13 @@ def _enrich_with_semantic_model(
     return content
 
 
+def _type_signature(tn: TypeNode) -> str:
+    """Return a type node's declaration: ``type t``, or ``type t = {a, b}``."""
+    if tn.is_enum and tn.variants:
+        return f"type {tn.qualified_name} = {{{', '.join(tn.variants)}}}"
+    return f"type {tn.qualified_name}"
+
+
 def _hover_from_semantic_model(
     word: str,
     filepath: str,
@@ -296,7 +304,10 @@ def _hover_from_semantic_model(
     """Build hover info from the SemanticModel when the indexer has no cache hit.
 
     Queries SymbolNode entries by name and synthesizes a hover response
-    with type details, RFC annotations, and cross-reference counts.
+    with type details, RFC annotations, and cross-reference counts. After a
+    symbol's signature it shows one type of the symbol's name: the instance's
+    own type (``<qualified name>.<name>``) when the model holds it, else the
+    first in the name index.
     """
     if semantic_model is None:
         return None
@@ -349,13 +360,25 @@ def _hover_from_semantic_model(
         if sn.file:
             rel = _relative_path(sn.file)
             parts.append(f"\n*Defined in: {rel}:{sn.line}*")
+        # An instance shares its name with the type its module declares as
+        # ``this`` (``idx.idx`` for ``idx``): show that type after the symbol,
+        # else the first type of the name.
+        same_name_types = nodes_of_type(
+            semantic_model.get_nodes_by_name(sn.name), TypeNode
+        )
+        own_qualified_name = f"{sn.qualified_name}.{sn.name}"
+        own_type = next(
+            (t for t in same_name_types if t.qualified_name == own_qualified_name),
+            same_name_types[0] if same_name_types else None,
+        )
+        if own_type is not None:
+            parts.append(f"```ivy\n{_type_signature(own_type)}\n```")
+            if own_type.file and (own_type.file, own_type.line) != (sn.file, sn.line):
+                rel = _relative_path(own_type.file)
+                parts.append(f"\n*Defined in: {rel}:{own_type.line}*")
     elif type_matches:
         tn = type_matches[0]
-        if tn.is_enum and tn.variants:
-            sig = f"type {tn.qualified_name} = {{{', '.join(tn.variants)}}}"
-        else:
-            sig = f"type {tn.qualified_name}"
-        parts.append(f"```ivy\n{sig}\n```")
+        parts.append(f"```ivy\n{_type_signature(tn)}\n```")
         if tn.file:
             rel = _relative_path(tn.file)
             parts.append(f"\n*Defined in: {rel}:{tn.line}*")

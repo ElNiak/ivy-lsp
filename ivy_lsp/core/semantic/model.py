@@ -86,6 +86,20 @@ class SemanticModel:
         existing = self._nodes_by_name.get(name, [])
         self._nodes_by_name[name] = [n for n in existing if n.id != node_id] + [node]
 
+    def _forget_replaced(
+        self, node_id: str, old_node: Any, name: Optional[str]
+    ) -> None:
+        """Drop a replaced node's by-type entry, and its name entry if renamed.
+
+        IMPORTANT: Caller MUST hold ``self._lock`` before invoking.
+        """
+        old_type_dict = self._nodes_by_type.get(type(old_node))
+        if old_type_dict:
+            old_type_dict.pop(node_id, None)
+        old_name = getattr(old_node, "name", None)
+        if old_name and old_name != name:
+            self._unindex_name(old_name, node_id)
+
     @property
     def files(self) -> Set[str]:
         """All files with nodes in the model."""
@@ -95,15 +109,20 @@ class SemanticModel:
     # -- Mutation -----------------------------------------------------------
 
     def add_node(self, node: Any) -> None:
-        """Add or replace a node in the model."""
+        """Add or replace a node in the model.
+
+        A replaced node leaves no by-type entry, nor a name entry when the new
+        node's name differs.
+
+        Args:
+            node: The node to store under its ``id``.
+        """
         node_id = node.id
         name = getattr(node, "name", None)
         with self._lock:
             old_node = self._nodes.get(node_id)
             if old_node is not None:
-                old_name = getattr(old_node, "name", None)
-                if old_name and old_name != name:
-                    self._unindex_name(old_name, node_id)
+                self._forget_replaced(node_id, old_node, name)
             self._nodes[node_id] = node
             self._nodes_by_type[type(node)][node_id] = node
             if name:
@@ -250,12 +269,7 @@ class SemanticModel:
                 name = getattr(node, "name", None)
                 old_node = self._nodes.get(nid)
                 if old_node is not None:
-                    old_type_dict = self._nodes_by_type.get(type(old_node))
-                    if old_type_dict:
-                        old_type_dict.pop(nid, None)
-                    old_name = getattr(old_node, "name", None)
-                    if old_name and old_name != name:
-                        self._unindex_name(old_name, nid)
+                    self._forget_replaced(nid, old_node, name)
                 self._nodes[nid] = node
                 self._nodes_by_type[type(node)][nid] = node
                 self._nodes_by_file[filepath].add(nid)
@@ -315,7 +329,8 @@ class SemanticModel:
         Both ``add_node`` and ``add_edge`` are idempotent, so merging
         the same model twice is safe.  If two protocols produce nodes
         with the same ``id``, the last merge wins (consistent with
-        ``add_node`` replace semantics).
+        ``add_node`` replace semantics): the replaced node leaves no by-type
+        entry, nor an entry under its old name when the new node's name differs.
 
         Note: ``other._lock`` is NOT acquired — the caller must ensure
         ``other`` is not being concurrently mutated (e.g. a deserialized
@@ -325,6 +340,10 @@ class SemanticModel:
             # Inline node/edge insertion (avoids per-item lock re-acquisition)
             for node in other._nodes.values():
                 node_id = node.id
+                name = getattr(node, "name", None)
+                old_node = self._nodes.get(node_id)
+                if old_node is not None:
+                    self._forget_replaced(node_id, old_node, name)
                 self._nodes[node_id] = node
                 self._nodes_by_type[type(node)][node_id] = node
                 file_attr = getattr(node, "file", None)
@@ -333,7 +352,6 @@ class SemanticModel:
                 tier = getattr(node, "tier", None)
                 if tier:
                     self._node_tiers[node_id] = tier
-                name = getattr(node, "name", None)
                 if name:
                     self._index_name(name, node_id, node)
             # Copy edges

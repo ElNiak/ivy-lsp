@@ -136,7 +136,12 @@ TIER_UNKNOWN = "unknown"
 # second node, made from a monitor's or an ``implement``'s own row, beside its
 # target's, read a kind from a row's detail, and hold a function with no return
 # sort.
-INDEX_FORMAT_VERSION = 15
+# 16: the stored semantic model's nodes are each a row's own, under an id of the
+# row's file, line, qualified name and class (``symbol`` or ``type``), and a
+# replaced node leaves no by-type entry; a model stored at 15 could hold one
+# node for two rows of one name on one line, and a by-type entry for a node it
+# no longer holds.
+INDEX_FORMAT_VERSION = 16
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names

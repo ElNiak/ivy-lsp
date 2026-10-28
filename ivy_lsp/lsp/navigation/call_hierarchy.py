@@ -115,9 +115,15 @@ def _find_symbol_node_id(
 def _node_to_call_hierarchy_item(
     model: SemanticModel, node_id: str
 ) -> Optional[lsp.CallHierarchyItem]:
-    """Convert a :class:`SymbolNode` to a :class:`CallHierarchyItem`."""
+    """Convert a :class:`SymbolNode` to a :class:`CallHierarchyItem`.
+
+    A missing node, or one with no name, gives no item.
+    """
     node = model.get_node(node_id)
     if node is None:
+        return None
+    name = getattr(node, "name", None)
+    if not name:
         return None
 
     from lsprotocol.types import SymbolKind
@@ -129,7 +135,6 @@ def _node_to_call_hierarchy_item(
     else:
         uri = ""
     line = getattr(node, "line", 0)
-    name = getattr(node, "name", node_id.split(":")[-1])
 
     r = make_range(line, 0, line, len(name))
     return lsp.CallHierarchyItem(

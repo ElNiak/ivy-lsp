@@ -157,18 +157,34 @@ class _SemanticSymbolLoc:
 
 
 def _lookup_via_semantic_model(word: str, semantic_model: Any) -> list:
-    """Query the SemanticModel for symbol locations using O(1) name index."""
+    """Query the SemanticModel for symbol locations using O(1) name index.
+
+    Each file and line is listed once, in the name index's order: an instance and
+    its own type, or two members of one module instance, share a line.
+    """
     try:
         results = []
+        seen = set()
         for node in semantic_model.get_nodes_by_name(word):
-            if getattr(node, "file", None) and getattr(node, "line", None):
+            if (
+                getattr(node, "file", None)
+                and getattr(node, "line", None)
+                and (node.file, node.line) not in seen
+            ):
+                seen.add((node.file, node.line))
                 results.append(_SemanticSymbolLoc(node.file, node.line))
         if not results and "." in word:
             # Fallback: qualified name — try last segment
             last = get_last_component(word)
             for node in semantic_model.get_nodes_by_name(last):
                 qn = getattr(node, "qualified_name", None)
-                if qn == word and node.file and node.line:
+                if (
+                    qn == word
+                    and node.file
+                    and node.line
+                    and (node.file, node.line) not in seen
+                ):
+                    seen.add((node.file, node.line))
                     results.append(_SemanticSymbolLoc(node.file, node.line))
         return results
     except Exception:

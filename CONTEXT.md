@@ -43,6 +43,12 @@ alone, with none of `m`'s members.
 _Avoid_: instantiation (`instantiate m` places `m`'s members in the enclosing scope and declares no
 object).
 
+**Model node**:
+What the semantic model holds for one declaration row of a file. Two rows never share one: its id
+is the row's file, line, qualified name and class (`symbol` or `type`), so an instance and the type
+its module declares as `this`, both on the instance's line, keep a node each.
+_Avoid_: model row.
+
 **Local variable**:
 A `var` declared inside an action's, a monitor's or an `implement`'s body; it lives for one call and
 declares nothing in the model, so no reading gives it a row.

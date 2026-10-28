@@ -452,13 +452,13 @@ class TestEdges:
         )
         (send,) = _nodes(model, "send")
         assert _edges(model, send, SemanticEdgeType.RETURNS_TYPE) == [
-            f"{path}:3:endpoint_id"
+            f"{path}:3:endpoint_id:type"
         ]
 
     def test_a_functions_range_sort_gets_its_edge(self, tmp_path):
         model, path = _built(tmp_path, "function f(X:t) : t")
         (f,) = _nodes(model, "f")
-        assert _edges(model, f, SemanticEdgeType.RETURNS_TYPE) == [f"{path}:2:t"]
+        assert _edges(model, f, SemanticEdgeType.RETURNS_TYPE) == [f"{path}:2:t:type"]
 
     def test_a_dotted_return_sort_keeps_its_edge(self, tmp_path):
         model, path = _built(
@@ -468,13 +468,15 @@ class TestEdges:
         )
         (recv,) = _nodes(model, "recv")
         assert _edges(model, recv, SemanticEdgeType.RETURNS_TYPE) == [
-            f"{path}:4:quic_packet"
+            f"{path}:4:packet.quic_packet:type"
         ]
 
     def test_an_aliased_sort_gets_its_parameter_edge(self, tmp_path):
         model, path = _built(tmp_path, "alias aid = t\naction a(x:aid)")
         (action,) = _nodes(model, "a")
-        assert _edges(model, action, SemanticEdgeType.HAS_PARAM) == [f"{path}:3:aid"]
+        assert _edges(model, action, SemanticEdgeType.HAS_PARAM) == [
+            f"{path}:3:aid:type"
+        ]
 
     def test_a_generated_body_still_monitors_its_action(self, tmp_path):
         model, path = _built(tmp_path, "action send(x:t) = {\n}\nafter send {\n}")
@@ -488,7 +490,7 @@ class TestEdges:
             tmp_path, "object o = {\n    action c(x:t)\n}\nafter o.c {\n}"
         )
         (o,) = _nodes(model, "o")
-        assert _edges(model, o, SemanticEdgeType.CONTAINS) == [f"{path}:4:c"]
+        assert _edges(model, o, SemanticEdgeType.CONTAINS) == [f"{path}:4:o.c:symbol"]
 
 
 def _fallback_hover(body, word):

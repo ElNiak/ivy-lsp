@@ -19,6 +19,10 @@ declaration and only where its brackets close; Ivy's parser's and the
 regular-expression scan's shape (``(X:t) : t``) otherwise. A node's arity is the
 number of parameters read. A row with no keyword, or one whose keyword makes no
 node kind here, converts by its detail as it always has.
+
+A node's id is its row's file, line, qualified name and node class (``symbol`` or
+``type``), so two rows of one name on one line, which Ivy's parser makes for a
+module instance's members, each keep their own node.
 """
 
 from __future__ import annotations
@@ -113,6 +117,13 @@ class _Parts(NamedTuple):
     returns: Optional[str] = None
     is_enum: bool = False
     variants: Tuple[str, ...] = ()
+
+
+def _node_id(
+    filepath: str, line: int, qualified_name: str, node_class: Literal["symbol", "type"]
+) -> str:
+    """Return a row's node id: its file, line, qualified name and node class."""
+    return f"{filepath}:{line}:{qualified_name}:{node_class}"
 
 
 def _tier_label(tier_used: int) -> Literal["tier1", "tier2", "tier3"]:
@@ -369,7 +380,6 @@ def _add_symbol_node(
     name = sym.name
     qualified_name = qualified_name_override or name
     line = sym.range[0] + 1  # IvySymbol range is 0-based, nodes use 1-based
-    node_id = f"{filepath}:{line}:{name}"
     if tier == "tier2":
         parts = _lexer_line_parts(sym)
     else:
@@ -378,7 +388,7 @@ def _add_symbol_node(
     if kind == "type":
         model.add_node(
             TypeNode(
-                id=node_id,
+                id=_node_id(filepath, line, qualified_name, "type"),
                 name=name,
                 qualified_name=qualified_name,
                 file=filepath,
@@ -406,7 +416,7 @@ def _add_symbol_node(
         params, sort_name = parts.params, parts.sort
     model.add_node(
         SymbolNode(
-            id=node_id,
+            id=_node_id(filepath, line, qualified_name, "symbol"),
             name=name,
             qualified_name=qualified_name,
             kind=kind,
@@ -441,7 +451,6 @@ def _add_node_by_detail(
     name = sym.name
     qualified_name = qualified_name_override or name
     line = sym.range[0] + 1  # IvySymbol range is 0-based, nodes use 1-based
-    node_id = f"{filepath}:{line}:{name}"
     detail = sym.detail
 
     # -- TypeNode: SymbolKind.Class -----------------------------------------
@@ -453,7 +462,7 @@ def _add_node_by_detail(
             variants = [v.strip() for v in variants_raw.split(",") if v.strip()]
         model.add_node(
             TypeNode(
-                id=node_id,
+                id=_node_id(filepath, line, qualified_name, "type"),
                 name=name,
                 qualified_name=qualified_name,
                 file=filepath,
@@ -482,7 +491,7 @@ def _add_node_by_detail(
         params, return_sort = _parse_params(detail)
         model.add_node(
             SymbolNode(
-                id=node_id,
+                id=_node_id(filepath, line, qualified_name, "symbol"),
                 name=name,
                 qualified_name=qualified_name,
                 kind=kind,
@@ -507,7 +516,7 @@ def _add_node_by_detail(
                     break
         model.add_node(
             SymbolNode(
-                id=node_id,
+                id=_node_id(filepath, line, qualified_name, "symbol"),
                 name=name,
                 qualified_name=qualified_name,
                 kind=kind,
@@ -525,7 +534,7 @@ def _add_node_by_detail(
             sort_name = detail[1:].strip()
         model.add_node(
             SymbolNode(
-                id=node_id,
+                id=_node_id(filepath, line, qualified_name, "symbol"),
                 name=name,
                 qualified_name=qualified_name,
                 kind="individual",

@@ -254,7 +254,7 @@ class TestModelBasedIncomingCalls:
 
         from ivy_lsp.core.semantic.edges import SemanticEdgeType
         from ivy_lsp.core.semantic.model import SemanticModel
-        from ivy_lsp.core.semantic.nodes import MonitorNode, SymbolNode
+        from ivy_lsp.core.semantic.nodes import SymbolNode
 
         model = SemanticModel()
         s1 = SymbolNode(
@@ -265,10 +265,12 @@ class TestModelBasedIncomingCalls:
             file="test.ivy",
             line=1,
         )
-        m1 = MonitorNode(
+        # The model's monitor: the action Ivy's parser generates for its body.
+        m1 = SymbolNode(
             id="m1",
-            action_name="connect",
-            mixin_kind="before",
+            name="connect[before1]",
+            qualified_name="connect[before1]",
+            kind="action",
             file="test.ivy",
             line=3,
         )
@@ -279,6 +281,7 @@ class TestModelBasedIncomingCalls:
         indexer = MagicMock()
         result = get_incoming_calls(indexer, "connect", "test.ivy", model=model)
         assert len(result) >= 1
+        assert any(c.from_.name == "connect[before1]" for c in result)
 
     @pytest.mark.unit
     def test_fallback_to_regex_when_model_is_none(self, tmp_path):

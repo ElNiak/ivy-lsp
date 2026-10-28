@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from lsprotocol import types as lsp
 
@@ -381,9 +381,14 @@ def compute_semantic_diagnostics(
                         )
                     )
 
-    # D8: Shadow declaration detection
+    # D8: Shadow declaration detection. Each local symbol node warns once, against
+    # the first same-kind declaration of its name in another file of its protocol,
+    # and an identical warning (same line, same message) is emitted once.
     from ivy_lsp.core.semantic.nodes import SymbolNode
 
+    # Two local nodes of one name and kind on one line (two members of one
+    # module instance) would draw the identical warning: the second draws none.
+    emitted_shadows: Set[Tuple[int, str]] = set()
     for name, nodes in model.name_index().items():
         sym_nodes = [n for n in nodes if isinstance(n, SymbolNode)]
         local_nodes = [n for n in sym_nodes if n.file == abs_path]
@@ -402,14 +407,18 @@ def compute_semantic_diagnostics(
                             len(lines[local_line]) if local_line < len(lines) else 0
                         )
                         other_basename = other.file.rsplit("/", 1)[-1]
+                        message = (
+                            f"'{name}' shadows a declaration in"
+                            f" '{other_basename}'"
+                            f" (line {other.line + 1})."
+                        )
+                        if (local_line, message) in emitted_shadows:
+                            break
+                        emitted_shadows.add((local_line, message))
                         diags.append(
                             IvyDiagnostic(
                                 code="ivy.include.shadowDeclaration",
-                                message=(
-                                    f"'{name}' shadows a declaration in"
-                                    f" '{other_basename}'"
-                                    f" (line {other.line + 1})."
-                                ),
+                                message=message,
                                 line=local_line,
                                 end_line=local_line,
                                 end_character=line_len,
