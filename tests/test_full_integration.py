@@ -317,10 +317,8 @@ class TestHoverEnrichmentIntegration:
 
         result = _enrich_with_semantic_model(
             "base",
-            "require",
             "test.ivy",
             lsp.Position(2, 0),
-            ["require x > 0;  # [rfc9000:4.1]"],
             model,
         )
         assert "RFC9000" in result

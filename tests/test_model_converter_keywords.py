@@ -524,11 +524,11 @@ class TestHoverFromTheModel:
         )
         assert "action send(x:t) returns (pid:endpoint_id)\n" in value
 
-    def test_a_function_writes_its_range_and_its_enrich_lines(self):
+    def test_a_function_writes_its_range_once(self):
         value = _fallback_hover("function f(X:t) : t", "f")
         assert "function f(X:t) : t\n" in value
-        assert "*Params:* `(X:t)`" in value
-        assert "*Returns:* `t`" in value
+        assert "*Params:*" not in value
+        assert "*Returns:*" not in value
 
     def test_an_individual_writes_its_sort(self):
         value = _fallback_hover("individual y : t", "y")

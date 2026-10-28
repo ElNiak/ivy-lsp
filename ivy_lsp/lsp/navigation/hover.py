@@ -19,7 +19,7 @@ from ivy_lsp.core.parsing.statements import (
 from ivy_lsp.core.parsing.symbols import IvySymbol
 from ivy_lsp.core.parsing.tiered_extractor import action_signature
 from ivy_lsp.core.patterns import ACTION_SIG_RE, EXPORT_RE, IMPORT_RE
-from ivy_lsp.core.semantic.node_filters import first_node_of_type, nodes_of_type
+from ivy_lsp.core.semantic.node_filters import nodes_of_type
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import word_at_position
@@ -213,17 +213,19 @@ def format_hover_content(symbol: Optional[IvySymbol]) -> Optional[str]:
 
 def _enrich_with_semantic_model(
     content: str,
-    symbol_name: str,
     filepath: str,
     position: lsp.Position,
-    source_lines: List[str],
     semantic_model,
 ) -> str:
-    """Add SemanticModel info (type details, RFC annotations, xrefs) to hover."""
+    """Add the RFC requirement of an annotation on the cursor's line to hover.
+
+    This is hover's only line from the model: no line is read from a model
+    node found by the hovered word's name, which may be another declaration's.
+    """
     if semantic_model is None:
         return content
 
-    from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement, SymbolNode
+    from ivy_lsp.core.semantic.nodes import RfcAnnotation, RfcRequirement
 
     extra_parts: List[str] = []
 
@@ -250,37 +252,6 @@ def _enrich_with_semantic_model(
                         f"\n**{req.rfc} {req.section}** ({req.level}): {req.text}"
                     )
 
-    # Enrich with sort/arity from SymbolNode (O(1) name lookup)
-    matches = semantic_model.get_nodes_by_name(symbol_name)
-    sn = first_node_of_type(matches, SymbolNode)
-    if sn is None and "." in symbol_name:
-        last = get_last_component(symbol_name)
-        matches = semantic_model.get_nodes_by_name(last)
-        sn = next(
-            (
-                n
-                for n in matches
-                if isinstance(n, SymbolNode) and n.qualified_name == symbol_name
-            ),
-            None,
-        )
-    if sn is not None:
-        if sn.params:
-            param_str = ", ".join(sn.params)
-            extra_parts.append(f"\n*Params:* `({param_str})`")
-        if sn.return_sort:
-            extra_parts.append(f"*Returns:* `{sn.return_sort}`")
-        if sn.sort_name and sn.sort_name != "action":
-            extra_parts.append(f"*Sort:* `{sn.sort_name}`")
-
-        # Cross-reference summary
-        incoming = semantic_model.get_incoming(sn.id)
-        outgoing = semantic_model.get_outgoing(sn.id)
-        if incoming or outgoing:
-            extra_parts.append(
-                f"\n*References:* {len(incoming)} incoming, {len(outgoing)} outgoing"
-            )
-
     if extra_parts:
         content += "\n\n---\n" + "\n".join(extra_parts)
 
@@ -298,16 +269,15 @@ def _hover_from_semantic_model(
     word: str,
     filepath: str,
     position: lsp.Position,
-    source_lines: List[str],
     semantic_model,
 ) -> Optional[lsp.Hover]:
     """Build hover info from the SemanticModel when the indexer has no cache hit.
 
-    Queries SymbolNode entries by name and synthesizes a hover response
-    with type details, RFC annotations, and cross-reference counts. After a
-    symbol's signature it shows one type of the symbol's name: the instance's
-    own type (``<qualified name>.<name>``) when the model holds it, else the
-    first in the name index.
+    Queries SymbolNode entries by name and synthesizes a hover response with
+    the first one's signature and the RFC requirement of an annotation on the
+    cursor's line. After a symbol's signature it shows one type of the
+    symbol's name: the instance's own type (``<qualified name>.<name>``) when
+    the model holds it, else the first in the name index.
     """
     if semantic_model is None:
         return None
@@ -388,10 +358,8 @@ def _hover_from_semantic_model(
 
     content = "\n".join(parts)
 
-    # Enrich with full semantic model details (xrefs, RFC annotations, etc.)
-    content = _enrich_with_semantic_model(
-        content, word, filepath, position, source_lines, semantic_model
-    )
+    # Add the RFC requirement of an annotation on the cursor's line
+    content = _enrich_with_semantic_model(content, filepath, position, semantic_model)
 
     return lsp.Hover(
         contents=lsp.MarkupContent(
@@ -403,7 +371,6 @@ def _hover_from_semantic_model(
 
 def _enrich_with_mirror_context(
     content: str,
-    symbol_name: str,
     filepath: str,
     indexer,
 ) -> str:
@@ -462,7 +429,8 @@ def get_hover_info(
         filepath: Absolute path of the file being edited.
         position: The cursor position (0-based line and character).
         source_lines: The source file split into lines.
-        semantic_model: Optional SemanticModel for the fallback.
+        semantic_model: Optional SemanticModel: the fallback's source, and the
+            RFC requirement of an annotation on the cursor's line.
         library: The library declarations to fall back to; None reads none.
 
     Returns:
@@ -481,9 +449,7 @@ def get_hover_info(
         # Fallback: query the SemanticModel directly when the indexer
         # hasn't cached this symbol (e.g., symbols from included files
         # that were indexed but not yet cached by the indexer).
-        hover = _hover_from_semantic_model(
-            word, filepath, position, source_lines, semantic_model
-        )
+        hover = _hover_from_semantic_model(word, filepath, position, semantic_model)
         if hover is None and library is not None:
             hover = _hover_from_library(word, filepath, library)
         return hover
@@ -500,12 +466,10 @@ def get_hover_info(
     if content is None:
         return None
 
-    content = _enrich_with_semantic_model(
-        content, word, filepath, position, source_lines, semantic_model
-    )
+    content = _enrich_with_semantic_model(content, filepath, position, semantic_model)
 
     # Add endpoint mirror scope context
-    content = _enrich_with_mirror_context(content, word, filepath, indexer)
+    content = _enrich_with_mirror_context(content, filepath, indexer)
 
     return lsp.Hover(
         contents=lsp.MarkupContent(
