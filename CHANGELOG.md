@@ -907,6 +907,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- The structural lint no longer reports a `relation` or `function` defined by an `=` body as never
+  initialized. Such a declaration computes its value from other names and is no state variable, yet
+  `ivy.state.missingInit` reported it: `get_stream_kind` and `get_stream_role` in
+  `quic/quic_stack/quic_stream.ivy` and its apt copy were said to "start with arbitrary values".
+  The lint now reads the declaration's signature after its name, an optional parameter list then
+  an optional `: sort` (`bv[8]`, `ip.addr`), and leaves the declaration out when `=` comes next, on
+  the same line or a later one; an `=` that belongs to a following declaration does not count, so a
+  bare `function f(X:t) : t` before `function g(X:t) : t = f(X)` is still reported. The
+  duplicate-declaration check is unchanged; its comment now says that a repeat in a nested scope is
+  left to Ivy's parser, which rejects it as "redefining". `CONTEXT.md` gains **State variable**
+  under "Protocols and models". Over the 675 `.ivy` files of `protocol-testing/`,
+  `ivy.state.missingInit` goes from 341 findings to 337, those four, and every other finding is
+  unchanged.
 - `ivy_compile` and `ivy_assumptions` read their own outcomes, where every failed compile read ERROR
   `internal_error` and every audit read PASS. A compile with an error diagnostic reads FAIL
   `diagnostic_error`, its evidence kind `diagnostics` counting the errors and naming their files,
