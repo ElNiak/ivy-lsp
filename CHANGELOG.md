@@ -16,6 +16,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- `ivy_search`'s description says which records carry Ivy's printed form. A record's
+  `formula_text` is the statement as written where the lexer scan read its file, and Ivy's printed
+  form wherever Ivy's parser read it: a Language Server's test entry points and verification
+  harnesses, and every file a stored index or the MCP process's own build could parse. The
+  description shows one printed formula (`src = x` reads `=('fml:src', 'x')`), says that a name
+  matches both forms while a formula with an operator or arguments may miss, and that the printed
+  form is not Ivy source, so the file at the record's `file:line` is read before a result is
+  reused; it asks for a word or name that would literally appear rather than a phrase. The `q`
+  field's description, the reply, the stored rows and the matcher are unchanged.
+  `tests/test_ivy_search.py` reads the registered description.
 - `ivy_coverage`'s matrix lists each row's assertion sites exact first, then by file, then by line,
   in every reply (a `max_items=0` reply and the uncut copy kept in `preserved_output` included), and
   each row carries `assertions_total`, the number of its sites before any cut, 0 when it has none.
