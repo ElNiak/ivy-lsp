@@ -263,7 +263,6 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
                 "resolver_unavailable",
                 "model_not_ready",
                 "file_not_found",
-                "compile_error",
                 "environment_missing",
                 "permission_denied",
                 "schema_downgrade",

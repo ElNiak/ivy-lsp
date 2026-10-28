@@ -12,11 +12,14 @@ from ivy_lsp.core.adapters.compiler_adapter import CompilerAdapter
 from ivy_lsp.core.adapters.protocols import CompileResult
 from ivy_lsp.core.analysis.assumptions import audit_assumptions, collect_assumptions
 from ivy_lsp.infra.observability import trace_tool
+from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.context import NoWorkspaceIndex
 from ivy_lsp.mcp.tools import error_response, safe_tool
-from ivy_lsp.mcp.tools._helpers import validated_path_or_error
+from ivy_lsp.mcp.tools._helpers import _typed, validated_path_or_error
 
 logger = logging.getLogger(__name__)
+
+_TOOL = "ivy_assumptions"
 
 # One lock per file, so two calls on one file take turns: a second compile of
 # a path supersedes the first in the compile manager.
@@ -31,6 +34,14 @@ _NOT_COMPILED = {
     "queue_timeout": "the compile queue stalled before this compile could start",
     "crashed": "the compile subprocess crashed",
     "timed_out": "the compile ran past its time budget and was stopped",
+}
+
+# The INCOMPLETE reason of each of those: the compile stopped before it
+# finished, so nothing about the model is known.
+_NOT_COMPILED_REASONS = {
+    "queue_timeout": "queue_timeout",
+    "crashed": "aborted",
+    "timed_out": "timeout",
 }
 
 
@@ -99,6 +110,115 @@ def _no_snapshot_message(result: CompileResult) -> str:
     return f"Could not build a module snapshot: {what}; nothing was audited.{detail}"
 
 
+def _no_snapshot_reply(result: CompileResult) -> dict:
+    """The reply to a compile that gave no snapshot, typed by why it gave none.
+
+    A compile that reported errors reads FAIL ``diagnostic_error``, its errors
+    the evidence; one that reported none reads INCOMPLETE ``aborted``. A
+    withdrawn compile reads INCOMPLETE ``cancelled``, and one that stalled in
+    the queue, timed out or crashed reads INCOMPLETE by its own reason. Any
+    other cause keeps the untyped reply. The checks run in
+    :func:`_no_snapshot_message`'s order.
+
+    Args:
+        result: The compile's result, which holds no module snapshot.
+
+    Returns:
+        ``{success: False, message}``, with ``outcome`` when the cause is known.
+    """
+    reply = error_response(_no_snapshot_message(result))
+    if result.cause == "compile_error":
+        if not result.errors:
+            return _typed(reply, _TOOL, _outcome.INCOMPLETE, "aborted")
+        return _compile_error_failure(reply, result)
+    if result.marker is not None:
+        return _typed(reply, _TOOL, _outcome.INCOMPLETE, "cancelled")
+    reason = _NOT_COMPILED_REASONS.get(result.cause or "")
+    if reason is None:
+        return reply
+    return _typed(reply, _TOOL, _outcome.INCOMPLETE, reason)
+
+
+def _compile_error_failure(reply: dict, result: CompileResult) -> dict:
+    """Type *reply* FAIL ``diagnostic_error``, the compile's errors its evidence.
+
+    Each error is one obligation the compile evaluated and refuted, as for a
+    model ``ivy_verify`` could not load; the subjects are the files the errors
+    name.
+
+    Args:
+        reply: The untyped ``{success: False, message}`` reply.
+        result: The compile's result, with at least one error.
+
+    Returns:
+        *reply*, carrying the outcome.
+    """
+    subjects: list[str] = []
+    for error in result.errors:
+        if error.file and error.file not in subjects:
+            subjects.append(error.file)
+    out = _outcome.make(
+        _TOOL,
+        _outcome.FAIL,
+        reason="diagnostic_error",
+        detail=reply["message"],
+        evidence_=_outcome.evidence(
+            "diagnostics",
+            evaluated=len(result.errors),
+            refuted=len(result.errors),
+            subjects=subjects,
+        ),
+    )
+    out["partial"] = _outcome.is_partial(out["reason"])
+    _outcome.validate(out)
+    reply["outcome"] = out
+    return reply
+
+
+def _report_outcome(report: dict, relative_path: str, mode: str) -> dict:
+    """The outcome of a list or an audit, its evidence the one file read.
+
+    An audit reads FAIL ``diagnostic_error`` when an axiom makes the generated
+    tester unsolvable, and PASS otherwise, its detail the report's summary. A
+    list renders no trust verdict and reads PASS.
+
+    Args:
+        report: The list or audit report.
+        relative_path: The file, as the call named it.
+        mode: ``"list"`` or ``"audit"``.
+
+    Returns:
+        A validated outcome envelope.
+    """
+    untrusted = mode == "audit" and report["trusted"] is False
+    ev = _outcome.evidence(
+        "files",
+        evaluated=1,
+        discharged=0 if untrusted else 1,
+        refuted=1 if untrusted else 0,
+        subjects=[relative_path],
+    )
+    if untrusted:
+        errors = report["errors"]
+        out = _outcome.make(
+            _TOOL,
+            _outcome.FAIL,
+            reason="diagnostic_error",
+            detail=(
+                f"{len(errors)} of {report['axiom_count']} axiom(s) make the "
+                "generated tester unsolvable: "
+                + "; ".join(error["formula"] for error in errors)
+            ),
+            evidence_=ev,
+        )
+    else:
+        detail = report["summary"] if mode == "audit" else ""
+        out = _outcome.make(_TOOL, _outcome.PASS, detail=detail, evidence_=ev)
+    out["partial"] = _outcome.is_partial(out["reason"])
+    _outcome.validate(out)
+    return out
+
+
 def _compile_manager(ctx: Any):
     """Return the compile manager a call on *ctx* compiles through.
 
@@ -152,7 +272,9 @@ async def _compile_snapshot(abs_path: str, ctx: Any):
             runs the compile.
 
     Returns:
-        ``(snapshot, None)``, or ``(None, error dict)``.
+        ``(snapshot, None)``, or ``(None, error dict)``. The error dict for a
+        compile that gave no snapshot carries its outcome when the cause is
+        known (:func:`_no_snapshot_reply`).
     """
     manager, err = _compile_manager(ctx)
     if err:
@@ -173,7 +295,7 @@ async def _compile_snapshot(abs_path: str, ctx: Any):
     # None comes back only to a cancelled call, whose await raised above.
     assert result is not None
     if result.module_snapshot is None:
-        return None, error_response(_no_snapshot_message(result))
+        return None, _no_snapshot_reply(result)
     return result.module_snapshot, None
 
 
@@ -198,19 +320,28 @@ def register_assumption_tools(mcp: Any, ctx: Any) -> None:
 
         Modes:
         - list: introspection only -- every axiom, its detected shape, and the
-          sorts it constrains. Renders no verdict.
+          sorts it constrains. Renders no trust verdict.
         - audit: the same data plus `trusted` (False when any axiom would make
           the generated tester unsolvable), `errors`, and a one-line `summary`.
 
         Use audit before trusting a PASS; use list when exploring a model.
+
+        Outcome, its evidence the file (kind `files`): list reads PASS; audit
+        reads PASS when `trusted`, else FAIL `diagnostic_error`, its detail
+        naming the axioms at fault. When the file gives no module snapshot:
+        FAIL `diagnostic_error` on the compiler's errors (kind `diagnostics`);
+        INCOMPLETE `queue_timeout`, `timeout` or `aborted` when the compile
+        stalled in its queue, timed out, crashed or reported no error;
+        INCOMPLETE `cancelled` when it was superseded or withdrawn; ERROR
+        otherwise.
 
         Args:
             relative_path: Workspace-relative path to the .ivy file.
             mode: "audit" (default) for a verdict, "list" for introspection only.
 
         Returns:
-            {axioms, axiom_count, uninterpreted_sorts, isolates} for list; that
-            plus {trusted, errors, summary} for audit.
+            {axioms, axiom_count, uninterpreted_sorts, isolates, outcome} for
+            list; that plus {trusted, errors, summary} for audit.
         """
         if mode not in ("list", "audit"):
             return error_response(f"Unknown mode '{mode}'. Valid: list, audit.")
@@ -240,4 +371,5 @@ def register_assumption_tools(mcp: Any, ctx: Any) -> None:
             )
             report["file"] = relative_path
             report["mode"] = mode
+            report["outcome"] = _report_outcome(report, relative_path, mode)
             return report

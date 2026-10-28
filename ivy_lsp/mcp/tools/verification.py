@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import sys
 import time
 from collections.abc import Awaitable, Callable
@@ -1568,6 +1569,119 @@ def _plan_isolate_fan_out(
     return _IsolateFanOutPlan(isolates=tuple(isolates))
 
 
+#: A host C++ build's report that an included file was not found, as clang
+#: (``'linux/if_packet.h' file not found``) and gcc (``linux/if_packet.h: No
+#: such file or directory``) word a ``cpp_compiler`` diagnostic's message. Each
+#: captures the header. The tail is left open: clang can add text after it.
+_MISSING_HEADER = (
+    re.compile(r"^'(?P<header>.+?)' file not found"),
+    re.compile(r"^(?P<header>.+?): No such file or directory"),
+)
+
+
+def _missing_host_headers(errors: list[dict]) -> list[str]:
+    """The headers a compile's C++ build could not find, if they are its only errors.
+
+    Args:
+        errors: The compile's error-severity diagnostics.
+
+    Returns:
+        Each header named, in order and once; empty unless every error is a
+        ``cpp_compiler`` diagnostic saying an included file was not found.
+    """
+    headers: list[str] = []
+    for diag in errors:
+        if diag.get("source") != "cpp_compiler":
+            return []
+        message = str(diag.get("message") or "").strip()
+        match = next(
+            (m for m in (p.match(message) for p in _MISSING_HEADER) if m), None
+        )
+        if match is None:
+            return []
+        if match["header"] not in headers:
+            headers.append(match["header"])
+    return headers
+
+
+def _compile_stop_detail(result: dict, what: str) -> str:
+    """Say why a compile stopped short, quoting the process's exit message."""
+    exit_message = result.get("exit_message")
+    detail = f"{what} ({exit_message})" if exit_message else what
+    summary = result.get("error_summary")
+    return f"{detail}: {summary}" if summary else detail
+
+
+def _compile_outcome(result: dict) -> dict:
+    """Derive ``ivy_compile``'s outcome from ``run_ivy_compile``'s result.
+
+    In ``ivy_verify``'s order: a run that hit its timeout reads INCOMPLETE
+    ``timeout``, whatever its partial output holds. Else an error diagnostic
+    reads FAIL ``diagnostic_error``, the error diagnostics as the evidence --
+    unless every error is the host's C++ build missing an included file, which
+    reads ERROR ``environment_missing``: Ivy's front end and C++ generation
+    passed, and this host cannot build the test binary. Else a failed run with
+    no error diagnostic reads INCOMPLETE ``aborted``; nothing in it points at
+    the model. Else PASS, one thing evaluated: the compile itself.
+
+    Args:
+        result: The dict ``run_ivy_compile`` returns. ``timed_out`` and
+            ``exit_message`` are read with ``get``: a result without them
+            reads as a run that did not time out and left no exit message.
+
+    Returns:
+        A validated outcome envelope.
+    """
+    errors = _outcome.error_diagnostics(result)
+    reason: str | None = None
+    evidence: dict | None = None
+    if result.get("timed_out"):
+        status, reason = _outcome.INCOMPLETE, "timeout"
+        detail = _compile_stop_detail(result, "the compile did not finish")
+    elif errors and (headers := _missing_host_headers(errors)):
+        status, reason = _outcome.ERROR, "environment_missing"
+        detail = (
+            f"missing host header(s): {', '.join(headers)}. Ivy's front-end "
+            "check and C++ generation passed; this host cannot build the test "
+            "binary."
+        )
+    elif errors:
+        status, reason = _outcome.FAIL, "diagnostic_error"
+        subjects: list[str] = []
+        for diag in errors:
+            named = diag.get("file")
+            if named and named not in subjects:
+                subjects.append(named)
+        detail = str(
+            result.get("error_summary")
+            or f"the compile reported {len(errors)} error diagnostic(s)"
+        )
+        evidence = _outcome.evidence(
+            "diagnostics",
+            evaluated=len(errors),
+            refuted=len(errors),
+            subjects=subjects,
+        )
+    elif result.get("success") is False:
+        status, reason = _outcome.INCOMPLETE, "aborted"
+        detail = _compile_stop_detail(
+            result, "the compile failed with no error diagnostic"
+        )
+    else:
+        status, detail = _outcome.PASS, ""
+        evidence = _outcome.evidence("none", evaluated=1, discharged=1)
+    out = _outcome.make(
+        "ivy_compile",
+        status,
+        reason=reason,
+        detail=detail,
+        evidence_=evidence,
+        partial=_outcome.is_partial(reason),
+    )
+    _outcome.validate(out)
+    return out
+
+
 def register_verification_tools(mcp: Any, ctx: Any) -> None:
     """Register verification-related MCP tools."""
     _verify_cache, _verify_cache_lock, _verify_in_flight = create_cache()
@@ -2245,9 +2359,11 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
     ) -> dict:
         """Compiles an Ivy file to a test executable using ivyc, in this server's own interpreter.
 
-        Returns: {success: bool, diagnostics: [{file, line, severity, message, source}], executable_path — path to compiled binary, raw_output, preserved_output}. preserved_output names the run's whole output kept in the protocol's preserved-output store ({digest, size, sub_kind, protocol}), or says why none was kept. A diagnostic's source is ivy_check (Ivy's front-end check), ivy_error (an Ivy error traceback), cpp_compiler (the host's C++ build of the generated code) or python_exception.
+        Returns: {success: bool, diagnostics: [{file, line, severity, message, source}], error_summary, raw_output, exit_message, timed_out?, preserved_output}. exit_message is how the process ended (OK, Exit code N, Timed out after Ns). preserved_output names the run's whole output kept in the protocol's preserved-output store ({digest, size, sub_kind, protocol}), or says why none was kept. A diagnostic's source is ivy_check (Ivy's front-end check), ivy_error (an Ivy error traceback), cpp_compiler (the host's C++ build of the generated code) or python_exception.
 
         A result whose only error comes from cpp_compiler means the front-end check and C++ generation passed and the host's C++ build failed.
+
+        An error diagnostic reads FAIL diagnostic_error, the errors as its evidence, unless every error is a cpp_compiler report of an included file this host lacks (a missing host header): that reads ERROR environment_missing, as does an Ivy not installed in this interpreter. A run that hit its timeout reads INCOMPLETE timeout; one that failed with no error diagnostic, INCOMPLETE aborted. Else PASS.
 
         Run before ivy_iut_test. For property checking without compilation, use ivy_verify instead.
 
@@ -2349,6 +2465,9 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
                 preserved.keep_tool_output(result, ctx, protocol, raw.encode("utf-8"))
 
             _date_compile(result)
+            # Attached after the dating: the ledger prefers an outcome's
+            # status, and a compile is dated as a tool call, never as PASS.
+            result["outcome"] = _compile_outcome(result)
             _tt[0] = result
             return _tt[0]
 

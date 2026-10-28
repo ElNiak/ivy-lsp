@@ -288,8 +288,9 @@ async def probe_public_actions(
             line printed before the kill, by the predicate
             :func:`run_ivy_check` uses for ``timed_out``. (67 R3: INCOMPLETE
             ``timeout``.)
-          - ``"load_failed"``: the module itself did not load. (67 R3: the
-            check's own ERROR, ``compile_error``.)
+          - ``"load_failed"``: the module itself did not load. (Read as FAIL
+            ``diagnostic_error``, as a check reads a model that fails to
+            load.)
           - ``"unparseable"``: the run ended with no result line, or with one
             that is not the probe's shape: a crash, Ivy's usage exit, a
             missing file, or a child from another revision. Never an empty
@@ -307,9 +308,9 @@ async def probe_public_actions(
             non-``ic`` method such as ``mc``), and ``skip_detail`` is the
             phrase to quote, naming the method for ``method``.
           - failed: ``actions`` is ``[]`` and ``error`` is the ``IvyError``
-            message ``create_isolate`` raised for this isolate alone (the
-            controller's Ruling 7: B's ERROR ``compile_error`` when it is the
-            requested isolate, and nothing for any other). It is not in
+            message ``create_isolate`` raised for this isolate alone (read as
+            FAIL ``diagnostic_error`` when an action-scoped check names it as
+            its isolate, and as nothing for any other isolate). It is not in
             ``diagnostics``; :func:`parse_ivy_output` reads it.
 
           Under ``#lang ivy1.7`` the isolate ``this`` is always present and
@@ -654,7 +655,28 @@ async def run_ivy_compile(
     timeout: float = 300.0,
     resolver: Any | None = None,
 ) -> dict[str, Any]:
-    """Run ivyc and return compilation result with structured diagnostics."""
+    """Run ivyc and return compilation result with structured diagnostics.
+
+    Args:
+        filepath: The ``.ivy`` file to compile.
+        workspace_root: The caller's workspace root; a staging warning says
+            so when the root ``target=test`` stages from falls outside it.
+        target: Ivy's ``target=``.
+        isolate: Ivy's ``isolate=``; None compiles every isolate.
+        staging_dir: The flat staging root, or None.
+        timeout: Wall-clock seconds before the run is killed.
+        resolver: The workspace's ``IncludeResolver``, or None.
+
+    Returns:
+        ``success``, ``diagnostics``, ``diagnostic_count``, ``error_summary``,
+        ``raw_output``, ``target``, ``duration_seconds`` and ``exit_message``,
+        how the process ended as the subprocess runner words it (``OK``,
+        ``Exit code N``, ``Timed out after Ns``); plus ``timed_out: True`` when
+        the run hit *timeout*, and ``staging_warnings`` when staging went
+        wrong. The exit message is not named ``message``: a failed result
+        carrying a ``message`` reads as an error envelope rather than a
+        compile result.
+    """
     with timed_phase(
         log,
         category=LogCategory.PERFORMANCE,
@@ -729,7 +751,10 @@ async def run_ivy_compile(
         "raw_output": raw_output,
         "target": target,
         "duration_seconds": round(result.duration, 2),
+        "exit_message": result.message,
     }
+    if "Timed out" in result.message:
+        response["timed_out"] = True
     if staging_warnings:
         # On the result, not only in the log: a `log.warning` reaches neither the
         # caller nor the model (ticket 12 R6). Folded into `error_summary` too,

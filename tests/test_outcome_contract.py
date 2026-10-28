@@ -73,6 +73,14 @@ def test_resolver_unavailable_is_an_incomplete_reason():
         oc.validate(oc.make("ivy_diagnostics", oc.ERROR, reason="resolver_unavailable"))
 
 
+def test_compile_error_is_no_reason_under_any_status():
+    """A compile Ivy rejects reads FAIL ``diagnostic_error``, the check's own word."""
+    for status in oc.STATUSES:
+        assert "compile_error" not in oc.REASONS_BY_STATUS[status]
+    with pytest.raises(oc.ContractViolation, match="not a valid reason for ERROR"):
+        oc.validate(oc.make("ivy_compile", oc.ERROR, reason="compile_error"))
+
+
 #: Every reason's cacheability, written out here rather than read from the
 #: contract, so a reason added to REASONS_BY_STATUS without a decision on it
 #: fails the partition test below instead of defaulting either way.
@@ -84,7 +92,6 @@ _CACHEABLE = frozenset(
         "empty_scope",
         "no_obligations",
         "trivial_obligations",
-        "compile_error",
         "unknown_action",
         "model_unavailable",
     }

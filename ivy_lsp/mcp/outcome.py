@@ -42,7 +42,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "deb6405fa457cebcfd6f4546b95e5265f7d8e371f0850867fec5b460399ee632"
+    "b624ca920d6b10e0fa0dd219761244791a7b1eff87ddd167190d571188a7d6ef"
 )
 
 PASS = "PASS"
@@ -87,7 +87,6 @@ REASONS_BY_STATUS: dict[str, frozenset[str]] = {
         {
             "model_not_ready",
             "file_not_found",
-            "compile_error",
             "environment_missing",
             "permission_denied",
             "schema_downgrade",
@@ -162,7 +161,6 @@ _CACHEABLE_REASONS = frozenset(
         "empty_scope",
         "no_obligations",
         "trivial_obligations",
-        "compile_error",
         "unknown_action",
         "model_unavailable",
     }
