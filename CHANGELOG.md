@@ -925,6 +925,15 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A completion item's detail is its row's alone (`detail_with_keyword`). The completion handler
+  passed the server's semantic model, and completion appended the `(params) -> return` of the first
+  model node carrying the item's bare name to whatever the row's detail said: on a stored start that
+  was often another declaration's signature (quic's `succ` on `forged_protected_quic_packet.idx`
+  gained `forged_datagram.idx.t`'s sorts), on a live start tier 2's restatement with Ivy's `fml:`
+  names (`send` read `action (src:cid, dst:cid) returns (ok:bool)  (fml:src:cid, fml:dst:cid) ->
+  bool`), and a statement row such as `implement send` gained the named action's signature. The
+  enrichment, `get_completions`'s `semantic_model` argument and the handler's read of the model are
+  removed; hover is where the model's facts show.
 - A requirements manifest's `level` is read as its canonical BCP 14 keyword. The loader stored a
   level as written, so `ivy_coverage`'s `by_level` counted `SHALL`, `must` and `MUST` in three
   buckets, and validate's warning that a synonym "will be normalized" was never true. The loader now
