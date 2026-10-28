@@ -16,6 +16,23 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- `ivy_manifest`'s validate and staleness replies say what their checks found. Every reply read
+  PASS until now, validate's beside `all_valid: false` and a filter that matched nothing too.
+  Validate's outcome counts manifests (`evidence.kind` `files`): a manifest with a warning is
+  refuted, one whose every applicable check ran is discharged, and one whose text check could not
+  run is listed in `evidence.unevaluated`, never discharged. It reads FAIL `check_failed` when a
+  manifest is not valid ("K of N manifest(s) not valid"), PASS when none is and one was checked,
+  ERROR `environment_missing` when no manifest's texts could be checked, and VACUOUS when no
+  manifest matched: `empty_scope` for a `protocol` that names no folder under `protocol-testing/`,
+  `no_obligations` for a known protocol, or the whole workspace, with no manifest. Staleness is a
+  report, never a FAIL: PASS when a manifest was measured, its content hash compared or the RFC
+  Editor's record for its RFC returned, whatever `is_stale` says, the stale ones in
+  `evidence.witness.stale`; VACUOUS `no_obligations` when no manifest records anything to measure;
+  ERROR `environment_missing` when nothing could be measured, and when there is no RFC service
+  (it read ERROR `internal_error`). A failed fetch of the RFC Editor's record still leaves the
+  report's selection empty, and the report now says whether the record came back
+  (`StalenessReport.record_answered`). info and refresh keep the generic outcome, and the tool's
+  description names the replies info, staleness and refresh return.
 - A row's `synthetic` flag says exactly that Ivy's parser invented the row's name (the glossary's new
   **Generated name**), by one test that every converter of Ivy's parser's rows uses: the name's last
   dot-separated part is wholly one of Ivy's counter prefixes and digits (`axiom`, `conj`, `def`,
