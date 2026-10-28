@@ -290,14 +290,14 @@ def test_add_edge_stores_triple(graph):
 
 def test_add_edge_outgoing_adjacency(graph):
     graph.add_edge("src", EdgeType.READS, "dst")
-    outgoing = graph.outgoing["src"]
+    outgoing = graph.get_outgoing_edges("src")
     assert len(outgoing) == 1
     assert outgoing[0] == (EdgeType.READS, "dst")
 
 
 def test_add_edge_incoming_adjacency(graph):
     graph.add_edge("src", EdgeType.READS, "dst")
-    incoming = graph.incoming["dst"]
+    incoming = graph.get_incoming_edges("dst")
     assert len(incoming) == 1
     assert incoming[0] == (EdgeType.READS, "src")
 
@@ -306,17 +306,32 @@ def test_add_multiple_edges_same_source(graph):
     graph.add_edge("src", EdgeType.READS, "var1")
     graph.add_edge("src", EdgeType.READS, "var2")
     graph.add_edge("src", EdgeType.CONSTRAINS, "act1")
-    assert len(graph.outgoing["src"]) == 3
-    targets = {t for _, t in graph.outgoing["src"]}
+    assert len(graph.get_outgoing_edges("src")) == 3
+    targets = {t for _, t in graph.get_outgoing_edges("src")}
     assert targets == {"var1", "var2", "act1"}
 
 
 def test_add_multiple_edges_same_target(graph):
     graph.add_edge("req1", EdgeType.CONSTRAINS, "act")
     graph.add_edge("req2", EdgeType.CONSTRAINS, "act")
-    assert len(graph.incoming["act"]) == 2
-    sources = {s for _, s in graph.incoming["act"]}
+    assert len(graph.get_incoming_edges("act")) == 2
+    sources = {s for _, s in graph.get_incoming_edges("act")}
     assert sources == {"req1", "req2"}
+
+
+def test_a_copy_hands_out_each_nodes_edges_as_a_list_of_its_own(graph):
+    """A copy is shared by every reader until the next write, so no reader's list is it."""
+    graph.add_edge("src", EdgeType.READS, "dst")
+    snap = graph.snapshot()
+
+    snap.get_outgoing_edges("src").append((EdgeType.WRITES, "other"))
+    snap.get_incoming_edges("dst").clear()
+
+    assert snap.get_outgoing_edges("src") == [(EdgeType.READS, "dst")]
+    assert snap.get_incoming_edges("dst") == [(EdgeType.READS, "src")]
+    assert snap.get_outgoing_edges("absent") == []
+    assert snap.get_incoming_edges("absent") == []
+    assert graph.snapshot() is snap
 
 
 def test_edge_types_enum():
@@ -462,7 +477,9 @@ def test_remove_file_removes_edges(populated_graph):
 def test_remove_file_rebuilds_adjacency(populated_graph):
     populated_graph.remove_file("/test/file_a.ivy")
     # quic.send was from file_a, so no more CONSTRAINS incoming to it
-    assert "/quic.send" not in populated_graph.incoming
+    incoming = populated_graph.snapshot().incoming
+    assert "/quic.send" not in incoming
+    assert "/quic.recv" in incoming
     # quic.recv should still have its CONSTRAINS edge
     reqs = populated_graph.get_requirements_for_action("/quic.recv")
     assert len(reqs) == 1
@@ -551,7 +568,7 @@ def test_wire_state_var_edges_links_formula_refs(graph):
     graph.wire_state_var_edges(known_vars)
 
     reads_targets = {
-        t for et, t in graph.outgoing.get(req.id, []) if et == EdgeType.READS
+        t for et, t in graph.get_outgoing_edges(req.id) if et == EdgeType.READS
     }
     assert "/sent_pkt" in reads_targets
     assert "/recv_pkt" in reads_targets
@@ -566,7 +583,7 @@ def test_wire_state_var_edges_with_properties(graph):
     graph.wire_state_var_edges({"": {"my_var"}})
 
     reads_targets = {
-        t for et, t in graph.outgoing.get(prop.id, []) if et == EdgeType.READS
+        t for et, t in graph.get_outgoing_edges(prop.id) if et == EdgeType.READS
     }
     assert "/my_var" in reads_targets
 
@@ -587,7 +604,7 @@ def test_wire_state_var_edges_dotted_name(graph):
     graph.wire_state_var_edges({"": {"sent_pkt"}})
 
     reads_targets = {
-        t for et, t in graph.outgoing.get(req.id, []) if et == EdgeType.READS
+        t for et, t in graph.get_outgoing_edges(req.id) if et == EdgeType.READS
     }
     assert "/sent_pkt" in reads_targets
 

@@ -2,6 +2,7 @@
 
 import os
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
@@ -460,6 +461,35 @@ class TestVerifyHandlerParams:
         published = server.text_document_publish_diagnostics.call_args.args[0]
         assert "ivy.rfc.orphanedTag" in [d.code for d in stored]
         assert "ivy.rfc.orphanedTag" in [d.code for d in published.diagnostics]
+
+    @pytest.mark.asyncio
+    async def test_verify_computes_the_document_diagnostics_off_the_event_loop(self):
+        """Their requirement reads can wait out a graph writer's hold; the loop must not."""
+        server, registered, _ = _make_registered_handlers(ScriptedInterpreter("ok"))
+        server.diagnostic_cache = DiagnosticCache()
+        doc = MagicMock()
+        doc.source = "#lang ivy1.7\n"
+        doc.version = 1
+        server.workspace.get_text_document.return_value = doc
+        server.indexer = MagicMock()
+        server.indexer.resolver = _plain_resolver()
+        params = _make_namedtuple_params(
+            {"textDocument": {"uri": "file:///test.ivy"}, "workDoneToken": None}
+        )
+        threads = []
+
+        def record_the_thread(*_args, **_kwargs):
+            threads.append(threading.current_thread())
+            return []
+
+        with patch(
+            "ivy_lsp.lsp.diagnostics.compute.compute_diagnostics",
+            side_effect=record_the_thread,
+        ):
+            await registered["ivy/verify"](params)
+
+        assert len(threads) == 1
+        assert threads[0] is not threading.current_thread()
 
 
 def _layered(tmp_path, name="test.ivy"):

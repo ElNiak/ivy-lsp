@@ -78,6 +78,9 @@ def compute_code_lenses(
     lines = source.split("\n")
 
     if graph is not None:
+        # The lenses that read the graph's tables read one copy of it.
+        snap = graph.snapshot()
+
         # 1. Monitor block lenses (before/after/around)
         lenses.extend(_monitor_lenses(lines, abs_path, graph))
 
@@ -85,14 +88,14 @@ def compute_code_lenses(
         lenses.extend(_state_var_lenses(lines, abs_path, graph))
 
         # 3. Property/axiom/conjecture lenses
-        lenses.extend(_property_lenses(lines, abs_path, graph))
+        lenses.extend(_property_lenses(lines, abs_path, snap))
 
         # 4. Include directive lenses
         include_graph = indexer.include_graph
         if include_graph:
             resolver = indexer.resolver
             lenses.extend(
-                _include_lenses(lines, abs_path, graph, include_graph, resolver)
+                _include_lenses(lines, abs_path, snap, include_graph, resolver)
             )
 
     # 5. Semantic model lenses (RFC tags, coverage summary)
@@ -229,7 +232,10 @@ def _property_lenses(
     filepath: str,
     graph: Any,
 ) -> List[lsp.CodeLens]:
-    """Code lenses above invariant/property/axiom/conjecture declarations."""
+    """Code lenses above invariant/property/axiom/conjecture declarations.
+
+    *graph* is the copy of the requirement graph the caller reads (``snapshot()``).
+    """
     lenses = []
     source = "\n".join(lines)
 
@@ -237,8 +243,6 @@ def _property_lenses(
         line = source[: m.start()].count("\n")
 
         # Find property node at this line
-        # NOTE: graph.properties is accessed without lock.
-        # Property lens tolerates stale data; worst case is a missing lens.
         prop_node = None
         for p in graph.properties.values():
             if p.file == filepath and p.line == line:
@@ -248,7 +252,7 @@ def _property_lenses(
         if prop_node is None:
             continue
 
-        # Find shared state vars with requirements (lock-protected API)
+        # Find shared state vars with requirements
         var_ids = {sv.id for sv in graph.get_state_vars_read_by(prop_node.id)}
 
         shared_reqs: set = set()
@@ -291,7 +295,8 @@ def _include_lenses(
 
     Each include shows the number of requirements it *uniquely* brings into
     scope.  When two includes share a transitive dependency, the first one
-    (in source order) claims the shared files' requirements.
+    (in source order) claims the shared files' requirements. *graph* is the
+    copy of the requirement graph the caller reads (``snapshot()``).
     """
     lenses = []
 
@@ -323,8 +328,6 @@ def _include_lenses(
         new_files = transitive_files - seen_files
         seen_files |= new_files
 
-        # NOTE: graph.requirements dict access is not lock-protected here.
-        # Acceptable because include lenses tolerate stale data.
         inherited_count = sum(
             1 for r in graph.requirements.values() if r.file in new_files
         )

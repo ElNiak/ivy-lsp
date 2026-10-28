@@ -670,30 +670,34 @@ class ScopedRequirementModel(RequirementGraph):
 
         Only returns entries for exported or imported actions.
         Internal actions return [].
+
+        The scope and the requirements are read under the graph's lock, so a
+        writer's replace of a file's rows is met before or after, never midway.
         """
-        scope = self._test_scopes.get(test_file)
-        if scope is None:
-            return []
+        with self._lock:
+            scope = self._test_scopes.get(test_file)
+            if scope is None:
+                return []
 
-        direction = classify_action_direction(action_name, scope)
-        if direction == ActionClassification.INTERNAL:
-            return []
+            direction = classify_action_direction(action_name, scope)
+            if direction == ActionClassification.INTERNAL:
+                return []
 
-        if direction == ActionClassification.RECEIVED:
-            matching_requirements = [
-                req
-                for req in self.requirements.values()
-                if (
-                    req.file in scope.include_closure
-                    and req.monitor_action == action_name
-                )
-            ]
-        else:
-            matching_requirements = [
-                req
-                for req in self.get_scoped_requirements(test_file)
-                if req.monitor_action == action_name
-            ]
+            if direction == ActionClassification.RECEIVED:
+                matching_requirements = [
+                    req
+                    for req in self.requirements.values()
+                    if (
+                        req.file in scope.include_closure
+                        and req.monitor_action == action_name
+                    )
+                ]
+            else:
+                matching_requirements = [
+                    req
+                    for req in self.get_scoped_requirements(test_file)
+                    if req.monitor_action == action_name
+                ]
 
         if not matching_requirements:
             return []

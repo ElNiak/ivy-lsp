@@ -96,8 +96,9 @@ def build_corpus(graph: Any, root: str) -> List[Dict[str, Any]]:
     name, or for the user's own name.
 
     Args:
-        graph: A built ``RequirementGraph``. Callers must handle ``None``
-            themselves; an unavailable graph is not an empty corpus.
+        graph: A built ``RequirementGraph``, read through one copy of it
+            (``snapshot()``). Callers must handle ``None`` themselves; an
+            unavailable graph is not an empty corpus.
         root: Workspace root, used to relativise file paths.
 
     Returns:
@@ -108,17 +109,16 @@ def build_corpus(graph: Any, root: str) -> List[Dict[str, Any]]:
     """
     from ivy_lsp.core.analysis.requirement_graph import EdgeType
 
+    snap = graph.snapshot()
     records: List[Dict[str, Any]] = []
-    for node in graph.requirements.values():
+    for node in snap.requirements.values():
         req_ids = [
             target
-            for edge_type, target in graph.get_outgoing_edges(node.id)
+            for edge_type, target in snap.get_outgoing_edges(node.id)
             if edge_type is EdgeType.COVERS
         ]
         descriptions = [
-            graph.rfc_requirements[r].text
-            for r in req_ids
-            if r in graph.rfc_requirements
+            snap.rfc_requirements[r].text for r in req_ids if r in snap.rfc_requirements
         ]
         try:
             rel = os.path.relpath(node.file, root)
@@ -267,15 +267,16 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
             # cosmetic slip: this plugin's triage routes "no RFC annotations"
             # to a wedged-server restart, so attributing a merely untagged
             # scope to a manifest failure sends a user to restart healthy
-            # infrastructure. graph.rfc_requirements is the same attribute
-            # that identifies the state, and it is already in scope.
+            # infrastructure. The graph's rfc_requirements identifies the
+            # state, read from one copy of the graph.
+            rfc_requirements = graph.snapshot().rfc_requirements
             blind = (
                 f"None of the {len(records)} records in this scope carries an "
                 "RFC description, so the description half of the search "
                 "matched against empty strings. A miss on RFC wording proves "
                 "nothing here -- only a miss on formula text or file id does. "
             )
-            if not graph.rfc_requirements:
+            if not rfc_requirements:
                 logger.warning(
                     "[ivy_search] %d records and no RFC requirements loaded at "
                     "all; manifests appear not to have loaded",
@@ -291,10 +292,10 @@ def register_search_tools(mcp: Any, ctx: Any) -> None:
                     "[ivy_search] %d records with no RFC description, but %d "
                     "requirements are loaded; this scope is simply untagged",
                     len(records),
-                    len(graph.rfc_requirements),
+                    len(rfc_requirements),
                 )
                 result["note"] = blind + (
-                    f"Manifests did load ({len(graph.rfc_requirements)} RFC "
+                    f"Manifests did load ({len(rfc_requirements)} RFC "
                     "requirements are known), so this is not a broken "
                     "workspace -- nothing in this scope carries an RFC tag yet."
                 )

@@ -206,7 +206,7 @@ async def _handle_show_property_details(
     if graph is None or prop_id is None:
         return {"error": "No data available"}
 
-    prop = graph.properties.get(prop_id)
+    prop = graph.snapshot().properties.get(prop_id)
     if prop is None:
         return {"error": f"Property {prop_id!r} not found"}
 

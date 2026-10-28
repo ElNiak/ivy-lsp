@@ -158,11 +158,12 @@ def _extraction_tiers(graph: Any) -> list[str] | None:
     cooldown, or permanently failed) -- distinct from ``[]``, which means
     the graph exists but genuinely holds no requirements. Collapsing both
     into ``[]`` would make "no requirements" and "couldn't check" look
-    identical to a caller.
+    identical to a caller. The tiers are read from one copy of *graph*
+    (``snapshot()``).
     """
     if graph is None:
         return None
-    return sorted({r.extraction_tier for r in graph.requirements.values()})
+    return sorted({r.extraction_tier for r in graph.snapshot().requirements.values()})
 
 
 def judged_counts(covered_ids: set[str], readback_req_ids: set[str]) -> dict[str, int]:
@@ -1161,13 +1162,15 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             if not req_map and not effective_protocol:
                 graph = await get_req_graph_within_build_wait(ctx)
                 if graph is not None:
-                    for rid, rfc_req in getattr(graph, "rfc_requirements", {}).items():
+                    snap = graph.snapshot()
+                    for rid, rfc_req in snap.rfc_requirements.items():
                         req_map[rid] = rfc_req
                     # If _ivy_requirement_coverage returned empty uncovered_ids
-                    # because the model was empty, compute from graph directly
+                    # because the model was empty, compute them from the same
+                    # copy of the graph
                     if not uncovered_ids:
                         uncovered_ids = set(
-                            r.id for r in graph.get_uncovered_requirements()
+                            r.id for r in snap.get_uncovered_requirements()
                         )
 
             result["uncoveredRfcRequirements"] = [

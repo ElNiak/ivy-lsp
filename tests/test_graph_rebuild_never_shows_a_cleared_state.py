@@ -11,19 +11,36 @@ then sets ``proceed``. A reader that finishes inside the window saw the state
 the writer had at the hook. A reader the graph's lock holds back reads once the
 writer's hold ends, and the hook's wait times out: each race says which of the
 two it expects, so a hook the writer never reaches cannot pass.
+
+Every reader outside the graph's classes reads one copy of the graph per call
+(``snapshot()``), and the graph's own readers take its lock, so they too meet
+either state. One race per reader stops the deep index's replace of a test entry
+file's rows after the old rows went, inside the writer's hold: the reader must
+see the file's rows. A reader whose first call into the graph already takes its
+lock would wait out a hold that began before it, so its replace starts right
+after that first call returns instead. The gaps mode's fallback reads a table no
+writer changes in several steps under one hold, so its test changes that table
+under the fallback's own loop.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
+import sys
 import threading
 from types import SimpleNamespace
-from typing import Any, Callable, List, Optional, Set
+from typing import Any, Callable, Coroutine, List, Optional, Set, Tuple
 
 import pytest
 
 from ivy_lsp.core.analysis.light_mode_extractor import extract_requirements_light
-from ivy_lsp.core.analysis.requirement_graph import EdgeType, PropertyNode
+from ivy_lsp.core.analysis.requirement_graph import (
+    EdgeType,
+    PropertyNode,
+    RequirementGraph,
+)
 from ivy_lsp.core.analysis.test_scope import ScopedRequirementModel
 from ivy_lsp.core.coverage_hints import compute_coverage_hints
 from ivy_lsp.core.indexer import scope_manager
@@ -31,7 +48,12 @@ from ivy_lsp.core.indexer.include_resolver import IncludeResolver
 from ivy_lsp.core.indexer.parallel_indexer import ParallelDeepIndexer, WorkerResult
 from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
 from ivy_lsp.core.parsing.fallback_parser import FallbackOnlyParser
+from ivy_lsp.core.semantic.nodes import RfcRequirement
 from ivy_lsp.infra.config import reset_config
+from ivy_lsp.lsp.completion import compute_semantic_completions
+from ivy_lsp.lsp.diagnostics.compute import compute_requirement_diagnostics
+from ivy_lsp.lsp.ui.code_lens import compute_code_lenses
+from ivy_lsp.mcp.tools.search import build_corpus
 
 pytestmark = pytest.mark.unit
 
@@ -40,6 +62,9 @@ WINDOW = 0.5
 DEEP_INDEX_THREAD = "ivy-deep-index"
 WIRING = frozenset({EdgeType.READS, EdgeType.DEPENDS_ON, EdgeType.PROPAGATED_FROM})
 UNUSED_STATE_VAR = "ivy.state.unusedStateVar"
+DEAD_GUARD = "ivy.require.deadGuard"
+INHERITED_REQUIREMENTS = "ivy.module.inheritedRequirements"
+COVERAGE_TOOL_MODULE = "ivy_lsp.mcp.tools.traceability"
 
 # A test entry point with one requirement row, valid for Ivy's own parser.
 _ENTRY_TEXT = """#lang ivy1.7
@@ -76,6 +101,45 @@ after recv {
 """
 _INCLUDING_TEST_TEXT = "#lang ivy1.7\n\ninclude p_mod\nexport recv\n"
 _SPARE_TEXT = "#lang ivy1.7\n\naction spare_step\n"
+
+# A test entry point with two requirement rows, valid for Ivy's own parser: one
+# monitors an imported action (the scoped counts read it), and one is a dead
+# guard on an exported action (the coverage hints report it).
+_TWO_MONITORS_TEXT = """#lang ivy1.7
+
+relation ready
+
+action go = {
+    ready := true
+}
+
+action recv
+
+before recv {
+    require ~ready;
+}
+
+before go {
+    require false;
+}
+
+export go
+import recv
+"""
+# A document beside the second entry point that includes it, so the include
+# lens and the inherited-requirements diagnostic count that entry point's rows.
+_OPENER_TEXT = "#lang ivy1.7\n\ninclude t1_test\n"
+# One requirement manifest, so ivy_coverage's matrix reaches its reply.
+_MANIFEST_TEXT = (
+    "rfc: RFCTEST\n"
+    "requirements:\n"
+    "  testproto:1.1:\n"
+    "    text: Sender MUST do the thing.\n"
+    "    section: '1.1'\n"
+    "    level: MUST\n"
+    "    layer: transport\n"
+    "    testable: true\n"
+)
 
 
 class _Race:
@@ -164,11 +228,10 @@ def parse_workers(monkeypatch):
 class _DeepIndexed:
     """Test entry points whose every index runs a deep index; waits for each."""
 
-    def __init__(self, root, parser, count: int) -> None:
+    def __init__(self, root, parser, count: int, text: str = _ENTRY_TEXT) -> None:
         self.root = os.path.realpath(root)
         self.tests = [
-            _write(self.root, f"p_tests/t{i}_test.ivy", _ENTRY_TEXT)
-            for i in range(count)
+            _write(self.root, f"p_tests/t{i}_test.ivy", text) for i in range(count)
         ]
         self.done = threading.Event()
         self.indexer = WorkspaceIndexer(
@@ -208,6 +271,160 @@ def _light_rows(filepaths):
             writes=writes,
         )
     return results
+
+
+class _Pause:
+    """A writer stopped at a hook until the reader is done, for at most ``WINDOW``.
+
+    For a writer the reader's own call starts (:func:`_after_the_first_call`):
+    the reader looks while the writer is stopped, then releases it.
+    """
+
+    def __init__(self) -> None:
+        self.reached = threading.Event()
+        self.fired = 0
+        self._released = threading.Event()
+
+    def stop_here(self, subject: Any = None) -> None:
+        """Stop the writer here, the first time only."""
+        self.fired += 1
+        if self.fired > 1:
+            return
+        self.reached.set()
+        self._released.wait(WINDOW)
+
+    def release(self) -> None:
+        """Let the writer go on."""
+        self._released.set()
+
+
+def _after_the_first_call(
+    monkeypatch: pytest.MonkeyPatch,
+    graph: Any,
+    names: Tuple[str, ...],
+    writer: threading.Thread,
+    pause: _Pause,
+) -> None:
+    """Start *writer* right after the reader's first call to one of *names* returns.
+
+    The reader goes on only once the writer is stopped at *pause*, so what the
+    reader reads after that call meets the writer's hold.
+    """
+
+    def wrap(original: Callable[..., Any]) -> Callable[..., Any]:
+        def first_call_starts_the_writer(*args: Any, **kwargs: Any) -> Any:
+            result = original(*args, **kwargs)
+            if writer.ident is None:
+                writer.start()
+                assert pause.reached.wait(WAIT), "the writer never reached its hook"
+            return result
+
+        return first_call_starts_the_writer
+
+    for name in names:
+        monkeypatch.setattr(graph, name, wrap(getattr(graph, name)))
+
+
+def _two_monitor_entries(tmp_path, parse_workers, count: int = 2) -> "_DeepIndexed":
+    """*count* entry points of ``_TWO_MONITORS_TEXT``, deep-indexed serially by Ivy."""
+    pytest.importorskip("ivy")
+    from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+    parse_workers(1)
+    return _DeepIndexed(tmp_path, IvyParserWrapper(), count, _TWO_MONITORS_TEXT)
+
+
+def _stop_the_replace_of(
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    race: Any,
+    writer: str = DEEP_INDEX_THREAD,
+) -> None:
+    """Stop the replace of *entry*'s rows in its hold, the old rows gone.
+
+    The replace is the one the thread named *writer* makes: the deep index's by
+    default. A full index puts a new graph in place first, so a reader racing the
+    deep index fetches the graph when it reads, never before.
+    """
+
+    def the_entrys_row_on_the_writer(
+        _graph: Any, node: Any, *_args: Any, **_kwargs: Any
+    ) -> bool:
+        return threading.current_thread().name == writer and node.file == entry
+
+    _hook(
+        monkeypatch,
+        ScopedRequirementModel,
+        "add_requirement",
+        race,
+        when=the_entrys_row_on_the_writer,
+    )
+
+
+def _text_of(result: Any) -> str:
+    """The text of an MCP tool call's result, in any of the shapes it comes in."""
+    if isinstance(result, dict):
+        return result["result"] if "result" in result else json.dumps(result)
+    if isinstance(result, tuple):
+        if len(result) > 1 and isinstance(result[1], dict) and "result" in result[1]:
+            return result[1]["result"]
+        result = result[0]
+    return "\n".join(
+        block.text if hasattr(block, "text") else block["text"] for block in result
+    )
+
+
+class _OneLoop:
+    """One event loop on a thread of its own, shared by callers on any thread."""
+
+    def __init__(self) -> None:
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(
+            target=self._loop.run_forever, daemon=True, name="tool-loop"
+        )
+        self._thread.start()
+
+    def run(self, call: Coroutine[Any, Any, Any]) -> Any:
+        """Run *call* on the loop and wait for its result."""
+        return asyncio.run_coroutine_threadsafe(call, self._loop).result(WAIT * 3)
+
+    def close(self) -> None:
+        self._loop.call_soon_threadsafe(self._loop.stop)
+        self._thread.join(WAIT)
+        self._loop.close()
+
+
+def _rfc(rid: str) -> RfcRequirement:
+    return RfcRequirement(
+        id=rid,
+        rfc="RFCPROBE",
+        section=rid.split(":")[1],
+        text=f"text of {rid}",
+        level="MUST",
+    )
+
+
+class _HashedOnceByTheCoverageTool(str):
+    """An RFC id whose hash adds an RFC requirement to *graph*, once.
+
+    It fires the first time code of the coverage tool's own module takes the
+    hash once armed, so the write lands inside that code's loop over the table.
+    """
+
+    def __new__(cls, value: str, graph: Any) -> "_HashedOnceByTheCoverageTool":
+        made = super().__new__(cls, value)
+        made.graph = graph
+        made.armed = False
+        made.fired = 0
+        return made
+
+    def __hash__(self) -> int:
+        caller = sys._getframe(1).f_globals.get("__name__")
+        if self.armed and caller == COVERAGE_TOOL_MODULE:
+            self.armed = False
+            self.fired += 1
+            self.graph.add_rfc_requirement(_rfc("probe:9.9"))
+        return str.__hash__(self)
 
 
 class TestTheDeepIndexReplacesAFilesRowsInOneHold:
@@ -392,46 +609,37 @@ class TestTheReWireIsOneHold:
     def test_a_read_only_state_variable_is_never_reported_unused(
         self, tmp_path, monkeypatch
     ):
-        """The hint reads a state variable's edges after a re-wire has begun.
+        """The hint never meets a re-wire half done.
 
-        The hint asks for ``ready``'s outgoing edges, then its incoming ones;
-        between the two, a re-wire starts on another thread and stops after
-        its clear. The incoming read must wait for the re-wire's hold to end.
+        ``ready`` is only read, so only its READS edge keeps the hint away. A
+        re-wire starts right after the hint's first call into the graph returns
+        and stops after its clear, inside its hold, until the hint is done: the
+        hint reads one copy of the graph taken before, never the cleared edges.
         """
         ws = _Wired(tmp_path)
         assert ws.unused_hints() == []
         ready = ws.graph.node_id_for(ws.module, "ready")
-        assert ready in ws.graph.state_vars
-        at_the_clear = threading.Event()
-        proceed = threading.Event()
-        writer_window: List[bool] = []
+        assert ready in ws.graph.snapshot().state_vars
+        pause = _Pause()
         wire = ws.graph.wire_state_var_edges
 
         def wire_after_a_pause(*args: Any, **kwargs: Any) -> Any:
-            at_the_clear.set()
-            writer_window.append(proceed.wait(WINDOW))
+            pause.stop_here()
             return wire(*args, **kwargs)
 
         monkeypatch.setattr(ws.graph, "wire_state_var_edges", wire_after_a_pause)
         writer = threading.Thread(target=ws.rebuild, daemon=True, name="re-wire")
-        outgoing = ws.graph.get_outgoing_edges
-
-        def outgoing_then_a_rewire(node_id: str) -> Any:
-            edges = outgoing(node_id)
-            if node_id == ready and not at_the_clear.is_set():
-                writer.start()
-                assert at_the_clear.wait(WAIT), "the re-wire never started"
-            return edges
-
-        monkeypatch.setattr(ws.graph, "get_outgoing_edges", outgoing_then_a_rewire)
+        _after_the_first_call(
+            monkeypatch, ws.graph, ("compile_found_ids", "snapshot"), writer, pause
+        )
 
         hints = ws.unused_hints()
-        proceed.set()
+        pause.release()
         writer.join(WAIT)
 
         assert not writer.is_alive(), "the re-wire never finished"
+        assert pause.reached.is_set()
         assert hints == []
-        assert writer_window == [False]
 
 
 class TestTheMirrorsAreSwappedInOneHold:
@@ -465,3 +673,211 @@ class TestTheMirrorsAreSwappedInOneHold:
         ws.indexer.forget_files([ws.test])
 
         assert ws.mirrors() == []
+
+
+class TestAReaderOutsideTheGraphMeetsAReplaceWhole:
+    """Each reader sees an entry point's rows while the deep index replaces them."""
+
+    def test_the_coverage_hints_see_its_dead_guard(
+        self, tmp_path, parse_workers, monkeypatch
+    ):
+        """The hints' first call takes the lock, so the replace starts after it.
+
+        Begun earlier, the replace's hold would hold that first call back until
+        it ended. The replace is the entry point's own re-index, as a save of it
+        starts, which writes the graph in place.
+        """
+        ws = _two_monitor_entries(tmp_path, parse_workers)
+        entry = ws.tests[1]
+        graph = ws.indexer.requirement_graph
+
+        def dead_guards() -> List[int]:
+            hints = compute_coverage_hints(graph, entry)
+            return [h.line for h in hints if h.code == DEAD_GUARD]
+
+        before = dead_guards()
+        assert len(before) == 1
+        pause = _Pause()
+        _stop_the_replace_of(monkeypatch, entry, pause, writer="re-index")
+        writer = threading.Thread(
+            target=ws.indexer.reindex_own_file,
+            args=(entry, ws.indexer.next_reindex_generation(entry)),
+            daemon=True,
+            name="re-index",
+        )
+        _after_the_first_call(
+            monkeypatch, graph, ("compile_found_ids", "snapshot"), writer, pause
+        )
+
+        seen = dead_guards()
+        pause.release()
+        writer.join(WAIT * 3)
+
+        assert not writer.is_alive(), "the re-index never finished"
+        assert pause.reached.is_set()
+        assert ws.indexer.requirement_graph is graph
+        assert seen == before
+        assert ws.rows(entry) == 2
+
+    def test_completion_finds_the_monitor_the_cursor_is_in(
+        self, tmp_path, parse_workers, monkeypatch
+    ):
+        ws = _two_monitor_entries(tmp_path, parse_workers)
+        entry = ws.tests[1]
+        rows = ws.indexer.requirement_graph.snapshot().requirements.values()
+        line = min(r.line for r in rows if r.file == entry)
+
+        def offered(_subject: Any = None) -> List[str]:
+            graph = ws.indexer.requirement_graph
+            items = compute_semantic_completions(graph, entry, line, "before")
+            return [item["label"] for item in items]
+
+        assert offered()
+        race = _Race(offered)
+        _stop_the_replace_of(monkeypatch, entry, race)
+
+        ws.index(ws.indexer.reindex)
+
+        assert race.seen()
+        assert race.window == [False]
+
+    def test_the_include_lens_counts_its_rows(
+        self, tmp_path, parse_workers, monkeypatch
+    ):
+        ws = _two_monitor_entries(tmp_path, parse_workers)
+        opener = os.path.join(ws.root, "p_tests", "opener.ivy")
+
+        def titles(_subject: Any = None) -> List[str]:
+            lenses = compute_code_lenses(ws.indexer, opener, _OPENER_TEXT)
+            return [lens.command.title for lens in lenses]
+
+        before = titles()
+        assert before == ["brings 2 requirements into scope"]
+        race = _Race(titles)
+        _stop_the_replace_of(monkeypatch, ws.tests[1], race)
+
+        ws.index(ws.indexer.reindex)
+
+        assert race.seen() == before
+        assert race.window == [False]
+
+    def test_the_inherited_requirements_diagnostic_counts_its_rows(
+        self, tmp_path, parse_workers, monkeypatch
+    ):
+        ws = _two_monitor_entries(tmp_path, parse_workers)
+        opener = os.path.join(ws.root, "p_tests", "opener.ivy")
+
+        def inherited(_subject: Any = None) -> List[str]:
+            diags = compute_requirement_diagnostics(_OPENER_TEXT, opener, ws.indexer)
+            return [d.message for d in diags if d.code == INHERITED_REQUIREMENTS]
+
+        before = inherited()
+        assert len(before) == 1 and before[0].startswith("Brings 2 requirements")
+        race = _Race(inherited)
+        _stop_the_replace_of(monkeypatch, ws.tests[1], race)
+
+        ws.index(ws.indexer.reindex)
+
+        assert race.seen() == before
+        assert race.window == [False]
+
+    def test_the_search_corpus_holds_its_rows(
+        self, tmp_path, parse_workers, monkeypatch
+    ):
+        ws = _two_monitor_entries(tmp_path, parse_workers)
+        entry = ws.tests[1]
+        rel = os.path.relpath(entry, ws.root)
+
+        def records(_subject: Any = None) -> List[str]:
+            corpus = build_corpus(ws.indexer.requirement_graph, ws.root)
+            return sorted(r["id"] for r in corpus if r["file"] == rel)
+
+        before = records()
+        assert len(before) == 2
+        race = _Race(records)
+        _stop_the_replace_of(monkeypatch, entry, race)
+
+        ws.index(ws.indexer.reindex)
+
+        assert race.seen() == before
+        assert race.window == [False]
+
+    def test_coverage_names_the_extraction_tier_of_its_rows(
+        self, tmp_path, parse_workers, monkeypatch
+    ):
+        """With one entry point, its rows are the only ones that name a tier.
+
+        The tool is given one graph object, so the replace is the entry point's
+        own re-index, as a save of it starts, which writes that graph in place.
+        """
+        from ivy_lsp.mcp.startup import start_mcp
+
+        _write(str(tmp_path), "testproto_requirements.yaml", _MANIFEST_TEXT)
+        ws = _two_monitor_entries(tmp_path, parse_workers, count=1)
+        entry = ws.tests[0]
+        graph = ws.indexer.requirement_graph
+        tool_loop = _OneLoop()
+        try:
+            mcp = start_mcp(
+                workspace_root=ws.root, requirement_graph=graph, _return_app=True
+            )
+
+            def tiers(_subject: Any = None) -> Any:
+                call = mcp.call_tool("ivy_coverage", {"mode": "matrix"})
+                return json.loads(_text_of(tool_loop.run(call)))["extraction_tiers"]
+
+            assert tiers() == ["ast"]
+            race = _Race(tiers)
+            _stop_the_replace_of(monkeypatch, entry, race, writer="MainThread")
+
+            ws.indexer.reindex_own_file(
+                entry, ws.indexer.next_reindex_generation(entry)
+            )
+
+            assert ws.indexer.requirement_graph is graph
+            assert race.seen() == ["ast"]
+            assert race.window == [False]
+        finally:
+            tool_loop.close()
+
+    def test_the_scoped_counts_see_its_imported_actions_monitor(
+        self, tmp_path, parse_workers, monkeypatch
+    ):
+        ws = _two_monitor_entries(tmp_path, parse_workers)
+        entry = ws.tests[1]
+
+        def counts(_subject: Any = None) -> Any:
+            return ws.indexer.requirement_graph.get_scoped_nct_counts(entry, "recv")
+
+        before = counts()
+        assert before == [{"kind": "require", "count": 1, "nct_tag": "ASSUMPTION"}]
+        race = _Race(counts)
+        _stop_the_replace_of(monkeypatch, entry, race)
+
+        ws.index(ws.indexer.reindex)
+
+        assert race.seen() == before
+        assert race.window == [False]
+
+
+class TestTheGapsFallbackReadsOneCopy:
+    @pytest.mark.asyncio
+    async def test_an_rfc_requirement_added_under_its_loop_is_not_met(self, tmp_path):
+        """No writer changes this table in several steps, so it changes mid-loop."""
+        from ivy_lsp.mcp.startup import start_mcp
+
+        graph = RequirementGraph()
+        armed = _HashedOnceByTheCoverageTool("probe:2.2", graph)
+        for rid in ("probe:1.1", armed, "probe:3.3"):
+            graph.add_rfc_requirement(_rfc(rid))
+        mcp = start_mcp(
+            workspace_root=str(tmp_path), requirement_graph=graph, _return_app=True
+        )
+        armed.armed = True
+
+        result = await mcp.call_tool("ivy_coverage", {"mode": "gaps"})
+
+        assert armed.fired == 1, "the coverage tool never took the id's hash"
+        uncovered = json.loads(_text_of(result))["uncoveredRfcRequirements"]
+        assert [r["id"] for r in uncovered] == ["probe:1.1", "probe:2.2", "probe:3.3"]
+        assert "probe:9.9" in graph.snapshot().rfc_requirements

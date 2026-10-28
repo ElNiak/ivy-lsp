@@ -138,8 +138,10 @@ class BulkOrchestrationMixin(_BulkBase):
             return
         try:
             graph = self._indexer.requirement_graph if self._indexer else None
-            action_count = len(graph.actions) if graph else 0
-            req_count = len(graph.requirements) if graph else 0
+            # Both counts from one copy of the graph, so they name one moment.
+            snap = graph.snapshot() if graph else None
+            action_count = len(snap.actions) if snap else 0
+            req_count = len(snap.requirements) if snap else 0
             t1t2, t3 = self._t1t2_counts, self._t3_counts
             self.protocol.notify(
                 "ivy/modelReady",

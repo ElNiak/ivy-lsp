@@ -174,6 +174,31 @@ class GraphSnapshot:
             if etype == edge_type and tid in node_dict
         ]
 
+    def get_outgoing_edges(self, node_id: str) -> List[Tuple["EdgeType", str]]:
+        """Return the edges out of *node_id*, each with its target (a list of its own).
+
+        Every reader shares one copy until the graph's next write, so no
+        reader is handed the copy's own list.
+
+        Args:
+            node_id: The node the edges leave.
+
+        Returns:
+            Each outgoing edge's type and target node id.
+        """
+        return list(self.outgoing.get(node_id, []))
+
+    def get_incoming_edges(self, node_id: str) -> List[Tuple["EdgeType", str]]:
+        """Return the edges into *node_id*, each with its source (a list of its own).
+
+        Args:
+            node_id: The node the edges reach.
+
+        Returns:
+            Each incoming edge's type and source node id.
+        """
+        return list(self.incoming.get(node_id, []))
+
     def get_requirements_for_action(self, action_name: str) -> List["RequirementNode"]:
         """Return requirements constraining the given action."""
         return self._query_edges(
@@ -411,8 +436,12 @@ class RequirementGraph:
     Edges are stored as ``(source_id, EdgeType, target_id)`` triples with
     adjacency indices for fast forward/backward traversal.
 
-    All mutations and queries are guarded by an ``RLock`` for thread safety
-    (background deep indexer writes while LSP handlers read concurrently).
+    All mutations and the graph's own queries hold an ``RLock``: the deep index
+    writes on its own thread while request handlers read. A reader outside the
+    graph reads one copy of it per call (:meth:`snapshot`) and takes every table
+    and edge it needs from that copy, or calls one of the graph's locked
+    queries; it never reads the tables themselves, which a writer changes in
+    place.
 
     Compile-found actions, the actions only a compile of a test entry point
     finds, are kept in a set per test apart from the parsed actions, and
@@ -1283,16 +1312,6 @@ class RequirementGraph:
         """
         with self._lock:
             return list(self._incoming.get(node_id, []))
-
-    @property
-    def outgoing(self) -> Dict[str, List[Tuple[EdgeType, str]]]:
-        """Public accessor for the outgoing adjacency index."""
-        return self._outgoing
-
-    @property
-    def incoming(self) -> Dict[str, List[Tuple[EdgeType, str]]]:
-        """Public accessor for the incoming adjacency index."""
-        return self._incoming
 
     def _rebuild_adjacency(self) -> None:
         """Rebuild adjacency indices from the edge list.

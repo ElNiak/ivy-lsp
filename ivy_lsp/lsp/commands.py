@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any, Dict
 
@@ -107,8 +108,12 @@ def register(server: Any) -> None:
             source = doc.source or ""
             # The document's own fast list, whatever test the check ran on. The
             # semantic model is read, never brought up to date, so the list
-            # holds what the model finds, as an event's list does.
-            base_diags = compute_diagnostics(
+            # holds what the model finds, as an event's list does. It is
+            # computed on a worker thread, as the publisher's lists are: its
+            # requirement reads can wait out a graph writer's hold.
+            base_diags = await asyncio.get_running_loop().run_in_executor(
+                None,
+                compute_diagnostics,
                 server.parser,
                 source,
                 document,

@@ -143,6 +143,10 @@ def compute_requirement_diagnostics(
     1. Include chain propagation (Info)
     2. Unmonitored actions (Hint)
     3. High-impact state variables (Info)
+
+    The requirement graph's tables and edges are read from one copy of it
+    (``snapshot()``); its test scopes, which the copy does not hold, from the
+    graph.
     """
     if indexer is None:
         return []
@@ -151,6 +155,7 @@ def compute_requirement_diagnostics(
     include_graph = getattr(indexer, "include_graph", None)
     if graph is None:
         return []
+    snap = graph.snapshot()
 
     diags: List[IvyDiagnostic] = []
     abs_path = os.path.abspath(filepath)
@@ -187,7 +192,7 @@ def compute_requirement_diagnostics(
 
             # Count requirements in newly-introduced files
             inherited_reqs = [
-                r for r in graph.requirements.values() if r.file in new_files
+                r for r in snap.requirements.values() if r.file in new_files
             ]
             if active_scope is not None:
                 scope_files = active_scope.include_closure
@@ -255,7 +260,7 @@ def compute_requirement_diagnostics(
                 )
         else:
             # The open document's protocol's action
-            reqs = graph.get_requirements_for_action(
+            reqs = snap.get_requirements_for_action(
                 graph.node_id_for(abs_path, action_name)
             )
             if not reqs:
@@ -278,7 +283,7 @@ def compute_requirement_diagnostics(
     for match in _STATE_VAR_RE.finditer(source):
         var_name = match.group(1)
 
-        readers = graph.get_requirements_sharing_state_var(
+        readers = snap.get_requirements_sharing_state_var(
             graph.node_id_for(abs_path, var_name)
         )
         if active_scope is not None:

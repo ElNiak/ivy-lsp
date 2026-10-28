@@ -423,8 +423,7 @@ def _after_keyword_completions(
         # Suggest the open document's protocol's action names from the graph
         if requirement_graph is not None:
             protocol = requirement_graph.protocol_of(filepath)
-            for action_id in requirement_graph.actions:
-                action = requirement_graph.actions[action_id]
+            for action in requirement_graph.snapshot().actions.values():
                 if action.protocol != protocol:
                     continue
                 if not prefix or action.name.lower().startswith(prefix.lower()):
@@ -463,7 +462,8 @@ def compute_semantic_completions(
     """Compute context-aware completion items from the requirement graph.
 
     Args:
-        graph: RequirementGraph instance (or None)
+        graph: RequirementGraph instance (or None), read through one copy of it
+            (``snapshot()``)
         filepath: Current file path
         line: Current line number
         block_type: "before", "after", or "body"
@@ -480,22 +480,23 @@ def compute_semantic_completions(
 
     # Find which action's monitor block we're in; names resolve in the open
     # document's protocol
-    action_name = _find_enclosing_action(graph, filepath, line)
+    snap = graph.snapshot()
+    action_name = _find_enclosing_action(snap, filepath, line)
     protocol = graph.protocol_of(filepath)
 
     if action_name and block_type in ("before", "body"):
         # In before/body blocks: suggest state vars commonly used in require
-        reqs = graph.get_requirements_for_action(
+        reqs = snap.get_requirements_for_action(
             graph.node_id_for(filepath, action_name)
         )
         seen_vars: Set[str] = set()
         for req in reqs:
-            for etype, target_id in graph.get_outgoing_edges(req.id):
+            for etype, target_id in snap.get_outgoing_edges(req.id):
                 if etype == EdgeType.READS:
                     seen_vars.add(target_id)
 
         # Suggest all the protocol's state vars, prioritizing those already used
-        for var_id, var_node in graph.state_vars.items():
+        for var_id, var_node in snap.state_vars.items():
             if var_node.protocol != protocol:
                 continue
             priority = "high" if var_id in seen_vars else "low"
@@ -515,7 +516,7 @@ def compute_semantic_completions(
 
     elif action_name and block_type == "after":
         # In after blocks: suggest the protocol's state vars commonly written
-        written = graph.get_all_state_vars_written()
+        written = snap.get_all_state_vars_written()
         for sv in written:
             if sv.protocol != protocol:
                 continue
@@ -536,7 +537,8 @@ def _find_enclosing_action(graph: Any, filepath: str, line: int) -> Optional[str
     """Find the action name for the monitor block at the given line.
 
     Searches requirements in the graph for one whose file matches and
-    whose line is within a proximity window (10 lines) of the cursor.
+    whose line is within a proximity window (10 lines) of the cursor. The
+    caller passes the copy of the graph it reads (``snapshot()``).
     """
     for req in graph.requirements.values():
         if req.file == filepath and abs(req.line - line) <= 10:

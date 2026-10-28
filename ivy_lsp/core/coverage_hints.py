@@ -55,7 +55,9 @@ def compute_coverage_hints(
     inserts, and its ``suggested_fix`` names the action the same way.
 
     Args:
-        graph: A RequirementGraph instance (or ``None``).
+        graph: A RequirementGraph instance (or ``None``). The hints read one
+            copy of it (``snapshot()``), so every table and edge they use comes
+            from one moment.
         filepath: Absolute path of the file to produce hints for.
 
     Returns:
@@ -67,15 +69,16 @@ def compute_coverage_hints(
     from ivy_lsp.core.analysis.requirement_graph import EdgeType
 
     hints: List[IvyDiagnostic] = []
-    compile_found = graph.compile_found_ids()
+    snap = graph.snapshot()
+    compile_found = snap.compile_found_ids
 
     # -----------------------------------------------------------------
     # 1. Actions that no requirement constrains
     # -----------------------------------------------------------------
-    for action_id, action_node in graph.actions.items():
+    for action_id, action_node in snap.actions.items():
         if action_node.file != filepath or action_id in compile_found:
             continue
-        reqs = graph.get_requirements_for_action(action_id)
+        reqs = snap.get_requirements_for_action(action_id)
         if not reqs:
             char, end_line, end_char = _node_span(action_node, action_node.name)
             hints.append(
@@ -107,18 +110,18 @@ def compute_coverage_hints(
 
     # Collect vars that are READS-targets of any requirement or property.
     guarded_vars: set[str] = set()
-    for req_id in graph.requirements:
-        for etype, target_id in graph.get_outgoing_edges(req_id):
+    for req_id in snap.requirements:
+        for etype, target_id in snap.get_outgoing_edges(req_id):
             if etype == EdgeType.READS:
                 guarded_vars.add(target_id)
-    for prop_id in graph.properties:
-        for etype, target_id in graph.get_outgoing_edges(prop_id):
+    for prop_id in snap.properties:
+        for etype, target_id in snap.get_outgoing_edges(prop_id):
             if etype == EdgeType.READS:
                 guarded_vars.add(target_id)
 
     # Collect vars that are WRITES-targets (from any source).
     written_vars: set[str] = set()
-    for _, etype, target_id in graph.edges:
+    for _, etype, target_id in snap.edges:
         if etype == EdgeType.WRITES:
             written_vars.add(target_id)
 
@@ -131,7 +134,7 @@ def compute_coverage_hints(
     file_actions = sorted(
         (
             a
-            for aid, a in graph.actions.items()
+            for aid, a in snap.actions.items()
             if a.file == filepath and aid not in compile_found
         ),
         key=lambda a: a.line,
@@ -139,7 +142,7 @@ def compute_coverage_hints(
 
     file_writes: list[tuple[int, str]] = []
     prefix_match = filepath + ":"
-    for src, etype, dst in graph.edges:
+    for src, etype, dst in snap.edges:
         if etype != EdgeType.WRITES or not src.startswith(prefix_match):
             continue
         marker = ":write:"
@@ -180,9 +183,9 @@ def compute_coverage_hints(
 
             if unguarded_vars:
                 var_names = [
-                    graph.state_vars[v].name
+                    snap.state_vars[v].name
                     for v in unguarded_vars
-                    if v in graph.state_vars
+                    if v in snap.state_vars
                 ]
                 if var_names:
                     var_list = ", ".join(f"'{v}'" for v in var_names)
@@ -205,7 +208,7 @@ def compute_coverage_hints(
                         )
                     )
                     vars_covered_by_action_emit.update(
-                        v for v in unguarded_vars if v in graph.state_vars
+                        v for v in unguarded_vars if v in snap.state_vars
                     )
 
     # -----------------------------------------------------------------
@@ -215,7 +218,7 @@ def compute_coverage_hints(
     # action-centric path cannot reach. Skip vars already covered by 2a
     # via vars_covered_by_action_emit.
     # -----------------------------------------------------------------
-    for var_id, var_node in graph.state_vars.items():
+    for var_id, var_node in snap.state_vars.items():
         if var_node.file != filepath:
             continue
         is_written = var_id in written_vars
@@ -244,7 +247,7 @@ def compute_coverage_hints(
     # -----------------------------------------------------------------
     # 3. Per-requirement checks: dead guards + orphaned monitor hooks
     # -----------------------------------------------------------------
-    for req in graph.requirements.values():
+    for req in snap.requirements.values():
         if req.file != filepath:
             continue
 
@@ -270,7 +273,7 @@ def compute_coverage_hints(
 
         # Orphaned hook: monitor targets a backfill-only action
         if req.monitor_action:
-            action = graph.actions.get(graph.node_id_for(req.file, req.monitor_action))
+            action = snap.actions.get(graph.node_id_for(req.file, req.monitor_action))
             # Backfill-only actions inherit the monitor's file/line,
             # not a real declaration site.
             if (
@@ -299,11 +302,11 @@ def compute_coverage_hints(
     # -----------------------------------------------------------------
     # 5. Unused state variables: no reads or writes in the graph
     # -----------------------------------------------------------------
-    for var_id, var_node in graph.state_vars.items():
+    for var_id, var_node in snap.state_vars.items():
         if var_node.file != filepath:
             continue
-        has_outgoing = len(graph.get_outgoing_edges(var_id)) > 0
-        has_incoming = len(graph.get_incoming_edges(var_id)) > 0
+        has_outgoing = len(snap.get_outgoing_edges(var_id)) > 0
+        has_incoming = len(snap.get_incoming_edges(var_id)) > 0
         if not has_outgoing and not has_incoming:
             char, end_line, end_char = _node_span(var_node, var_node.name)
             hints.append(
