@@ -16,6 +16,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- A row's `synthetic` flag says exactly that Ivy's parser invented the row's name (the glossary's new
+  **Generated name**), by one test that every converter of Ivy's parser's rows uses: the name's last
+  dot-separated part is wholly one of Ivy's counter prefixes and digits (`axiom`, `conj`, `def`,
+  `interp`, `invar`, `native`, `prop`, `sch`, `thm`), or the name ends with a bracketed
+  `[<kind><digits>]` (`append[after12]`). A monitor's or an `implement`'s own row is marked only when
+  its target's name is invented, so the monitors of a library module's expansion
+  (`after vector[t].get`) are no longer marked; an unlabelled formula's counter name (`prop27`,
+  `invar3`) is now marked, and a `[label]`ed one stays unmarked. `IVY_NUMBERED_LABEL_RE` learns
+  `axiom`, `conj`, `sch` and `thm`, so the library index's row keys drop those numbers too. An
+  unlabelled formula whose line cannot say its keyword (one expanded at an `instance` line) takes it
+  from its counter prefix: an expanded `invariant` stores `invariant`, no longer `conjecture`. The
+  flag's one reader, workspace symbols' empty query, lists invented rows after written ones. The
+  stored index moves to format 17.
 - The semantic model takes each node's kind from the keyword its row's declaration is written with, on
   every reading. A `relation` stays a relation and a `function` a function at every arity (Ivy's
   parser's rows had made n-ary relations actions and functions individuals with no parameters);
