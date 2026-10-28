@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import enum
-import logging
 import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -15,8 +14,6 @@ from lsprotocol.types import SymbolKind
 from ivy_lsp.core.parsing.symbols import IvySymbol
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.lsp.navigation.hover import detail_with_keyword
-
-logger = logging.getLogger(__name__)
 
 MAX_COMPLETIONS = 300
 
@@ -207,9 +204,24 @@ def get_completions(
     position: lsp.Position,
     source_lines: List[str],
     requirement_graph: Any = None,
-    semantic_model: Any = None,
 ) -> List[lsp.CompletionItem]:
-    """Compute completion items for the given position."""
+    """Compute completion items for the given position.
+
+    A symbol item's detail is its row's alone (``detail_with_keyword``): the
+    semantic model adds nothing to it, since a lookup by bare name can reach
+    another declaration of the same name. Hover is where the model's facts show.
+
+    Args:
+        indexer: The workspace indexer whose rows the items are made from.
+        filepath: The file being edited.
+        position: The cursor position.
+        source_lines: The document's lines.
+        requirement_graph: The copy of the requirement graph to read semantic
+            completions from, or None.
+
+    Returns:
+        The completion items.
+    """
     if position.line < 0 or position.line >= len(source_lines):
         return []
 
@@ -217,10 +229,7 @@ def get_completions(
     ctx, prefix, scope_name = detect_context(line_text, position.character)
 
     if ctx == CompletionContext.DOT_ACCESS:
-        items = _dot_access_completions(indexer, filepath, scope_name, prefix)
-        if semantic_model is not None:
-            _enrich_items_from_semantic_model(items, semantic_model)
-        return items
+        return _dot_access_completions(indexer, filepath, scope_name, prefix)
     elif ctx == CompletionContext.INCLUDE:
         return _include_completions(indexer, filepath, prefix)
     elif ctx == CompletionContext.AFTER_KEYWORD:
@@ -255,8 +264,6 @@ def get_completions(
                         sort_text=d.get("sortText"),
                     )
                 )
-        if semantic_model is not None:
-            _enrich_items_from_semantic_model(items, semantic_model)
         return items
 
 
@@ -546,40 +553,12 @@ def _find_enclosing_action(graph: Any, filepath: str, line: int) -> Optional[str
     return None
 
 
-def _enrich_items_from_semantic_model(
-    items: List[lsp.CompletionItem],
-    semantic_model: Any,
-) -> None:
-    """Enrich CompletionItems with type details from the SemanticModel.
-
-    For each item, if a matching SymbolNode exists in the model, its
-    params and return_sort are added to the detail string.
-    """
-    if semantic_model is None or not items:
-        return
-    try:
-        from ivy_lsp.core.semantic.node_filters import first_node_of_type
-        from ivy_lsp.core.semantic.nodes import SymbolNode
-
-        for item in items:
-            candidates = semantic_model.get_nodes_by_name(item.label)
-            sn = first_node_of_type(candidates, SymbolNode)
-            if sn is None:
-                continue
-            parts = []
-            if sn.params:
-                parts.append(f"({', '.join(sn.params)})")
-            if sn.return_sort:
-                parts.append(f"-> {sn.return_sort}")
-            if parts:
-                extra = " ".join(parts)
-                item.detail = f"{item.detail}  {extra}" if item.detail else extra
-    except Exception:
-        logger.debug("Failed to enrich completions from semantic model", exc_info=True)
-
-
 def register(server) -> None:
-    """Register the textDocument/completion feature handler."""
+    """Register the textDocument/completion feature handler.
+
+    The handler reads the indexer's rows and its requirement graph; it does
+    not read the server's semantic model, so each item's detail is its row's.
+    """
 
     @server.feature(
         lsp.TEXT_DOCUMENT_COMPLETION,
@@ -595,7 +574,6 @@ def register(server) -> None:
         lines = doc.source.split("\n") if doc.source else []
         filepath = uri_to_path(uri)
         graph = server.indexer.requirement_graph
-        model = server.semantic_model
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             None,
@@ -605,6 +583,5 @@ def register(server) -> None:
                 params.position,
                 lines,
                 requirement_graph=graph,
-                semantic_model=model,
             ),
         )
