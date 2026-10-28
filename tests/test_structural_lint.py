@@ -910,3 +910,58 @@ class TestEveryAfterInitAssignment:
         messages = _messages(issues, "ivy.state.missingInit")
         assert len(messages) == 1
         assert "'r'" in messages[0]
+
+
+class TestDefinedByBody:
+    """A `relation` or `function` defined by an `=` body is no state variable.
+
+    Its value is computed from other names, so no `after init` assigns it.
+    The lint reads the declaration's signature (an optional parameter list,
+    then an optional `: sort`) and leaves the declaration out when `=` comes
+    next, on its own line or a later one. An `=` that belongs to a later
+    declaration does not count.
+    """
+
+    def test_a_function_with_a_sort_then_an_equals_body(self):
+        issues = _qualified_lint("function f(X:t) : t = X\n")
+        assert _messages(issues, "ivy.state.missingInit") == []
+
+    def test_a_relation_whose_equals_begins_the_next_line(self):
+        issues = _qualified_lint("relation r(X:t, Y:t)\n    = X = Y\n")
+        assert _messages(issues, "ivy.state.missingInit") == []
+
+    def test_the_equals_ends_the_line_and_the_body_follows(self):
+        """The shape of `get_stream_kind` in `quic_stack/quic_stream.ivy`."""
+        issues = _qualified_lint(
+            "type stream_id\n"
+            "function get_stream_kind(S:stream_id) =\n"
+            "    unidir if bfe[1][1](S) = bit.one else bidir\n"
+        )
+        assert _messages(issues, "ivy.state.missingInit") == []
+
+    def test_a_subscripted_sort(self):
+        issues = _qualified_lint("function f(X:t) : bv[8] = 0\n")
+        assert _messages(issues, "ivy.state.missingInit") == []
+
+    def test_a_sort_written_with_dots(self):
+        issues = _qualified_lint("function f(X:t) : ip.addr = g(X)\n")
+        assert _messages(issues, "ivy.state.missingInit") == []
+
+    def test_a_name_written_with_dots(self):
+        issues = _qualified_lint("function a.f(X:t) = X\n")
+        assert _messages(issues, "ivy.state.missingInit") == []
+
+    def test_a_comment_between_the_signature_and_the_equals(self):
+        issues = _qualified_lint("function f(X:t) : t  # the identity\n    = X\n")
+        assert _messages(issues, "ivy.state.missingInit") == []
+
+    def test_a_bare_function_before_a_defined_one_still_reports(self):
+        """The `=` on the next line belongs to `g`, not to `f`."""
+        issues = _qualified_lint("function f(X:t) : t\n" "function g(X:t) : t = f(X)\n")
+        messages = _messages(issues, "ivy.state.missingInit")
+        assert any("'f'" in m for m in messages)
+
+    def test_a_bare_relation_before_a_defined_one_still_reports(self):
+        issues = _qualified_lint("relation r(X:t)\n" "relation q(X:t) = r(X)\n")
+        messages = _messages(issues, "ivy.state.missingInit")
+        assert any("'r'" in m for m in messages)

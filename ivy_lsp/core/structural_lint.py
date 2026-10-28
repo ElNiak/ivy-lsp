@@ -28,6 +28,20 @@ _NAME = r"\w+(?:\.\w+)*"
 # match from starting inside another name.
 _INIT_ASSIGN_RE = re.compile(rf"(?<![\w.])({_NAME})(?:\((?:[^()]|\([^()]*\))*\))?\s*:=")
 
+# What follows a `relation` or `function` declaration's name when an `=` body
+# defines it: an optional parameter list (one level of nesting inside it, as
+# above), an optional `: sort`, then `=`. A sort is a name, each part optionally
+# subscripted, its parts joined by dots (`bv[8]`, `ip.addr`). The whitespace may
+# hold line breaks, so the `=` may begin a later line; two names in a row are
+# never one sort, so the `=` of a declaration that follows is not read. The
+# lexer scan reads a signature the same way on tokens (`_has_definition` in
+# `core/parsing/fallback_scanner.py`), except that it takes a parameter list
+# nested to any depth.
+_SORT = r"\w+(?:\s*\[[^\]]*\])?(?:\s*\.\s*\w+(?:\s*\[[^\]]*\])?)*"
+_DEFINED_BY_BODY_RE = re.compile(
+    rf"\s*(?:\((?:[^()]|\([^()]*\))*\))?\s*(?::\s*{_SORT})?\s*="
+)
+
 
 def _dot_tails(name: str) -> set[str]:
     """Return a name and each of its tails that starts after a dot.
@@ -125,9 +139,9 @@ def check_structural_issues(
             )
         )
 
-    # 3. Missing after init — heuristic for uninitialized mutable state
+    # 3. Missing after init — heuristic for an uninitialized state variable
     # ivy-pattern-exempt: the anchor is the check. Leading whitespace is allowed
-    # here because a relation declared inside an object still holds mutable state
+    # here because a relation declared inside an object is still a state variable
     # and still needs initialising, and anchoring at column zero hid 13 such
     # declarations across the corpus. Unlike the duplicate-decl check below, name
     # scope does not matter — the question is only whether some `after init`
@@ -137,11 +151,16 @@ def check_structural_issues(
     # a `relation r` declared inside `object o`, and a bare `r(X) := …` in
     # `object a`'s `after init` counts for a top-level `relation a.r`. Canonical
     # RELATION_RE/FUNCTION_RE are separate patterns with different capture
-    # shapes, so neither is a drop-in.
+    # shapes, so neither is a drop-in. A relation or function defined by an `=`
+    # body computes its value from other names and is no state variable, so it
+    # is left out: the check reads its signature after the name, across line
+    # breaks (`_DEFINED_BY_BODY_RE`).
     _MUTABLE_RE = re.compile(rf"^[ \t]*(?:relation|function)\s+({_NAME})", re.MULTILINE)
     mutable_names: set[str] = set()
     mutable_lines: dict[str, int] = {}
     for m in _MUTABLE_RE.finditer(masked):
+        if _DEFINED_BY_BODY_RE.match(masked, m.end(1)):
+            continue
         line_no = offset_to_position(m.start(), source).line
         name = m.group(1)
         mutable_names.add(name)
@@ -233,10 +252,11 @@ def check_structural_issues(
     # whitespace takes this from 4 findings to 111 across 25 files — `type this`
     # declared inside six sibling objects is idiomatic Ivy, not a redeclaration.
     # Every canonical declaration constant allows indentation, so importing one
-    # would silently convert this into a 111-finding check. Widen the anchor only
-    # together with scope tracking. A name written with dots is compared whole,
-    # so `relation a.r` and `relation a.s` are two names, and neither repeats a
-    # `type a`.
+    # would silently convert this into a 111-finding check. A repeat in a nested
+    # scope is left to Ivy's parser, which rejects a redeclaration within one
+    # scope as "redefining"; its error shows with the debounced diagnostics. A
+    # name written with dots is compared whole, so `relation a.r` and
+    # `relation a.s` are two names, and neither repeats a `type a`.
     _TOP_DECL_RE = re.compile(
         rf"^(relation|function|type|individual)\s+({_NAME})", re.MULTILINE
     )

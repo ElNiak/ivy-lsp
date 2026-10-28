@@ -54,6 +54,12 @@ A `var` declared inside an action's, a monitor's or an `implement`'s body; it li
 declares nothing in the model, so no reading gives it a row.
 _Avoid_: var row, local (alone). A `var` at declaration level is a state variable.
 
+**State variable**:
+A name declared by `relation`, `function`, `individual`, `parameter`, or a `var` at declaration level;
+it holds part of the model's state from one action to the next. A declaration defined by an `=` body,
+`definition` or `derived` computes its value from others and is not one.
+_Avoid_: mutable state (for a model's name; it also names the server's own state), state relation.
+
 **System model**:
 A model kept under `apt/apt_protocols/<name>/` for the APT tests, most often repeating another
 protocol's files under the same names (quic's, minip's); it belongs to the apt protocol.
