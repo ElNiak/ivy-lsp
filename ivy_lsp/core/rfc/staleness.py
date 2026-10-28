@@ -13,7 +13,12 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class StalenessReport:
-    """Report on the freshness of a requirement manifest."""
+    """Report on the freshness of a requirement manifest.
+
+    ``checked_online`` says the RFC Editor was asked; ``record_answered`` says
+    its record came back. A failed fetch reads as an empty selection, with
+    ``record_answered`` false.
+    """
 
     is_stale: bool = False
     reasons: List[str] = field(default_factory=list)
@@ -23,6 +28,7 @@ class StalenessReport:
     updated_by: str = ""
     errata_ids: List[str] = field(default_factory=list)
     checked_online: bool = False
+    record_answered: bool = False
 
 
 async def check_staleness(
@@ -88,7 +94,9 @@ async def check_staleness(
     if check_online and rfc_number:
         report.checked_online = True
         try:
-            rfc_meta = await _fetch_rfc_metadata(rfc_number, rfc_service)
+            answer = await _fetch_rfc_metadata(rfc_number, rfc_service)
+            report.record_answered = answer is not None
+            rfc_meta = answer or {}
             if rfc_meta:
                 if rfc_meta.get("obsoleted_by"):
                     obs = ", ".join(f"RFC{r}" for r in rfc_meta["obsoleted_by"])
@@ -122,13 +130,16 @@ async def check_staleness(
     return report
 
 
-async def _fetch_rfc_metadata(rfc_number: str, rfc_service: RfcService) -> dict:
+async def _fetch_rfc_metadata(
+    rfc_number: str, rfc_service: RfcService
+) -> Optional[dict]:
     """Fetch RFC metadata from the RFC editor JSON record.
 
-    Returns a dict with optional keys: obsoleted_by, updated_by, errata.
-    Any failure is logged at WARNING and returns an empty dict. The refusal
-    of RFC offline mode is not a failure: it is raised for the caller to
-    report.
+    Returns a dict with optional keys: obsoleted_by, updated_by, errata, once
+    the record came back. Any failure is logged at WARNING and returns None,
+    which the caller reads as an empty selection that is no answer. The
+    refusal of RFC offline mode is not a failure: it is raised for the caller
+    to report.
     """
     result: dict = {}
 
@@ -151,6 +162,6 @@ async def _fetch_rfc_metadata(rfc_number: str, rfc_service: RfcService) -> dict:
         raise
     except Exception as exc:
         logger.warning("RFC metadata fetch failed for %s: %s", rfc_number, exc)
-        return {}
+        return None
 
     return result

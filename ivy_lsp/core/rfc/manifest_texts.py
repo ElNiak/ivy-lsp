@@ -40,10 +40,19 @@ class TextCheck:
         warnings: One line per requirement whose text is not in its section,
             and one when the served text's hash differs from the recorded one.
         info: Information: an unrecorded source, or why the check did not run.
+        not_run: The information line saying why the check could not run (no
+            RFC service, RFC offline mode, a failed fetch); empty when it ran,
+            or when the document is not an RFC and there is nothing to check.
     """
 
     warnings: List[str] = field(default_factory=list)
     info: List[str] = field(default_factory=list)
+    not_run: str = ""
+
+    def could_not_run(self, cause: str) -> None:
+        """Record that the check could not run, as information."""
+        self.not_run = cause
+        self.info.append(cause)
 
 
 def _collapsed(text: str) -> str:
@@ -81,7 +90,7 @@ async def check_requirement_texts(
     if not recorded_hash:
         check.info.append(SOURCE_UNRECORDED)
     if rfc_service is None:
-        check.info.append("Not checked: RFC service not initialized.")
+        check.could_not_run("Not checked: RFC service not initialized.")
         return check
 
     try:
@@ -89,13 +98,13 @@ async def check_requirement_texts(
         served = await rfc_service.fetch_source(number)
     except RfcOfflineError as exc:
         # A refusal, not a failure: nothing was attempted, so no warning.
-        check.info.append(f"Not checked: {exc}")
+        check.could_not_run(f"Not checked: {exc}")
         return check
     except FetchError as exc:
         logger.warning(
             "RFC text for %s could not be served: %s", rfc_field, exc, exc_info=True
         )
-        check.info.append(f"Not checked: {exc}")
+        check.could_not_run(f"Not checked: {exc}")
         return check
 
     if recorded_hash and served.content_hash != recorded_hash:

@@ -239,6 +239,25 @@ class TestStalenessMetadata:
         assert not any("Could not check RFC editor metadata" in i for i in report.info)
 
     @pytest.mark.asyncio
+    async def test_a_failed_record_fetch_is_no_answer(self):
+        """The report's empty selection stays; only record_answered tells it apart."""
+        with patch(SERVICE_FETCH, side_effect=FetchError("boom")):
+            report = await self._record_check(RfcService())
+        assert report.checked_online is True
+        assert report.record_answered is False
+
+    @pytest.mark.asyncio
+    async def test_a_returned_record_is_an_answer(self):
+        with patch(SERVICE_FETCH, return_value={}):
+            report = await self._record_check(RfcService())
+        assert report.record_answered is True
+        assert (report.obsoleted_by, report.updated_by, report.errata_ids) == (
+            "",
+            "",
+            [],
+        )
+
+    @pytest.mark.asyncio
     async def test_success_keeps_the_same_selection(self):
         """Ticket 13 ruling 1 via engine-landing 46: same selection as before."""
         with patch(SERVICE_FETCH, return_value=RECORD):

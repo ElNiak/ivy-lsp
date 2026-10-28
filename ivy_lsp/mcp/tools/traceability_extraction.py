@@ -12,14 +12,18 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from ivy_lsp.core.rfc.analyzer import RfcAnalyzer
 from ivy_lsp.core.rfc.parser import RfcSection, parse_rfc_text
 from ivy_lsp.core.rfc.service import RfcOfflineError
 from ivy_lsp.infra.observability import ToolTraceContext
+from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
+    _typed,
+    protocol_folder,
     rfc_offline_refusal,
     validated_identifier_or_error,
 )
@@ -171,6 +175,198 @@ async def _ivy_generate_manifest(
         "suggested_path": suggested_path,
         "by_level": _by_level_counts(results),
     }
+
+
+# ---------------------------------------------------------------------------
+# ivy_manifest's outcomes
+# ---------------------------------------------------------------------------
+
+_MANIFEST_TOOL = "ivy_manifest"
+_REFUTED = "refuted"
+_DISCHARGED = "discharged"
+_UNEVALUATED = "unevaluated"
+_NO_OBLIGATIONS = _outcome.WITNESS_NO_OBLIGATIONS
+
+
+@dataclass(frozen=True)
+class _ManifestReading:
+    """What one call read of one matched manifest, for the reply's outcome.
+
+    Attributes:
+        path: The manifest as its result or report names it.
+        verdict: ``refuted`` (validate: a warning), ``discharged`` (validate:
+            every applicable check ran and found nothing; staleness: measured),
+            ``unevaluated`` (a check that could not run), or ``no_obligations``
+            (staleness: the manifest records nothing to measure).
+        cause: Why an unevaluated manifest went unchecked.
+        stale: Staleness only: a measured manifest found stale.
+    """
+
+    path: str
+    verdict: str
+    cause: str = ""
+    stale: bool = False
+
+
+def _validated(out: dict) -> dict:
+    out["partial"] = _outcome.is_partial(out["reason"])
+    _outcome.validate(out)
+    return out
+
+
+def _no_manifest_outcome(root: str, protocol: str) -> dict:
+    """VACUOUS for a call that matched no manifest.
+
+    A filter that names no folder directly under ``protocol-testing/`` is an
+    empty scope; a known protocol, or the whole workspace, with no manifest
+    has no obligations.
+    """
+    if protocol and protocol_folder(root, protocol) is None:
+        reason = "empty_scope"
+        detail = f"No protocol folder protocol-testing/{protocol}/"
+    else:
+        reason = "no_obligations"
+        detail = (
+            f"No requirements manifest under protocol-testing/{protocol}/"
+            if protocol
+            else "No requirements manifest in the workspace"
+        )
+    return _validated(
+        _outcome.make(
+            _MANIFEST_TOOL,
+            _outcome.VACUOUS,
+            reason=reason,
+            detail=detail,
+            evidence_=_outcome.evidence("files"),
+        )
+    )
+
+
+def _validate_outcome(
+    readings: list[_ManifestReading], root: str, protocol: str
+) -> dict:
+    """Build ``ivy_manifest(mode="validate")``'s outcome, counting manifests.
+
+    A manifest with a warning is refuted; one with no warning whose every
+    applicable check ran (a document that is not an RFC has only its
+    structure to check) is discharged; one with no warning whose text check
+    could not run is unevaluated, never discharged.
+
+    Args:
+        readings: One reading per matched manifest, in the reply's order.
+        root: The workspace root.
+        protocol: The call's protocol filter, or "".
+
+    Returns:
+        A validated outcome: FAIL ``check_failed`` when a manifest was refuted,
+        PASS when one was discharged, ERROR ``environment_missing`` when none
+        could be checked, VACUOUS when none matched.
+    """
+    if not readings:
+        return _no_manifest_outcome(root, protocol)
+    refuted = [r.path for r in readings if r.verdict == _REFUTED]
+    discharged = [r.path for r in readings if r.verdict == _DISCHARGED]
+    unchecked = [r for r in readings if r.verdict == _UNEVALUATED]
+    evaluated = [r.path for r in readings if r.verdict in (_REFUTED, _DISCHARGED)]
+    evidence = _outcome.evidence(
+        "files",
+        evaluated=len(evaluated),
+        discharged=len(discharged),
+        refuted=len(refuted),
+        subjects=evaluated,
+        unevaluated=[r.path for r in unchecked],
+    )
+    if refuted:
+        detail = f"{len(refuted)} of {len(evaluated)} manifest(s) not valid"
+        if unchecked:
+            detail += f"; {len(unchecked)} not checked"
+        out = _outcome.make(
+            _MANIFEST_TOOL,
+            _outcome.FAIL,
+            reason="check_failed",
+            detail=detail,
+            evidence_=evidence,
+        )
+    elif discharged:
+        detail = f"{len(discharged)} manifest(s) valid"
+        if unchecked:
+            detail += f"; {len(unchecked)} not checked: " + "; ".join(
+                f"{r.path} ({r.cause})" for r in unchecked
+            )
+        out = _outcome.make(
+            _MANIFEST_TOOL, _outcome.PASS, detail=detail, evidence_=evidence
+        )
+    else:
+        out = _outcome.make(
+            _MANIFEST_TOOL,
+            _outcome.ERROR,
+            reason="environment_missing",
+            detail=unchecked[0].cause,
+            evidence_=evidence,
+        )
+    return _validated(out)
+
+
+def _staleness_outcome(
+    readings: list[_ManifestReading], root: str, protocol: str
+) -> dict:
+    """Build ``ivy_manifest(mode="staleness")``'s outcome: a report, never a FAIL.
+
+    A manifest is measured when its content hash was compared, or the RFC
+    Editor answered about its RFC; measured manifests are discharged whatever
+    they say, the stale ones named in ``witness.stale``. A manifest that
+    records nothing to measure is named in ``witness.no_obligations``; one
+    whose measurement could not be made is unevaluated.
+
+    Args:
+        readings: One reading per matched manifest, in the reply's order.
+        root: The workspace root.
+        protocol: The call's protocol filter, or "".
+
+    Returns:
+        A validated outcome: PASS when a manifest was measured, VACUOUS
+        ``no_obligations`` when none records anything to measure, ERROR
+        ``environment_missing`` when nothing could be measured, VACUOUS when
+        none matched.
+    """
+    if not readings:
+        return _no_manifest_outcome(root, protocol)
+    measured = [r for r in readings if r.verdict == _DISCHARGED]
+    unmeasured = [r for r in readings if r.verdict == _UNEVALUATED]
+    nothing = [r.path for r in readings if r.verdict == _NO_OBLIGATIONS]
+    stale = [r.path for r in measured if r.stale]
+    evidence = _outcome.evidence(
+        "files",
+        evaluated=len(measured),
+        discharged=len(measured),
+        subjects=[r.path for r in measured],
+        unevaluated=[r.path for r in unmeasured],
+        witness={"stale": stale, _NO_OBLIGATIONS: nothing},
+    )
+    if measured:
+        detail = f"{len(measured)} manifest(s) measured, {len(stale)} stale"
+        if unmeasured:
+            detail += f"; {len(unmeasured)} not measured"
+        out = _outcome.make(
+            _MANIFEST_TOOL, _outcome.PASS, detail=detail, evidence_=evidence
+        )
+    elif not unmeasured:
+        out = _outcome.make(
+            _MANIFEST_TOOL,
+            _outcome.VACUOUS,
+            reason="no_obligations",
+            detail=f"{len(nothing)} manifest(s) record nothing to measure",
+            evidence_=evidence,
+        )
+    else:
+        out = _outcome.make(
+            _MANIFEST_TOOL,
+            _outcome.ERROR,
+            reason="environment_missing",
+            detail=unmeasured[0].cause,
+            evidence_=evidence,
+        )
+    return _validated(out)
 
 
 # ---------------------------------------------------------------------------
@@ -330,12 +526,16 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
         """Manages and inspects requirement manifests for traceability.
 
         Modes:
-        - info: manifest summary -> {protocols[], total_requirements, last_updated}
+        - info: manifest summary -> {manifests[], total_manifests,
+          protocols_without_manifests[]}
         - validate: check each manifest's structure, and each requirement's text
           against its RFC section's text -> {results[{path, valid, warnings[],
           info[]}], all_valid}
-        - staleness: check if manifests are outdated -> {stale: bool, stale_rfcs[]}
-        - refresh: re-extract requirements from RFC source -> {refreshed_count, protocol}
+        - staleness: check if manifests are outdated -> {reports[{path, is_stale,
+          reasons[], info[], content_hash_match, obsoleted_by, updated_by}]}; a
+          manifest with no metadata reads {path, status: "no_metadata", info[]}
+        - refresh: re-extract requirements from RFC source -> {rfc_source,
+          new_requirements_found, current_manifest_ids, by_level, source_hash}
 
         Use info to check manifest state before running ivy_coverage.
 
@@ -419,6 +619,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
             from ivy_lsp.core.rfc.manifest_texts import check_requirement_texts
 
             results = []
+            readings: list[_ManifestReading] = []
             for mpath in all_manifests:
                 try:
                     with open(mpath, encoding="utf-8") as f:
@@ -438,9 +639,11 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                             "valid": False,
                         }
                     )
+                    readings.append(_ManifestReading(mpath, _REFUTED))
                     continue
 
                 info: list[str] = []
+                not_run = ""
                 if isinstance(data, dict):
                     warnings = validate_manifest(data)
                     # The texts are read against their RFC here, never in
@@ -461,6 +664,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                         )
                         warnings = warnings + texts.warnings
                         info = texts.info
+                        not_run = texts.not_run
                 else:
                     warnings = ["Not a mapping"]
                 rel = (
@@ -474,12 +678,19 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                         "valid": len(warnings) == 0,
                     }
                 )
+                if warnings:
+                    readings.append(_ManifestReading(rel, _REFUTED))
+                elif not_run:
+                    readings.append(_ManifestReading(rel, _UNEVALUATED, not_run))
+                else:
+                    readings.append(_ManifestReading(rel, _DISCHARGED))
 
             return _tc.finish(
                 {
                     "results": results,
                     "total_manifests": len(results),
                     "all_valid": all(r.get("valid", False) for r in results),
+                    "outcome": _validate_outcome(readings, workspace_root, protocol),
                 }
             )
 
@@ -488,9 +699,17 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
             from ivy_lsp.core.rfc.staleness import check_staleness
 
             if ctx.rfc_service is None:
-                return _tc.finish(error_response("RFC service not initialized."))
+                return _tc.finish(
+                    _typed(
+                        error_response("RFC service not initialized."),
+                        _MANIFEST_TOOL,
+                        _outcome.ERROR,
+                        "environment_missing",
+                    )
+                )
 
             reports = []
+            stale_readings: list[_ManifestReading] = []
             for mpath in all_manifests:
                 result = load_manifest_with_metadata(mpath)
                 rel = (
@@ -505,6 +724,7 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                             "info": ["No metadata section; cannot check staleness."],
                         }
                     )
+                    stale_readings.append(_ManifestReading(rel, _NO_OBLIGATIONS))
                     continue
 
                 meta = result.metadata
@@ -554,8 +774,33 @@ def register_extraction_tools(mcp: Any, ctx: Any) -> None:
                         "updated_by": report.updated_by,
                     }
                 )
+                # Something to measure: a recorded source and hash to compare,
+                # or an RFC the RFC Editor was asked about.
+                checkable = bool(meta.source and meta.content_hash) or bool(
+                    check_online and rfc_num
+                )
+                if not checkable:
+                    stale_readings.append(_ManifestReading(rel, _NO_OBLIGATIONS))
+                elif report.content_hash_match is not None or report.record_answered:
+                    stale_readings.append(
+                        _ManifestReading(rel, _DISCHARGED, stale=report.is_stale)
+                    )
+                else:
+                    cause = (
+                        report.info[0]
+                        if report.info
+                        else f"The RFC Editor did not answer about RFC{rfc_num}"
+                    )
+                    stale_readings.append(_ManifestReading(rel, _UNEVALUATED, cause))
 
-            return _tc.finish({"reports": reports})
+            return _tc.finish(
+                {
+                    "reports": reports,
+                    "outcome": _staleness_outcome(
+                        stale_readings, workspace_root, protocol
+                    ),
+                }
+            )
 
         elif mode == "refresh":
             if not rfc_source:
