@@ -44,6 +44,10 @@ from ivy_lsp.mcp.tools._helpers import (
 
 logger = logging.getLogger(__name__)
 
+# The number of assertion sites a coverage matrix row lists once ``max_items``
+# cuts (any value above 0, whatever it is); ``assertions_total`` keeps the count.
+_SITES_PER_MATRIX_ROW = 4
+
 
 @dataclass(frozen=True)
 class _CoverageBaseline:
@@ -695,6 +699,12 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
 
         matrix = []
         for req in requirements:
+            # Exact sites first, then by file and line, in every reply: a cut
+            # reply keeps the exact ones, and an uncut one lists the same order.
+            sites = sorted(
+                covered_tags.get(req.id, []),
+                key=lambda site: (not site["exact"], site["file"], site["line"]),
+            )
             matrix.append(
                 {
                     "id": req.id,
@@ -703,7 +713,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                     "level": req.level,
                     "text": req.text[:120],
                     "covered": req.id in exact_covered_ids,
-                    "assertions": covered_tags.get(req.id, []),
+                    "assertions": sites,
+                    "assertions_total": len(sites),
                 }
             )
 
@@ -1436,12 +1447,13 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
             int,
             Field(
                 description="Maximum number of list items to return (default "
-                "50); 0 disables this cut. matrix: cuts the matrix rows. "
-                "gaps: cuts uncoveredRfcRequirements, unguardedStateVars and "
-                "orphanRequirements. "
-                "diff: cuts new_gaps and recovered. stats: cuts uncovered_ids "
-                "only when compact is True, and uncovered_ids is capped at 50 "
-                "whatever max_items is."
+                "50); 0 disables every cut. matrix: cuts the matrix rows, and "
+                "each row's assertions to 4, exact first, then by file and line "
+                "(assertions_total gives the full count). gaps: cuts "
+                "uncoveredRfcRequirements, unguardedStateVars and "
+                "orphanRequirements. diff: cuts new_gaps and recovered. stats: "
+                "cuts uncovered_ids only when compact is True, and uncovered_ids "
+                "is capped at 50 whatever max_items is."
             ),
         ] = 50,
     ) -> dict:
@@ -1532,6 +1544,8 @@ def register_traceability_tools(mcp: Any, ctx: Any) -> None:
                     result_dict["matrix"] = matrix[:max_items]
                     result_dict["matrix_truncated"] = True
                     result_dict["matrix_total"] = len(matrix)
+                for row in result_dict.get("matrix", []):
+                    row["assertions"] = row["assertions"][:_SITES_PER_MATRIX_ROW]
             return _tc.finish(result_dict)
         elif mode == "gaps":
             result_dict = await _ivy_coverage_gaps(relative_path, protocol)

@@ -136,8 +136,10 @@ def _format_coverage_matrix(data: dict) -> str:
             if assertions:
                 first = assertions[0]
                 loc = f"`{first.get('file', '')}:{first.get('line', '')}`"
-                if len(assertions) > 1:
-                    loc += f" (+{len(assertions) - 1})"
+                # The row's sites may be cut; its total counts them all.
+                total = m.get("assertions_total", len(assertions))
+                if total > 1:
+                    loc += f" (+{total - 1})"
             rows.append(
                 [
                     f"`{m.get('id', '')}`",
