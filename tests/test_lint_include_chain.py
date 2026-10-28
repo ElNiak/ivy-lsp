@@ -81,14 +81,31 @@ class TestNoResolverEnvelope:
 
         assert parsed["success"] is False
         assert parsed["includes_unchecked"] == 2
-        assert parsed["outcome"]["status"] == oc.INCOMPLETE
-        assert parsed["outcome"]["reason"] == "resolver_unavailable"
-        assert "2 includes unchecked" in parsed["outcome"]["detail"]
+        assert "2 includes unchecked" in parsed["note"]
         codes = {d["code"] for d in parsed["diagnostics"]}
         assert "ivy.module.unresolvedInclude" not in codes
         assert "ivy.include.nearMiss" not in codes
-        # The other structural checks still ran: the stray closing brace.
+        # The other structural checks still ran: the stray closing brace, an
+        # error-severity finding, so the run reads FAIL whatever went unchecked.
         assert any("brace" in d["message"].lower() for d in parsed["diagnostics"])
+        assert parsed["outcome"]["status"] == oc.FAIL
+        assert parsed["outcome"]["reason"] == "diagnostic_error"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("args", [{"mode": "structural"}, {"mode": "full"}])
+    async def test_unchecked_includes_and_no_error_read_incomplete(
+        self, tmp_path: Path, args: dict[str, str]
+    ):
+        (tmp_path / "m.ivy").write_text(_SOURCE)
+        _state, ctx = _state_context(tmp_path)
+
+        parsed = await _diagnostics(ctx, relative_path="m.ivy", **args)
+
+        assert parsed["success"] is False
+        assert parsed["includes_unchecked"] == 2
+        assert parsed["outcome"]["status"] == oc.INCOMPLETE
+        assert parsed["outcome"]["reason"] == "resolver_unavailable"
+        assert "2 includes unchecked" in parsed["outcome"]["detail"]
 
     @pytest.mark.asyncio
     async def test_a_file_with_no_includes_counts_zero(self, tmp_path: Path):

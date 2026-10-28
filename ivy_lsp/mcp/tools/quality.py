@@ -9,6 +9,7 @@ from typing import Any, Literal
 from ivy_lsp.core.patterns import EXPORT_RE, MONITOR_RE
 from ivy_lsp.core.semantic.rfc_annotations import parse_file_rfc_annotations
 from ivy_lsp.infra.observability import ToolTraceContext
+from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
     build_viz_params,
@@ -19,6 +20,54 @@ from ivy_lsp.mcp.tools._helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: The gate's levels, each running the checks of the one before it and more.
+GATE_LEVELS = ("minimal", "standard", "comprehensive")
+
+
+def gate_outcome(result: dict[str, Any]) -> dict:
+    """The quality gate's outcome: FAIL ``gate_failed`` when a check did not pass.
+
+    The evidence counts the checks the level ran, so a PASS names how many it
+    evaluated and a FAIL names each check that did not pass, in run order.
+
+    Args:
+        result: The gate's reply, with ``protocol``, ``gate_level``, ``passed``,
+            ``checks_passed``, ``checks_total`` and ``checks``.
+
+    Returns:
+        A validated outcome envelope.
+    """
+    total = result["checks_total"]
+    failed = [c["check"] for c in result["checks"] if not c["passed"]]
+    level = result["gate_level"]
+    ev = _outcome.evidence(
+        "checks",
+        evaluated=total,
+        discharged=result["checks_passed"],
+        refuted=len(failed),
+        subjects=[result["protocol"]],
+    )
+    if not result["passed"]:
+        out = _outcome.make(
+            "ivy_quality",
+            _outcome.FAIL,
+            reason="gate_failed",
+            detail=(
+                f"{len(failed)} of {total} gate check(s) failed at level {level}: "
+                + ", ".join(failed)
+            ),
+            evidence_=ev,
+        )
+    else:
+        out = _outcome.make(
+            "ivy_quality",
+            _outcome.PASS,
+            detail=f"all {total} gate check(s) passed at level {level}",
+            evidence_=ev,
+        )
+    _outcome.validate(out)
+    return out
 
 
 def register_quality_tools(mcp: Any, ctx: Any) -> None:
@@ -72,6 +121,11 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
         gate_level: str = "minimal",
     ) -> dict:
         """Validate a protocol model against quality gates."""
+        if gate_level not in GATE_LEVELS:
+            return error_response(
+                f"Unknown gate_level '{gate_level}'. "
+                f"Valid levels: {list(GATE_LEVELS)}"
+            )
         refusal = validated_identifier_or_error("protocol", protocol)
         if refusal is not None:
             return refusal
@@ -302,6 +356,7 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
             unique_skipped = sorted(set(skipped_files))
             result["skipped_files"] = unique_skipped
             result["skipped_file_count"] = len(unique_skipped)
+        result["outcome"] = gate_outcome(result)
         return result
 
     # ------------------------------------------------------------------
@@ -326,7 +381,7 @@ def register_quality_tools(mcp: Any, ctx: Any) -> None:
 
         A suggestion's type is uncovered_action (an action no monitor constrains), unguarded_state (a state variable no requirement reads) or pattern_hint (advice read from the file's name, carrying message where the others carry name and reason); its line counts from 1, and is 0 when it has no location, as for a pattern_hint; priority is high, medium or low. An empty suggestions list with context: null means the requirement graph is not built yet or its build failed, so it proves nothing.
 
-        Use suggestions during editing. Use gate before committing or in CI.
+        Use suggestions during editing. Use gate before committing or in CI. A failed check reads FAIL gate_failed; an unknown gate_level is refused.
 
         Args:
             mode: Quality analysis mode ("suggestions" or "gate").

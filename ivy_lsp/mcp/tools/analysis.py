@@ -825,17 +825,30 @@ async def _handle_collisions_mode(ctx: Any) -> dict:
         - ``total_collisions``: int
         - ``by_severity``: dict with counts for "error", "warning", "info"
         - ``collisions``: list of collision entries sorted errors-first
+        - ``outcome``: FAIL ``diagnostic_error`` on an intra-layer collision,
+          counted by staged basename
 
     Args:
         ctx: MCP ``ToolContext`` (must have ``include_resolver`` attribute).
 
     Returns:
-        Collision report dict, or ``{"error": ..., "collisions": []}`` on
-        failure.
+        Collision report dict, or ``{"error": ..., "collisions": []}`` read
+        INCOMPLETE ``resolver_unavailable`` when no resolver answers.
     """
     resolver = ctx.include_resolver
     if not resolver or not hasattr(resolver, "_collision_map"):
-        return {"collisions": [], "error": "Resolver not available"}
+        unchecked = _outcome.make(
+            "ivy_diagnostics",
+            _outcome.INCOMPLETE,
+            reason="resolver_unavailable",
+            detail="no include resolver in this process, so no collision was checked",
+        )
+        _outcome.validate(unchecked)
+        return {
+            "collisions": [],
+            "error": "Resolver not available",
+            "outcome": unchecked,
+        }
 
     collision_map = resolver._collision_map
     file_to_layer = getattr(resolver, "_file_to_layer", {})
@@ -877,7 +890,7 @@ async def _handle_collisions_mode(ctx: Any) -> dict:
     _severity_order = {"error": 0, "warning": 1, "info": 2}
     results.sort(key=lambda r: _severity_order.get(r["severity"], 3))
 
-    return {
+    report: dict[str, Any] = {
         "total_collisions": len(results),
         "by_severity": {
             "error": sum(1 for r in results if r["severity"] == "error"),
@@ -886,3 +899,60 @@ async def _handle_collisions_mode(ctx: Any) -> dict:
         },
         "collisions": results,
     }
+    report["outcome"] = collisions_outcome(
+        results, len(getattr(resolver, "_staged_files", None) or ())
+    )
+    return report
+
+
+def collisions_outcome(collisions: list[dict[str, Any]], staged: int) -> dict:
+    """The collision report's outcome, counted by staged basename.
+
+    Staging keeps one file per basename, flat or layered, so the basenames are
+    the unit: an intra-layer collision refutes its basename, and the rest are
+    discharged. No staged basename reads ERROR ``no_files_matched``, as a check
+    over zero files would pass vacuously.
+
+    Args:
+        collisions: The classified collision entries.
+        staged: How many basenames the resolver staged.
+
+    Returns:
+        A validated outcome envelope.
+    """
+    if staged <= 0:
+        out = _outcome.make(
+            "ivy_diagnostics",
+            _outcome.ERROR,
+            reason="no_files_matched",
+            detail="the include resolver staged no file, so there is nothing to compare",
+        )
+        _outcome.validate(out)
+        return out
+    refuted = sorted(
+        c["basename"] for c in collisions if c["classification"] == "intra-layer"
+    )
+    ev = _outcome.evidence(
+        "files",
+        evaluated=staged,
+        discharged=max(staged - len(refuted), 0),
+        refuted=len(refuted),
+        subjects=refuted,
+    )
+    if refuted:
+        out = _outcome.make(
+            "ivy_diagnostics",
+            _outcome.FAIL,
+            reason="diagnostic_error",
+            detail=f"{len(refuted)} intra-layer collision(s): " + ", ".join(refuted),
+            evidence_=ev,
+        )
+    else:
+        out = _outcome.make(
+            "ivy_diagnostics",
+            _outcome.PASS,
+            detail=f"no intra-layer collision among {staged} staged basename(s)",
+            evidence_=ev,
+        )
+    _outcome.validate(out)
+    return out

@@ -12,6 +12,7 @@ from lsprotocol import types as lsp
 from ivy_lsp.core.diagnostics.rich_diagnostic import IvyDiagnostic
 from ivy_lsp.core.patterns import ACTION_RE, EXPORT_RE, MONITOR_RE
 from ivy_lsp.infra.observability import ToolTraceContext
+from ivy_lsp.mcp import outcome as _outcome
 from ivy_lsp.mcp.tools import error_response, inject_dispatch_key, safe_tool
 from ivy_lsp.mcp.tools._helpers import (
     deep_index_ended_early,
@@ -25,6 +26,109 @@ from ivy_lsp.mcp.tools._helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Full mode's layers, in the order they run.
+LAYERS = ("structural", "lexer", "semantic", "coverage", "pattern")
+
+#: Semantic-model states a retry can wait out, as ``graph_still_building`` reads
+#: the requirement graph's: the model is on its way, not failed.
+_MODEL_BUILDING_STATES = frozenset({"not_built", "not_started", "queued", "building"})
+
+
+def _analysis_pending(record: dict) -> bool:
+    """Whether a workspace file's missing analysis is one a retry can wait out.
+
+    Only a file the server has simply not reached yet: not one its analysis pass,
+    turned off, will never reach, not one outside the active workspace, and not
+    one whose analysis failed. The same branches, in the same order, as
+    :func:`_not_analysed_error`'s text.
+    """
+    return not (record.get("pass_off") or record.get("outside") or record.get("failed"))
+
+
+def layers_outcome(
+    relative_path: str,
+    diagnostics: list[dict[str, Any]],
+    ran: list[str],
+    refuted: list[str],
+    not_run: list[tuple[str, bool, str]],
+    includes_unchecked: bool,
+) -> dict | None:
+    """The outcome of a structural or full run, in the order a partial run is read.
+
+    An error diagnostic reads FAIL ``diagnostic_error``, whatever else did not
+    run. Otherwise a run whose include check was skipped keeps the INCOMPLETE
+    ``resolver_unavailable`` already on it; a run with a layer that ran reads
+    PASS, naming the layers that did not; and a run where no layer ran reads
+    INCOMPLETE ``still_computing`` when each cause is something still building,
+    else ERROR ``internal_error``.
+
+    Args:
+        relative_path: The file, as the call named it.
+        diagnostics: The diagnostics returned, errors among them.
+        ran: The layers that ran, in run order.
+        refuted: The layers among them that produced an error diagnostic.
+        not_run: ``(layer, building, message)`` for each requested layer that did
+            not run, in run order; *building* says a retry can wait it out.
+        includes_unchecked: The structural layer ran with no include resolver.
+
+    Returns:
+        A validated outcome envelope, or None to keep the outcome the
+        no-resolver marker already set.
+    """
+    unevaluated = [layer for layer, _building, _message in not_run]
+    ev = _outcome.evidence(
+        "checks",
+        evaluated=len(ran),
+        discharged=len(ran) - len(refuted),
+        refuted=len(refuted),
+        subjects=[relative_path],
+        unevaluated=unevaluated,
+    )
+    errors = [d for d in diagnostics if d.get("severity") == "error"]
+    if errors:
+        out = _outcome.make(
+            "ivy_diagnostics",
+            _outcome.FAIL,
+            reason="diagnostic_error",
+            detail=(
+                f"{len(errors)} error diagnostic(s) in {relative_path}: "
+                f"{errors[0].get('message', '')}"
+            ),
+            evidence_=ev,
+        )
+    elif includes_unchecked:
+        return None
+    elif ran:
+        detail = f"{len(ran)} layer(s) ran with no error diagnostic"
+        if unevaluated:
+            detail += "; not run: " + ", ".join(unevaluated)
+        out = _outcome.make(
+            "ivy_diagnostics", _outcome.PASS, detail=detail, evidence_=ev
+        )
+    elif not_run and all(building for _layer, building, _message in not_run):
+        out = _outcome.make(
+            "ivy_diagnostics",
+            _outcome.INCOMPLETE,
+            reason="still_computing",
+            detail=not_run[0][2],
+            evidence_=ev,
+        )
+    else:
+        first = next(
+            (message for _layer, building, message in not_run if not building),
+            "no diagnostic layer ran",
+        )
+        out = _outcome.make(
+            "ivy_diagnostics",
+            _outcome.ERROR,
+            reason="internal_error",
+            detail=first,
+            evidence_=ev,
+        )
+    out["partial"] = _outcome.is_partial(out["reason"])
+    _outcome.validate(out)
+    return out
 
 
 def _deep_index_pending(ctx: Any, graph: Any, abs_path: str) -> int:
@@ -137,11 +241,13 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
     ) -> dict:
         """Diagnostic analysis of Ivy files, workspace collisions, and verification cache status.
 
-        Modes:
-        - structural: fast structural lint (ms, no subprocess) → {diagnostics: [{file, line, severity, message}], counts{}}
-        - full: all 5 diagnostic layers → {diagnostics[], counts{}, layers_run[]}
-        - collisions: workspace-level include-name collision report → {collisions: [{name, files[]}]}
-        - dashboard: verification cache status → {total_files, verified, failed, pending, verified_files[], failed_files[]}
+        Modes (every reply also carries outcome):
+        - structural: fast structural lint of one file (ms, no subprocess) → {success, file, mode, diagnostics: [{file, line, severity, code, message, source}], diagnostic_count, error_count, warning_count, includes_unchecked?, note?}
+        - full: up to 5 layers on one file (structural, lexer, semantic, coverage, pattern) → {success, file, mode, diagnostics[], diagnostic_count, by_source, error_count, warning_count, hint_count, info_count, layer_errors: [{layer, error}], partial, deep_index_ended_early?, includes_unchecked?, note?}
+        - collisions: the workspace's include-name collisions, by layer → {total_collisions, by_severity: {error, warning, info}, collisions: [{basename, paths, layers, severity, classification}], error?}
+        - dashboard: verification cache status → {success, total_files, verified, failed, pending, cache_size, cache_max, verified_files[], failed_files[]}
+
+        structural and full read FAIL diagnostic_error on an error-severity diagnostic, whatever else did not run; warnings, infos and hints stay findings on a PASS, and full names each layer that did not run under the outcome's evidence.unevaluated. collisions reads FAIL diagnostic_error on a collision within one layer. With no include resolver the include check is skipped: INCOMPLETE resolver_unavailable. In full mode, a layers list naming anything but the five layers is refused.
 
         For fast feedback during editing, use structural. For pre-commit checks, use full. Use dashboard to see overall verification progress.
 
@@ -184,6 +290,17 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
             result = await _handle_collisions_mode(ctx)
             return _tc.finish(inject_dispatch_key(result, "collisions"))
 
+        # A list naming no layer the tool has would run nothing and read as a
+        # clean file, so an unknown name, or no name at all, is refused.
+        if mode == "full" and layers is not None:
+            if not layers or any(layer not in LAYERS for layer in layers):
+                return _tc.finish(
+                    error_response(
+                        f"layers must name one or more of {list(LAYERS)}; "
+                        f"got {layers!r}"
+                    )
+                )
+
         abs_path, err = validated_path_or_error(ctx, relative_path)
         if err:
             return _tc.finish(err)
@@ -213,19 +330,47 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
             }
             if resolve_cb is None:
                 mark_includes_unchecked(_struct_result, source, "ivy_diagnostics")
+            _struct_out = layers_outcome(
+                relative_path,
+                diagnostics,
+                ran=["structural"],
+                refuted=["structural"] if _struct_result["error_count"] else [],
+                not_run=[],
+                includes_unchecked=resolve_cb is None,
+            )
+            if _struct_out is not None:
+                _struct_result["outcome"] = _struct_out
             return _tc.finish(_struct_result)
 
         # Full mode: all 5 diagnostic layers
         all_diags: list[dict[str, Any]] = []
         layer_errors: list[dict[str, str]] = []
+        # What each requested layer did. A layer that could not run says why
+        # where it gives up, and whether a retry can wait it out; the reply's
+        # outcome is read from this, never from the text of its layer error.
+        not_run: list[tuple[str, bool, str]] = []
+        errors_by_layer: dict[str, int] = {}
+
+        def _did_not_run(layer: str, message: str, building: bool) -> None:
+            layer_errors.append({"layer": layer, "error": message})
+            if all(layer != seen for seen, _b, _m in not_run):
+                not_run.append((layer, building, message))
+
+        def _count_errors(layer: str, start: int) -> None:
+            errors_by_layer[layer] = sum(
+                1 for d in all_diags[start:] if d.get("severity") == "error"
+            )
 
         # 1. Structural checks
         structural_ran = layers is None or "structural" in layers
         if structural_ran:
+            _start = len(all_diags)
             all_diags.extend(ctx.check_structural_issues(source, abs_path, resolve_cb))
+            _count_errors("structural", _start)
 
         # 2. Lexer errors via fallback scanner (no Z3 needed)
         if layers is None or "lexer" in layers:
+            _start = len(all_diags)
             try:
                 from ivy_lsp.core.parsing.fallback_scanner import fallback_scan
 
@@ -246,10 +391,12 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                     )
             except Exception as exc:
                 logger.warning("Fallback scan failed for %s: %s", relative_path, exc)
-                layer_errors.append({"layer": "lexer", "error": str(exc)})
+                _did_not_run("lexer", str(exc), building=False)
+            _count_errors("lexer", _start)
 
         # 3. Semantic diagnostics (orphaned RFC tags)
         if layers is None or "semantic" in layers:
+            _start = len(all_diags)
             try:
                 # Check model status — avoid blocking on first-time build
                 _model_status = ctx.get_model_status()
@@ -266,14 +413,11 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                 else:
                     model = None
                 if model is None and _model_status.get("state") != "ready":
-                    layer_errors.append(
-                        {
-                            "layer": "semantic",
-                            "error": (
-                                f"Model {_model_status.get('state', 'unavailable')} "
-                                "(building in background; retry in 30s for full results)"
-                            ),
-                        }
+                    _did_not_run(
+                        "semantic",
+                        f"Model {_model_status.get('state', 'unavailable')} "
+                        "(building in background; retry in 30s for full results)",
+                        building=_model_status.get("state") in _MODEL_BUILDING_STATES,
                     )
                 # A Language Server fills its model one analysed file at a
                 # time; a workspace file it has not analysed has no rows yet,
@@ -291,11 +435,10 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                     and record["unanalysed"]
                     and workspace_members(ctx, [abs_path])
                 ):
-                    layer_errors.append(
-                        {
-                            "layer": "semantic",
-                            "error": _not_analysed_error(relative_path, record),
-                        }
+                    _did_not_run(
+                        "semantic",
+                        _not_analysed_error(relative_path, record),
+                        building=_analysis_pending(record),
                     )
                 elif (
                     model is not None
@@ -303,13 +446,12 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                     and not model.get_nodes_in_file(abs_path)
                     and not workspace_members(ctx, [abs_path])
                 ):
-                    layer_errors.append(
-                        {
-                            "layer": "semantic",
-                            "error": _no_workspace_file_error(
-                                relative_path, no_workspace_file_cause(ctx, abs_path)
-                            ),
-                        }
+                    _did_not_run(
+                        "semantic",
+                        _no_workspace_file_error(
+                            relative_path, no_workspace_file_cause(ctx, abs_path)
+                        ),
+                        building=False,
                     )
                 elif model is not None:
                     from ivy_lsp.core.semantic.nodes import (
@@ -345,11 +487,13 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                 logger.warning(
                     "Semantic diagnostics failed for %s: %s", relative_path, exc
                 )
-                layer_errors.append({"layer": "semantic", "error": str(exc)})
+                _did_not_run("semantic", str(exc), building=False)
+            _count_errors("semantic", _start)
 
         # 4. Coverage hints
         coverage_ended_early: dict[str, int] | None = None
         if layers is None or "coverage" in layers:
+            _start = len(all_diags)
             try:
                 graph, graph_status = await read_req_graph(ctx)
                 if graph is None:
@@ -358,14 +502,11 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                     advice = (
                         " Retry shortly." if graph_still_building(graph_status) else ""
                     )
-                    layer_errors.append(
-                        {
-                            "layer": "coverage",
-                            "error": (
-                                f"Requirement graph {req_graph_state(graph_status)}; "
-                                f"coverage hints were not computed.{advice}"
-                            ),
-                        }
+                    _did_not_run(
+                        "coverage",
+                        f"Requirement graph {req_graph_state(graph_status)}; "
+                        f"coverage hints were not computed.{advice}",
+                        building=graph_still_building(graph_status),
                     )
                 else:
                     from ivy_lsp.core.coverage_hints import compute_coverage_hints
@@ -391,7 +532,8 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                     coverage_ended_early = deep_index_ended_early(ctx)
             except Exception as exc:
                 logger.warning("Coverage hints failed for %s: %s", relative_path, exc)
-                layer_errors.append({"layer": "coverage", "error": str(exc)})
+                _did_not_run("coverage", str(exc), building=False)
+            _count_errors("coverage", _start)
 
         # 5. Pattern diagnostics (regex-based).
         # Note: the "pattern" layer name is the delivery channel — a filter
@@ -401,6 +543,7 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
         # Clients that group by_source see registered values; clients that
         # filter by `layers=["pattern"]` still get them.
         if layers is None or "pattern" in layers:
+            _start = len(all_diags)
             try:
                 basename = os.path.basename(abs_path)
 
@@ -478,7 +621,8 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
                 logger.warning(
                     "Pattern diagnostics failed for %s: %s", relative_path, exc
                 )
-                layer_errors.append({"layer": "pattern", "error": str(exc)})
+                _did_not_run("pattern", str(exc), building=False)
+            _count_errors("pattern", _start)
 
         # P1: Ensure each diagnostic has the file field for multi-file processing
         for d in all_diags:
@@ -521,6 +665,22 @@ def register_diagnostic_tools(mcp, ctx, get_cache_summary_fn) -> None:
             _diag_result["deep_index_ended_early"] = coverage_ended_early
         if structural_ran and resolve_cb is None:
             mark_includes_unchecked(_diag_result, source, "ivy_diagnostics")
+        _skipped = {layer for layer, _building, _message in not_run}
+        _ran = [
+            layer
+            for layer in LAYERS
+            if (layers is None or layer in layers) and layer not in _skipped
+        ]
+        _full_out = layers_outcome(
+            relative_path,
+            all_diags,
+            ran=_ran,
+            refuted=[layer for layer in _ran if errors_by_layer.get(layer)],
+            not_run=not_run,
+            includes_unchecked=structural_ran and resolve_cb is None,
+        )
+        if _full_out is not None:
+            _diag_result["outcome"] = _full_out
 
         return _tc.finish(_diag_result)
 

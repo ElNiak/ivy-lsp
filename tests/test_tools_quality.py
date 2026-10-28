@@ -645,7 +645,8 @@ class TestReplyShapes:
         data = json.loads(extract_text(result))
         keys, _optional = _REPLY_SHAPES["gate"]
 
-        assert set(data) - {"_context"} == keys
+        # Every reply also carries outcome, as the description says.
+        assert set(data) - {"_context", "outcome"} == keys
         assert data["checks"]
         for check in data["checks"]:
             assert set(check) - _OPTIONAL_CHECK_FIELDS == _CHECK_FIELDS, check
