@@ -16,6 +16,26 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- A Language Server gives every covered file Tier 1 beside each deep-index run, so its coverage readings
+  leave the analysis window within moments of a start. A start, once its analysis pipeline exists (the
+  end of `_setup_analysis_pipeline`; never at the deep index's start, which comes first), and an editor
+  Re-index, once it has cleared the analysis record, run the pipeline's own pass over `covered_files()`
+  with Tier 2 left out, on a worker of their own (`start_tier1_sweep()`; `run_bulk_t1_t2(sweep=True)`).
+  Tier 1 costs about 2 ms a file; a session that selected no workspace waited 10 to 47 minutes for its
+  deep index of every test entry point before its bulk pass gave any file Tier 1 (engine-landing 382).
+  `ivy_coverage` and the semantic layer of `ivy_diagnostics` read Tier 1 only, so their window now
+  closes with the sweep; their texts are unchanged. A bulk pass that starts during a sweep takes it
+  over, and a sweep asked for while another pass runs gives way and analyses nothing. While the sweep
+  runs, the record reads `analysing` with its k of n, so a reply in the window says "This server is
+  still analysing its files (k of n done)" as during the bulk pass. The sweep logs a row and a summary
+  of its own (`tier1_sweep`; "Tier 1 sweep finished: ..."), so a start still logs one `run_bulk_t1_t2`
+  row; it sends no `ivy/modelReady`, opens no progress bar and leaves the bulk pass's stage counts
+  alone. `IVY_LSP_BULK_ANALYSIS=0` turns it off with the bulk pass. The glossary's **Analysed file**
+  names the start's and the Re-index's Tier 1 pass.
+- A coverage reply for a protocol with no requirement to cover carries the window advice when it is in
+  the analysis window: `stats` and `matrix`'s VACUOUS `no_obligations` reply whose
+  `analysed.files < analysed.of` adds the advice any reply in the window carries. Its outcome, the
+  outcome's detail and the outcome order are unchanged (engine-landing 383, 382's R3).
 - `ivy_coverage`'s `coarse_matches` counts one unit in `stats` and `matrix` alike: one per RFC tag site
   that credits nothing, a coarse tag (it names no requirement exactly but reaches some by its id's prefix)
   or an unresolvable one (it reaches none), and on a protocol with no requirement every tag site. `matrix`
