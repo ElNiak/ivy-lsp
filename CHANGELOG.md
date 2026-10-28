@@ -897,6 +897,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_compile` and `ivy_assumptions` read their own outcomes, where every failed compile read ERROR
+  `internal_error` and every audit read PASS. A compile with an error diagnostic reads FAIL
+  `diagnostic_error`, its evidence kind `diagnostics` counting the errors and naming their files,
+  except when every error is the host's C++ build missing an included file, which reads ERROR
+  `environment_missing` naming the header; a compile that hit its timeout reads INCOMPLETE `timeout`,
+  and one that failed with no error diagnostic INCOMPLETE `aborted`. The compile's reply gains
+  `exit_message` and, on a timeout, `timed_out`, and its description no longer promises an
+  `executable_path`. `ivy_assumptions` reads PASS in list mode and on a trusted audit, and FAIL
+  `diagnostic_error` when an axiom makes the generated tester unsolvable, its evidence kind `files`
+  with the audited file and its detail naming each such axiom as the snapshot prints it; with no
+  module snapshot it reads FAIL `diagnostic_error` on the compiler's errors and INCOMPLETE
+  `queue_timeout`, `timeout`, `aborted` or `cancelled` when the compile did not finish, and its other
+  refusals are unchanged. `compile_error` is no longer an outcome reason.
 - A Language Server's requirement-graph readers no longer read the graph's tables while the deep
   index rewrites them. The coverage hints, completion, the code lens, the requirement diagnostics,
   `ivy_search`'s corpus, `ivy_coverage`'s extraction tiers and gaps, the property details and the
