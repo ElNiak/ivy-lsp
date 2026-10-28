@@ -907,6 +907,19 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A requirements manifest's `level` is read as its canonical BCP 14 keyword. The loader stored a
+  level as written, so `ivy_coverage`'s `by_level` counted `SHALL`, `must` and `MUST` in three
+  buckets, and validate's warning that a synonym "will be normalized" was never true. The loader now
+  stores the canonical upper-case level. A level written as a BCP 14 synonym (`SHALL`, `SHALL NOT`,
+  `REQUIRED`, `RECOMMENDED`, `NOT RECOMMENDED`, `OPTIONAL`) is information, the line
+  `"Level normalized: <id>: '<written>' reads as '<canonical>'"` first in validate's `info`, and no
+  longer makes the manifest not valid; a level that differs only in case gets no line. A missing,
+  empty or null `level` is a warning, `"<id>: missing or empty 'level' field"` (a null read
+  "invalid level 'None'", the others nothing), and loads as `MUST`. `NOT RECOMMENDED` reads as
+  SHOULD NOT: the RFC analyzer reported it as `RECOMMENDED`, so `ivy_rfc`'s normative statements
+  named the opposite keyword and `ivy_extract_requirements` wrote SHOULD. It now ranks with the
+  negatives, after `SHOULD NOT`, and one table of synonyms serves the loader, validate and the
+  extractor.
 - The structural lint no longer reports a `relation` or `function` defined by an `=` body as never
   initialized. Such a declaration computes its value from other names and is no state variable, yet
   `ivy.state.missingInit` reported it: `get_stream_kind` and `get_stream_role` in
