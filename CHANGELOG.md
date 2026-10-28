@@ -858,6 +858,15 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- A walk of the include graph never meets a set a writer is changing. Adding an include edge and
+  forgetting a file gone from disk changed a file's includes or includers in place while hover,
+  completion, definition, diagnostics, the code lens, the includer pass and the scope recompute
+  walked those sets with no lock, so a walk could raise `RuntimeError: Set changed size during
+  iteration`. Every writer now puts a new set in place of the old one, so a walk meets the old set
+  or the new one. The writers also hold a lock of their own, which no reader takes: a live
+  re-index replacing a file's includes beside a scan adding edges could lose one of the scan's
+  edges, and two writers adding to one file could lose each other's. A file whose includes or
+  includers all go keeps no empty entry, as in a graph built fresh.
 - A scope recompute leaves exactly the test scopes it produced. A Language Server kept every test
   scope it had ever registered, so a deleted test, a test entry point or verification harness whose
   exports were removed, and a file the test's includes no longer reach in the include graph kept
