@@ -858,6 +858,16 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- Two declarations of one name on one line each keep their own node in the semantic model built
+  from a protocol's rows (a stored index's model, and the one the MCP server merges from them).
+  Ivy's parser places a module instance's members on the instance's line, so an instance and the
+  type its module declares as `this` (`idx` and `idx.idx`), or two members of one module instance
+  (`net.open` and `net.impl.open`), shared one node id and one of the two rows lost its node. A
+  node's id is now its row's file, line, qualified name and class (`symbol` or `type`). A node
+  replaced under its id, by `add_node` or by a merge of stored models, no longer leaves a stale entry
+  behind in `get_nodes_by_type`, nor, after a merge, under its old name. The model's hover shows an
+  instance's own type after its signature; definition's model answer and the shadow-declaration
+  warning list each place once. The stored index moves to format 16, so every stored index rebuilds.
 - A walk of the include graph never meets a set a writer is changing. Adding an include edge and
   forgetting a file gone from disk changed a file's includes or includers in place while hover,
   completion, definition, diagnostics, the code lens, the includer pass and the scope recompute
