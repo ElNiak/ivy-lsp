@@ -16,6 +16,15 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- `ivy_coverage`'s matrix lists each row's assertion sites exact first, then by file, then by line,
+  in every reply (a `max_items=0` reply and the uncut copy kept in `preserved_output` included), and
+  each row carries `assertions_total`, the number of its sites before any cut, 0 when it has none.
+  When `max_items` is above 0 the reply also cuts each row's `assertions` to 4, whatever
+  `max_items` is, so a cut keeps the exact sites; `max_items=0` cuts nothing. Every count
+  (`covered`, `covered_raw`, `uncovered`, `coarse_matches`, `vacuous_requirements`, the warnings
+  and the outcome) is still taken on the uncut lists, and the row cut's `matrix_truncated` and
+  `matrix_total` are unchanged. `max_items`' description says so, and the markdown reply's `(+n)`
+  counts from `assertions_total`.
 - `ivy_manifest`'s validate and staleness replies say what their checks found. Every reply read
   PASS until now, validate's beside `all_valid: false` and a filter that matched nothing too.
   Validate's outcome counts manifests (`evidence.kind` `files`): a manifest with a warning is
