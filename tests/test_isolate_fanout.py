@@ -22,6 +22,7 @@ if str(IVY_ROOT) not in sys.path:
 from ivy_lsp.mcp import outcome as _outcome  # noqa: E402
 from ivy_lsp.mcp.context import ToolContext  # noqa: E402
 from ivy_lsp.mcp.tools import verification  # noqa: E402
+from tests.helpers.reply import reply_header  # noqa: E402
 
 pytestmark = pytest.mark.unit
 
@@ -108,8 +109,15 @@ def _register(tmp_path, isolates, source="#lang ivy1.7\n"):
 
 
 def _payload(result):
-    """The structured dict ``safe_tool`` wraps in a CallToolResult."""
-    return getattr(result, "structuredContent", result)
+    """What the client reads: the raw dict, or a CallToolResult's reply header.
+
+    The suite runs with raw JSON on, so a result is the handler's dict; an
+    error envelope is always formatted, and on stdio its reader reads the
+    reply header.
+    """
+    if isinstance(result, dict):
+        return result
+    return reply_header(result)
 
 
 def _check_run(isolate, passed=1, failed=0):

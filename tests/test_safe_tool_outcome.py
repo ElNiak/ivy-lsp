@@ -4,6 +4,7 @@ import asyncio
 
 from ivy_lsp.mcp import outcome as oc
 from ivy_lsp.mcp.tools import safe_tool
+from tests.helpers.reply import http_ctx, reply_header
 
 
 def test_success_true_becomes_pass_when_evidence_is_unknown():
@@ -44,14 +45,15 @@ def _call(handler, **kwargs):
     return asyncio.run(handler(**kwargs))
 
 
-def test_safe_tool_attaches_an_outcome_to_structured_content(monkeypatch):
+def test_safe_tool_writes_an_outcome_into_the_reply_header(monkeypatch):
     """The wiring, not just the derivation.
 
-    structuredContent is the surface Claude Code actually reads, so an outcome
-    that never reaches it is inert. This also pins the decorator's rebuilt
-    globals: safe_tool re-creates its wrapper against the handler module's
-    __globals__, so a module-level import alone is invisible to the wrapper
-    body and every tool would return "Internal error" instead.
+    The reply header is the surface the model and the hooks read on stdio, so
+    an outcome that never reaches it is inert; the delegated hop's dict carries
+    it too. This also pins the decorator's rebuilt globals: safe_tool re-creates
+    its wrapper against the handler module's __globals__, so a module-level
+    import alone is invisible to the wrapper body and every tool would return
+    "Internal error" instead.
     """
     monkeypatch.delenv("IVY_LSP_RAW_JSON", raising=False)
 
@@ -59,11 +61,30 @@ def test_safe_tool_attaches_an_outcome_to_structured_content(monkeypatch):
     async def ivy_workspace():
         return {"success": True, "workspace": "/tmp/x"}
 
-    result = _call(ivy_workspace)
-    outcome = result.structuredContent["outcome"]
+    outcome = reply_header(_call(ivy_workspace))["outcome"]
     assert outcome["status"] == oc.PASS
-    assert outcome["tool"] == "ivy_workspace"
     oc.validate(outcome)
+    over_http = _call(ivy_workspace, mcp_ctx=http_ctx()).structuredContent
+    assert over_http["outcome"]["tool"] == "ivy_workspace"
+    oc.validate(over_http["outcome"])
+
+
+def test_a_raw_json_reply_gains_no_floor_outcome(monkeypatch):
+    """``IVY_LSP_RAW_JSON`` returns the handler's dict as it came.
+
+    The floor outcome belongs to the formatted reply, whose header states it;
+    the raw mode exists for tests that assert on the handler's own structure.
+    """
+    monkeypatch.setenv("IVY_LSP_RAW_JSON", "1")
+    from ivy_lsp.infra.config import reset_config
+
+    reset_config()
+
+    @safe_tool
+    async def ivy_workspace():
+        return {"success": True, "workspace": "/tmp/x"}
+
+    assert _call(ivy_workspace) == {"success": True, "workspace": "/tmp/x"}
 
 
 def test_safe_tool_keeps_an_outcome_the_handler_already_computed(monkeypatch):
@@ -84,5 +105,9 @@ def test_safe_tool_keeps_an_outcome_the_handler_already_computed(monkeypatch):
     async def ivy_verify():
         return {"success": True, "outcome": richer}
 
-    result = _call(ivy_verify)
-    assert result.structuredContent["outcome"] == richer
+    header = reply_header(_call(ivy_verify))["outcome"]
+    assert header["status"] == oc.VACUOUS
+    assert header["reason"] == "empty_scope"
+    assert header["evidence"]["unevaluated"] == ["this"]
+    over_http = _call(ivy_verify, mcp_ctx=http_ctx()).structuredContent
+    assert over_http["outcome"] == richer

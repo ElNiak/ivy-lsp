@@ -30,6 +30,7 @@ from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp import server as server_mod
 from ivy_lsp.mcp.client import LostInFlight
 from ivy_lsp.mcp.tools import _try_sidecar_delegation, safe_tool
+from tests.helpers.reply import reply_header
 
 pytestmark = pytest.mark.unit
 
@@ -124,12 +125,22 @@ async def _delegate(result, kwargs=None):
 
 
 @pytest.mark.asyncio
-async def test_a_returned_call_writes_the_pair_naming_the_host(delegator):
+async def test_a_returned_call_writes_the_pair_naming_the_host(delegator, monkeypatch):
+    # The production path: the delegator renders the host's dict to markdown.
+    monkeypatch.delenv("IVY_LSP_RAW_JSON", raising=False)
+    reset_config()
     _hold_host()
     reply = _reply()
 
     result = await _delegate(reply)
-    assert result.structuredContent["outcome"] == reply.structuredContent["outcome"]
+    # The delegator answers its client on stdio: the host's outcome reaches it
+    # in the reply header.
+    passed_on = reply_header(result)["outcome"]
+    host = reply.structuredContent["outcome"]
+    assert (passed_on["status"], passed_on["reason"]) == (
+        host["status"],
+        host["reason"],
+    )
 
     rows = _rows(delegator)
     (start,) = _of(rows, "delegation_start")

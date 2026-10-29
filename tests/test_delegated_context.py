@@ -12,6 +12,7 @@ from the stamped result, so it opens with the context banner, whose
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -28,8 +29,10 @@ from ivy_lsp.infra.observability.session import (
 )
 from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp.client import LostInFlight
+from ivy_lsp.mcp.outcome import parse_reply_header
 from ivy_lsp.mcp.tools import _try_sidecar_delegation, full_output, safe_tool
 from ivy_lsp.mcp.tools.formatters import format_error
+from tests.helpers.reply import http_ctx, on_http, reply_header
 
 pytestmark = pytest.mark.unit
 
@@ -127,11 +130,21 @@ def _passing(tool: str = "ivy_verify", **extra) -> dict:
     }
 
 
-async def _delegate(reply, tool="ivy_verify", ctx=None, kwargs=None):
-    with patch(
-        "ivy_lsp.mcp.tools.call_sidecar_once",
-        new_callable=AsyncMock,
-        return_value=reply,
+async def _delegate(reply, tool="ivy_verify", ctx=None, kwargs=None, over_http=False):
+    """Delegate one call; ``over_http`` answers as the delegated hop, dict kept.
+
+    The delegator answers its own client on stdio, where the stamped
+    ``_context`` reaches the reader as the reply header's banner. The dict it
+    was rendered from rides only a reply answered on the delegated hop, which
+    is how a test reads the stamp's composition whole.
+    """
+    with (
+        patch(
+            "ivy_lsp.mcp.tools.call_sidecar_once",
+            new_callable=AsyncMock,
+            return_value=reply,
+        ),
+        on_http() if over_http else contextlib.nullcontext(),
     ):
         return await _try_sidecar_delegation(
             tool, kwargs or {"relative_path": "t.ivy"}, 900.0, ctx=ctx
@@ -141,6 +154,15 @@ async def _delegate(reply, tool="ivy_verify", ctx=None, kwargs=None):
 def _text(result: CallToolResult) -> str:
     (block,) = result.content
     return block.text
+
+
+def _banner_lines(result: CallToolResult) -> list[str]:
+    """The reply header's ``> `` lines: the banner its reader sees."""
+    text = _text(result)
+    assert parse_reply_header(text) is not None, text
+    return [
+        line for line in text.split("\n\n", 1)[0].split("\n") if line.startswith("> ")
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -155,13 +177,17 @@ async def test_a_delegated_result_carries_the_callers_context_and_route(tool):
 
     result = await _delegate(_host_reply(_passing(tool)), tool=tool, ctx=_Caller())
 
-    assert result.structuredContent["_context"] == {
+    assert _banner_lines(result) == [f"{_CALLER_BANNER} | {_OWN_PART}"]
+    assert reply_header(result)["outcome"]["status"] == "PASS"
+    assert "rendered by the host" not in _text(result)
+    over_http = await _delegate(
+        _host_reply(_passing(tool)), tool=tool, ctx=_Caller(), over_http=True
+    )
+    assert over_http.structuredContent["_context"] == {
         **_CALLER_META,
         "route": "own",
         "host_session_id": _HOST,
     }
-    assert _text(result).startswith(f"{_CALLER_BANNER} | {_OWN_PART}\n")
-    assert "rendered by the host" not in _text(result)
 
 
 @pytest.mark.asyncio
@@ -170,8 +196,8 @@ async def test_a_slot_route_names_the_workspace_slot_and_its_host():
 
     result = await _delegate(_host_reply(_passing()), ctx=_Caller())
 
-    assert result.structuredContent["_context"]["route"] == "slot"
-    assert result.structuredContent["_context"]["host_session_id"] == "peer-session"
+    banner = reply_header(result)["banner"]
+    assert banner["Sidecar host"] == "workspace slot, session peer-session"
     assert "**Sidecar host**: workspace slot, session peer-session" in _text(result)
 
 
@@ -183,10 +209,14 @@ async def test_a_port_with_no_rule_and_no_named_session_says_so():
 
     with patch("ivy_lsp.mcp.tools.sidecar_route_rule", return_value=None):
         result = await _delegate(_host_reply(_passing()), ctx=_Caller())
+        over_http = await _delegate(
+            _host_reply(_passing()), ctx=_Caller(), over_http=True
+        )
 
-    assert result.structuredContent["_context"]["route"] is None
-    assert result.structuredContent["_context"]["host_session_id"] is None
-    assert "**Sidecar host**: rule not recorded, session not named" in _text(result)
+    banner = reply_header(result)["banner"]
+    assert banner["Sidecar host"] == "rule not recorded, session not named"
+    assert over_http.structuredContent["_context"]["route"] is None
+    assert over_http.structuredContent["_context"]["host_session_id"] is None
 
 
 @pytest.mark.asyncio
@@ -204,8 +234,9 @@ async def test_the_stamp_reaches_a_call_made_through_safe_tool():
     ):
         result = await handler(relative_path="t.ivy")
 
-    assert result.structuredContent["_context"]["workspace"] == "bgp"
-    assert result.structuredContent["_context"]["route"] == "own"
+    banner = reply_header(result)["banner"]
+    assert banner["Workspace"] == "bgp (bgp)"
+    assert banner["Sidecar host"] == "own, session host-session"
 
 
 # ---------------------------------------------------------------------------
@@ -222,7 +253,7 @@ async def test_a_hosts_own_context_is_replaced_and_the_end_row_says_it_had_one(
 
     result = await _delegate(_host_reply(_passing(_context=host_block)), ctx=_Caller())
 
-    assert result.structuredContent["_context"]["workspace"] == "bgp"
+    assert reply_header(result)["banner"]["Workspace"] == "bgp (bgp)"
     assert _end_row(delegator)["payload"]["host_context"] is True
 
 
@@ -243,8 +274,8 @@ async def test_the_stamp_reads_nothing_from_the_result_and_the_banner_names_its_
     _hold_host()
     reading = {"path": "quic/quic_tests/x.ivy", "read_as": "test_scope", "files": 3}
 
-    result = await _delegate(
-        _host_reply(
+    def coverage_reply():
+        return _host_reply(
             _passing(
                 "ivy_coverage",
                 scope_role="client",
@@ -252,21 +283,29 @@ async def test_the_stamp_reads_nothing_from_the_result_and_the_banner_names_its_
                 include_closure_size=3,
                 scope_reading=reading,
             )
-        ),
+        )
+
+    kwargs = {"mode": "stats", "relative_path": "quic/quic_tests/x.ivy"}
+    result = await _delegate(
+        coverage_reply(), tool="ivy_coverage", ctx=_Caller(), kwargs=kwargs
+    )
+    over_http = await _delegate(
+        coverage_reply(),
         tool="ivy_coverage",
         ctx=_Caller(),
-        kwargs={"mode": "stats", "relative_path": "quic/quic_tests/x.ivy"},
+        kwargs=kwargs,
+        over_http=True,
     )
 
-    assert result.structuredContent["_context"] == {
+    assert over_http.structuredContent["_context"] == {
         **_CALLER_META,
         "route": "own",
         "host_session_id": _HOST,
     }
-    assert _text(result).startswith(
+    assert _banner_lines(result) == [
         f"{_CALLER_BANNER} | **Scope**: quic/quic_tests/x.ivy (test scope, 3 files)"
-        f" | {_OWN_PART}\n"
-    )
+        f" | {_OWN_PART}"
+    ]
     assert "Mirror" not in _text(result)
 
 
@@ -278,12 +317,13 @@ async def test_a_caller_with_no_workspace_gets_the_route_alone(ctx):
     _hold_host()
 
     result = await _delegate(_host_reply(_passing()), ctx=ctx)
+    over_http = await _delegate(_host_reply(_passing()), ctx=ctx, over_http=True)
 
-    assert result.structuredContent["_context"] == {
+    assert over_http.structuredContent["_context"] == {
         "route": "own",
         "host_session_id": _HOST,
     }
-    assert _text(result).startswith(f"> {_OWN_PART}\n")
+    assert _banner_lines(result) == [f"> {_OWN_PART}"]
 
 
 @pytest.mark.asyncio
@@ -293,8 +333,10 @@ async def test_a_local_run_carries_no_route():
 
     handler = safe_tool(ctx=_Caller())(ivy_compile)
     result = await handler(relative_path="t.ivy")
+    over_http = await handler(relative_path="t.ivy", mcp_ctx=http_ctx())
 
-    assert result.structuredContent["_context"] == _CALLER_META
+    assert _banner_lines(result) == [_CALLER_BANNER]
+    assert over_http.structuredContent["_context"] == _CALLER_META
 
 
 # ---------------------------------------------------------------------------
@@ -316,6 +358,34 @@ async def test_a_result_with_no_structured_dict_gets_the_route_line_in_front(
 
 
 @pytest.mark.asyncio
+async def test_a_hosts_header_keeps_the_route_line_inside_it_as_one_line(delegator):
+    """A host's reply header gets the route's banner after its outcome lines.
+
+    The banner is one line, so every header line after it still reads.
+    """
+    _hold_host()
+    host_text = (
+        "**Outcome**: PASS\n"
+        "**Evidence**: none, 1 evaluated, 1 discharged, 0 refuted, 0 skipped\n"
+        "**Contract**: 1.0.0\n"
+        "**Preserved**: not preserved: no protocol named\n"
+        "**Isolate**: iso_a\n"
+        "\n"
+        "host body"
+    )
+
+    result = await _delegate(_host_reply(None, text=host_text), ctx=_Caller())
+
+    lines = _text(result).split("\n")
+    assert lines[2:4] == ["**Contract**: 1.0.0", f"> {_OWN_PART}"]
+    header = parse_reply_header(_text(result))
+    assert header is not None
+    assert header["preserved_output"] == "not preserved: no protocol named"
+    assert header["isolate"] == "iso_a"
+    assert _text(result).endswith("\n\nhost body")
+
+
+@pytest.mark.asyncio
 async def test_a_hosts_error_envelope_is_stamped_and_its_text_kept_as_an_error():
     _hold_host()
     envelope = {
@@ -326,14 +396,24 @@ async def test_a_hosts_error_envelope_is_stamped_and_its_text_kept_as_an_error()
         "outcome": {"tool": "ivy_verify", "status": "INCOMPLETE"},
     }
 
-    result = await _delegate(_host_reply(envelope, error=True), ctx=_Caller())
+    result = await _delegate(_host_reply(dict(envelope), error=True), ctx=_Caller())
+    over_http = await _delegate(
+        _host_reply(dict(envelope), error=True), ctx=_Caller(), over_http=True
+    )
 
     assert result.isError is True
-    data = result.structuredContent
+    data = over_http.structuredContent
     assert data["_context"]["route"] == "own"
     assert data["_context"]["workspace"] == "bgp"
-    assert _text(result) == format_error(data)
-    assert not _text(result).startswith(">")
+    # The envelope's own words, under the reply header that names the route.
+    banner = reply_header(result)["banner"]
+    assert banner == {
+        "Workspace": "bgp (bgp)",
+        "Files": "51/646",
+        "Sidecar host": "own, session host-session",
+    }
+    assert _text(result).split("\n")[0] == "**Outcome**: INCOMPLETE"
+    assert _text(result).endswith("\n\n" + format_error(data))
 
 
 @pytest.mark.asyncio
@@ -346,10 +426,9 @@ async def test_a_reply_lost_in_flight_is_stamped_with_the_route():
     )
 
     assert result.isError is True
-    stamp = result.structuredContent["_context"]
-    assert stamp["route"] == "slot"
-    assert stamp["host_session_id"] == "peer-session"
-    assert stamp["workspace"] == "bgp"
+    banner = reply_header(result)["banner"]
+    assert banner["Sidecar host"] == "workspace slot, session peer-session"
+    assert banner["Workspace"] == "bgp (bgp)"
     assert "Connection to the Ivy engine was lost" in _text(result)
 
 
@@ -359,17 +438,19 @@ async def test_a_marked_verify_is_cut_and_stamped_in_one_render(delegator):
     run = _passing(raw_output="line\n" * 10, check_results={"total": 1})
     run[full_output.WHOLE_MARK] = {"part": False}
 
+    # One call, on the delegated hop, so its one end row and its dict match.
     result = await _delegate(
         _host_reply(run),
         ctx=_Caller(),
         kwargs={"relative_path": "t.ivy", "compact": True},
+        over_http=True,
     )
 
     data = result.structuredContent
     assert full_output.WHOLE_MARK not in data
     assert "full_output" in data
     assert data["_context"]["route"] == "own"
-    assert _text(result).startswith(_CALLER_BANNER)
+    assert _banner_lines(result)[0].startswith(_CALLER_BANNER)
     assert _end_row(delegator)["payload"]["full_output"] == data["full_output"]
 
 
@@ -391,6 +472,7 @@ async def test_the_banner_switch_hides_the_line_but_keeps_the_stamp(monkeypatch)
     _hold_host()
 
     result = await _delegate(_host_reply(_passing()), ctx=_Caller())
+    over_http = await _delegate(_host_reply(_passing()), ctx=_Caller(), over_http=True)
 
-    assert result.structuredContent["_context"]["route"] == "own"
-    assert not _text(result).startswith(">")
+    assert over_http.structuredContent["_context"]["route"] == "own"
+    assert _banner_lines(result) == []

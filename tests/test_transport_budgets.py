@@ -5,8 +5,9 @@ Each of these silently cost real work rather than failing loudly:
 - Sidecar delegation capped the whole call at 8s, shorter than every tool it
   delegates, so the wait always expired and the caller re-ran the tool
   locally: the work was done twice and delegation saved nothing.
-- Error results carried no ``structuredContent`` while successes did, and
-  Claude Code delivers ``structuredContent`` rather than rendered text.
+- Error results carried no machine-readable payload while successes did. On
+  stdio that payload is the reply header every reply opens with; the dict
+  rides only the delegated hop, whose delegator re-renders from it.
 """
 
 
@@ -39,13 +40,24 @@ class TestSidecarDelegationBudget:
 
 
 class TestErrorEnvelope:
-    def test_error_result_carries_structured_content(self):
-        """Claude Code reads structuredContent, so an error without it is opaque."""
+    def test_an_error_result_states_its_outcome_on_each_hop(self):
+        """An error without a machine-readable payload is opaque to its reader.
+
+        On stdio the reader is the model or a hook, which reads the reply
+        header; on the delegated hop it is the delegator, which reads the dict.
+        """
         from ivy_lsp.mcp.tools import _error_result
+        from tests.helpers.reply import on_http, reply_header
 
         payload = {"success": False, "message": "Timed out after 900s"}
-        result = _error_result(payload)
+        result = _error_result(dict(payload))
 
         assert result.isError is True
-        assert result.structuredContent == payload
-        assert result.content, "the text block should still be present"
+        header = reply_header(result)
+        assert header["outcome"]["status"] == "ERROR"
+        assert header["message"] == "Timed out after 900s"
+
+        with on_http():
+            over_http = _error_result(payload)
+        assert over_http.structuredContent == payload
+        assert over_http.structuredContent["outcome"]["status"] == "ERROR"

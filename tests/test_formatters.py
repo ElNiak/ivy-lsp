@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import logging
+from unittest.mock import patch
 
 import pytest
 
+from ivy_lsp.mcp.outcome import parse_reply_header
 from ivy_lsp.mcp.tools.formatters import (
     _format_generic,
     format_error,
+    format_tool_body,
     format_tool_result,
 )
 from tests.helpers.mcp_helpers import get_mcp_app
@@ -310,8 +313,8 @@ class TestHasFormatter:
 class TestDispatch:
     def test_unknown_tool_falls_back_to_generic(self):
         md = format_tool_result("nonexistent_tool", {"key": "value"})
-        assert "```json" in md
-        assert '"key"' in md
+        assert parse_reply_header(md) is not None
+        assert md.endswith("\n\n**key**: value")
 
     def test_known_tool_dispatches(self):
         md = format_tool_result(
@@ -336,20 +339,44 @@ class TestDispatch:
 
 
 class TestFormatGeneric:
-    def test_renders_json_fence(self):
-        md = _format_generic({"foo": "bar", "count": 42})
-        assert "```json" in md
-        assert '"foo"' in md
-        assert "42" in md
+    """The body of a tool with no formatter of its own is markdown, not JSON."""
+
+    def test_renders_scalars_as_key_value_lines(self):
+        md = _format_generic({"foo": "bar", "count": 42, "ok": True, "none": None})
+        assert md == "**foo**: bar\n**count**: 42\n**ok**: True\n**none**: None"
 
     def test_strips_internal_fields(self):
         md = _format_generic({"visible": 1, "_internal": 2})
         assert "visible" in md
         assert "_internal" not in md
 
+    def test_leaves_out_what_the_reply_header_states(self):
+        md = _format_generic(
+            {"outcome": {"status": "PASS"}, "preserved_output": "x", "kept": 1}
+        )
+        assert md == "**kept**: 1"
+
+    def test_a_list_of_flat_rows_is_a_table(self):
+        md = _format_generic({"rows": [{"a": 1, "b": "x|y"}, {"a": 2, "b": "z"}]})
+        assert md == "### rows\n| a | b |\n| --- | --- |\n| 1 | x\\|y |\n| 2 | z |"
+
+    def test_any_other_list_is_a_bullet_list(self):
+        md = _format_generic({"names": ["a", "b"], "mixed": [{"a": 1}, {"b": 2}]})
+        assert md == "### names\n- a\n- b\n\n### mixed\n- a=1\n- b=2"
+
+    def test_an_empty_list_says_none(self):
+        assert _format_generic({"rows": []}) == "### rows\n*(none)*"
+
+    def test_a_nested_dict_is_a_section_of_its_own(self):
+        md = _format_generic({"top": 1, "inner": {"deep": 2, "deeper": {"x": 3}}})
+        assert md == "**top**: 1\n\n### inner\n**deep**: 2\n\n#### deeper\n**x**: 3"
+
+    def test_multi_line_text_is_a_code_block(self):
+        md = _format_generic({"log": "line one\nline two"})
+        assert md == "### log\n```\nline one\nline two\n```"
+
     def test_empty_dict(self):
-        md = _format_generic({})
-        assert "```json" in md
+        assert _format_generic({}) == "*(no fields)*"
 
 
 # ---------------------------------------------------------------------------
@@ -973,9 +1000,19 @@ def _assert_no_fallback(caplog) -> None:
 
 
 async def _render_patterns(tmp_path, caplog, args: dict) -> tuple[str, dict]:
-    """Call the registered tool: the markdown a client gets, and the reply."""
+    """Call the registered tool: the markdown a client gets, and the reply.
+
+    The reply's dict rides only the delegated HTTP hop, so the call is answered
+    as on that hop; its markdown is the same text a stdio client gets.
+    """
     mcp = get_mcp_app(workspace_root=str(tmp_path))
-    with caplog.at_level(logging.WARNING, logger=_FORMATTERS_LOGGER):
+    with (
+        caplog.at_level(logging.WARNING, logger=_FORMATTERS_LOGGER),
+        patch(
+            "ivy_lsp.mcp.tools.full_output.arrived_from_another_process",
+            return_value=True,
+        ),
+    ):
         result = await mcp.call_tool("ivy_patterns", args)
     _assert_no_fallback(caplog)
     return rendered_text(result), result.structuredContent
@@ -1255,7 +1292,7 @@ class TestQualityFormatter:
         }
 
     def test_suggestions_render_a_count_line_a_table_and_each_hint(self):
-        md = format_tool_result(
+        md = format_tool_body(
             "ivy_quality",
             {
                 "suggestions": [
@@ -1306,7 +1343,7 @@ class TestQualityFormatter:
         ],
     )
     def test_a_reply_with_no_suggestion_renders_without_raising(self, reply):
-        md = format_tool_result("ivy_quality", reply)
+        md = format_tool_body("ivy_quality", reply)
         assert md == "## Quality Suggestions (0)\n\nNo suggestions in this reply."
 
 
@@ -1366,6 +1403,42 @@ class TestHealthCheckFormatter:
             },
         )
         assert "### Engine" not in md
+
+
+class TestHealthIvyInstall:
+    """The health body states the server's Ivy install record.
+
+    The health runbook decides on its ``origin`` and ``match``, and on stdio the
+    body is the only place a model reads it.
+    """
+
+    def test_the_install_record_is_a_section_of_its_own(self) -> None:
+        md = format_tool_body(
+            "ivy_status",
+            {
+                "mode": "health",
+                "ivy_install": {
+                    "origin": "/venv/lib/ivy/ivy_check.py",
+                    "canonical_root": "/repo/panther_ivy",
+                    "match": None,
+                    "process": "mcp",
+                },
+            },
+        )
+
+        assert "### Ivy install" in md
+        assert "**origin**: `/venv/lib/ivy/ivy_check.py`" in md
+        assert "**canonical_root**: `/repo/panther_ivy`" in md
+        assert "**match**: null" in md
+        assert "**process**: `mcp`" in md
+
+    def test_an_unrecorded_install_says_so(self) -> None:
+        md = format_tool_body(
+            "ivy_status",
+            {"mode": "health", "ivy_install": "unavailable (not recorded)"},
+        )
+
+        assert "**Ivy install**: unavailable (not recorded)" in md
 
 
 # ---------------------------------------------------------------------------

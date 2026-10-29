@@ -10,13 +10,15 @@ reason of its own yet, and the corpus side is the server's own fault.
 """
 
 import os
+from unittest.mock import patch
 
 import pytest
 import yaml
 
 from ivy_lsp.infra.config import reset_config
+from ivy_lsp.mcp.outcome import parse_reply_header
 from tests.helpers.mcp_helpers import get_mcp_app
-from tests.helpers.pattern_fixtures import write_pattern_catalog
+from tests.helpers.pattern_fixtures import rendered_text, write_pattern_catalog
 
 # The corpus catalog's patterns that name a pattern template, in catalog order.
 _CORPUS_FILLS = ["serdes", "variants", "monitors", "shim", "module", "entity"]
@@ -92,19 +94,33 @@ def _replies_as_a_client_gets_them(_raw_json_for_legacy_tests, monkeypatch):
     """Read every reply on the formatted path, where its outcome is attached.
 
     The suite's conftest turns formatting off for a module that parses replies
-    as JSON; a client gets the reply dict, with its outcome, as the formatted
-    result's ``structuredContent``.
+    as JSON. The reply dict, with its outcome, rides the delegated HTTP hop;
+    a stdio client reads the same outcome in the text's reply header.
     """
     monkeypatch.delenv("IVY_LSP_RAW_JSON", raising=False)
     reset_config()
 
 
 async def _scaffold(root, **options) -> dict:
+    """The reply dict of one scaffold call, answered as on the delegated hop.
+
+    Also checks that the reply header a stdio client reads states the same
+    outcome as the dict.
+    """
     mcp = get_mcp_app(workspace_root=str(root))
-    result = await mcp.call_tool(
-        "ivy_patterns", {"protocol": "demo", "mode": "scaffold", **options}
-    )
-    return result.structuredContent
+    with patch(
+        "ivy_lsp.mcp.tools.full_output.arrived_from_another_process",
+        return_value=True,
+    ):
+        result = await mcp.call_tool(
+            "ivy_patterns", {"protocol": "demo", "mode": "scaffold", **options}
+        )
+    data = result.structuredContent
+    header = parse_reply_header(rendered_text(result))
+    assert header is not None
+    for key in ("status", "reason", "detail"):
+        assert header["outcome"][key] == data["outcome"][key]
+    return data
 
 
 def _assert_refused(data: dict, message: str) -> None:

@@ -254,6 +254,15 @@ def _format_ivy_scope(data: dict) -> str:
     return "\n".join(parts)
 
 
+def _install_value(value: object) -> str:
+    """One install-record value: ``null``, ``true``/``false``, or text in backticks."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return f"`{value}`"
+
+
 def _format_ivy_health_check(data: dict) -> str:
     parts = ["## Health Check"]
 
@@ -296,6 +305,17 @@ def _format_ivy_health_check(data: dict) -> str:
     workspace_context = data.get("workspace_context")
     if workspace_context:
         parts.append(_kv("Workspace context", workspace_context))
+
+    # The server's Ivy install record: the health runbook decides on its
+    # origin and match, and on stdio this body is where a model reads them.
+    install = data.get("ivy_install")
+    if isinstance(install, dict):
+        parts.append("")
+        parts.append(_section("Ivy install"))
+        for key, value in install.items():
+            parts.append(_kv(key, _install_value(value)))
+    elif install:
+        parts.append(_kv("Ivy install", install))
 
     protocols = data.get("protocols")
     if protocols:

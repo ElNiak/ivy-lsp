@@ -31,6 +31,11 @@ from ivy_lsp.mcp.tools.record_schema import PRESERVED_DIR, PRESERVED_SUB_KINDS
 #: The result field carrying a preserved output's pointer, or why there is none.
 FIELD = "preserved_output"
 
+#: Where a kept tool output's file is, beside :data:`FIELD`. Internal, like
+#: ``_context``: the reply header writes it on its preserved-output line, and no
+#: formatter prints it as a field of its own.
+PATH_FIELD = "_preserved_path"
+
 #: The sub-kind of a tool's whole output.
 TOOL_OUTPUT = "tool_output"
 
@@ -107,6 +112,13 @@ def preserve(
     Raises:
         ValueError: *sub_kind* is not one of the closed sub-kinds.
     """
+    return _preserve(ctx, protocol, sub_kind, content)[0]
+
+
+def _preserve(
+    ctx: Any, protocol: str | None, sub_kind: str, content: bytes
+) -> tuple[dict[str, Any] | str, Path | None]:
+    """:func:`preserve`, plus the kept file's path (None when nothing was kept)."""
     from ivy_lsp.mcp.tools.workflow_state import (
         _ensure_state_dir,
         _resolve_protocol_dir,
@@ -119,26 +131,26 @@ def preserve(
             f"{list(PRESERVED_SUB_KINDS)}"
         )
     if not protocol:
-        return REASON_NO_PROTOCOL
+        return REASON_NO_PROTOCOL, None
     home = _resolve_protocol_dir(ctx, protocol, for_write=True)
     if home is None:
         return (
             f"{NOT_PRESERVED}protocol {protocol!r} names no home under "
             "protocol-testing/"
-        )
+        ), None
     digest = hashlib.sha256(content).hexdigest()
     store = Path(_state_dir(home)) / PRESERVED_DIR / sub_kind
     try:
         _ensure_state_dir(home)
-        write_once(store, digest, content)
+        path = write_once(store, digest, content)
     except OSError as exc:
-        return f"{NOT_PRESERVED}writing it under {store} failed: {exc}"
+        return f"{NOT_PRESERVED}writing it under {store} failed: {exc}", None
     return {
         "digest": digest,
         "size": len(content),
         "sub_kind": sub_kind,
         "protocol": protocol,
-    }
+    }, path
 
 
 def keep_tool_output(
@@ -146,13 +158,19 @@ def keep_tool_output(
 ) -> None:
     """Preserve a run's whole output and set the result's :data:`FIELD`.
 
+    When the output was kept, :data:`PATH_FIELD` names its file too, for the
+    reply header's preserved-output line.
+
     Args:
         result: The tool's result, changed in place.
         ctx: The tool context.
         protocol: The protocol the call named, if any.
         content: The run's whole output.
     """
-    result[FIELD] = preserve(ctx, protocol, TOOL_OUTPUT, content)
+    kept, path = _preserve(ctx, protocol, TOOL_OUTPUT, content)
+    result[FIELD] = kept
+    if path is not None:
+        result[PATH_FIELD] = str(path)
 
 
 def iut_document(stdout: str, stderr: str, iut_logs: str | None) -> bytes:

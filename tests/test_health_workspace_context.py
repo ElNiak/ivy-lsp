@@ -4,7 +4,7 @@ Map #9 ticket 27 ruling 2 and Engine Landing ticket 44 ruling 1: the three
 ``WorkspaceContext.load`` sites (sidecar, ``_return_app``, standalone prewarm) log at
 WARNING with the exception and record the failure on ``ToolContext``;
 ``ivy_status(mode="health")`` reports ``loaded`` / ``unavailable (<ExcType>: <msg>)`` /
-``unavailable (not loaded)`` at top-level ``workspace_context``. ``format_tool_result``'s two
+``unavailable (not loaded)`` at top-level ``workspace_context``. ``format_tool_body``'s two
 fallbacks log at WARNING before falling back. Ticket 16 ruling 1 pins that no silent broad
 handler remains in the six touched files.
 """
@@ -24,7 +24,7 @@ from ivy_lsp.infra.config import reset_config
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import McpServerState, create_mcp_app
 from ivy_lsp.mcp.tools import formatters
-from ivy_lsp.mcp.tools.formatters import format_tool_result
+from ivy_lsp.mcp.tools.formatters import format_tool_body
 from ivy_lsp.mcp.tools.formatters.visualization import _format_ivy_health_check
 from tests.helpers.mcp_helpers import extract_text
 
@@ -128,7 +128,7 @@ class TestFormatToolResultFallbacks:
         monkeypatch.setitem(formatters._FORMATTERS, "fake_tool", exploding_formatter)
         data = {"a": 1}
         with caplog.at_level(logging.WARNING, logger="ivy_lsp.mcp.tools.formatters"):
-            text = format_tool_result("fake_tool", data)
+            text = format_tool_body("fake_tool", data)
         assert text == formatters._format_generic(data)
         msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert any(
@@ -149,7 +149,7 @@ class TestFormatToolResultFallbacks:
         monkeypatch.setattr(formatters, "_format_generic", exploding_generic)
         data = {"a": 1}
         with caplog.at_level(logging.WARNING, logger="ivy_lsp.mcp.tools.formatters"):
-            text = format_tool_result("fake_tool", data)
+            text = format_tool_body("fake_tool", data)
         assert text == formatters._code_block(json.dumps(data, indent=2), "json")
         msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert any(

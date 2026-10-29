@@ -11,6 +11,7 @@ import pytest
 
 from ivy_lsp.mcp import outcome as oc
 from ivy_lsp.mcp.tools import _error_result
+from tests.helpers.reply import reply_header
 
 
 @pytest.mark.parametrize(
@@ -49,11 +50,13 @@ def test_a_pass_carries_no_reason_and_is_never_partial():
 @pytest.mark.parametrize("reason", sorted(oc.REASONS_BY_STATUS[oc.INCOMPLETE]))
 def test_both_producers_agree(reason):
     """default_outcome and _error_result must not disagree. They did."""
-    via_error = _error_result(
-        {"success": False, "message": "x", "tool": "ivy_verify"},
-        status=oc.INCOMPLETE,
-        reason=reason,
-    ).structuredContent["outcome"]
+    via_error = reply_header(
+        _error_result(
+            {"success": False, "message": "x", "tool": "ivy_verify"},
+            status=oc.INCOMPLETE,
+            reason=reason,
+        )
+    )["outcome"]
     assert via_error["partial"] is oc.is_partial(reason)
 
 

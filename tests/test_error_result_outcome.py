@@ -17,10 +17,12 @@ import pytest
 
 from ivy_lsp.mcp import outcome as oc
 from ivy_lsp.mcp.tools import _error_result, safe_tool
+from tests.helpers.reply import http_ctx, on_http, reply_header
 
 
 def _outcome_of(result):
-    return result.structuredContent["outcome"]
+    """The outcome the consumer reads: the stdio reply's header."""
+    return reply_header(result)["outcome"]
 
 
 def test_model_not_ready_is_an_environment_error_not_a_measurement():
@@ -73,7 +75,12 @@ def test_the_default_is_an_internal_error():
 def test_an_outcome_the_caller_already_set_is_preserved():
     prior = oc.make("ivy_verify", oc.VACUOUS, reason="empty_scope")
     res = _error_result({"success": False, "outcome": prior, "tool": "ivy_verify"})
-    assert _outcome_of(res) is prior
+    assert _outcome_of(res)["status"] == oc.VACUOUS
+    assert _outcome_of(res)["reason"] == "empty_scope"
+    # The delegated hop carries the dict itself: the very outcome, not a copy.
+    with on_http():
+        res = _error_result({"success": False, "outcome": prior, "tool": "ivy_verify"})
+    assert res.structuredContent["outcome"] is prior
 
 
 def test_a_user_cancellation_reaches_the_consumer_as_incomplete():
@@ -83,8 +90,10 @@ def test_a_user_cancellation_reaches_the_consumer_as_incomplete():
     async def ivy_verify():
         raise asyncio.CancelledError()
 
+    # The tool's name rides the dict, which only the delegated hop carries.
+    over_http = asyncio.run(ivy_verify(mcp_ctx=http_ctx()))
+    assert over_http.structuredContent["outcome"]["tool"] == "ivy_verify"
     out = _outcome_of(asyncio.run(ivy_verify()))
-    assert out["tool"] == "ivy_verify"
     assert out["status"] == oc.INCOMPLETE
     assert out["reason"] == "cancelled"
     assert out["partial"] is True
@@ -103,8 +112,9 @@ def test_an_anyio_cancel_scope_fault_is_aborted_not_a_user_cancellation():
     async def ivy_compile():
         raise RuntimeError("Attempted to exit cancel scope in a different task")
 
+    over_http = asyncio.run(ivy_compile(mcp_ctx=http_ctx()))
+    assert over_http.structuredContent["outcome"]["tool"] == "ivy_compile"
     out = _outcome_of(asyncio.run(ivy_compile()))
-    assert out["tool"] == "ivy_compile"
     assert out["status"] == oc.INCOMPLETE
     assert out["reason"] == "aborted"
     oc.validate(out)

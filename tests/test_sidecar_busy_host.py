@@ -45,6 +45,7 @@ from ivy_lsp.mcp import server as server_mod
 from ivy_lsp.mcp.client import ROUTE_OWN, ROUTE_SLOT, LostInFlight
 from ivy_lsp.mcp.server import _next_poll_interval, _qualifying_route, _sidecar_monitor
 from ivy_lsp.mcp.tools import _try_sidecar_delegation
+from tests.helpers.reply import on_http
 
 pytestmark = pytest.mark.unit
 
@@ -188,12 +189,26 @@ def _monitor_lines(caplog) -> list[str]:
 
 
 async def _delegate(result, tool: str = "ivy_verify"):
-    with patch(
-        "ivy_lsp.mcp.tools.call_sidecar_once",
-        new_callable=AsyncMock,
-        return_value=result,
+    """Delegate one call, answered as on the delegated hop.
+
+    The stamped dict, whose ``warnings`` these tests read, rides only that
+    hop; its text is the same reply a stdio client reads.
+    """
+    with (
+        patch(
+            "ivy_lsp.mcp.tools.call_sidecar_once",
+            new_callable=AsyncMock,
+            return_value=result,
+        ),
+        on_http(),
     ):
         return await _try_sidecar_delegation(tool, {"test_file": "t.ivy"}, 900.0)
+
+
+def _after(lines: list[str], marker: str) -> str:
+    """The line right after the first line holding *marker*."""
+    at = next(i for i, line in enumerate(lines) if marker in line)
+    return lines[at + 1]
 
 
 def _verify_reply() -> CallToolResult:
@@ -436,10 +451,11 @@ class TestTheSlotAnswerWarning:
             "its own Language Server failed its last check "
             "(gone: its /health gave no answer)"
         )
-        # ivy_analysis's formatter prints no warnings: the line follows the banner.
+        # ivy_analysis's formatter prints no warnings: the line follows the
+        # banner, inside the reply header.
         lines = _text(result).splitlines()
-        assert "**Sidecar host**" in lines[0]
-        assert lines[1] == f"> **Warning**: {warning}"
+        assert lines[0].startswith("**Outcome**: ")
+        assert _after(lines, "**Sidecar host**") == f"> **Warning**: {warning}"
         assert _text(result).count(warning) == 1
 
     async def test_with_the_banner_off_the_line_comes_first(
@@ -459,7 +475,10 @@ class TestTheSlotAnswerWarning:
         result = await _delegate(reply, tool="ivy_analysis")
 
         [warning] = _coded(result.structuredContent.get("warnings"))
-        assert _text(result).splitlines()[0] == f"> **Warning**: {warning}"
+        # With no banner, the line follows the header's outcome lines.
+        lines = _text(result).splitlines()
+        assert lines[0].startswith("**Outcome**: ")
+        assert _after(lines, "**Contract**: ") == f"> **Warning**: {warning}"
         assert "**Sidecar host**" not in _text(result)
 
     async def test_a_reused_port_answering_for_another_process(self, delegator):

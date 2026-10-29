@@ -40,6 +40,7 @@ import ivy_lsp.mcp.sidecar as sidecar_mod
 import ivy_lsp.mcp.tools as tools_mod
 from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp.tools import safe_tool
+from tests.helpers.reply import reply_header
 
 pytestmark = pytest.mark.unit
 
@@ -339,7 +340,7 @@ async def test_the_registry_brackets_the_real_wrapper(manager, monkeypatch, endi
         assert result.isError is False
     else:
         assert result.isError is True
-        assert result.structuredContent["outcome"]["reason"] == expected_reason
+        assert reply_header(result)["outcome"]["reason"] == expected_reason
 
 
 # --- installation -------------------------------------------------------------

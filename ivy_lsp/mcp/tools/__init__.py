@@ -393,8 +393,25 @@ async def _cleanup_sidecar(client: Any) -> None:
 from ivy_lsp.infra.observability.core import call_context, waits_scope
 from ivy_lsp.mcp.tools import full_output, preserved
 from ivy_lsp.mcp.tools.caller_meta import caller_fields, meta_for_caller
-from ivy_lsp.mcp.tools.formatters import format_error, format_tool_result, has_formatter
+from ivy_lsp.mcp.tools.formatters import (
+    format_error,
+    format_reply,
+    format_tool_body,
+    format_tool_result,
+    has_formatter,
+)
 from ivy_lsp.mcp.tools.formatters.primitives import _format_context_banner
+
+
+def _structured_for(data: Any) -> Any:
+    """A reply's ``structuredContent``: *data* on the delegated hop, else None.
+
+    Only that hop reads ``structuredContent``. Claude Code delivers it in place
+    of the text, so a reply on stdio carries the markdown alone, opening with
+    its reply header. ``safe_tool`` records the call's transport in
+    :data:`full_output.reply_on_http` at its start.
+    """
+    return data if full_output.reply_on_http.get() else None
 
 
 def _truncate_if_needed(result_str: str) -> str:
@@ -423,11 +440,10 @@ def _error_result(
     FastMCP's ``convert_result`` passes ``CallToolResult`` through unchanged,
     so ``isError=True`` is preserved all the way to the JSON-RPC response.
 
-    ``structuredContent`` carries the same dict, matching the success envelope.
-    Claude Code delivers ``structuredContent`` rather than the rendered text, so
-    omitting it here left every decorator-level failure -- timeout, queue
-    starvation, cancellation -- with no machine-readable payload at exactly the
-    moment a consumer most needs one, while successes carried the full dict.
+    The text opens with the reply header, as a success's does, so every
+    decorator-level failure -- timeout, queue starvation, cancellation -- states
+    its outcome where the model and the hooks read it. ``structuredContent``
+    carries the dict on the delegated hop only (:func:`_structured_for`).
 
     The outcome is attached here rather than inferred downstream from
     ``success``, because ``safe_tool``'s own insertion point sits in the success
@@ -447,20 +463,23 @@ def _error_result(
             INCOMPLETE and only the first never started.
 
     Returns:
-        The error envelope, with ``structuredContent`` carrying *data*.
+        The error envelope: the reply header and the error's markdown, with
+        ``structuredContent`` carrying *data* on the delegated hop.
     """
+    tool = data.get("tool", "unknown")
     if "outcome" not in data:
         data["outcome"] = _outcome.make(
-            data.get("tool", "unknown"),
+            tool,
             status,
             reason=reason,
             detail=str(data.get("message") or data.get("error") or "unknown error"),
             partial=_outcome.is_partial(reason),
         )
         _outcome.validate(data["outcome"])
+    text = format_reply(tool, data, _truncate_if_needed(format_error(data)))
     return CallToolResult(
-        content=[TextContent(type="text", text=format_error(data))],
-        structuredContent=data,
+        content=[TextContent(type="text", text=text)],
+        structuredContent=_structured_for(data),
         isError=True,
     )
 
@@ -471,13 +490,17 @@ from ivy_lsp.mcp.client import (  # moved here to avoid circular import
 
 
 def _format_result(tool_name: str, result: object) -> str | object:
-    """Post-process a tool result into markdown.
+    """Post-process a tool result into markdown that opens with its reply header.
 
     Handles two cases:
-    - ``str``: Parse JSON, then dispatch to the per-tool formatter.
+    - ``str``: Parse JSON, then dispatch to the per-tool formatter; text that
+      is not a JSON object is the body as it stands.
     - ``dict``: Dispatch directly (Phase 2 — tools returning dicts).
 
-    If the result is neither, or parsing fails, return it unchanged.
+    The ``max_result_chars`` cut applies to the body only, so it never removes
+    a header line: the hooks read the header, and a cut header would lose the
+    values they read. A result that is neither a string nor a dict is returned
+    unchanged.
 
     Set ``raw_json`` (``IVY_LSP_RAW_JSON=1``) to disable formatting (useful for
     tests that assert on the raw JSON structure).
@@ -490,16 +513,25 @@ def _format_result(tool_name: str, result: object) -> str | object:
         try:
             parsed = json.loads(result)
         except (json.JSONDecodeError, TypeError):
-            return _truncate_if_needed(result)
-        if isinstance(parsed, dict):
-            if _is_error_envelope(tool_name, parsed):
-                return format_error(parsed)
-            return _truncate_if_needed(format_tool_result(tool_name, parsed))
-        return _truncate_if_needed(result)
+            parsed = None
+        if not isinstance(parsed, dict):
+            return format_reply(tool_name, {}, _truncate_if_needed(result))
+        result = parsed
     if isinstance(result, dict):
         if _is_error_envelope(tool_name, result):
-            return format_error(result)
-        return _truncate_if_needed(format_tool_result(tool_name, result))
+            body = format_error(result)
+        else:
+            body = format_tool_body(tool_name, result)
+        # The reply header states the outcome, so a result without one gets the
+        # floor here, from the whole result. One insertion point covers every
+        # tool that returns a dict, including the ones with no dedicated
+        # formatter, and the dict the delegated hop carries is this same
+        # object. A handler that already computed a richer outcome keeps it.
+        # After the body: no formatter reads the floor as the handler's own
+        # verdict. A raw JSON reply returned above gains none.
+        if "outcome" not in result:
+            result["outcome"] = _outcome.default_outcome(tool_name, result)
+        return format_reply(tool_name, result, _truncate_if_needed(body))
     return result
 
 
@@ -961,7 +993,7 @@ def _stamp_delegated(
         text = _with_warning_line(text, _format_context_banner(data), warning)
     return CallToolResult(
         content=[TextContent(type="text", text=text)],
-        structuredContent=data,
+        structuredContent=_structured_for(data),
         isError=bool(getattr(result, "isError", False)),
     )
 
@@ -971,36 +1003,75 @@ def _warning_line(warning: str) -> str:
     return f"> **Warning**: {warning}"
 
 
-def _with_warning_line(text: str, banner: str, warning: str) -> str:
-    """*text* with *warning*'s line after the banner's line, or first without one.
+#: The last outcome line of a reply header; the banner follows it.
+_LAST_OUTCOME_LINE = "**Contract**: "
+
+
+def _with_header_line(text: str, line: str, after: tuple[str, ...]) -> str:
+    """*text* with *line* added inside its reply header.
 
     Args:
         text: A rendered result.
-        banner: The banner the result's text opens with, or ``""``.
+        line: The line to add; a trailing newline (the banner ends with one)
+            is dropped inside a header, where a blank line would end it.
+        after: Prefixes of the header lines *line* follows; it goes after the
+            last header line starting with one of them, else at the header's
+            end.
+
+    Returns:
+        The text with the line added. A text that opens with no reply header
+        gets the line first.
+    """
+    if _outcome.parse_reply_header(text) is None:
+        return line + "\n" + text
+    lines = text.split("\n")
+    end = lines.index("") if "" in lines else len(lines)
+    at = end
+    for index in range(end):
+        if lines[index].startswith(after):
+            at = index + 1
+    return "\n".join([*lines[:at], line.rstrip("\n"), *lines[at:]])
+
+
+def _with_warning_line(text: str, banner: str, warning: str) -> str:
+    """*text* with *warning*'s line under the banner's, inside the reply header.
+
+    A text with no reply header (an older host's) keeps the shape it had: the
+    warning right under a leading banner line, else first.
+
+    Args:
+        text: A rendered result.
+        banner: The result's banner, or ``""``; with none, the warning follows
+            the header's last outcome line.
         warning: The warning to show.
 
     Returns:
         The text with the line added.
     """
-    # The banner is one line ending in a newline; the warning goes right under it.
-    if banner and text.startswith(banner.rstrip("\n")):
-        first, _, rest = text.partition("\n")
-        return first + "\n" + _warning_line(warning) + "\n" + rest
-    return _warning_line(warning) + "\n" + text
+    line = _warning_line(warning)
+    if _outcome.parse_reply_header(text) is None:
+        if banner and text.startswith(banner.rstrip("\n")):
+            first, _, rest = text.partition("\n")
+            return first + "\n" + line + "\n" + rest
+        return line + "\n" + text
+    after = ("> ", _LAST_OUTCOME_LINE) if banner else (_LAST_OUTCOME_LINE,)
+    return _with_header_line(text, line, after)
 
 
 def _with_route_line(result: Any, route: dict, warning: str | None = None) -> Any:
-    """*result* with the route's banner line in front of its first text block.
+    """*result* with the route's banner line in its first text block's header.
 
     Args:
         result: A host's result that carries no structured dict.
         route: ``route`` and ``host_session_id``.
-        warning: A warning shown as a line after the banner's, or first when
-            the banner is switched off (:func:`_with_warning_line`).
+        warning: A warning shown as a line after the banner's, or after the
+            header's outcome lines when the banner is switched off
+            (:func:`_with_warning_line`).
 
     Returns:
-        A copy with the lines in front, or *result* unchanged when it has no
-        leading text block, or when the banner is switched off and there is
+        A copy with the lines added after the reply header's outcome lines
+        (first, for a text with no header), or *result* unchanged when it has
+        no leading text block, or when the banner is switched off and there is
         no warning.
     """
     line = _format_context_banner({"_context": route})
@@ -1010,12 +1081,14 @@ def _with_route_line(result: Any, route: dict, warning: str | None = None) -> An
     first = content[0]
     if not isinstance(first, TextContent):
         return result
-    text = line + "\n" + first.text if line else first.text
+    text = first.text
+    if line:
+        text = _with_header_line(text, line, (_LAST_OUTCOME_LINE,))
     if warning is not None:
         text = _with_warning_line(text, line, warning)
     return CallToolResult(
         content=[TextContent(type="text", text=text), *content[1:]],
-        structuredContent=getattr(result, "structuredContent", None),
+        structuredContent=_structured_for(getattr(result, "structuredContent", None)),
         isError=bool(getattr(result, "isError", False)),
     )
 
@@ -1666,6 +1739,7 @@ def safe_tool(_fn=None, *, ctx=None):
             # the kwargs dict handed to the sidecar, which would otherwise ship
             # a junk ``"mcp_ctx": {}`` key over HTTP on every delegated call.
             mcp_ctx = kwargs.pop("mcp_ctx", None)
+            full_output.note_transport(mcp_ctx)
             caller = caller_fields(mcp_ctx)
             _hb_started = time.monotonic()
             # Before any heartbeat task exists: create_task snapshots the
@@ -1863,19 +1937,12 @@ def safe_tool(_fn=None, *, ctx=None):
                     result=_summarize_for_log(result),
                 )
 
-                # Return CallToolResult with both formatted content AND
-                # structuredContent so Claude Code can display the output.
+                # The markdown is the reply; the dict rides along only on the
+                # delegated hop, whose delegator re-renders from it.
                 if raw_dict is not None and isinstance(result, str):
-                    # One insertion point covers every tool that returns a
-                    # dict, including the ones with no dedicated formatter. A
-                    # handler that already computed a richer outcome keeps it.
-                    if "outcome" not in raw_dict:
-                        raw_dict["outcome"] = _outcome.default_outcome(
-                            tool_name, raw_dict
-                        )
                     return CallToolResult(
                         content=[TextContent(type="text", text=result)],
-                        structuredContent=raw_dict,
+                        structuredContent=_structured_for(raw_dict),
                         isError=False,
                     )
                 return result
@@ -2015,6 +2082,8 @@ def safe_tool(_fn=None, *, ctx=None):
             "call_sidecar_once": call_sidecar_once,
             "get_sidecar_port": get_sidecar_port,
             "_error_result": _error_result,
+            "full_output": full_output,
+            "_structured_for": _structured_for,
             "_cancel_safe_wait_for": _cancel_safe_wait_for,
             # The wrapper is rebuilt with these globals, so a helper it calls
             # that is missing here is a NameError at call time, not at import.

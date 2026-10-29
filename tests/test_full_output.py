@@ -42,6 +42,7 @@ from ivy_lsp.mcp.tools import (
     safe_tool,
 )
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
+from tests.helpers.reply import on_http
 
 pytestmark = pytest.mark.unit
 
@@ -486,9 +487,15 @@ def _host_reply(structured: dict) -> CallToolResult:
 
 
 async def _delegate(reply, call=None):
+    """Delegate one call, answered as on the delegated hop.
+
+    The fields these tests read (``full_output``, ``raw_output``) are the
+    stamped dict's, which rides only that hop; its text is the reply a stdio
+    client reads.
+    """
     _hold_host()
     stub = AsyncMock(return_value=reply)
-    with patch("ivy_lsp.mcp.tools.call_sidecar_once", stub):
+    with patch("ivy_lsp.mcp.tools.call_sidecar_once", stub), on_http():
         result = await _try_sidecar_delegation(
             "ivy_verify", {"relative_path": _REL}, 900.0, call=call
         )

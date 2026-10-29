@@ -28,6 +28,7 @@ the output back, and nothing is kept for it.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -88,6 +89,25 @@ def arrived_from_another_process(mcp_ctx: Any) -> bool:
         True when the call's request context carries an HTTP request.
     """
     return getattr(request_context(mcp_ctx), "request", None) is not None
+
+
+#: Whether the call being answered arrived over HTTP from another process -- a
+#: delegating server -- set by ``safe_tool`` at the start of each call
+#: (:func:`note_transport`). Only that hop reads a reply's ``structuredContent``:
+#: Claude Code delivers it in place of the text, so a reply on stdio carries the
+#: markdown alone, opening with its reply header.
+reply_on_http: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ivy_reply_on_http", default=False
+)
+
+
+def note_transport(mcp_ctx: Any) -> None:
+    """Record whether this call arrived over HTTP, in :data:`reply_on_http`.
+
+    Args:
+        mcp_ctx: The FastMCP context of the call, or ``None``.
+    """
+    reply_on_http.set(arrived_from_another_process(mcp_ctx))
 
 
 def request_context(mcp_ctx: Any) -> Any:

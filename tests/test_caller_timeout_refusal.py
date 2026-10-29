@@ -16,6 +16,7 @@ from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
 from ivy_lsp.mcp.tools import _runner_deadline, safe_tool
+from tests.helpers.reply import reply_header
 
 pytestmark = pytest.mark.unit
 
@@ -52,7 +53,8 @@ def _tool(name: str, calls: list):
 
 
 def _payload(result):
-    return getattr(result, "structuredContent", result)
+    """What the client reads of a refusal: its reply header."""
+    return reply_header(result)
 
 
 # ---------------------------------------------------------------------------
@@ -146,7 +148,7 @@ async def test_timeout_above_budget_is_refused_and_never_delegated(
     assert result.isError is True
     payload = _payload(result)
     assert payload["success"] is False
-    assert payload["tool"] == name
+    assert f"above {name}'s budget" in payload["message"]
     assert payload["outcome"]["status"] == "ERROR"
     assert payload["outcome"]["reason"] == "internal_error"
     message = payload["message"]
@@ -170,7 +172,7 @@ async def test_a_huge_positive_timeout_is_refused_without_raising():
     assert result.isError is True
     payload = _payload(result)
     assert payload["success"] is False
-    assert payload["tool"] == "ivy_verify"
+    assert "above ivy_verify's budget" in payload["message"]
     assert payload["outcome"]["status"] == "ERROR"
     assert payload["outcome"]["reason"] == "internal_error"
     message = payload["message"]

@@ -449,14 +449,14 @@ class TestCoverageDiffOnAnEmptyScope:
     async def test_the_rendered_diff_shows_the_empty_side_warning(
         self, annotated_workspace
     ):
-        from ivy_lsp.mcp.tools.formatters import format_tool_result
+        from ivy_lsp.mcp.tools.formatters import format_tool_body
 
         tagged = (annotated_workspace / "monitor.ivy").read_text()
         mcp = get_mcp_app(workspace_root=str(annotated_workspace))
         await _scoped(mcp, "stats")
         await _write_monitor(mcp, annotated_workspace, tagged, tag=False)
 
-        rendered = format_tool_result("ivy_coverage", await _scoped(mcp, "diff"))
+        rendered = format_tool_body("ivy_coverage", await _scoped(mcp, "diff"))
 
         assert rendered.startswith("## Coverage Diff: regressed")
         assert f"> **Warning**: {_CURRENT_EMPTY}" in rendered

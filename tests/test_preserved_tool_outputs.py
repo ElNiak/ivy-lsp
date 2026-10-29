@@ -14,14 +14,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from mcp.types import CallToolResult, TextContent
 
+from ivy_lsp.infra.config import reset_config
 from ivy_lsp.mcp.tools import _try_sidecar_delegation, preserved, safe_tool
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
+from tests.helpers.reply import reply_header
 from tests.test_full_output import (  # noqa: F401  (caller is a fixture)
     _CHECKER_PATCH,
     _IMPORTABLE_PATCH,
@@ -339,16 +342,26 @@ def test_an_iut_refusal_before_the_run_carries_no_field(tmp_path):
 
 
 async def _delegate(tmp_path, tool: str, structured: dict) -> dict:
+    """The delegator's reply as its stdio client reads it: the reply header.
+
+    On the production path: the suite's raw JSON switch is off for the call.
+    """
     _hold_host()
     reply = CallToolResult(
         content=[TextContent(type="text", text="rendered by the host")],
         structuredContent=structured,
     )
-    with patch("ivy_lsp.mcp.tools.call_sidecar_once", AsyncMock(return_value=reply)):
+    with (
+        patch.dict(os.environ),
+        patch("ivy_lsp.mcp.tools.call_sidecar_once", AsyncMock(return_value=reply)),
+    ):
+        os.environ.pop("IVY_LSP_RAW_JSON", None)
+        reset_config()
         result = await _try_sidecar_delegation(
             tool, {"relative_path": _REL}, 60.0, call={"relative_path": _REL}
         )
-    return result.structuredContent
+    reset_config()
+    return reply_header(result)
 
 
 @pytest.mark.parametrize("tool", _FOUR)

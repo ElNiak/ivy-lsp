@@ -18,6 +18,7 @@ from ivy_lsp.mcp import outcome as oc
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.tools import safe_tool
 from ivy_lsp.mcp.tools._helpers import model_unavailable_response
+from tests.helpers.reply import http_ctx, reply_header
 
 
 def _call(handler, **kwargs):
@@ -130,7 +131,7 @@ def test_a_failed_build_carries_its_retry_advice_as_the_detail():
     assert "Build timed out after 600s" in payload["outcome"]["detail"]
 
 
-def test_the_unavailable_outcome_survives_to_structured_content(monkeypatch):
+def test_the_unavailable_outcome_survives_to_the_reply_header(monkeypatch):
     """The point of setting it upstream: ``default_outcome`` must defer.
 
     A handler returning this payload reaches ``safe_tool``'s success branch --
@@ -143,7 +144,7 @@ def test_the_unavailable_outcome_survives_to_structured_content(monkeypatch):
     async def ivy_coverage():
         return model_unavailable_response(ctx, tool="ivy_coverage")
 
-    out = _call(ivy_coverage).structuredContent["outcome"]
+    out = reply_header(_call(ivy_coverage))["outcome"]
     assert out["status"] == oc.INCOMPLETE
     assert out["reason"] == "still_computing"
 
@@ -171,10 +172,11 @@ def test_a_tool_that_needs_the_model_answers_in_its_handlers_words(
     async def ivy_coverage():
         return model_unavailable_response(ctx, tool="ivy_coverage")
 
-    data = _call(ivy_coverage).structuredContent
+    data = reply_header(_call(ivy_coverage))
     assert data["message"] == "Semantic model is currently building"
     out = data["outcome"]
-    assert out["tool"] == "ivy_coverage"
     assert out["status"] == oc.INCOMPLETE
     assert out["reason"] == "still_computing"
     oc.validate(out)
+    over_http = _call(ivy_coverage, mcp_ctx=http_ctx()).structuredContent
+    assert over_http["outcome"]["tool"] == "ivy_coverage"

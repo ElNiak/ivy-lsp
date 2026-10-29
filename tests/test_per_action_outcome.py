@@ -356,10 +356,13 @@ def test_validate_accepts_the_new_reasons_under_error_only(reason):
 def test_the_tool_error_envelope_accepts_the_new_reasons(reason):
     """``_error_result`` validates the outcome it builds; it must not raise."""
     from ivy_lsp.mcp.tools import _error_result
+    from tests.helpers.reply import reply_header
 
-    built = _error_result(
-        {"success": False, "message": "x", "tool": "ivy_verify"}, reason=reason
-    ).structuredContent["outcome"]
+    built = reply_header(
+        _error_result(
+            {"success": False, "message": "x", "tool": "ivy_verify"}, reason=reason
+        )
+    )["outcome"]
     assert (built["status"], built["reason"]) == (oc.ERROR, reason)
 
 

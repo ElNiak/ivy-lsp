@@ -34,6 +34,7 @@ from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
 from tests.helpers.fake_urlopen import URLOPEN, respond_with
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app
+from tests.helpers.reply import http_ctx, reply_header
 
 RFC_TEXT = """\
 Request for Comments: 9999
@@ -610,16 +611,18 @@ class _FakeMcp:
 
 
 @pytest.fixture
-def structured(monkeypatch, tmp_path):
-    """Return a coroutine calling the registered ``ivy_manifest`` as a client sees it.
+def client_reply(monkeypatch, tmp_path):
+    """Return a coroutine calling the registered ``ivy_manifest`` as a client reads it.
 
     The production path: the reply is formatted, and ``safe_tool`` adds the
-    floor outcome only to the structured reply, never to a raw JSON one. The
+    floor outcome only to the formatted reply, never to a raw JSON one. On
+    stdio the client reads the reply header; with ``over_http=True`` the call
+    is answered as on the delegated hop, whose dict the delegator reads. The
     context has no RFC service.
     """
     from ivy_lsp.mcp.tools.traceability_extraction import register_extraction_tools
 
-    async def run(**arguments) -> dict:
+    async def run(*, over_http: bool = False, **arguments) -> dict:
         path = tmp_path / _path("a")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
@@ -629,8 +632,10 @@ def structured(monkeypatch, tmp_path):
         reset_config()
         mcp = _FakeMcp()
         register_extraction_tools(mcp, ToolContext(root=str(tmp_path)))
-        result = await mcp.tools["ivy_manifest"](**arguments)
-        return result.structuredContent
+        if over_http:
+            result = await mcp.tools["ivy_manifest"](mcp_ctx=http_ctx(), **arguments)
+            return result.structuredContent
+        return reply_header(await mcp.tools["ivy_manifest"](**arguments))
 
     yield run
     reset_config()
@@ -638,8 +643,8 @@ def structured(monkeypatch, tmp_path):
 
 class TestTheOutcomeReachesTheClient:
     @pytest.mark.asyncio
-    async def test_validates_outcome_is_kept_over_the_floor(self, structured):
-        outcome = (await structured(mode="validate"))["outcome"]
+    async def test_validates_outcome_is_kept_over_the_floor(self, client_reply):
+        outcome = (await client_reply(mode="validate"))["outcome"]
         assert (outcome["status"], outcome["reason"]) == (
             "ERROR",
             "environment_missing",
@@ -648,18 +653,23 @@ class TestTheOutcomeReachesTheClient:
 
 class TestInfoAndRefreshKeepTheFloor:
     @pytest.mark.asyncio
-    async def test_info_reads_pass(self, structured):
-        outcome = (await structured(mode="info"))["outcome"]
+    async def test_info_reads_pass(self, client_reply):
+        outcome = (await client_reply(mode="info"))["outcome"]
         assert (outcome["status"], outcome["reason"]) == ("PASS", None)
         assert outcome["evidence"]["kind"] == "none"
 
     @pytest.mark.asyncio
-    async def test_info_matching_nothing_still_reads_pass(self, structured):
-        data = await structured(mode="info", protocol="bpg")
+    async def test_info_matching_nothing_still_reads_pass(self, client_reply):
+        assert (await client_reply(mode="info", protocol="bpg"))["outcome"][
+            "status"
+        ] == "PASS"
+        data = await client_reply(over_http=True, mode="info", protocol="bpg")
         assert data["total_manifests"] == 0
         assert data["outcome"]["status"] == "PASS"
 
     @pytest.mark.asyncio
-    async def test_refresh_without_a_source_keeps_its_internal_error(self, structured):
-        outcome = (await structured(mode="refresh"))["outcome"]
+    async def test_refresh_without_a_source_keeps_its_internal_error(
+        self, client_reply
+    ):
+        outcome = (await client_reply(mode="refresh"))["outcome"]
         assert (outcome["status"], outcome["reason"]) == ("ERROR", "internal_error")

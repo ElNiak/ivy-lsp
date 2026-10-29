@@ -40,9 +40,10 @@ from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp import outcome as oc
 from ivy_lsp.mcp.context import ToolContext
 from ivy_lsp.mcp.server import create_mcp_app
-from ivy_lsp.mcp.tools import get_tool_metadata, safe_tool, verification
+from ivy_lsp.mcp.tools import full_output, get_tool_metadata, safe_tool, verification
 from ivy_lsp.mcp.tools.workflow_state import _EVENT_VALUE_ENUMS
 from tests.helpers.mcp_helpers import extract_text
+from tests.helpers.reply import http_ctx, reply_header, reply_text
 
 pytestmark = pytest.mark.unit
 
@@ -189,19 +190,24 @@ async def test_refuse_tool_with_the_flag_on_is_refused_before_its_body_runs(
 
     with caplog.at_level(logging.INFO, logger="ivy_lsp.mcp.tools"):
         result = await _call(_tool(name, calls))
+    over_http = await _call(_tool(name, calls), mcp_ctx=http_ctx())
 
     assert calls == []
     assert isinstance(result, CallToolResult)
     assert result.isError is True
-    data = result.structuredContent
-    assert data["success"] is False
-    assert data["message"] == _MISMATCH.mismatch_message()
-    assert _ORIGIN in data["message"] and _ROOT in data["message"]
-    assert data["ivy_install"] == _MISMATCH.as_dict()
+    header = reply_header(result)
+    assert header["success"] is False
+    assert header["message"] == _MISMATCH.mismatch_message()
+    assert _ORIGIN in header["message"] and _ROOT in header["message"]
+    assert header["outcome"]["status"] == oc.ERROR
+    assert header["outcome"]["reason"] == "ivy_install_mismatch"
+    oc.validate(header["outcome"])
     # The refusal names the mismatch in its message; it carries no warning.
+    assert "**Warning**" not in reply_text(result)
+    data = over_http.structuredContent
+    assert data["ivy_install"] == _MISMATCH.as_dict()
     assert "warnings" not in data
     outcome = data["outcome"]
-    assert outcome["status"] == oc.ERROR
     assert outcome["reason"] == "ivy_install_mismatch"
     assert outcome["tool"] == name
     oc.validate(outcome)
@@ -333,10 +339,14 @@ async def test_an_error_envelope_from_safe_tool_carries_the_warning(
         raise exc
 
     result = await _call(_named("ivy_verify", body))
+    over_http = await _call(_named("ivy_verify", body), mcp_ctx=http_ctx())
 
     assert isinstance(result, CallToolResult)
     assert result.isError is True
-    data = result.structuredContent
+    # The reader on stdio sees the warning in the reply's text.
+    assert reply_header(result)["outcome"]["reason"] == reason
+    assert reply_text(result).count(_WARNING) == 1
+    data = over_http.structuredContent
     assert data["outcome"]["reason"] == reason
     assert data["warnings"] == [_WARNING]
     assert data["warnings"][0].startswith("ivy_install_mismatch:")
@@ -352,9 +362,12 @@ async def test_a_timed_out_call_carries_the_warning(monkeypatch):
         return {"success": True}
 
     result = await _call(_named("ivy_verify", body))
+    over_http = await _call(_named("ivy_verify", body), mcp_ctx=http_ctx())
 
     assert isinstance(result, CallToolResult)
-    data = result.structuredContent
+    assert reply_header(result)["outcome"]["reason"] == "timeout"
+    assert reply_text(result).count(_WARNING) == 1
+    data = over_http.structuredContent
     assert data["outcome"]["reason"] == "timeout"
     assert data["warnings"] == [_WARNING]
     assert data["warnings"][0].startswith("ivy_install_mismatch:")
@@ -367,8 +380,13 @@ async def test_an_error_envelope_without_a_mismatch_carries_no_warning(monkeypat
     async def body():
         raise ValueError("boom")
 
-    data = (await _call(_named("ivy_verify", body))).structuredContent
+    result = await _call(_named("ivy_verify", body))
+    data = (
+        await _call(_named("ivy_verify", body), mcp_ctx=http_ctx())
+    ).structuredContent
 
+    assert reply_header(result)["outcome"]["reason"] == "internal_error"
+    assert "**Warning**" not in reply_text(result)
     assert data["outcome"]["reason"] == "internal_error"
     assert "warnings" not in data
 
@@ -422,7 +440,7 @@ async def test_a_delegated_call_is_neither_refused_nor_warned_here(monkeypatch, 
     assert result == {"success": True, "from": "sidecar"}
 
 
-async def test_the_rendered_text_and_structured_content_both_carry_the_warning(
+async def test_the_rendered_text_and_the_delegated_dict_both_carry_the_warning(
     monkeypatch,
 ):
     """On the production formatting path, not the raw-JSON test bypass."""
@@ -430,14 +448,17 @@ async def test_the_rendered_text_and_structured_content_both_carry_the_warning(
     _record(monkeypatch, _MISMATCH)
     _flag(monkeypatch, False)
 
-    result = await _call(
-        _tool("ivy_verify", [], {"success": True, "diagnostics": [], "warnings": []})
-    )
+    def reply():
+        return {"success": True, "diagnostics": [], "warnings": []}
+
+    result = await _call(_tool("ivy_verify", [], reply()))
+    over_http = await _call(_tool("ivy_verify", [], reply()), mcp_ctx=http_ctx())
 
     assert isinstance(result, CallToolResult)
     assert result.isError is False
-    assert result.structuredContent["warnings"] == [_WARNING]
+    assert result.structuredContent is None
     assert _WARNING in result.content[0].text
+    assert over_http.structuredContent["warnings"] == [_WARNING]
 
 
 # ---------------------------------------------------------------------------
@@ -633,7 +654,11 @@ async def test_a_broken_ivy_package_is_environment_missing_not_internal_error(
 
 
 def _app_payload(result) -> dict:
-    """The payload of a tool called through a real FastMCP app."""
+    """The payload of a tool called through a real FastMCP app.
+
+    The dict when the reply carries one (the delegated hop's), else what a
+    reader on stdio gets: the reply header's values, under their wire names.
+    """
     structured = getattr(result, "structuredContent", None)
     if isinstance(structured, dict):
         return structured
@@ -643,7 +668,10 @@ def _app_payload(result) -> dict:
         return (
             json.loads(structured["result"]) if "result" in structured else structured
         )
-    return json.loads(extract_text(result))
+    content = getattr(result, "content", None)
+    text = content[0].text if content else extract_text(result)
+    header = oc.parse_reply_header(text)
+    return header if header is not None else json.loads(text)
 
 
 @pytest.mark.parametrize("flag_on", [False, True], ids=["flag_off", "flag_on"])
@@ -686,16 +714,25 @@ async def test_a_started_server_detects_the_mismatch_then_warns_or_refuses(
     assert os.path.realpath(record.canonical_root) == os.path.realpath(panther / "ivy")
     assert record.origin == str(frozen_ivy / "ivy_check.py")
 
-    verify = _app_payload(
-        await app.call_tool("ivy_verify", {"relative_path": "missing.ivy"})
-    )
+    stdio = await app.call_tool("ivy_verify", {"relative_path": "missing.ivy"})
     if flag_on:
-        assert verify["success"] is False
-        assert verify["outcome"]["status"] == oc.ERROR
+        # The refusal as the stdio client reads it, then the delegated hop's dict.
+        header = reply_header(stdio)
+        assert header is not None
+        assert header["success"] is False
+        assert header["outcome"]["status"] == oc.ERROR
+        assert header["outcome"]["reason"] == "ivy_install_mismatch"
+        assert header["message"] == record.mismatch_message()
+        with patch.object(
+            full_output, "arrived_from_another_process", return_value=True
+        ):
+            verify = _app_payload(
+                await app.call_tool("ivy_verify", {"relative_path": "missing.ivy"})
+            )
         assert verify["outcome"]["reason"] == "ivy_install_mismatch"
-        assert verify["message"] == record.mismatch_message()
         assert verify["ivy_install"] == record.as_dict()
     else:
+        verify = _app_payload(stdio)
         # The body ran (a missing file is its own error); the mismatch rides
         # along as a warning.
         assert verify.get("outcome", {}).get("reason") != "ivy_install_mismatch"

@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from tests.helpers.mcp_helpers import extract_text, get_mcp_app  # noqa: E402
+from tests.helpers.reply import reply_header, reply_text
 
 READ_ONLY_TOOLS_AND_ARGS = [
     ("ivy_workspace", {"action": "get"}),
@@ -91,7 +93,7 @@ async def test_tool_returns_non_empty_payload_or_explicit_error(
 
 
 @pytest.mark.parametrize("tool_name,kwargs", READ_ONLY_TOOLS_AND_ARGS)
-async def test_tool_structuredcontent_survives_production_format_path(
+async def test_the_reply_survives_the_production_format_path(
     tmp_path: Path,
     tool_name: str,
     kwargs: dict[str, str],
@@ -100,17 +102,17 @@ async def test_tool_structuredcontent_survives_production_format_path(
     """Production-path counterpart to the test above.
 
     The session-5611907a debug log showed empty {} payloads to PostToolUse
-    hooks. The hooks read ``CallToolResult.structuredContent``. In the
-    production code path (IVY_LSP_RAW_JSON unset), ``safe_tool`` calls
-    ``_format_result`` which converts the handler's dict into a markdown
-    string, then wraps it in a CallToolResult with both ``content=[markdown]``
-    and ``structuredContent=raw_dict``. This test asserts that the raw dict
-    survives the formatting step — i.e. structuredContent is non-empty.
+    hooks. In the production code path (IVY_LSP_RAW_JSON unset), ``safe_tool``
+    calls ``_format_result``, which converts the handler's dict into markdown
+    opening with its reply header. On stdio the reply carries that text alone,
+    and the hooks read its header; on the delegated HTTP hop it also carries
+    the raw dict as ``structuredContent``, which the delegator re-renders. This
+    test asserts that neither is empty.
 
     A failure of this test (combined with the other test passing) localises
-    the bug to ``_format_result`` / ``format_tool_result``. A pass would push
-    the investigation downstream to FastMCP, the MCP transport, or the
-    PostToolUse hook.
+    the bug to ``_format_result`` / ``format_reply``. A pass would push the
+    investigation downstream to FastMCP, the MCP transport, or the PostToolUse
+    hook.
     """
     monkeypatch.delenv("IVY_LSP_RAW_JSON", raising=False)
     mcp = get_mcp_app(workspace_root=str(tmp_path))
@@ -120,20 +122,28 @@ async def test_tool_structuredcontent_survives_production_format_path(
         result is not None
     ), f"{tool_name}({kwargs}) returned None from production path."
 
-    structured = getattr(result, "structuredContent", None)
-    if structured is None:
-        # Some FastMCP test-app return shapes wrap the result; fall back to
-        # the text payload to confirm the bug is at the envelope layer.
-        text = extract_text(result)
-        msg = (
-            f"{tool_name}({kwargs}) production path: no structuredContent"
-            f" attribute. Text fallback: {text!r}."
-            f" This means the envelope did not include structuredContent —"
-            f" bug is in safe_tool's CallToolResult construction."
+    header = reply_header(result)
+    assert header["outcome"]["status"], (
+        f"{tool_name}({kwargs}) production path: the reply header states no "
+        f"outcome: {extract_text(result)!r}"
+    )
+    if header.get("success") is False:
+        assert "message" in header, (
+            f"{tool_name}({kwargs}) production path: success=False without "
+            f"a message line: {extract_text(result)!r}"
         )
-        pytest.fail(msg)
+    body = reply_text(result).split("\n\n", 1)[-1]
+    assert body.strip(), (
+        f"{tool_name}({kwargs}) production path: the reply has a header and " "no body."
+    )
 
-    assert structured != {}, (
+    with patch(
+        "ivy_lsp.mcp.tools.full_output.arrived_from_another_process",
+        return_value=True,
+    ):
+        over_http = await mcp.call_tool(tool_name, kwargs)
+    structured = over_http.structuredContent
+    assert structured, (
         f"{tool_name}({kwargs}) production path: structuredContent is empty "
         "dict. Bug is in _format_result or format_tool_result discarding the "
         "handler payload."

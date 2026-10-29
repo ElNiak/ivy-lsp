@@ -28,6 +28,7 @@ from ivy_lsp.infra.config import get_config, reset_config
 from ivy_lsp.mcp import client as sidecar_client
 from ivy_lsp.mcp.client import LostInFlight, call_sidecar_once
 from ivy_lsp.mcp.tools import _runner_deadline, _try_sidecar_delegation, safe_tool
+from tests.helpers.reply import http_ctx, reply_header
 
 pytestmark = pytest.mark.unit
 
@@ -244,8 +245,9 @@ async def test_a_reply_inside_the_scaled_deadline_returns_and_a_later_one_is_los
     assert got_inside.content[0].text.endswith("inside the margin")
     assert isinstance(got_late, CallToolResult)
     assert got_late.isError is True
-    assert got_late.structuredContent["outcome"]["status"] == "INCOMPLETE"
-    assert got_late.structuredContent["outcome"]["reason"] == "still_computing"
+    late = reply_header(got_late)["outcome"]
+    assert late["status"] == "INCOMPLETE"
+    assert late["reason"] == "still_computing"
 
 
 # ---------------------------------------------------------------------------
@@ -458,6 +460,9 @@ async def test_a_lost_reply_is_incomplete_and_never_runs_locally():
         return_value=lost,
     ):
         result = await handler(timeout=900)
+        # The same call answered on the delegated hop, whose dict carries the
+        # fields the header does not state.
+        over_http = await handler(timeout=900, mcp_ctx=http_ctx())
 
     assert calls == []
     assert isinstance(result, CallToolResult)
@@ -466,17 +471,20 @@ async def test_a_lost_reply_is_incomplete_and_never_runs_locally():
         "Connection to the Ivy engine was lost 612 s into ivy_verify; the call "
         "may still complete on the engine."
     )
-    data = result.structuredContent
+    header = reply_header(result)
+    assert header["message"] == message
+    assert header["success"] is False
+    assert header["outcome"]["status"] == "INCOMPLETE"
+    assert header["outcome"]["reason"] == "still_computing"
+    assert header["outcome"]["partial"] is True
+    assert header["outcome"]["detail"] == message
+    assert message in result.content[0].text
+    data = over_http.structuredContent
     assert data["message"] == message
-    assert data["success"] is False
     assert data["tool"] == "ivy_verify"
     assert data["elapsed_s"] == 612.4
     assert "recoverable" not in data
     assert data["outcome"]["status"] == "INCOMPLETE"
-    assert data["outcome"]["reason"] == "still_computing"
-    assert data["outcome"]["partial"] is True
-    assert data["outcome"]["detail"] == message
-    assert message in result.content[0].text
 
 
 async def test_a_lost_reply_through_the_real_client_never_runs_locally(monkeypatch):
@@ -489,7 +497,8 @@ async def test_a_lost_reply_through_the_real_client_never_runs_locally(monkeypat
     sidecar_client.set_sidecar_port(_PORT)
     session = _session(call_tool=_hang)
     with _sidecar(session):
-        result = await handler()
+        # Answered as on the delegated hop: its dict carries ``elapsed_s``.
+        result = await handler(mcp_ctx=http_ctx())
 
     assert calls == []
     session.call_tool.assert_awaited_once()
