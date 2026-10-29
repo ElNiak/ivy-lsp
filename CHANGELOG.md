@@ -1003,6 +1003,13 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- `ivy_iut_test`'s replies reach a stdio caller again. Its `dict[str, Any]` return annotation
+  gave it an output schema, so FastMCP checked each reply's `structuredContent` against it; a
+  stdio reply carries none, so every reply became `validation error for DictModel`, raised after
+  the tool had run (a test that reached Docker ran, and only its reply was lost). The tool
+  registry now passes `structured_output=False` unless a handler sets it, so no tool declares an
+  output schema and every reply passes through as written. A test asserts that no registered
+  tool lists an `outputSchema` and that an `ivy_iut_test` refusal reaches a stdio caller.
 - Hover, call hierarchy, definition and implementation answer from the file scope first: the
   files of every test scope that includes the cursor's file (`FileScope`). Hover showed a row
   outside it at about 5,500 of 53,000 written words of the stored indexes, another protocol's
