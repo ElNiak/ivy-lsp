@@ -970,11 +970,11 @@ class TestDiagnosticLogging:
 
 
 class TestDefinitionLayerAwareRanking:
-    """Phase 2.8: goToDefinition should prefer same-layer results."""
+    """Phase 2.8: rank_by_scope prefers same-layer results (dot-access completion)."""
 
     def test_same_layer_ranks_higher_than_different_layer(self, tmp_path):
         """When two symbols share a name, the one in the same layer ranks first."""
-        from ivy_lsp.lsp.navigation.definition import _rank_by_scope
+        from ivy_lsp.infra.utils.scope_ranking import rank_by_scope
 
         # Simulate two symbol results in different layers
         quic_file = str(tmp_path / "quic_stack" / "quic_types.ivy")
@@ -1004,7 +1004,7 @@ class TestDefinitionLayerAwareRanking:
             }
 
         # No scope files (neither result is in scope)
-        ranked = _rank_by_scope(results, current_file, set(), resolver=FakeResolver())
+        ranked = rank_by_scope(results, current_file, set(), resolver=FakeResolver())
         # Same-layer result (quic_stack) should rank before different-layer (apt)
         assert ranked[0].filepath == quic_file
         # APT is external (standard doesn't depend on apt), so filtered out
@@ -1012,7 +1012,7 @@ class TestDefinitionLayerAwareRanking:
 
     def test_scope_still_beats_layer_within_visible(self, tmp_path):
         """Within visible layers, in-scope results rank higher than same-layer out-of-scope."""
-        from ivy_lsp.lsp.navigation.definition import _rank_by_scope
+        from ivy_lsp.infra.utils.scope_ranking import rank_by_scope
 
         # Both files are in visible layers (standard depends on nothing,
         # but we make apt depend on standard so both are visible from standard)
@@ -1041,7 +1041,7 @@ class TestDefinitionLayerAwareRanking:
             }
 
         scope_files = {os.path.normpath(os.path.abspath(in_scope_file))}
-        ranked = _rank_by_scope(
+        ranked = rank_by_scope(
             results, current_file, scope_files, resolver=FakeResolver()
         )
         # In-scope result should rank first (both are same-layer/visible)
@@ -1049,7 +1049,7 @@ class TestDefinitionLayerAwareRanking:
 
     def test_no_resolver_falls_back(self, tmp_path):
         """Without a resolver, ranking falls through to default (4, 0) for all out-of-scope."""
-        from ivy_lsp.lsp.navigation.definition import _rank_by_scope
+        from ivy_lsp.infra.utils.scope_ranking import rank_by_scope
 
         file_a = str(tmp_path / "a" / "types.ivy")
         file_b = str(tmp_path / "b" / "types.ivy")
@@ -1061,7 +1061,7 @@ class TestDefinitionLayerAwareRanking:
 
         results = [FakeResult(file_a), FakeResult(file_b)]
         # No resolver — should not crash, both get same score
-        ranked = _rank_by_scope(results, current_file, set(), resolver=None)
+        ranked = rank_by_scope(results, current_file, set(), resolver=None)
         assert len(ranked) == 2
 
     def test_cross_layer_fallback(self, tmp_path):
@@ -1331,21 +1331,6 @@ class TestSharedRankByScope:
         ranked = rank_by_scope(results, current_file, set(), resolver=None)
         # file_a is in same dir as current_file, should rank first
         assert ranked[0].file_path == file_a
-
-    def test_definition_delegation_still_works(self, tmp_path):
-        """definition._rank_by_scope delegates to shared module."""
-        from ivy_lsp.lsp.navigation.definition import _rank_by_scope
-
-        file_a = str(tmp_path / "a" / "types.ivy")
-        current_file = str(tmp_path / "a" / "frame.ivy")
-
-        class FakeResult:
-            def __init__(self, filepath):
-                self.filepath = filepath
-
-        results = [FakeResult(file_a)]
-        ranked = _rank_by_scope(results, current_file, set(), resolver=None)
-        assert len(ranked) == 1
 
 
 class TestDiscoverStdlibModules:

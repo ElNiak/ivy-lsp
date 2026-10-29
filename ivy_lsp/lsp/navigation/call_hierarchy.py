@@ -32,7 +32,8 @@ from ivy_lsp.core.semantic.node_filters import nodes_of_type
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import make_range, word_at_position
-from ivy_lsp.infra.utils.symbol_resolver import lookup_with_cursor_line
+from ivy_lsp.infra.utils.scope_ranking import FileScope, rank_label_rows
+from ivy_lsp.infra.utils.symbol_resolver import lookup_in_file_scope
 
 if TYPE_CHECKING:
     from ivy_lsp.core.semantic.model import SemanticModel
@@ -163,26 +164,20 @@ def prepare_call_hierarchy(
     if not word:
         return None
 
-    results = lookup_with_cursor_line(indexer, word, filepath, position.line)
-
+    scope = FileScope.of(indexer, filepath)
+    # Rank results — the declaration on the cursor's line first, then a
+    # declaration before a statement, the nearest by scope, the first by
+    # place; a row outside the file scope in an unrelated layer never answers
+    results = rank_label_rows(
+        lookup_in_file_scope(indexer, word, filepath, position.line, scope),
+        filepath,
+        scope.scope_files,
+        resolver=scope.resolver,
+        cursor=(filepath, position.line),
+        scope=scope,
+    )
     if not results:
         return None
-
-    # Rank results — the declaration on the cursor's line first, then a
-    # declaration before a statement, the nearest by scope, the first by place
-    from ivy_lsp.infra.utils.scope_ranking import rank_label_rows
-
-    scope_files: set = set()
-    if hasattr(indexer, "get_scope_files_for_file"):
-        scope_files = indexer.get_scope_files_for_file(filepath)
-    resolver = getattr(indexer, "resolver", None)
-    results = rank_label_rows(
-        results,
-        filepath,
-        scope_files,
-        resolver=resolver,
-        cursor=(filepath, position.line),
-    )
     sl = results[0]
     sym = sl.symbol
 

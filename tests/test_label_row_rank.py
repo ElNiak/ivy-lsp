@@ -6,7 +6,7 @@ its own name (``export action`` and ``import action`` included). ``rank_label_ro
 puts first: with a cursor, a declaration row of the cursor's file on the cursor's
 line; then a declaration row before a statement row; then the nearer row by
 ``rank_by_scope``'s score; then the first by file path, then by line.
-``lookup_with_cursor_line`` adds the cursor line's own declaration to a lookup that
+``lookup_in_file_scope`` adds the cursor line's own declaration to a lookup that
 reads only top-level rows whenever a top-level namesake exists.
 """
 
@@ -20,11 +20,12 @@ from lsprotocol.types import SymbolKind
 from ivy_lsp.core.indexer.workspace_indexer import SymbolLocation
 from ivy_lsp.core.parsing.symbols import DECL_KEYWORDS, STATEMENT_KEYWORDS, IvySymbol
 from ivy_lsp.infra.utils.scope_ranking import (
+    FileScope,
     label_row_ranker,
     rank_by_scope,
     rank_label_rows,
 )
-from ivy_lsp.infra.utils.symbol_resolver import lookup_with_cursor_line
+from ivy_lsp.infra.utils.symbol_resolver import lookup_in_file_scope
 
 HERE = "/w/here.ivy"
 NEAR = "/w/near.ivy"  # in scope, the same folder
@@ -184,7 +185,7 @@ class TestOneRankerPerRequest:
 
 
 class TestTheLayerPartitionStays:
-    """``rank_by_scope``'s order and partition, which the rule keeps."""
+    """``rank_by_scope``'s order and partition, kept by the rule without a scope."""
 
     ONE, TWO, THREE = "/q/one.ivy", "/q/two.ivy", "/q/three.ivy"
 
@@ -216,10 +217,13 @@ class TestTheLayerPartitionStays:
 
 
 class TestLookupWithCursorLine:
+    FILE_SCOPE = FileScope(HERE, SCOPE)
+
     def _indexer(self, found, rows):
+        """An indexer whose lookup gives *found* and whose file HERE holds *rows*."""
         indexer = MagicMock(spec=["lookup_symbol", "get_symbols"])
         indexer.lookup_symbol.return_value = found
-        indexer.get_symbols.return_value = rows
+        indexer.get_symbols.side_effect = lambda path: rows if path == HERE else []
         return indexer
 
     def test_adds_a_nested_declaration_a_top_level_namesake_hides(self):
@@ -228,7 +232,9 @@ class TestLookupWithCursorLine:
         found = [SymbolLocation(symbol=top, filepath=FAR, range=top.range)]
         rows = [_row(HERE, 7, "object", name="err", children=[nested])]
 
-        results = lookup_with_cursor_line(self._indexer(found, rows), "handle", HERE, 9)
+        results = lookup_in_file_scope(
+            self._indexer(found, rows), "handle", HERE, 9, self.FILE_SCOPE
+        )
 
         assert [(r.symbol, r.filepath, r.range) for r in results] == [
             (top, FAR, top.range),
@@ -242,7 +248,9 @@ class TestLookupWithCursorLine:
             _row(HERE, 9, name="other"),
         ]
 
-        results = lookup_with_cursor_line(self._indexer([], rows), "handle", HERE, 9)
+        results = lookup_in_file_scope(
+            self._indexer([], rows), "handle", HERE, 9, self.FILE_SCOPE
+        )
 
         assert results == []
 
@@ -250,14 +258,18 @@ class TestLookupWithCursorLine:
         nested = _row(HERE, 9, name="handle")
         found = [SymbolLocation(symbol=nested, filepath=HERE, range=nested.range)]
 
-        results = lookup_with_cursor_line(
-            self._indexer(found, [nested]), "handle", HERE, 9
+        results = lookup_in_file_scope(
+            self._indexer(found, [nested]), "handle", HERE, 9, self.FILE_SCOPE
         )
 
         assert [r.symbol for r in results] == [nested]
 
     def test_an_indexer_without_file_rows_adds_none(self):
+        top = _row(FAR, 2, name="handle")
+        found = SymbolLocation(symbol=top, filepath=FAR, range=top.range)
         indexer = MagicMock(spec=["lookup_symbol"])
-        indexer.lookup_symbol.return_value = ["found"]
+        indexer.lookup_symbol.return_value = [found]
 
-        assert lookup_with_cursor_line(indexer, "handle", HERE, 9) == ["found"]
+        assert lookup_in_file_scope(indexer, "handle", HERE, 9, self.FILE_SCOPE) == [
+            found
+        ]

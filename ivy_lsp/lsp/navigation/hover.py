@@ -23,9 +23,11 @@ from ivy_lsp.core.semantic.node_filters import nodes_of_type
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import word_at_position
+from ivy_lsp.infra.utils.scope_ranking import FileScope, rank_label_rows
 from ivy_lsp.infra.utils.symbol_resolver import (
     ensure_deep_parsed,
-    lookup_with_cursor_line,
+    is_reserved,
+    lookup_in_file_scope,
 )
 
 if TYPE_CHECKING:
@@ -55,6 +57,9 @@ _KIND_TO_KEYWORD = {
 
 # The sort Ivy's parser writes after a relation's parameters (``(X:t) : bool``).
 _RELATION_SORT_RE = re.compile(r"\s*:\s*bool$")
+
+#: The line a hover shows when its declaration lies outside the file scope.
+OUTSIDE_FILE_SCOPE = "*Outside this file's scope*"
 
 
 def _relative_path(filepath: str) -> str:
@@ -188,8 +193,16 @@ def _signature(symbol: IvySymbol) -> str:
     return f"{keyword} {symbol.name}"
 
 
-def format_hover_content(symbol: Optional[IvySymbol]) -> Optional[str]:
-    """Format an IvySymbol as a Markdown hover string."""
+def format_hover_content(
+    symbol: Optional[IvySymbol], outside_scope: bool = False
+) -> Optional[str]:
+    """Format an IvySymbol as a Markdown hover string.
+
+    Args:
+        symbol: The declaration to show; None gives None.
+        outside_scope: Whether to say, after where it is defined, that it lies
+            outside the hovered file's scope.
+    """
     if symbol is None:
         return None
 
@@ -202,6 +215,8 @@ def format_hover_content(symbol: Optional[IvySymbol]) -> Optional[str]:
             lines.append(f"\n*Defined in: {rel_path}:{line_num}*")
         else:
             lines.append(f"\n*Defined in: {rel_path}*")
+    if outside_scope:
+        lines.append(OUTSIDE_FILE_SCOPE)
 
     # Show children count for container symbols (objects, modules)
     if symbol.children:
@@ -270,36 +285,53 @@ def _hover_from_semantic_model(
     filepath: str,
     position: lsp.Position,
     semantic_model,
+    scope: FileScope,
+    outside: bool = False,
 ) -> Optional[lsp.Hover]:
-    """Build hover info from the SemanticModel when the indexer has no cache hit.
+    """Build hover info from the SemanticModel's nodes of *word*.
 
-    Queries SymbolNode entries by name and synthesizes a hover response with
-    the first one's signature and the RFC requirement of an annotation on the
-    cursor's line. After a symbol's signature it shows one type of the
-    symbol's name: the instance's own type (``<qualified name>.<name>``) when
-    the model holds it, else the first in the name index.
+    Without *outside*, only nodes in the file scope answer, the nearest first
+    (a dotted word falls back to its last part, kept in the file scope). With
+    it, only the full name's nodes outside the file scope in a related layer
+    answer, and the hover says so. It shows the first symbol node's signature
+    and the RFC requirement of an annotation on the cursor's line; after a
+    symbol's signature, one type of the symbol's name: the instance's own type
+    (``<qualified name>.<name>``) when the model holds it, else the first
+    in the file scope.
     """
     if semantic_model is None:
         return None
 
     from ivy_lsp.core.semantic.nodes import SymbolNode, TypeNode
 
+    def keep(node) -> bool:
+        path = getattr(node, "file", None) or ""
+        if outside:
+            return not scope.contains(path) and scope.related(path)
+        return scope.contains(path)
+
+    def nearest(nodes: list) -> list:
+        return sorted(
+            (n for n in nodes if keep(n)),
+            key=lambda n: (scope.score(n.file), scope.normalize(n.file), n.line),
+        )
+
     # Search entries matching the word via O(1) name index
     all_matches = semantic_model.get_nodes_by_name(word)
-    matches = nodes_of_type(all_matches, SymbolNode)
-    type_matches = nodes_of_type(all_matches, TypeNode)
+    matches = nearest(nodes_of_type(all_matches, SymbolNode))
+    type_matches = nearest(nodes_of_type(all_matches, TypeNode))
 
-    if not matches and not type_matches and "." in word:
+    if not matches and not type_matches and "." in word and not outside:
         last = get_last_component(word)
         all_by_last = semantic_model.get_nodes_by_name(last)
-        by_last = nodes_of_type(all_by_last, SymbolNode)
+        by_last = nearest(nodes_of_type(all_by_last, SymbolNode))
         suffix = [sn for sn in by_last if sn.qualified_name.endswith(word)]
         matches = suffix if suffix else by_last
         if not type_matches:
             type_matches = [
                 n
-                for n in all_by_last
-                if isinstance(n, TypeNode) and n.qualified_name.endswith(word)
+                for n in nearest(nodes_of_type(all_by_last, TypeNode))
+                if n.qualified_name.endswith(word)
             ]
 
     if not matches and not type_matches:
@@ -330,16 +362,21 @@ def _hover_from_semantic_model(
         if sn.file:
             rel = _relative_path(sn.file)
             parts.append(f"\n*Defined in: {rel}:{sn.line}*")
+        if outside:
+            parts.append(OUTSIDE_FILE_SCOPE)
         # An instance shares its name with the type its module declares as
         # ``this`` (``idx.idx`` for ``idx``): show that type after the symbol,
-        # else the first type of the name.
+        # else the first type of the name in the file scope.
         same_name_types = nodes_of_type(
             semantic_model.get_nodes_by_name(sn.name), TypeNode
         )
         own_qualified_name = f"{sn.qualified_name}.{sn.name}"
+        in_scope_types = [
+            t for t in same_name_types if scope.contains(getattr(t, "file", None) or "")
+        ]
         own_type = next(
             (t for t in same_name_types if t.qualified_name == own_qualified_name),
-            same_name_types[0] if same_name_types else None,
+            in_scope_types[0] if in_scope_types else None,
         )
         if own_type is not None:
             parts.append(f"```ivy\n{_type_signature(own_type)}\n```")
@@ -352,6 +389,8 @@ def _hover_from_semantic_model(
         if tn.file:
             rel = _relative_path(tn.file)
             parts.append(f"\n*Defined in: {rel}:{tn.line}*")
+        if outside:
+            parts.append(OUTSIDE_FILE_SCOPE)
 
     if not parts:
         return None
@@ -421,15 +460,19 @@ def get_hover_info(
 ) -> Optional[lsp.Hover]:
     """Look up the symbol at the cursor and return a formatted Hover.
 
-    The protocol's own declaration answers, else the semantic model's, else a
-    library declaration the word names.
+    It answers from the file scope first: the word's row when any row of the
+    word lies in the file scope; else a semantic-model node in the file scope;
+    else a library declaration the word names; else a row, then a node,
+    outside the file scope in a related layer, with a line saying so. A row or
+    node outside the file scope in an unrelated layer never answers, and a
+    reserved word takes none, but for a declaration on the cursor's line.
 
     Args:
         indexer: The workspace indexer to query.
         filepath: Absolute path of the file being edited.
         position: The cursor position (0-based line and character).
         source_lines: The source file split into lines.
-        semantic_model: Optional SemanticModel: the fallback's source, and the
+        semantic_model: Optional SemanticModel: a later step's source, and the
             RFC requirement of an annotation on the cursor's line.
         library: The library declarations to fall back to; None reads none.
 
@@ -443,34 +486,46 @@ def get_hover_info(
     if not word:
         return None
 
-    results = lookup_with_cursor_line(indexer, word, filepath, position.line)
-
-    if not results:
-        # Fallback: query the SemanticModel directly when the indexer
-        # hasn't cached this symbol (e.g., symbols from included files
-        # that were indexed but not yet cached by the indexer).
-        hover = _hover_from_semantic_model(word, filepath, position, semantic_model)
-        if hover is None and library is not None:
-            hover = _hover_from_library(word, filepath, library)
-        return hover
-
-    from ivy_lsp.infra.utils.scope_ranking import rank_label_rows
-
-    scope_files = set()
-    if hasattr(indexer, "get_scope_files_for_file"):
-        scope_files = indexer.get_scope_files_for_file(filepath)
-    resolver = getattr(indexer, "resolver", None)
+    scope = FileScope.of(indexer, filepath)
     # The declaration on the cursor's line first, then a declaration before a
-    # statement, the nearest by scope, the first by place.
-    results = rank_label_rows(
-        results,
+    # statement, the nearest by scope, the first by place; behind the wall.
+    rows = rank_label_rows(
+        lookup_in_file_scope(indexer, word, filepath, position.line, scope),
         filepath,
-        scope_files,
-        resolver=resolver,
+        scope.scope_files,
+        resolver=scope.resolver,
         cursor=(filepath, position.line),
+        scope=scope,
     )
-    sym = results[0].symbol
-    content = format_hover_content(sym)
+    if any(scope.contains(r.filepath) for r in rows):
+        return _row_hover(rows[0], filepath, position, indexer, semantic_model)
+    if is_reserved(word):
+        return None
+
+    hover = _hover_from_semantic_model(word, filepath, position, semantic_model, scope)
+    if hover is None and library is not None:
+        hover = _hover_from_library(word, filepath, library)
+    if hover is None and rows:
+        hover = _row_hover(
+            rows[0], filepath, position, indexer, semantic_model, outside_scope=True
+        )
+    if hover is None:
+        hover = _hover_from_semantic_model(
+            word, filepath, position, semantic_model, scope, outside=True
+        )
+    return hover
+
+
+def _row_hover(
+    row,
+    filepath: str,
+    position: lsp.Position,
+    indexer,
+    semantic_model,
+    outside_scope: bool = False,
+) -> Optional[lsp.Hover]:
+    """Build one row's hover, with the cursor line's RFC requirement and mirrors."""
+    content = format_hover_content(row.symbol, outside_scope=outside_scope)
     if content is None:
         return None
 

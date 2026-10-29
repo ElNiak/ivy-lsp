@@ -104,7 +104,7 @@ class TestGetHoverInfoWithModel:
         result = get_hover_info(
             indexer,
             "test.ivy",
-            lsp.Position(5, 5),
+            lsp.Position(5, 8),  # on `foo`; `action` is a reserved word
             ["", "", "", "", "", "action foo = {}"],
             semantic_model=model,
         )

@@ -308,7 +308,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
             ("ivy_lsp.lsp.lsp_log_handler", "_lock"),
             ("ivy_lsp.lsp.navigation.definition", "_DECL_RE"),
             ("ivy_lsp.lsp.navigation.definition", "_INCLUDE_RE"),
-            ("ivy_lsp.lsp.navigation.definition", "_rank_by_scope"),
             ("ivy_lsp.lsp.navigation.hover", "_enrich_with_semantic_model"),
             ("ivy_lsp.lsp.server", "_analysis_pipeline"),
             ("ivy_lsp.lsp.server", "_bulk_analysis_cancel"),

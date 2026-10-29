@@ -323,6 +323,11 @@ class WorkspaceIndexer(DeepIndexMixin, ScopeManagerMixin):
         return self._resolver
 
     @property
+    def workspace_root(self) -> str:
+        """The absolute workspace root a relative path is read against."""
+        return self._workspace_root
+
+    @property
     def mirror_registry(self) -> MirrorRegistry:
         """Registry of NCT mirrors computed from test scopes."""
         return self._mirror_registry

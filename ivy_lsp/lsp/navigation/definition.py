@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Union
 
 from lsprotocol import types as lsp
 
@@ -14,9 +14,11 @@ from ivy_lsp.core.patterns import NAVIGABLE_DECL_KW
 from ivy_lsp.infra.utils import uri_to_path
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import make_range, word_at_position
+from ivy_lsp.infra.utils.scope_ranking import FileScope, jump_list, rank_label_rows
 from ivy_lsp.infra.utils.symbol_resolver import (
     ensure_deep_parsed,
-    lookup_with_dotted_fallback,
+    is_reserved,
+    lookup_in_file_scope,
 )
 
 if TYPE_CHECKING:
@@ -43,21 +45,20 @@ def goto_definition(
     then queries the *indexer* for matching symbol definitions across the
     workspace.
 
-    If the word is a dotted name (e.g. ``frame.ack``) and no results are
-    found for the full qualified name, falls back to looking up just the
-    last component (``ack``).
-
-    The protocol's own declarations come first, ranked by scope; the library
-    declarations the word names follow, one per distinct ``file:line``.
+    The locations come from the first step of ``jump_rows`` that answers:
+    the word's rows in the file scope; the semantic model's nodes in the file
+    scope; the library declarations the word names; the word's rows outside
+    the file scope in a related layer. A dotted name (``frame.ack``) falls
+    back to its shorter suffixes only while they find a row in the file scope.
 
     Args:
         indexer: A :class:`WorkspaceIndexer` instance to query.
         filepath: Absolute path to the file being edited.
         position: The cursor position (0-based line and character).
         source_lines: The source file split into lines.
-        semantic_model: Optional SemanticModel for fallback lookups.
-        library: The library declarations to resolve into after the
-            protocol's own; None reads none.
+        semantic_model: Optional SemanticModel, a later step's source.
+        library: The library declarations to resolve into when the
+            protocol's own do not answer; None reads none.
 
     Returns:
         A single :class:`lsp.Location` when exactly one definition is found,
@@ -90,21 +91,16 @@ def goto_definition(
     if not word:
         return None
 
-    results = lookup_with_dotted_fallback(indexer, word)
-
-    if not results and semantic_model is not None:
-        results = _lookup_via_semantic_model(word, semantic_model)
-
-    # Rank results by scope relevance: files in the same endpoint mirror
-    # scope as the requesting file rank first.
-    if len(results) > 1 and hasattr(indexer, "get_scope_files_for_file"):
-        scope_files = indexer.get_scope_files_for_file(filepath)
-        resolver = getattr(indexer, "resolver", None)
-        results = _rank_by_scope(results, filepath, scope_files, resolver=resolver)
-
-    if library is not None:
-        listed = [(sl.filepath, sl.range[0]) for sl in results]
-        results = list(results) + library.find(word, filepath, listed)
+    scope = FileScope.of(indexer, filepath)
+    results = jump_rows(
+        indexer,
+        word,
+        filepath,
+        position.line,
+        scope,
+        semantic_model=semantic_model,
+        library=library,
+    )
 
     if not results:
         # H6: If cursor is on a declaration keyword, return self-location
@@ -134,16 +130,66 @@ def goto_definition(
     return locations
 
 
-def _rank_by_scope(
-    results: list, current_filepath: str, scope_files: set, resolver=None
+def jump_rows(
+    indexer,
+    word: str,
+    filepath: str,
+    line: int,
+    scope: FileScope,
+    semantic_model: Any = None,
+    library: Optional["LibraryLookup"] = None,
+    keep: Optional[Callable[[Any], bool]] = None,
 ) -> list:
-    """Rank definition results by scope relevance.
+    """Return the rows a jump to *word* lists, from the first step that answers.
 
-    Delegates to the shared :func:`ivy_lsp.infra.utils.scope_ranking.rank_by_scope`.
+    The steps: the word's rows in the file scope (or, when those are all
+    statement rows and a related declaration outside it outranks them, those
+    declarations: ``jump_list``); the semantic model's nodes in the file scope;
+    the library declarations the word names; the word's rows outside the file
+    scope in a related layer. A row outside the file scope is never listed
+    beside one inside it, and a reserved word answers only by a declaration on
+    the cursor's line.
+
+    Args:
+        indexer: The workspace indexer to query.
+        word: The word under the cursor.
+        filepath: The cursor's file.
+        line: The cursor's 0-based line.
+        scope: The request's file scope.
+        semantic_model: Optional SemanticModel, the second step's source.
+        library: The library declarations, the third step's source; None
+            reads none.
+        keep: Which of the indexer's rows may answer; None keeps every row.
+
+    Returns:
+        The rows, best first, each with ``filepath`` and ``range``; empty when
+        no step answers.
     """
-    from ivy_lsp.infra.utils.scope_ranking import rank_by_scope
-
-    return rank_by_scope(results, current_filepath, scope_files, resolver=resolver)
+    rows = lookup_in_file_scope(indexer, word, filepath, line, scope)
+    if keep is not None:
+        rows = [r for r in rows if keep(r)]
+    ranked = rank_label_rows(
+        rows,
+        filepath,
+        scope.scope_files,
+        resolver=scope.resolver,
+        cursor=(filepath, line),
+        scope=scope,
+    )
+    listed = jump_list(ranked, scope)
+    if listed:
+        return listed
+    if is_reserved(word):
+        return []
+    if semantic_model is not None:
+        nodes = _lookup_via_semantic_model(word, semantic_model, scope)
+        if nodes:
+            return nodes
+    if library is not None:
+        found = library.find(word, filepath)
+        if found:
+            return found
+    return ranked
 
 
 class _SemanticSymbolLoc:
@@ -156,36 +202,39 @@ class _SemanticSymbolLoc:
         self.range = (line - 1, 0, line - 1, 0)
 
 
-def _lookup_via_semantic_model(word: str, semantic_model: Any) -> list:
-    """Query the SemanticModel for symbol locations using O(1) name index.
+def _lookup_via_semantic_model(
+    word: str, semantic_model: Any, scope: FileScope
+) -> list:
+    """Return the SemanticModel's locations of *word* in the file scope.
 
-    Each file and line is listed once, in the name index's order: an instance and
-    its own type, or two members of one module instance, share a line.
+    It reads the model's O(1) name index; a dotted word whose name finds none
+    falls back to its last part's nodes whose qualified name is the word. Each
+    file and line is listed once, as an absolute path, in the name index's
+    order: an instance and its own type, or two members of one module
+    instance, share a line.
     """
     try:
         results = []
         seen = set()
+
+        def add(node) -> None:
+            path = getattr(node, "file", None)
+            node_line = getattr(node, "line", None)
+            if not path or not node_line or not scope.contains(path):
+                return
+            key = (scope.normalize(path), node_line)
+            if key not in seen:
+                seen.add(key)
+                results.append(_SemanticSymbolLoc(*key))
+
         for node in semantic_model.get_nodes_by_name(word):
-            if (
-                getattr(node, "file", None)
-                and getattr(node, "line", None)
-                and (node.file, node.line) not in seen
-            ):
-                seen.add((node.file, node.line))
-                results.append(_SemanticSymbolLoc(node.file, node.line))
+            add(node)
         if not results and "." in word:
             # Fallback: qualified name — try last segment
             last = get_last_component(word)
             for node in semantic_model.get_nodes_by_name(last):
-                qn = getattr(node, "qualified_name", None)
-                if (
-                    qn == word
-                    and node.file
-                    and node.line
-                    and (node.file, node.line) not in seen
-                ):
-                    seen.add((node.file, node.line))
-                    results.append(_SemanticSymbolLoc(node.file, node.line))
+                if getattr(node, "qualified_name", None) == word:
+                    add(node)
         return results
     except Exception:
         logger.debug("semantic model lookup failed", exc_info=True)

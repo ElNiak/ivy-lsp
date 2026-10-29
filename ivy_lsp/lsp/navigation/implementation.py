@@ -3,8 +3,9 @@
 In Ivy, ``before`` and ``after`` monitors are the closest analogue to
 "implementations" of an action.  This handler:
 
-* Cursor on an **action declaration** → returns locations of all
-  ``before``/``after`` blocks for that action across the workspace.
+* Cursor on an **action declaration** → returns locations of the
+  ``before``/``after`` blocks for that action in the file scope, else those of
+  related layers.
 * Cursor on a **before/after block** → returns the action declaration
   (reverse direction).
 * Fallback: delegates to ``goto_definition``.
@@ -13,18 +14,21 @@ In Ivy, ``before`` and ``after`` monitors are the closest analogue to
 from __future__ import annotations
 
 import logging
-from typing import List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Union
 
 from lsprotocol import types as lsp
 
 from ivy_lsp.core.patterns import MONITOR_RE
 from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import word_at_position
-from ivy_lsp.infra.utils.symbol_resolver import lookup_with_dotted_fallback
+from ivy_lsp.infra.utils.scope_ranking import FileScope
 from ivy_lsp.lsp.navigation._handler import (
     scoped_lookup_to_location,
     symbol_to_location,
 )
+
+if TYPE_CHECKING:
+    from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
 logger = logging.getLogger(__name__)
 
@@ -39,11 +43,22 @@ def goto_implementation(
     filepath: str,
     position: lsp.Position,
     source_lines: List[str],
+    semantic_model: Any = None,
+    library: Optional["LibraryLookup"] = None,
 ) -> Optional[Union[lsp.Location, List[lsp.Location]]]:
     """Find implementations of the symbol at cursor.
 
     For actions: find ``before``/``after`` monitor blocks.
     For monitors: find the action declaration (reverse lookup).
+
+    Args:
+        indexer: The workspace indexer to query.
+        filepath: Absolute path to the file being edited.
+        position: The cursor position (0-based line and character).
+        source_lines: The source file split into lines.
+        semantic_model: Optional SemanticModel, for the declaration steps.
+        library: The library declarations, for the declaration steps; None
+            reads none.
     """
     word = word_at_position(source_lines, position)
     if not word:
@@ -56,81 +71,102 @@ def goto_implementation(
         if MONITOR_RE.match(line_text):
             on_monitor = True
 
+    scope = FileScope.of(indexer, filepath)
     if on_monitor:
         # Reverse: cursor is on ``before foo`` → find action ``foo`` declaration.
-        return _find_action_declaration(indexer, word, filepath=filepath)
+        return _find_action_declaration(
+            indexer, word, filepath, position.line, scope, semantic_model, library
+        )
     else:
         # Forward: cursor is on ``action foo`` → find before/after blocks.
-        monitors = _find_monitors_for_action(indexer, word)
+        monitors = _find_monitors_for_action(indexer, word, scope)
         if monitors:
             return monitors if len(monitors) != 1 else monitors[0]
         # Fallback: delegate to goto_definition.
         from ivy_lsp.lsp.navigation.definition import goto_definition as _goto_def
 
-        return _goto_def(indexer, filepath, position, source_lines)
+        return _goto_def(
+            indexer,
+            filepath,
+            position,
+            source_lines,
+            semantic_model=semantic_model,
+            library=library,
+        )
+
+
+def _is_monitor_detail(detail: Optional[str]) -> bool:
+    """Whether a symbol's detail is a ``before``/``after``/``around`` block's."""
+    detail_lower = (detail or "").strip().lower()
+    return (
+        detail_lower.startswith("before ")
+        or detail_lower.startswith("after ")
+        or detail_lower.startswith("around ")
+    )
 
 
 def _find_monitors_for_action(
     indexer,
     action_name: str,
+    scope: FileScope,
 ) -> List[lsp.Location]:
-    """Scan all workspace symbols for before/after blocks matching *action_name*."""
-    locations: List[lsp.Location] = []
+    """Return the before/after blocks of *action_name*, from the file scope first.
+
+    The blocks in the file scope if any; else those outside it in a related
+    layer; never an unrelated layer's. Ordered by file, then line.
+    """
+    found = []
     last_component = get_last_component(action_name)
 
     for sym in indexer.lookup_all_symbols():
-        detail = (sym.detail or "").strip()
-        detail_lower = detail.lower()
-
         # The fallback scanner produces symbols like:
         #   name="connect", detail="before connect(src:cid, dst:cid)", kind=Function
-        if not (
-            detail_lower.startswith("before ")
-            or detail_lower.startswith("after ")
-            or detail_lower.startswith("around ")
-        ):
+        if not _is_monitor_detail(sym.detail):
             continue
 
         # Check if this monitor targets the action we're looking for.
         # The symbol name is the dotted path after before/after (e.g. "connect" or "foo.step").
         if sym.name == action_name or sym.name == last_component:
-            locations.append(symbol_to_location(sym))
+            found.append(sym)
 
-    return locations
+    chosen = [s for s in found if scope.contains(s.file_path or "")]
+    if not chosen:
+        chosen = [s for s in found if scope.related(s.file_path or "")]
+    chosen.sort(key=lambda s: (scope.normalize(s.file_path or ""), s.range[0]))
+    return [symbol_to_location(s) for s in chosen]
 
 
 def _find_action_declaration(
     indexer,
     action_name: str,
-    filepath: Optional[str] = None,
+    filepath: str,
+    line: int,
+    scope: FileScope,
+    semantic_model: Any = None,
+    library: Optional["LibraryLookup"] = None,
 ) -> Optional[Union[lsp.Location, List[lsp.Location]]]:
-    """Find the declaration of an action by name (excluding monitors)."""
-    results = lookup_with_dotted_fallback(indexer, action_name)
+    """Find the declaration of an action by name (excluding monitors).
 
-    # Filter out before/after symbols — we want the declaration only.
-    filtered = []
-    for sl in results:
-        detail = (sl.symbol.detail or "").strip().lower()
-        if (
-            detail.startswith("before ")
-            or detail.startswith("after ")
-            or detail.startswith("around ")
-        ):
-            continue
-        filtered.append(sl)
+    The rows come from ``jump_rows``' first answering step, the monitors left
+    out.
+    """
+    # Deferred, as the fallback's goto_definition import above is.
+    from ivy_lsp.lsp.navigation.definition import jump_rows
 
-    if not filtered:
+    rows = jump_rows(
+        indexer,
+        action_name,
+        filepath,
+        line,
+        scope,
+        semantic_model=semantic_model,
+        library=library,
+        keep=lambda sl: not _is_monitor_detail(sl.symbol.detail),
+    )
+    if not rows:
         return None
 
-    # Rank by scope + layer awareness when multiple results
-    if filepath and len(filtered) > 1 and hasattr(indexer, "get_scope_files_for_file"):
-        from ivy_lsp.infra.utils.scope_ranking import rank_by_scope
-
-        scope_files = indexer.get_scope_files_for_file(filepath)
-        resolver = getattr(indexer, "resolver", None)
-        filtered = rank_by_scope(filtered, filepath, scope_files, resolver=resolver)
-
-    locations = [scoped_lookup_to_location(sl) for sl in filtered]
+    locations = [scoped_lookup_to_location(sl) for sl in rows]
 
     if len(locations) == 1:
         return locations[0]
@@ -140,6 +176,7 @@ def _find_action_declaration(
 def register(server) -> None:
     """Register the ``textDocument/implementation`` feature handler."""
     from ivy_lsp.lsp.navigation._handler import run_navigation_handler
+    from ivy_lsp.lsp.navigation.library_lookup import LibraryLookup
 
     @server.feature(lsp.TEXT_DOCUMENT_IMPLEMENTATION)
     async def implementation(
@@ -154,6 +191,8 @@ def register(server) -> None:
                 ctx.filepath,
                 ctx.position,
                 ctx.lines,
+                semantic_model=ctx.model,
+                library=LibraryLookup.of_server(ctx.server),
             ),
             track_active_uri=True,
             trace_method="textDocument/implementation",

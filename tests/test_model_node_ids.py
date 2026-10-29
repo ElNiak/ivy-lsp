@@ -269,12 +269,16 @@ class TestAReplacedNode:
 # -- Hover --------------------------------------------------------------------
 
 
-def _fallback_hover(body, word, line, model=None):
-    """The hover the model answers when no row of the indexer's does."""
+def _fallback_hover(body, word, line, model=None, scope=()):
+    """The hover the model answers when no row of the indexer's does.
+
+    *scope* is the files besides FILENAME in its file scope.
+    """
     path = os.path.abspath(FILENAME)
     model = _model(body, path, model)
     indexer = MagicMock()
     indexer.lookup_symbol.return_value = []
+    indexer.get_scope_files_for_file.return_value = set(scope)
     source_lines = (HEAD + body).splitlines()
     column = source_lines[line].index(word)
     hover = get_hover_info(
@@ -301,8 +305,8 @@ class TestHoverShowsTheInstancesOwnType:
         value = _fallback_hover(INSTANCE_OF_SEQ, "idx", 5)
         assert value.count("*Defined in:") == 1
 
-    def test_another_files_type_of_the_name_shows_its_own_place(self):
-        """With no own type, the first type of the name follows, with its place."""
+    @staticmethod
+    def _other_clients():
         model = SemanticModel()
         model.add_node(
             TypeNode(
@@ -313,12 +317,30 @@ class TestHoverShowsTheInstancesOwnType:
                 line=3,
             )
         )
-        value = _fallback_hover("individual clients : t\n", "clients", 2, model)
+        return model
+
+    def test_another_files_type_of_the_name_shows_its_own_place(self):
+        """With no own type, the first type of the name in the file scope follows."""
+        value = _fallback_hover(
+            "individual clients : t\n",
+            "clients",
+            2,
+            self._other_clients(),
+            scope=("/elsewhere.ivy",),
+        )
         symbol = value.index("individual clients : t\n")
         other_type = value.index("type other.clients\n")
         other_place = value.index("*Defined in: elsewhere.ivy:3*")
         assert symbol < other_type < other_place
         assert value.count("*Defined in:") == 2
+
+    def test_a_type_of_the_name_outside_the_file_scope_is_not_shown(self):
+        """One rule for every step: no type outside the file scope (392)."""
+        value = _fallback_hover(
+            "individual clients : t\n", "clients", 2, self._other_clients()
+        )
+        assert "type other.clients" not in value
+        assert value.count("*Defined in:") == 1
 
     def test_the_own_type_before_another_type_of_its_name(self):
         model = SemanticModel()
@@ -346,10 +368,16 @@ class TestHoverShowsTheInstancesOwnType:
 
 
 class _NoRows:
-    """An indexer with no row for any word, so definition asks the model."""
+    """An indexer with no row for any word, so definition asks the model.
+
+    The model's nodes lie in /ws/a.ivy, in /ws/b.ivy's file scope.
+    """
 
     def lookup_symbol(self, word):
         return []
+
+    def get_scope_files_for_file(self, filepath):
+        return {"/ws/a.ivy", "/ws/b.ivy"}
 
 
 def _definition(model, word, line_text):

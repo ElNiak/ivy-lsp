@@ -431,7 +431,9 @@ def test_definition_answers_one_location_per_library_line(built):
     ]
 
 
-def test_definition_lists_the_protocols_own_before_the_library(owned):
+def test_definition_lists_the_library_when_the_protocols_own_is_out_of_scope(owned):
+    # p_use_a.ivy includes p_types and so collections, never p_own.ivy: the
+    # library's append is in its file scope, P's own is not (engine-landing 392).
     filepath, position, lines = _ask(owned)
 
     result = goto_definition(
@@ -443,9 +445,22 @@ def test_definition_lists_the_protocols_own_before_the_library(owned):
     )
 
     assert [_where(loc) for loc in _as_list(result)] == [
-        ("p_own.ivy", 2),
         ("collections.ivy", _APPEND_LINE),
     ]
+
+
+def test_definition_lists_the_protocols_own_in_scope_without_the_library(owned):
+    _, position, lines = _ask(owned)
+
+    result = goto_definition(
+        _stored_indexer(owned),
+        str(_p_dir(owned) / "p_own.ivy"),
+        position,
+        lines,
+        library=LibraryLookup(_context(owned)),
+    )
+
+    assert [_where(loc) for loc in _as_list(result)] == [("p_own.ivy", 2)]
 
 
 def test_a_live_start_reads_library_declarations_from_the_loaded_stored_index(
@@ -481,12 +496,28 @@ def test_hover_reads_a_library_declaration_when_the_protocol_has_none(built):
     assert "collections.ivy" in hover.contents.value
 
 
-def test_hover_reads_the_protocols_own_declaration_first(owned):
+def test_hover_reads_the_library_when_the_protocols_own_is_out_of_scope(owned):
     filepath, position, lines = _ask(owned)
 
     hover = get_hover_info(
         _stored_indexer(owned),
         filepath,
+        position,
+        lines,
+        library=LibraryLookup(_context(owned)),
+    )
+
+    assert hover is not None
+    assert "collections.ivy" in hover.contents.value
+    assert "p_own.ivy" not in hover.contents.value
+
+
+def test_hover_reads_the_protocols_own_declaration_in_scope_first(owned):
+    _, position, lines = _ask(owned)
+
+    hover = get_hover_info(
+        _stored_indexer(owned),
+        str(_p_dir(owned) / "p_own.ivy"),
         position,
         lines,
         library=LibraryLookup(_context(owned)),

@@ -60,9 +60,10 @@ class TestGoToDefinitionSimple:
         assert isinstance(loc, lsp.Location)
 
     def test_goto_def_dotted_name_fallback(self):
-        """Dotted name lookup fails, falls back to last component."""
+        """Dotted name lookup fails, falls back to last component in the file scope."""
         result = _FakeSymbolResult("/a/conn.ivy", 5, 0, 5, 4)
         indexer = _make_indexer()
+        indexer.get_scope_files_for_file.return_value = {"/a/conn.ivy"}
         # First call with "quic_stack.send" returns empty, second with "send" returns
         # result
         indexer.lookup_symbol.side_effect = [[], [result]]
