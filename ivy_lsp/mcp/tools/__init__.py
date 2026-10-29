@@ -2219,8 +2219,12 @@ class _DedentedToolRegistrar:
     This proxy is handed to every ``register_*`` function in *mcp*'s place.
     Its ``.tool()`` computes ``inspect.cleandoc(fn.__doc__ or "")`` and
     passes that as ``description``, unless the caller already passed one
-    explicitly. Every other attribute forwards to the wrapped app
-    unchanged, so every handler stays spelled ``@mcp.tool(...)``.
+    explicitly. It also passes ``structured_output=False`` unless the caller
+    set it: a stdio reply carries no ``structuredContent``, and FastMCP would
+    reject every reply of a tool that declares an output schema, as it did
+    ``ivy_iut_test``'s ``dict[str, Any]`` (engine-landing 395). Every other
+    attribute forwards to the wrapped app unchanged, so every handler stays
+    spelled ``@mcp.tool(...)``.
     """
 
     def __init__(self, mcp: Any) -> None:
@@ -2237,7 +2241,8 @@ class _DedentedToolRegistrar:
         Args:
             *args: Forwarded to the wrapped app's ``.tool()``.
             **kwargs: Forwarded to the wrapped app's ``.tool()``. If
-                ``description`` is already present, it is left as given.
+                ``description`` or ``structured_output`` is already present,
+                it is left as given.
 
         Returns:
             A decorator that registers the handler on the wrapped app.
@@ -2246,6 +2251,10 @@ class _DedentedToolRegistrar:
         def decorator(fn: Any) -> Any:
             if "description" not in kwargs:
                 kwargs["description"] = inspect.cleandoc(fn.__doc__ or "")
+            # A stdio reply carries no structuredContent (154), so no
+            # tool may declare an output schema FastMCP would check it
+            # against.
+            kwargs.setdefault("structured_output", False)
             return self._mcp.tool(*args, **kwargs)(fn)
 
         return decorator
