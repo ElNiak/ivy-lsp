@@ -16,6 +16,24 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- `ivy_compile` and the Language Server's `ivy/compile` stage a `target=test` compile's layer through
+  one step, library staging (`core/library_staging.py`), and it changes four ways. A layer stages the
+  union of its include paths minus the marker's `exclude_paths`, no longer their common ancestor:
+  panther_ivy's `scaffolds` layer staged all of `protocol-testing/` (416 files, 127 of them
+  overwritten by a namesake) and now stages 10; apt 222 now 192. A file in none of the layers or
+  include paths its marker declares stages nothing, with a `staging_warnings` line naming the marker,
+  and compiles against Ivy's standard library alone; it staged the bare workspace root, which is how
+  `test/`'s 290 files reached Ivy's include folder and stayed. A name that would replace a file with
+  different bytes, another file of the same staging or one already in the include folder, refuses
+  the compile naming both paths; identical bytes are staged once, an identical file already there is
+  used and never removed, and each copy is created exclusively, so staging never overwrites or
+  deletes a file it did not create. A refusal or an OS error while copying removes every file the run
+  copied, and the compiler never runs: `ivy_compile`'s result carries `staging_failed` (the cause and
+  the paths) and reads the new ERROR `staging_failed` (next action `fix_environment`, never cached),
+  where the raise read ERROR `internal_error`; the Language Server's compile returns a failed run with
+  the cause in `error_summary` and never raises. Both callers log a staged file that will not be
+  removed. `WorkspaceConfig` gains `marker_path`, the marker it was read from. The `_test`/`_tests`
+  filter is unchanged, and `CONTRACT_VERSION` stays 1.0.0. The glossary defines **Library staging**.
 - A Language Server gives every covered file Tier 1 beside each deep-index run, so its coverage readings
   leave the analysis window within moments of a start. A start, once its analysis pipeline exists (the
   end of `_setup_analysis_pipeline`; never at the deep index's start, which comes first), and an editor
