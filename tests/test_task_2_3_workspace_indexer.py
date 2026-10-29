@@ -139,6 +139,31 @@ class TestGetSymbolsInScope:
         assert "a_t" in names
         assert "b_t" not in names
 
+    def test_walks_the_scope_files_in_sorted_order(self, tmp_path):
+        """Every process meets a scope's rows in one order (engine-landing 388).
+
+        A set's iteration order cannot be forced, so the scope comes as a list
+        in an unsorted order; the second call reads the cached walk.
+        """
+        from ivy_lsp.core.indexer.include_resolver import IncludeResolver
+        from ivy_lsp.core.indexer.workspace_indexer import WorkspaceIndexer
+        from ivy_lsp.core.parsing.parser_session import IvyParserWrapper
+
+        for name in ("a", "b", "c"):
+            (tmp_path / f"{name}.ivy").write_text(f"#lang ivy1.7\ntype {name}_t\n")
+        parser = IvyParserWrapper()
+        resolver = IncludeResolver(str(tmp_path))
+        indexer = WorkspaceIndexer(str(tmp_path), parser, resolver)
+        indexer.index_workspace()
+        unsorted = [str(tmp_path / f"{name}.ivy") for name in ("c", "a", "b")]
+        indexer.get_scope_files_for_file = lambda path: list(unsorted)
+
+        first = indexer.get_symbols_in_scope(str(tmp_path / "a.ivy"))
+        again = indexer.get_symbols_in_scope(str(tmp_path / "a.ivy"))
+
+        assert [s.name for s in first] == ["a_t", "b_t", "c_t"]
+        assert [s.name for s in again] == ["a_t", "b_t", "c_t"]
+
 
 class TestWorkspaceIndexerQuicStack:
     def test_index_quic_stack(self):

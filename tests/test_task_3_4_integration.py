@@ -35,7 +35,9 @@ class TestPhase3Pipeline:
             {"a.ivy": "#lang ivy1.7\ntype cid\ntype pkt_num\n"},
         )
         lines = ["#lang ivy1.7", "type cid", "type pkt_num", ""]
-        items = get_completions(indexer, str(tmp_path / "a.ivy"), Position(3, 0), lines)
+        items = get_completions(
+            indexer, str(tmp_path / "a.ivy"), Position(3, 0), lines
+        ).items
         labels = [i.label for i in items]
         assert "cid" in labels
         assert "pkt_num" in labels
@@ -64,7 +66,9 @@ class TestPhase3Pipeline:
             "}",
             "bit.",
         ]
-        items = get_completions(indexer, str(tmp_path / "a.ivy"), Position(5, 4), lines)
+        items = get_completions(
+            indexer, str(tmp_path / "a.ivy"), Position(5, 4), lines
+        ).items
         labels = [i.label for i in items]
         assert len(labels) > 0
 
@@ -81,7 +85,7 @@ class TestPhase3Pipeline:
         lines = ["#lang ivy1.7", "include "]
         items = get_completions(
             indexer, str(tmp_path / "main.ivy"), Position(1, 8), lines
-        )
+        ).items
         labels = [i.label for i in items]
         assert "types" in labels
 
@@ -157,6 +161,6 @@ class TestFeatureInteraction:
         lines = source.split("\n") + [""]
         items = get_completions(
             indexer, str(tmp_path / "a.ivy"), Position(len(lines) - 1, 0), lines
-        )
+        ).items
         # Should have at least keywords
         assert len(items) > 0

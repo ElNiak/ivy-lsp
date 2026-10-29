@@ -25,7 +25,7 @@ from ivy_lsp.infra.utils.name_utils import get_last_component
 from ivy_lsp.infra.utils.position_utils import word_at_position
 from ivy_lsp.infra.utils.symbol_resolver import (
     ensure_deep_parsed,
-    lookup_with_dotted_fallback,
+    lookup_with_cursor_line,
 )
 
 if TYPE_CHECKING:
@@ -443,7 +443,7 @@ def get_hover_info(
     if not word:
         return None
 
-    results = lookup_with_dotted_fallback(indexer, word)
+    results = lookup_with_cursor_line(indexer, word, filepath, position.line)
 
     if not results:
         # Fallback: query the SemanticModel directly when the indexer
@@ -454,13 +454,21 @@ def get_hover_info(
             hover = _hover_from_library(word, filepath, library)
         return hover
 
-    from ivy_lsp.infra.utils.scope_ranking import rank_by_scope
+    from ivy_lsp.infra.utils.scope_ranking import rank_label_rows
 
     scope_files = set()
     if hasattr(indexer, "get_scope_files_for_file"):
         scope_files = indexer.get_scope_files_for_file(filepath)
     resolver = getattr(indexer, "resolver", None)
-    results = rank_by_scope(results, filepath, scope_files, resolver=resolver)
+    # The declaration on the cursor's line first, then a declaration before a
+    # statement, the nearest by scope, the first by place.
+    results = rank_label_rows(
+        results,
+        filepath,
+        scope_files,
+        resolver=resolver,
+        cursor=(filepath, position.line),
+    )
     sym = results[0].symbol
     content = format_hover_content(sym)
     if content is None:

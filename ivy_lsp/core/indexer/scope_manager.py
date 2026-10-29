@@ -656,7 +656,8 @@ class ScopeManagerMixin(_ScopeManagerBase):
         Uses the mirror-scope-aware algorithm:
         1. Find all endpoint mirror tests whose scope includes *filepath*.
         2. Union their include closures.
-        3. Return symbols from all files in the union.
+        3. Return symbols from all files in the union, file by file in sorted
+           path order, so every process walks them in the same order.
 
         Falls back to forward-only traversal for orphan files (not in any
         test scope).  Results are cached per filepath and invalidated when
@@ -672,7 +673,7 @@ class ScopeManagerMixin(_ScopeManagerBase):
         scope_files = self.get_scope_files_for_file(abs_path)
 
         symbols: List[IvySymbol] = []
-        for f in scope_files:
+        for f in sorted(scope_files):
             symbols.extend(self._symbol_table.symbols_in_file(f))
 
         # Cache the result

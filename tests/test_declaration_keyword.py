@@ -690,7 +690,7 @@ class _Indexer:
 def _completion_details(rows, line=""):
     """Each symbol item's detail, completing at the end of *line*."""
     position = lsp.Position(line=0, character=len(line))
-    items = get_completions(_Indexer(rows), FILENAME, position, [line])
+    items = get_completions(_Indexer(rows), FILENAME, position, [line]).items
     return {
         item.label: item.detail
         for item in items

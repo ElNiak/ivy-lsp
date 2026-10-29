@@ -598,7 +598,7 @@ class TestALookupByNameResolvesInTheAskersProtocol:
         position = lsp.Position(line=len(lines) - 1, character=len("before "))
         actions = {
             item.label
-            for item in get_completions(indexer, quic, position, lines, graph)
+            for item in get_completions(indexer, quic, position, lines, graph).items
         }
         variables = {
             item["label"]

@@ -62,6 +62,15 @@ DECL_KEYWORDS = frozenset(
     }
 )
 
+# The ``decl_keyword`` words of a statement row: a row that names a declaration
+# made elsewhere (``import X``, ``export X``, ``implement X``, ``before X``,
+# ``after X``, ``around X``). Every other row is a declaration row, one that
+# declares its own name (``export action`` and ``import action`` included). When
+# a label has both kinds of row, the declaration row is the one to show.
+STATEMENT_KEYWORDS = frozenset(
+    {"import", "export", "implement", "before", "after", "around"}
+)
+
 
 @dataclass
 class IvySymbol:

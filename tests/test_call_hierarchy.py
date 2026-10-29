@@ -367,3 +367,84 @@ class TestModelBasedOutgoingCalls:
         result = get_outgoing_calls(indexer, "process", filepath, model=model)
         # Should still find callees via regex fallback
         assert len(result) >= 1
+
+
+# Three blocks of one object, merged by Ivy: each ``handle`` is a nested row, at
+# lines 4, 9 and 14 (0-based), its name at character 15 (bgp_error_code.ivy's shape).
+MERGED_SOURCE = (
+    "#lang ivy1.7\n"
+    "type t\n"
+    "object err = {\n"
+    "    object a = {\n"
+    "        action handle(x:t)\n"
+    "    }\n"
+    "}\n"
+    "object err = {\n"
+    "    object b = {\n"
+    "        action handle(y:t, z:t)\n"
+    "    }\n"
+    "}\n"
+    "object err = {\n"
+    "    object c = {\n"
+    "        action handle(w:t)\n"
+    "    }\n"
+    "}\n"
+)
+
+
+def _prepared(indexer, path: Path, line: int, character: int):
+    """The one item ``prepare_call_hierarchy`` gives at (*line*, *character*)."""
+    lines = path.read_text().split("\n")
+    result = prepare_call_hierarchy(
+        indexer, str(path), lsp.Position(line=line, character=character), lines
+    )
+    assert result is not None
+    assert len(result) == 1
+    return result[0]
+
+
+class TestPrepareTakesTheLabelsRow:
+    """Engine-landing 388: prepare takes the row hover shows (379's R4, R10)."""
+
+    @pytest.mark.unit
+    def test_each_merged_declaration_prepares_itself(self, tmp_path):
+        ws = _make_workspace(tmp_path, {"merged.ivy": MERGED_SOURCE})
+        indexer = _index(ws)
+
+        for line in (4, 9, 14):
+            item = _prepared(indexer, tmp_path / "merged.ivy", line, 15)
+            assert item.uri == (tmp_path / "merged.ivy").as_uri()
+            assert item.range.start.line == line
+
+    @pytest.mark.unit
+    def test_a_top_level_namesake_elsewhere_does_not_hide_it(self, tmp_path):
+        ws = _make_workspace(
+            tmp_path,
+            {
+                "merged.ivy": MERGED_SOURCE,
+                "other.ivy": "#lang ivy1.7\ntype t\naction handle(q:t)\n",
+            },
+        )
+        indexer = _index(ws)
+
+        item = _prepared(indexer, tmp_path / "merged.ivy", 9, 15)
+
+        assert item.uri == (tmp_path / "merged.ivy").as_uri()
+        assert item.range.start.line == 9
+
+    @pytest.mark.unit
+    def test_an_after_line_prepares_the_declaration(self, tmp_path):
+        ws = _make_workspace(
+            tmp_path,
+            {
+                "proto.ivy": "#lang ivy1.7\ntype cid\n"
+                "action send(src:cid, dst:cid) returns (ok:bool)\n",
+                "mon.ivy": "#lang ivy1.7\ninclude proto\nafter send {\n}\n",
+            },
+        )
+        indexer = _index(ws)
+
+        item = _prepared(indexer, tmp_path / "mon.ivy", 2, 6)
+
+        assert item.uri == (tmp_path / "proto.ivy").as_uri()
+        assert item.range.start.line == 2

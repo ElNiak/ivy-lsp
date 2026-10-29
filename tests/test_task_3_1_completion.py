@@ -94,7 +94,7 @@ class TestDotAccessCompletion:
         # Line: "bit."  cursor at col 4
         lines = src.split("\n") + ["bit."]
         pos = Position(line=len(lines) - 1, character=4)
-        items = get_completions(indexer, str(tmp_path / "a.ivy"), pos, lines)
+        items = get_completions(indexer, str(tmp_path / "a.ivy"), pos, lines).items
         labels = [i.label for i in items]
         assert "this" in labels or "zero" in labels or "one" in labels
 
@@ -112,7 +112,7 @@ class TestDotAccessCompletion:
 
         lines = ["unknown_obj."]
         pos = Position(line=0, character=12)
-        items = get_completions(indexer, str(tmp_path / "a.ivy"), pos, lines)
+        items = get_completions(indexer, str(tmp_path / "a.ivy"), pos, lines).items
         assert items == []
 
 
@@ -133,7 +133,7 @@ class TestIncludeCompletion:
 
         lines = ["#lang ivy1.7", "include "]
         pos = Position(line=1, character=8)
-        items = get_completions(indexer, str(tmp_path / "main.ivy"), pos, lines)
+        items = get_completions(indexer, str(tmp_path / "main.ivy"), pos, lines).items
         labels = [i.label for i in items]
         assert "types" in labels
         assert "utils" in labels
@@ -152,7 +152,7 @@ class TestIncludeCompletion:
 
         lines = ["#lang ivy1.7", "include "]
         pos = Position(line=1, character=8)
-        items = get_completions(indexer, str(tmp_path / "main.ivy"), pos, lines)
+        items = get_completions(indexer, str(tmp_path / "main.ivy"), pos, lines).items
         labels = [i.label for i in items]
         assert "main" not in labels
 
@@ -172,7 +172,7 @@ class TestIncludeCompletion:
 
         lines = ["#lang ivy1.7", "include ty"]
         pos = Position(line=1, character=10)
-        items = get_completions(indexer, str(tmp_path / "main.ivy"), pos, lines)
+        items = get_completions(indexer, str(tmp_path / "main.ivy"), pos, lines).items
         labels = [i.label for i in items]
         assert "types" in labels
         assert "utils" not in labels
@@ -193,7 +193,7 @@ class TestGeneralCompletion:
 
         lines = ["#lang ivy1.7", "type cid", "type pkt_num", ""]
         pos = Position(line=3, character=0)
-        items = get_completions(indexer, str(tmp_path / "a.ivy"), pos, lines)
+        items = get_completions(indexer, str(tmp_path / "a.ivy"), pos, lines).items
         labels = [i.label for i in items]
         assert "cid" in labels
         assert "pkt_num" in labels
@@ -212,7 +212,7 @@ class TestGeneralCompletion:
 
         lines = ["#lang ivy1.7", "type t", ""]
         pos = Position(line=2, character=0)
-        items = get_completions(indexer, str(tmp_path / "a.ivy"), pos, lines)
+        items = get_completions(indexer, str(tmp_path / "a.ivy"), pos, lines).items
         labels = [i.label for i in items]
         assert "action" in labels
         assert "type" in labels
@@ -232,7 +232,7 @@ class TestGeneralCompletion:
 
         lines = ["#lang ivy1.7", "type cid", "type pkt_num", "ci"]
         pos = Position(line=3, character=2)
-        items = get_completions(indexer, str(tmp_path / "a.ivy"), pos, lines)
+        items = get_completions(indexer, str(tmp_path / "a.ivy"), pos, lines).items
         labels = [i.label for i in items]
         assert "cid" in labels
         # pkt_num should be filtered out by "ci" prefix
@@ -252,7 +252,7 @@ class TestGeneralCompletion:
 
         lines = ["#lang ivy1.7", "type cid", ""]
         pos = Position(line=2, character=0)
-        items = get_completions(indexer, str(tmp_path / "a.ivy"), pos, lines)
+        items = get_completions(indexer, str(tmp_path / "a.ivy"), pos, lines).items
         labels = [i.label for i in items]
         assert len(labels) == len(set(labels))
 
