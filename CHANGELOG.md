@@ -963,6 +963,20 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- One rule picks the row a label shows in completion, hover and call hierarchy's prepare:
+  a declaration row before any statement row (`import X`, `export X`, `implement X`,
+  `before X`, `after X`, `around X`), then the nearest by scope, then the first by file
+  path and line (`rank_label_rows`, beside `rank_by_scope`, whose own order is unchanged).
+  Completion kept the first row its walk met, and the walk followed a set's per-process
+  order, so a label's item changed between server starts (20,799 shown details of the
+  stored indexes' file and label pairs between two hash seeds) and an `after X` row could
+  hide X's declaration; the walk now reads the scope's files in sorted order. Hover and call
+  hierarchy first take the declaration on the cursor's own line, read from the cursor's
+  file, since the lookup returns only top-level rows when a top-level namesake exists:
+  each `handle` in `bgp_error_code.ivy` showed the same one. Completion offers no
+  synthetic row (`send[after12]`), and a list cut at `MAX_COMPLETIONS` is marked
+  incomplete (`get_completions` returns a `CompletionList`), so the editor asks again as
+  the user types.
 - Hover reads no model node by the hovered word's bare name. Its *Params*, *Returns*, *Sort* and
   *References* lines came from the first model node carrying that name over the whole model, which
   was another declaration's for most stored rows (bgp's `handle` at `bgp_error_code.ivy:52` showed

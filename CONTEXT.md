@@ -354,6 +354,18 @@ The keyword a declaration is written with (`relation`, `var`, `parameter`, `inst
 records on the row it makes.
 _Avoid_: kind (the editor's symbol kind, which several keywords share).
 
+**Statement row**:
+A row that names a declaration made elsewhere, its declaration keyword being `import`, `export`, `implement`,
+`before`, `after` or `around` (`after send`, `export f`). When a label has rows of both kinds, completion, hover and
+call hierarchy show a declaration row: the declaration row before any statement row, then the nearest by scope, then
+the first by file and line.
+_Avoid_: use row, reference row.
+
+**Declaration row**:
+A row that declares its own name, `export action` and `import action` included: every row that is not a statement
+row.
+_Avoid_: definition row.
+
 ### Measuring coverage
 
 **Coverage baseline**:
