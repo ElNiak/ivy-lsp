@@ -368,6 +368,14 @@ A row that declares its own name, `export action` and `import action` included: 
 row.
 _Avoid_: definition row.
 
+**File scope**:
+The files a file's names are read from: the files of every test scope that includes the file, or, for a file no test
+includes, the file and the files its includes reach. A shared module's file scope is its includers' test scopes, so it
+can cross layers. Hover, call hierarchy, definition and implementation answer from it first; a row outside it answers
+only when its layer is related to the file's (the file's own, one it depends on, or one that depends on it,
+transitively both ways), and hover then marks it *Outside this file's scope*.
+_Avoid_: include closure, the cursor's scope.
+
 **Reply header**:
 The fixed block every ivy-tools reply opens with; it states the outcome, the context, where the whole result is
 kept, and the values hooks read. Its lines are column-0 `**Label**: value` lines and the context banner's `> `

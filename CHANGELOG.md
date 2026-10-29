@@ -1003,6 +1003,22 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Fixed
 
+- Hover, call hierarchy, definition and implementation answer from the file scope first: the
+  files of every test scope that includes the cursor's file (`FileScope`). Hover showed a row
+  outside it at about 5,500 of 53,000 written words of the stored indexes, another protocol's
+  at about 2,100, unmarked (the QPACK encoder's parameter `prefix` showed bgp's `type prefix`;
+  coap's `ip.endpoint` showed apt's `object endpoint` while the standard library declares it).
+  Hover now answers with the word's row when any row of it lies in the file scope, else a
+  semantic-model node in it, else a library declaration, else a row or node outside it in a
+  related layer (the file's own, one it depends on, or one that depends on it), marked
+  *Outside this file's scope*. A row outside the file scope in an unrelated layer never
+  answers, a dotted word's shorter suffixes answer only with a row in the file scope, and a
+  reserved word (`this`) takes no row but a declaration on the cursor's line. The lookup
+  adds the rows of the name nested in the file scope's files, which a top-level namesake
+  elsewhere hid. Call hierarchy walls the same rows, unmarked; definition and implementation
+  list the first answering step's rows only (the library's declarations no longer follow the
+  protocol's own), and implementation lists the monitors in the file scope, else those of
+  related layers. Completion ranks as before.
 - One rule picks the row a label shows in completion, hover and call hierarchy's prepare:
   a declaration row before any statement row (`import X`, `export X`, `implement X`,
   `before X`, `after X`, `around X`), then the nearest by scope, then the first by file
