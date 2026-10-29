@@ -801,6 +801,11 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 
 ### Added
 
+- A requirement record keeps its manifest entry's `note` and `witness`. `RfcRequirement` gains both,
+  read by `load_requirement_manifest` as the manifest writes them, `""` when an entry has none or
+  writes the key with no value; an entry's `reason` is not read. No reply carries them yet. The
+  stored index moves to format 18: an index stored at 17 holds requirement records with neither, so
+  the engine refuses it until a build rebuilds it.
 - A corpus test compiles one protocol scaffolded pattern by pattern on the TCP path.
   `tests/test_pattern_catalog_corpus.py` scaffolds the variants file, the symmetric entity,
   either serdes pair and the TCP shim through `ivy_patterns`, writes them beside two author files
