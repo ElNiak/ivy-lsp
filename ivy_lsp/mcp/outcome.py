@@ -42,7 +42,7 @@ CONTRACT_VERSION = "1.0.0"
 # The parenthesised form is black's: the single-line assignment is 92 columns,
 # over the 88 limit, so black wraps it and will never unwrap it again.
 OUTCOME_CONTRACT_SHA256 = (
-    "b624ca920d6b10e0fa0dd219761244791a7b1eff87ddd167190d571188a7d6ef"
+    "e680c477d47cca7d5ec641e5d957ceee4473586279fd7431040e51a16f0efcbc"
 )
 
 PASS = "PASS"
@@ -119,6 +119,10 @@ REASONS_BY_STATUS: dict[str, frozenset[str]] = {
             # The per-action fan-out found no public actions to run for the
             # isolate, so there is nothing to check (Engine Landing 22).
             "model_unavailable",
+            # Library staging refused (a different-bytes collision in Ivy's
+            # include folder) or failed copying; every copy it made is removed
+            # and the compiler never ran (Engine Landing 380).
+            "staging_failed",
             "internal_error",
         }
     ),

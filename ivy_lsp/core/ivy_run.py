@@ -22,13 +22,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Protocol, Sequence, TypedDict
 
 from ivy_lsp.core.environment import detect_z3_dir, ivy_entry_importable, ivy_stdlib_dir
-from ivy_lsp.core.verification import (
-    _containment_warning,
-    _find_staging_root,
-    _stage_workspace_files,
-    resolve_staging_path,
-)
-from ivy_lsp.core.workspace.detection import _IVYWORKSPACE_FILENAME
+from ivy_lsp.core.library_staging import LibraryStaging, stage_library
+from ivy_lsp.core.verification import resolve_staging_path
 from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
 from ivy_lsp.infra.utils.async_subprocess import run_ivy_subprocess
 from ivy_lsp.infra.utils.ivy_output import (
@@ -396,10 +391,12 @@ class IvyRunner:
 
         For ``target=test``, the ``.ivy`` files of the workspace layer holding
         *path* are copied into Ivy's standard-library directory for the run's
-        duration and removed after it. Each way staging goes quietly wrong is
-        on the result's ``staging_warnings`` and in its ``error_summary``:
-        staging nothing makes the compile fail later with missing includes
-        that read like a model defect.
+        duration and removed after it (library staging). Each way staging goes
+        quietly wrong is on the result's ``staging_warnings`` and in its
+        ``error_summary``: staging nothing makes the compile fail later with
+        missing includes that read like a model defect. When staging refuses
+        or fails, the compiler never runs and the result is a failed run whose
+        ``error_summary`` gives the cause; it never raises.
 
         Args:
             path: The ``.ivy`` file to compile.
@@ -416,8 +413,6 @@ class IvyRunner:
         args = [f"target={target}"]
         if isolate:
             args.append(f"isolate={isolate}")
-        staged_files: list[str] = []
-        staging_warnings: list[str] = []
         with timed_phase(
             log,
             category=LogCategory.PERFORMANCE,
@@ -427,12 +422,23 @@ class IvyRunner:
             payload={"filepath": path, "target": target, "isolate": isolate},
         ):
             where = self._read_workspace()
-            if target == "test":
-                staged_files = self._stage_layer(path, where, staging_warnings)
             env = None
             z3_dir = detect_z3_dir()
             if z3_dir:
                 env = {**os.environ, "Z3DIR": z3_dir}
+            staging = (
+                stage_library(path, ivy_stdlib_dir(), where.workspace_root)
+                if target == "test"
+                else LibraryStaging()
+            )
+            if staging.failure is not None:
+                failed = self._staging_failed(staging, target)
+                self._log_completed(
+                    tool,
+                    failed,
+                    {"filepath": path, "target": target, "isolate": isolate},
+                )
+                return failed
             try:
                 run = await self._launch(
                     "compile",
@@ -445,16 +451,11 @@ class IvyRunner:
                     build=True,
                 )
             finally:
-                for staged in staged_files:
-                    try:
-                        os.remove(staged)
-                    except OSError as exc:
-                        log.warning(
-                            "Could not remove the staged file %s: %s", staged, exc
-                        )
+                staging.remove()
             text = "\n".join(run.output_lines).strip()
             diagnostics = parse_ivy_output(text)
 
+        staging_warnings = staging.warnings
         summary = extract_error_summary(text, diagnostics)
         if staging_warnings:
             # A staging problem is usually why a compile failed, and
@@ -563,28 +564,21 @@ class IvyRunner:
         )
 
     @staticmethod
-    def _stage_layer(path: str, where: RunWorkspace, warnings: list[str]) -> list[str]:
-        root = _find_staging_root(path, warnings=warnings)
-        include_dir = ivy_stdlib_dir()
-        if root is None:
-            warnings.append(
-                f"no {_IVYWORKSPACE_FILENAME} found above {path}; "
-                "no workspace files were staged"
-            )
-            return []
-        if not (include_dir and os.path.isdir(include_dir)):
-            warnings.append(
-                "Ivy's include directory could not be located; "
-                "no workspace files were staged"
-            )
-            return []
-        divergence = _containment_warning(root, where.workspace_root)
-        if divergence is not None:
-            warnings.append(divergence)
-        staged = _stage_workspace_files(root, include_dir)
-        if not staged:
-            warnings.append(f"staged 0 .ivy files from {root}")
-        return staged
+    def _staging_failed(staging: LibraryStaging, target: str) -> RunResult:
+        """A compile whose library staging refused or failed: nothing ran."""
+        return {
+            "success": False,
+            "diagnostics": [],
+            "diagnostic_count": 0,
+            "error_summary": f"staging failed: {staging.failure}",
+            "raw_output": "",
+            "duration_seconds": 0.0,
+            "timed_out": False,
+            "cannot_run": False,
+            "check_results": None,
+            "target": target,
+            "staging_warnings": staging.warnings,
+        }
 
     def _cannot_run(self, tool: str, path: str, target: str | None = None) -> RunResult:
         refusal = self.readiness()["refusal"] or ""

@@ -1,151 +1,136 @@
-"""Tests for Z3DIR injection and workspace file staging in run_ivy_compile."""
+"""Library staging's scope and its cross-check, read through ``stage_library``.
 
+Engine Landing 380 moved staging out of ``core/verification.py`` into
+``core/library_staging.py``; these are the cases harness-consolidation ticket
+12 pinned on ``_find_staging_root``, ``_stage_workspace_files`` and
+``_containment_warning``, read through the one shared step. One answer changed
+by 372's R2: a multi-directory layer stages the union of its include paths, no
+longer their common ancestor.
+"""
+
+import json
 import os
 
-from ivy_lsp.core.verification import (
-    _containment_warning,
-    _find_staging_root,
-    _stage_workspace_files,
-)
+from ivy_lsp.core.library_staging import _containment_warning, stage_library
 
 
-class TestFindWorkspaceRoot:
-    def test_finds_ivyworkspace_in_parent(self, tmp_path):
-        ws_root = tmp_path / "protocol-testing" / "bgp"
-        ws_root.mkdir(parents=True)
-        (ws_root / ".ivyworkspace").write_text("version: 3")
-        test_file = ws_root / "bgp_tests" / "speaker_tests" / "test.ivy"
-        test_file.parent.mkdir(parents=True)
-        test_file.write_text("#lang ivy1.7")
-        assert _find_staging_root(str(test_file)) == str(ws_root)
+def _marker(layers: list[list[str]] | None, offset: str | None = None) -> str:
+    """A marker declaring one workspace layer per element of *layers*.
 
-    def test_returns_none_when_no_workspace(self, tmp_path):
+    One layer per protocol is how the real root marker is written: paths inside
+    a single layer are one unit (quic's layer spans eleven directories), while
+    separate layers are separate protocols and are never staged together.
+    """
+    data: dict = {"version": 3, "scope_detection": "auto"}
+    if offset is not None:
+        data["workspace_root_offset"] = offset
+    if layers is not None:
+        data["workspace_layers"] = [
+            {"id": f"p{i}", "include_paths": paths, "priority": 9}
+            for i, paths in enumerate(layers)
+        ]
+    return json.dumps(data)
+
+
+def _include(tmp_path):
+    include = tmp_path / "include" / "1.7"
+    include.mkdir(parents=True)
+    return include
+
+
+def _staged_names(staging) -> list[str]:
+    return sorted(os.path.basename(p) for p in staging.copied)
+
+
+class TestNoWorkspace:
+    def test_nothing_is_staged_without_a_marker(self, tmp_path):
         test_file = tmp_path / "test.ivy"
         test_file.write_text("#lang ivy1.7")
-        assert _find_staging_root(str(test_file)) is None
+        include = _include(tmp_path)
+
+        staging = stage_library(str(test_file), str(include), str(tmp_path))
+
+        assert staging.copied == [] and staging.failure is None
+        (warning,) = staging.warnings
+        assert warning.startswith(f"no .ivyworkspace found above {test_file}")
+
+    def test_nothing_is_staged_without_an_include_folder(self, tmp_path):
+        root = tmp_path / "ws"
+        root.mkdir()
+        (root / ".ivyworkspace").write_text(_marker(None))
+        src = root / "a" / "b.ivy"
+        src.parent.mkdir(parents=True)
+        src.write_text("#lang ivy1.7")
+
+        staging = stage_library(str(src), None, str(root))
+
+        assert staging.copied == []
+        assert staging.warnings == [
+            "Ivy's include directory could not be located; "
+            "no workspace files were staged"
+        ]
 
 
-class TestStageWorkspaceFiles:
-    def test_copies_ivy_files_from_workspace(self, tmp_path):
-        ws_root = tmp_path / "bgp"
-        (ws_root / "bgp_stack").mkdir(parents=True)
-        (ws_root / "bgp_stack" / "bgp_fsm.ivy").write_text("#lang ivy1.7\n# fsm")
-        (ws_root / "bgp_utils").mkdir(parents=True)
-        (ws_root / "bgp_utils" / "bgp_type.ivy").write_text("#lang ivy1.7\n# type")
-        include_dir = tmp_path / "include" / "1.7"
-        include_dir.mkdir(parents=True)
-        staged = _stage_workspace_files(str(ws_root), str(include_dir))
-        assert (include_dir / "bgp_fsm.ivy").exists()
-        assert (include_dir / "bgp_type.ivy").exists()
-        assert len(staged) == 2
+class TestTheStagedScope:
+    """The scope resolves through `detect_ivy_workspace` (ticket 12).
 
-    def test_cleanup_removes_staged_files(self, tmp_path):
-        ws_root = tmp_path / "bgp"
-        (ws_root / "stack").mkdir(parents=True)
-        (ws_root / "stack" / "a.ivy").write_text("#lang ivy1.7")
-        include_dir = tmp_path / "include" / "1.7"
-        include_dir.mkdir(parents=True)
-        (include_dir / "existing.ivy").write_text("# keep me")
-        staged = _stage_workspace_files(str(ws_root), str(include_dir))
-        for f in staged:
-            os.remove(f)
-        assert not (include_dir / "a.ivy").exists()
-        assert (include_dir / "existing.ivy").exists()
-
-
-class TestFindWorkspaceRootDelegatesToCanonicalDetection:
-    """`_find_staging_root` resolves through `detect_ivy_workspace`.
-
-    Ruled 2026-09-10 (harness-consolidation ticket 12). The two resolvers used to
-    answer different questions -- this one returned the *nearest* `.ivyworkspace`,
-    while `detect_ivy_workspace` returns a workspace **root** plus the
-    `include_paths` that scope it. Only the second understands git worktrees, and
-    a real marker can carry a `workspace_root_offset` that re-roots it, so on the
-    live corpus they disagreed: `.../protocol-testing/bgp` versus
-    `.../panther_ivy` + `include_paths=['protocol-testing/bgp']`.
-
-    **The answer is the join, never the root alone**, and that distinction is not
-    cosmetic: `_stage_workspace_files` globs `**/*.ivy` and flattens by basename
-    into Ivy's *shared* include dir. Measured on the corpus, staging from the
-    scoped path copies 40 files for bgp; staging from the bare workspace root
-    copies 417, of which 127 are silently overwritten by same-named files from
-    other protocols.
+    The two resolvers used to answer different questions: the nearest
+    `.ivyworkspace`, against a workspace **root** plus the `include_paths` that
+    scope it. Only the second understands git worktrees, and a real marker can
+    carry a `workspace_root_offset` that re-roots it.
     """
 
-    @staticmethod
-    def _marker(layers: list[list[str]] | None, offset: str | None = None) -> str:
-        """A marker declaring one workspace layer per element of *layers*.
-
-        One layer per protocol is how the real root marker is written, and the
-        distinction matters: paths inside a single layer are one unit (quic's
-        layer spans six directories), while separate layers are separate
-        protocols and must never be staged together.
-        """
-        import json
-
-        data: dict = {"version": 3, "scope_detection": "auto"}
-        if offset is not None:
-            data["workspace_root_offset"] = offset
-        if layers is not None:
-            data["workspace_layers"] = [
-                {"id": f"p{i}", "include_paths": paths, "priority": 9}
-                for i, paths in enumerate(layers)
-            ]
-        return json.dumps(data)
-
-    def test_offset_marker_resolves_to_the_scoped_path_not_the_repo_root(
-        self, tmp_path
-    ):
-        """A marker that re-roots itself must still stage only its own scope.
-
-        This is the shape every real protocol marker has: it sits in
-        `protocol-testing/<p>/` and carries `workspace_root_offset: "../.."`, so
-        the detected root is the repo while the scope is the protocol directory.
-        """
-        proto = tmp_path / "panther_ivy" / "protocol-testing" / "bgp"
+    def test_offset_marker_stages_its_scope_not_the_repo_root(self, tmp_path):
+        """Every real protocol marker re-roots itself with `"../.."`."""
+        repo = tmp_path / "panther_ivy"
+        proto = repo / "protocol-testing" / "bgp"
         proto.mkdir(parents=True)
         (proto / ".ivyworkspace").write_text(
-            self._marker([["protocol-testing/bgp"]], offset="../..")
+            _marker([["protocol-testing/bgp"]], offset="../..")
         )
         src = proto / "bgp_stack" / "fsm.ivy"
         src.parent.mkdir(parents=True)
         src.write_text("#lang ivy1.7")
+        (repo / "stray.ivy").write_text("#lang ivy1.7")
+        include = _include(tmp_path)
 
-        resolved = _find_staging_root(str(src))
+        staging = stage_library(str(src), str(include), str(repo))
 
-        assert resolved == str(proto)
-        assert resolved != str(tmp_path / "panther_ivy"), (
-            "staged from the bare workspace root -- on the real corpus that is "
-            "417 files instead of 40, with 127 silently overwritten"
-        )
+        assert _staged_names(staging) == ["fsm.ivy"]
+        staging.remove()
 
     def test_picks_the_layer_that_contains_the_file(self, tmp_path):
-        """A root marker scoping several protocols must not stage all of them."""
+        """A root marker scoping several protocols never stages all of them."""
         root = tmp_path / "panther_ivy"
         root.mkdir()
         (root / ".ivyworkspace").write_text(
-            self._marker([["protocol-testing/bgp"], ["protocol-testing/quic"]])
+            _marker([["protocol-testing/bgp"], ["protocol-testing/quic"]])
         )
         src = root / "protocol-testing" / "quic" / "quic_stack" / "frame.ivy"
         src.parent.mkdir(parents=True)
         src.write_text("#lang ivy1.7")
-        (root / "protocol-testing" / "bgp").mkdir(parents=True)
+        bgp = root / "protocol-testing" / "bgp" / "bgp_fsm.ivy"
+        bgp.parent.mkdir(parents=True)
+        bgp.write_text("#lang ivy1.7")
+        include = _include(tmp_path)
 
-        assert _find_staging_root(str(src)) == str(root / "protocol-testing" / "quic")
+        staging = stage_library(str(src), str(include), str(root))
 
-    def test_a_multi_directory_layer_stages_the_whole_layer(self, tmp_path):
-        """Paths within ONE layer are one unit -- stage their common ancestor.
+        assert _staged_names(staging) == ["frame.ivy"]
+        staging.remove()
 
-        quic's layer spans six directories (`quic_stack`, `quic_utils`,
-        `tls_stack`, `quic_shims`, `quic_config`, `quic_entities`). Selecting
-        only the directory containing the edited file stages a *partial*
-        protocol and the compile fails on the siblings: measured, that drops
-        quic from 91 staged files to 16 and apt from 222 to 23.
+    def test_a_multi_directory_layer_stages_the_union_of_its_paths(self, tmp_path):
+        """Paths within ONE layer are one unit, and only those paths (372's R2).
+
+        Selecting only the directory holding the file stages a partial protocol
+        (quic 91 → 16 files). Their common ancestor, staged until 380, reached
+        siblings outside the layer: panther_ivy's `scaffolds` layer
+        (`new_prot` + `http`) staged all of `protocol-testing/`, 416 files.
         """
         root = tmp_path / "panther_ivy"
         root.mkdir()
         (root / ".ivyworkspace").write_text(
-            self._marker(
+            _marker(
                 [
                     [
                         "protocol-testing/quic/quic_stack",
@@ -154,21 +139,28 @@ class TestFindWorkspaceRootDelegatesToCanonicalDetection:
                 ]
             )
         )
-        src = root / "protocol-testing" / "quic" / "quic_stack" / "frame.ivy"
+        quic = root / "protocol-testing" / "quic"
+        src = quic / "quic_stack" / "frame.ivy"
         src.parent.mkdir(parents=True)
         src.write_text("#lang ivy1.7")
-        (root / "protocol-testing" / "quic" / "tls_stack").mkdir(parents=True)
+        (quic / "tls_stack").mkdir()
+        (quic / "tls_stack" / "tls.ivy").write_text("#lang ivy1.7")
+        (quic / "quic_other").mkdir()
+        (quic / "quic_other" / "outside.ivy").write_text("#lang ivy1.7")
+        include = _include(tmp_path)
 
-        assert _find_staging_root(str(src)) == str(root / "protocol-testing" / "quic")
+        staging = stage_library(str(src), str(include), str(root))
+
+        assert _staged_names(staging) == ["frame.ivy", "tls.ivy"]
+        staging.remove()
 
     def test_a_corrupt_marker_stages_anyway_and_reports_to_the_caller(self, tmp_path):
         """Warn-and-stage beats reject-and-stage-nothing, and it must be visible.
 
         Ticket 12 R4/R6. A marker that exists but does not parse must not
-        silently disable staging -- the caller's `if ws_root` guard makes that
-        invisible and the compile fails later with missing includes that read
-        like a model defect. And the report has to reach the *caller*: a
-        `log.warning` reaches neither the caller nor the model.
+        silently disable staging: the compile would fail later with missing
+        includes that read like a model defect. And the report has to reach
+        the *caller*: a `log.warning` reaches neither the caller nor the model.
         """
         ws = tmp_path / "protocol-testing" / "bgp"
         ws.mkdir(parents=True)
@@ -176,81 +168,124 @@ class TestFindWorkspaceRootDelegatesToCanonicalDetection:
         src = ws / "stack" / "fsm.ivy"
         src.parent.mkdir(parents=True)
         src.write_text("#lang ivy1.7")
+        include = _include(tmp_path)
 
-        warnings: list[str] = []
-        resolved = _find_staging_root(str(src), warnings=warnings)
+        staging = stage_library(str(src), str(include), str(tmp_path))
 
-        assert resolved == str(ws), "a corrupt marker must still stage its own dir"
-        assert warnings, "the corrupt marker was not reported to the caller"
-        assert ".ivyworkspace" in warnings[0] and str(ws) in warnings[0]
+        assert _staged_names(staging) == ["fsm.ivy"], "a corrupt marker stages its dir"
+        assert staging.warnings, "the corrupt marker was not reported to the caller"
+        assert ".ivyworkspace" in staging.warnings[0]
+        assert str(ws) in staging.warnings[0]
+        staging.remove()
 
-    def test_falls_back_to_the_root_when_the_marker_scopes_nothing(self, tmp_path):
-        """No `include_paths` is legitimate -- do not index blindly."""
+    def test_stages_the_root_when_the_marker_scopes_nothing(self, tmp_path):
+        """No layers and no `include_paths`: the root is the only declared scope."""
         root = tmp_path / "ws"
         root.mkdir()
-        (root / ".ivyworkspace").write_text(self._marker(None))
+        (root / ".ivyworkspace").write_text(_marker(None))
         src = root / "a" / "b.ivy"
         src.parent.mkdir(parents=True)
         src.write_text("#lang ivy1.7")
+        include = _include(tmp_path)
 
-        assert _find_staging_root(str(src)) == str(root)
+        staging = stage_library(str(src), str(include), str(root))
+
+        assert _staged_names(staging) == ["b.ivy"]
+        staging.remove()
+
+
+class TestRemove:
+    def test_remove_takes_only_the_copies(self, tmp_path):
+        root = tmp_path / "ws"
+        (root / "stack").mkdir(parents=True)
+        (root / ".ivyworkspace").write_text(_marker(None))
+        src = root / "stack" / "a.ivy"
+        src.write_text("#lang ivy1.7")
+        include = _include(tmp_path)
+        (include / "existing.ivy").write_text("# keep me")
+
+        staging = stage_library(str(src), str(include), str(root))
+        assert (include / "a.ivy").exists()
+        staging.remove()
+
+        assert not (include / "a.ivy").exists()
+        assert (include / "existing.ivy").exists()
+
+
+class TestAFailedCopy:
+    def test_a_copy_that_fails_part_way_leaves_no_partial_file(
+        self, tmp_path, monkeypatch
+    ):
+        """A file half-written when the copy failed is removed with the others."""
+        from ivy_lsp.core import library_staging
+
+        root = tmp_path / "ws"
+        (root / "stack").mkdir(parents=True)
+        (root / ".ivyworkspace").write_text(_marker(None))
+        for name in ("a", "b", "c"):
+            (root / "stack" / f"{name}.ivy").write_text("#lang ivy1.7")
+        include = _include(tmp_path)
+        real_copy = library_staging.shutil.copyfileobj
+        calls = []
+
+        def copy_then_fail(src, dst, *args):
+            calls.append(dst.name)
+            if len(calls) == 2:
+                dst.write(b"half")
+                raise OSError(28, "No space left on device")
+            return real_copy(src, dst, *args)
+
+        monkeypatch.setattr(library_staging.shutil, "copyfileobj", copy_then_fail)
+
+        staging = stage_library(str(root / "stack" / "a.ivy"), str(include), str(root))
+
+        assert staging.failure is not None
+        assert "No space left on device" in staging.failure
+        assert os.listdir(include) == []
 
 
 class TestStagingRootContainment:
     """`run_ivy_compile`'s `workspace_root` is a cross-check (ticket 12 R5).
 
-    The parameter was dead on all three `run_ivy_*` functions. It is deleted from
-    `run_ivy_check` and `run_ivy_show` and given a job here, because the two roots
-    come from **two independent `detect_ivy_workspace` calls with different start
-    points**: `ctx.root` is detected once at startup, the staging root per compile
-    from the file's own directory. They agree today only because every protocol
-    marker's ``"../.."`` offset happens to land on the root the startup heuristic
-    finds -- agreement by coincidence. A marker added without an offset, or a
-    compile of a file outside a marked tree, splits them, and staging would then
-    copy from outside the workspace the caller believes it is in.
+    The two roots come from **two independent `detect_ivy_workspace` calls with
+    different start points**: the caller's is detected once at startup, the
+    staged directories per compile from the file's own directory. They agree
+    today only because every protocol marker's ``"../.."`` offset happens to
+    land on the root the startup heuristic finds -- agreement by coincidence.
 
-    Warn, never block: refusing to compile on a divergence would be a new failure
-    mode, and a silent divergence is the one being closed.
+    Warn, never block: refusing to compile on a divergence would be a new
+    failure mode, and a silent divergence is the one being closed.
     """
 
-    def test_a_staging_root_outside_the_workspace_is_reported(self, tmp_path):
+    def test_a_directory_outside_the_workspace_is_reported(self, tmp_path):
         ws = tmp_path / "workspace"
         ws.mkdir()
+        inside = ws / "protocol-testing" / "bgp"
         outside = tmp_path / "elsewhere" / "bgp"
-        outside.mkdir(parents=True)
 
-        warning = _containment_warning(str(outside), str(ws))
+        warning = _containment_warning([str(inside), str(outside)], str(ws))
 
         assert warning is not None
         assert str(outside) in warning and str(ws) in warning
+        assert str(inside) not in warning
 
-    def test_a_staging_root_inside_the_workspace_is_silent(self, tmp_path):
+    def test_directories_inside_the_workspace_are_silent(self, tmp_path):
         """Without this the check could 'pass' by warning on everything."""
         ws = tmp_path / "workspace"
         inside = ws / "protocol-testing" / "bgp"
-        inside.mkdir(parents=True)
 
-        assert _containment_warning(str(inside), str(ws)) is None
-
-    def test_the_workspace_root_itself_is_contained(self, tmp_path):
-        ws = tmp_path / "workspace"
-        ws.mkdir()
-
-        assert _containment_warning(str(ws), str(ws)) is None
+        assert _containment_warning([str(inside), str(ws)], str(ws)) is None
 
     def test_an_unusable_root_never_raises(self, tmp_path):
         """The cross-check must never be the thing that breaks a compile.
 
-        `os.path.commonpath` raises `ValueError` on an empty sequence element and
-        across drives. Both inputs are `abspath`-ed first, so a *relative* root is
-        not an error case -- it resolves against the cwd and then legitimately
-        diverges, which is a warning rather than a crash. Empty strings are the
-        real hazard and are guarded.
+        `os.path.commonpath` raises `ValueError` on an empty element and across
+        drives. Both inputs are `abspath`-ed first, so a *relative* root
+        resolves against the cwd and legitimately diverges, which is a warning
+        rather than a crash. Empty strings are the real hazard and are guarded.
         """
         inside = tmp_path / "bgp"
-        inside.mkdir()
 
-        assert _containment_warning(str(inside), "") is None
-        assert _containment_warning("", str(tmp_path)) is None
-        # Relative: resolves against cwd, so it reports rather than raises.
-        assert _containment_warning(str(inside), "relative/path") is not None
+        assert _containment_warning([str(inside)], "") is None
+        assert _containment_warning([""], str(tmp_path)) is None
+        assert _containment_warning([str(inside)], "relative/path") is not None

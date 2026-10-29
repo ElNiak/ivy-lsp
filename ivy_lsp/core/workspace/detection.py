@@ -53,6 +53,9 @@ class WorkspaceConfig:
     workspace_groups: dict[str, list[str]] = field(default_factory=dict)
     protocol_id: Optional[str] = None
     workspace_root_offset: Optional[str] = None
+    # The marker file this config was read from; None for a config no single
+    # marker produced (a merged heuristic config, an explicit root without one).
+    marker_path: Optional[str] = None
 
 
 def _read_marker(marker_path: str) -> Optional[dict]:
@@ -128,6 +131,7 @@ def _apply_marker(marker_path: str, data: dict) -> Optional[WorkspaceConfig]:
         workspace_groups=workspace_groups,
         protocol_id=protocol_id,
         workspace_root_offset=workspace_root_offset,
+        marker_path=os.path.abspath(marker_path),
     )
 
 

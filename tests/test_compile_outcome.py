@@ -330,3 +330,39 @@ async def test_run_ivy_compile_keeps_the_message_on_a_crash(tmp_path):
     assert result["exit_message"] == "Exit code -11"
     assert "timed_out" not in result
     assert result["success"] is False
+
+
+# ---------------------------------------------------------------------------
+# ERROR staging_failed: library staging refused, the compiler never ran
+# ---------------------------------------------------------------------------
+
+_STAGING_DETAIL = (
+    "dup.ivy has different bytes in /ws/proto/a/dup.ivy and /ws/proto/b/dup.ivy"
+)
+
+
+async def test_a_staging_failure_reads_error_staging_failed(tmp_path):
+    """Read before every other branch: a failed run with no diagnostic is not aborted.
+
+    Engine Landing 380: ``run_ivy_compile`` returns ``staging_failed`` when
+    library staging refused or failed, and the compiler never ran.
+    """
+    data = await _compile(
+        tmp_path,
+        {
+            "success": False,
+            "diagnostics": [],
+            "diagnostic_count": 0,
+            "error_summary": f"staging failed: {_STAGING_DETAIL}",
+            "raw_output": "",
+            "target": "test",
+            "duration_seconds": 0.0,
+            "exit_message": "",
+            "staging_failed": _STAGING_DETAIL,
+        },
+    )
+
+    out = _outcome_of(data)
+    assert (out["status"], out["reason"]) == (oc.ERROR, "staging_failed")
+    assert _STAGING_DETAIL in out["detail"]
+    assert out["partial"] is False

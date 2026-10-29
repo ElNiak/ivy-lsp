@@ -121,6 +121,7 @@ _NOT_CACHEABLE = frozenset(
         "no_requirements",
         "no_coverage_baseline",
         "no_stored_index",
+        "staging_failed",
         "internal_error",
     }
 )
@@ -150,4 +151,21 @@ def test_no_stored_index_is_an_error_neither_partial_nor_cacheable():
 
     assert outcome["partial"] is False
     assert oc.is_partial("no_stored_index") is False
+    assert oc.is_cacheable(outcome) is False
+
+
+def test_staging_failed_is_an_error_neither_partial_nor_cacheable():
+    """Library staging refused before the compiler ran: a fact of the machine.
+
+    Engine Landing 380: a different-bytes collision or an OS error while copying
+    a layer into Ivy's include folder reads ERROR ``staging_failed``. Nothing ran
+    and was cut off, and the folder's state is no fact of the model's bytes.
+    """
+    assert "staging_failed" in oc.REASONS_BY_STATUS[oc.ERROR]
+    outcome = oc.make("ivy_compile", oc.ERROR, reason="staging_failed")
+    oc.validate(outcome)
+
+    assert oc.next_action(oc.ERROR) == "fix_environment"
+    assert outcome["partial"] is False
+    assert oc.is_partial("staging_failed") is False
     assert oc.is_cacheable(outcome) is False

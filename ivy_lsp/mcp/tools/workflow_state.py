@@ -275,6 +275,7 @@ _EVENT_VALUE_ENUMS: dict[str, dict[str, frozenset[str]]] = {
                 "no_stored_index",
                 "unknown_action",
                 "model_unavailable",
+                "staging_failed",
                 "internal_error",
             }
         ),
