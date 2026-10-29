@@ -319,6 +319,11 @@ def load_requirement_manifest(path: str) -> Dict[str, RfcRequirement]:
             level: MUST
             layer: frame
             testable: true
+            note: "..."
+            witness: runtime
+
+    ``note`` and ``witness`` are read as written, ``""`` when an entry has none
+    or writes the key with no value.
     """
     try:
         import yaml
@@ -358,6 +363,8 @@ def load_requirement_manifest(path: str) -> Dict[str, RfcRequirement]:
             level=cast(Any, canonical_level(req_data.get("level"))),
             layer=str(req_data.get("layer", "")),
             testable=bool(req_data.get("testable", True)),
+            note=str(req_data.get("note") or ""),
+            witness=str(req_data.get("witness") or ""),
         )
 
     return result

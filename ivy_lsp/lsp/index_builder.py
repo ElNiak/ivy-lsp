@@ -148,7 +148,10 @@ TIER_UNKNOWN = "unknown"
 # row stored at 16 could mark a monitor of a library module's expansion
 # (``vector[t].get``), leave an unlabelled formula unmarked and store
 # ``conjecture`` for an expanded ``invariant``.
-INDEX_FORMAT_VERSION = 17
+# 18: every stored requirement record keeps its manifest entry's ``note`` and
+# ``witness`` as written (``""`` when the entry has none); a record stored at 17
+# has neither.
+INDEX_FORMAT_VERSION = 18
 
 # Cap on the per-file parse_error stored in the manifest. A formatted Ivy
 # error list can run to thousands of characters; the leading portion names

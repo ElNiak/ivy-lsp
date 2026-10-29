@@ -93,6 +93,8 @@ class RfcRequirement:
     level: Literal["MUST", "SHOULD", "MAY", "MUST NOT", "SHOULD NOT", "NONE"]
     layer: str = ""  # e.g. "frame", "connection", "transport"
     testable: bool = True
+    note: str = ""  # the manifest entry's note, as written; "" when it has none
+    witness: str = ""  # e.g. "runtime", "structural"; "" when it has none
 
 
 @dataclass
