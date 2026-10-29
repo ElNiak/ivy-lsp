@@ -113,7 +113,6 @@ HELD: dict[str, frozenset[tuple[str, str]]] = {
     ),
     "the deepening of one runner for an Ivy tool on a file": frozenset(
         {
-            ("ivy_lsp.core.library_staging", "_containment_warning"),
             ("ivy_lsp.core.verification", "_ivy_entry_command"),
         }
     ),

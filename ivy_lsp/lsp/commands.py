@@ -39,21 +39,44 @@ logger = logging.getLogger(__name__)
 slog = StructuredLogAdapter(logger, {})
 
 
+async def _follow_workspace_folders(server: Any) -> None:
+    """Relink the server's layer folders if a workspace folder moved on disk.
+
+    Run before a compile picks its folder, as every MCP tool call does before
+    its body: a layer file added since the last walk is linked first, so the
+    compile runs through its layer folder rather than being refused. The look
+    is a stat per folder, off the event loop; a failed look is logged and the
+    compile goes on with the folders it has.
+
+    Args:
+        server: The language server.
+    """
+    resolver = getattr(getattr(server, "indexer", None), "resolver", None)
+    refresh = getattr(resolver, "refresh_if_moved", None)
+    if refresh is None:
+        return
+    try:
+        await asyncio.to_thread(refresh)
+    except Exception:
+        logger.warning(
+            "The look at the workspace's folders before ivy/compile failed",
+            exc_info=True,
+        )
+
+
 def register(server: Any) -> None:
     """Register custom Ivy command handlers, and the runner they start Ivy through.
 
-    ``server.ivy`` is the server's Ivy runner. It reads the include resolver,
-    its staging root and the workspace root when each run starts, so a
-    resolver the indexer builds later is the one a run stages through.
+    ``server.ivy`` is the server's Ivy runner. It reads the include resolver
+    and its staging root when each run starts, so a resolver the indexer
+    builds later is the one a run stages through.
     """
 
     def _run_workspace() -> RunWorkspace:
-        indexer = getattr(server, "indexer", None)
-        resolver = getattr(indexer, "resolver", None)
+        resolver = getattr(getattr(server, "indexer", None), "resolver", None)
         return RunWorkspace(
             resolver=resolver,
             staging_dir=getattr(resolver, "_staging_dir", None),
-            workspace_root=getattr(indexer, "_workspace_root", ""),
         )
 
     server.ivy = IvyRunner(ServerInterpreter(), _run_workspace)
@@ -209,6 +232,7 @@ def register(server: Any) -> None:
         checked_target = _validate_ivy_param(target)
 
         try:
+            await _follow_workspace_folders(server)
             async with _work_done_progress(server, token, "ivyc"):
                 run = await server.ivy.compile(
                     filepath,

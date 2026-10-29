@@ -1,16 +1,18 @@
 """Ivy runs and readiness: one run of one Ivy tool on one file.
 
-An **Ivy run** opens the file through its staged copy and starts Ivy under the
-server's own interpreter. Its output is parsed once, and each diagnostic keeps
-the file Ivy named for it. **Readiness** is whether that interpreter can import
-the Ivy module a run would start; a run that is not ready starts nothing and
-says why. ``CONTEXT.md`` holds both terms.
+An **Ivy run** opens the file through its staged copy (a compile, through a
+compile folder mirroring it) and starts Ivy under the server's own
+interpreter. Its output is parsed once, and each diagnostic keeps the file Ivy
+named for it. **Readiness** is whether that interpreter can import the Ivy
+module a run would start; a run that is not ready starts nothing and says why.
+``CONTEXT.md`` holds both terms.
 
 The interpreter is the one seam: :class:`Interpreter` answers whether a module
 is importable and runs a command line. :class:`ServerInterpreter` is this
-server's; tests pass a scripted one. Staging, the Z3 directory and Ivy's
-standard library stay with :mod:`ivy_lsp.core.verification` and
-:mod:`ivy_lsp.core.environment`, which own them.
+server's; tests pass a scripted one. Staging, compile folders and the Z3
+directory stay with :mod:`ivy_lsp.core.verification`,
+:mod:`ivy_lsp.core.compile_folder` and :mod:`ivy_lsp.core.environment`, which
+own them.
 """
 
 from __future__ import annotations
@@ -21,9 +23,9 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol, Sequence, TypedDict
 
-from ivy_lsp.core.environment import detect_z3_dir, ivy_entry_importable, ivy_stdlib_dir
-from ivy_lsp.core.library_staging import LibraryStaging, stage_library
-from ivy_lsp.core.verification import resolve_staging_path
+from ivy_lsp.core.compile_folder import prepare_compile_folder
+from ivy_lsp.core.environment import detect_z3_dir, ivy_entry_importable
+from ivy_lsp.core.verification import resolve_staging_path, staging_target_for
 from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
 from ivy_lsp.infra.utils.async_subprocess import run_ivy_subprocess
 from ivy_lsp.infra.utils.ivy_output import (
@@ -199,8 +201,6 @@ RunResult = TypedDict(
         "check_results": dict[str, Any] | None,
         # A compile's target; None for other runs.
         "target": str | None,
-        # What went wrong staging a compile's workspace.
-        "staging_warnings": list[str],
     },
 )
 
@@ -212,12 +212,10 @@ class RunWorkspace:
     Attributes:
         resolver: The workspace's ``IncludeResolver``, or None.
         staging_dir: Its flat staging root, or None.
-        workspace_root: The workspace root, or ``""``.
     """
 
     resolver: Any | None
     staging_dir: str | None
-    workspace_root: str
 
 
 def _readiness_of(interpreter: Interpreter) -> Readiness:
@@ -387,15 +385,14 @@ class IvyRunner:
         isolate: str | None = None,
         timeout: float = 300.0,
     ) -> RunResult:
-        """Run Ivy's compiler on *path*.
+        """Run Ivy's compiler on *path*, in a compile folder.
 
-        For ``target=test``, the ``.ivy`` files of the workspace layer holding
-        *path* are copied into Ivy's standard-library directory for the run's
-        duration and removed after it (library staging). Each way staging goes
-        quietly wrong is on the result's ``staging_warnings`` and in its
-        ``error_summary``: staging nothing makes the compile fail later with
-        missing includes that read like a model defect. When staging refuses
-        or fails, the compiler never runs and the result is a failed run whose
+        The compile runs in its own compile folder
+        (:mod:`ivy_lsp.core.compile_folder`), which mirrors the folder *path*
+        is opened through and is removed when the compile ends, output
+        included. When the folder cannot be prepared -- the workspace marker
+        puts *path* in a layer the server has no folder linking it for -- the
+        compiler never runs and the result is a failed run whose
         ``error_summary`` gives the cause; it never raises.
 
         Args:
@@ -426,13 +423,12 @@ class IvyRunner:
             z3_dir = detect_z3_dir()
             if z3_dir:
                 env = {**os.environ, "Z3DIR": z3_dir}
-            staging = (
-                stage_library(path, ivy_stdlib_dir(), where.workspace_root)
-                if target == "test"
-                else LibraryStaging()
+            picked, label = staging_target_for(path, where.staging_dir, where.resolver)
+            folder = prepare_compile_folder(
+                path, picked, label, where.staging_dir, where.resolver
             )
-            if staging.failure is not None:
-                failed = self._staging_failed(staging, target)
+            if folder.failure is not None:
+                failed = self._staging_failed(folder.failure, target)
                 self._log_completed(
                     tool,
                     failed,
@@ -440,37 +436,26 @@ class IvyRunner:
                 )
                 return failed
             try:
-                run = await self._launch(
+                run = await self._start(
                     "compile",
-                    path,
+                    folder.entry,
                     args,
-                    where,
+                    folder.path,
                     timeout=timeout,
                     slot=True,
                     env=env,
-                    build=True,
                 )
             finally:
-                staging.remove()
+                folder.remove()
             text = "\n".join(run.output_lines).strip()
             diagnostics = parse_ivy_output(text)
 
-        staging_warnings = staging.warnings
-        summary = extract_error_summary(text, diagnostics)
-        if staging_warnings:
-            # A staging problem is usually why a compile failed, and
-            # error_summary is the field a failed compile is read through.
-            joined = "; ".join(staging_warnings)
-            summary = (
-                f"{summary} (staging: {joined})" if summary else f"staging: {joined}"
-            )
         result = self._shape(
             run,
             text,
             diagnostics,
-            summary,
+            extract_error_summary(text, diagnostics),
             target=target,
-            staging_warnings=staging_warnings,
         )
         self._log_completed(
             tool, result, {"filepath": path, "target": target, "isolate": isolate}
@@ -540,19 +525,36 @@ class IvyRunner:
         timeout: float,
         slot: bool,
         env: dict[str, str] | None = None,
-        build: bool = False,
     ) -> ProcessRun:
         staged = resolve_staging_path(path, where.staging_dir, resolver=where.resolver)
-        cwd = os.path.dirname(staged)
-        if build:
-            os.makedirs(os.path.join(cwd, "build"), exist_ok=True)
+        return await self._start(
+            run,
+            os.path.basename(staged),
+            args,
+            os.path.dirname(staged),
+            timeout=timeout,
+            slot=slot,
+            env=env,
+        )
+
+    async def _start(
+        self,
+        run: str,
+        entry: str,
+        args: list[str],
+        cwd: str,
+        *,
+        timeout: float,
+        slot: bool,
+        env: dict[str, str] | None = None,
+    ) -> ProcessRun:
         module, function = _ENTRIES[run]
         argv = [
             self._interpreter.executable,
             "-c",
             f"import sys; from ivy.{module} import {function}; sys.exit({function}())",
             *args,
-            os.path.basename(staged),
+            entry,
         ]
         return await self._interpreter.run(
             argv,
@@ -564,20 +566,19 @@ class IvyRunner:
         )
 
     @staticmethod
-    def _staging_failed(staging: LibraryStaging, target: str) -> RunResult:
-        """A compile whose library staging refused or failed: nothing ran."""
+    def _staging_failed(cause: str, target: str) -> RunResult:
+        """A compile whose compile folder could not be prepared: nothing ran."""
         return {
             "success": False,
             "diagnostics": [],
             "diagnostic_count": 0,
-            "error_summary": f"staging failed: {staging.failure}",
+            "error_summary": f"staging failed: {cause}",
             "raw_output": "",
             "duration_seconds": 0.0,
             "timed_out": False,
             "cannot_run": False,
             "check_results": None,
             "target": target,
-            "staging_warnings": staging.warnings,
         }
 
     def _cannot_run(self, tool: str, path: str, target: str | None = None) -> RunResult:
@@ -601,7 +602,6 @@ class IvyRunner:
             "cannot_run": True,
             "check_results": None,
             "target": target,
-            "staging_warnings": [],
         }
 
     @staticmethod
@@ -614,7 +614,6 @@ class IvyRunner:
         success: bool = True,
         check_results: dict[str, Any] | None = None,
         target: str | None = None,
-        staging_warnings: list[str] | None = None,
     ) -> RunResult:
         return {
             "success": run.ok
@@ -629,7 +628,6 @@ class IvyRunner:
             "cannot_run": False,
             "check_results": check_results,
             "target": target,
-            "staging_warnings": staging_warnings or [],
         }
 
     @staticmethod

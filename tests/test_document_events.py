@@ -185,7 +185,7 @@ class _GatedInterpreter(ScriptedInterpreter):
 
 def _give_runner(server, interpreter: ScriptedInterpreter) -> None:
     """Give *server* the Ivy runner a save checks through, on *interpreter*."""
-    server.ivy = IvyRunner(interpreter, lambda: RunWorkspace(None, None, ""))
+    server.ivy = IvyRunner(interpreter, lambda: RunWorkspace(None, None))
 
 
 def _event(handlers, method: str, uri: str = URI):

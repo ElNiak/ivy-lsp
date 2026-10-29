@@ -294,9 +294,7 @@ async def test_the_ledger_dates_a_compile_success_or_failure(
 async def _run_compile(tmp_path, sub: SubprocessResult) -> dict:
     (tmp_path / "model.ivy").write_text("#lang ivy1.7\n")
     with patch(_SUBPROCESS_PATCH, new_callable=AsyncMock, return_value=sub):
-        return await run_ivy_compile(
-            filepath=str(tmp_path / "model.ivy"), workspace_root=str(tmp_path)
-        )
+        return await run_ivy_compile(filepath=str(tmp_path / "model.ivy"))
 
 
 async def test_run_ivy_compile_keeps_timed_out_and_the_message_on_a_timeout(
@@ -333,19 +331,20 @@ async def test_run_ivy_compile_keeps_the_message_on_a_crash(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# ERROR staging_failed: library staging refused, the compiler never ran
+# ERROR staging_failed: the compile folder could not be prepared, nothing ran
 # ---------------------------------------------------------------------------
 
 _STAGING_DETAIL = (
-    "dup.ivy has different bytes in /ws/proto/a/dup.ivy and /ws/proto/b/dup.ivy"
+    "the server's layer folders are not built yet: /ws/proto/t_test.ivy is in "
+    "layer proto"
 )
 
 
 async def test_a_staging_failure_reads_error_staging_failed(tmp_path):
     """Read before every other branch: a failed run with no diagnostic is not aborted.
 
-    Engine Landing 380: ``run_ivy_compile`` returns ``staging_failed`` when
-    library staging refused or failed, and the compiler never ran.
+    ``run_ivy_compile`` returns ``staging_failed`` when the compile folder could
+    not be prepared, and the compiler never ran.
     """
     data = await _compile(
         tmp_path,
@@ -364,5 +363,8 @@ async def test_a_staging_failure_reads_error_staging_failed(tmp_path):
 
     out = _outcome_of(data)
     assert (out["status"], out["reason"]) == (oc.ERROR, "staging_failed")
-    assert _STAGING_DETAIL in out["detail"]
+    assert out["detail"] == (
+        "the compile folder could not be prepared, so nothing was compiled: "
+        f"{_STAGING_DETAIL}"
+    )
     assert out["partial"] is False

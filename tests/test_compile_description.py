@@ -6,7 +6,8 @@ build of code Ivy generated. A result whose only error comes from
 ``cpp_compiler`` therefore says the model passed Ivy's check and generation;
 on a host missing a header the generated code includes, that is the whole
 failure. The description names every source the parser sets and says what a
-lone ``cpp_compiler`` error means, and keeps its two older sentences.
+lone ``cpp_compiler`` error means, and keeps its older sentences. It says the
+compile keeps no binary, so it sends no one to compile before another tool.
 """
 
 from __future__ import annotations
@@ -46,10 +47,15 @@ async def test_a_lone_cpp_compiler_error_means_generation_passed(app):
     ) in description
 
 
-async def test_the_two_older_sentences_stay(app):
+async def test_the_older_sentences_stay(app):
     description = await _description(app)
     assert (
-        "Run before ivy_iut_test. For property checking without compilation, "
-        "use ivy_verify instead."
+        "For property checking without compilation, use ivy_verify instead."
     ) in description
     assert "IMPORTANT: compilation takes 1-6 minutes." in description
+
+
+async def test_it_says_the_compile_keeps_no_binary(app):
+    description = await _description(app)
+    assert "keeps no binary" in description
+    assert "ivy_iut_test" not in description

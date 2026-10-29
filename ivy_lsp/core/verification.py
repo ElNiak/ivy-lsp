@@ -18,8 +18,8 @@ import sys
 from typing import Any
 
 from ivy_lsp.core import public_action_probe
-from ivy_lsp.core.environment import detect_z3_dir, ivy_stdlib_dir
-from ivy_lsp.core.library_staging import LibraryStaging, stage_library
+from ivy_lsp.core.compile_folder import prepare_compile_folder
+from ivy_lsp.core.environment import detect_z3_dir
 from ivy_lsp.infra.observability import LogCategory, log_phase, timed_phase
 from ivy_lsp.infra.utils.async_subprocess import SubprocessResult, run_ivy_subprocess
 from ivy_lsp.infra.utils.ivy_output import (
@@ -474,44 +474,43 @@ def _ivy_entry_command(module: str, function: str) -> list[str]:
     ]
 
 
-def _staging_failed_response(staging: LibraryStaging, target: str) -> dict[str, Any]:
-    """``run_ivy_compile``'s result when library staging refused or failed.
+def _staging_failed_response(cause: str, target: str) -> dict[str, Any]:
+    """``run_ivy_compile``'s result when the compile folder could not be prepared.
 
     The compiler never ran, so there is no output, no diagnostic and no exit
     message; ``staging_failed`` carries the cause, which ``ivy_compile`` reads
     as ERROR ``staging_failed``.
     """
-    response: dict[str, Any] = {
+    return {
         "success": False,
         "diagnostics": [],
         "diagnostic_count": 0,
-        "error_summary": f"staging failed: {staging.failure}",
+        "error_summary": f"staging failed: {cause}",
         "raw_output": "",
         "target": target,
         "duration_seconds": 0.0,
         "exit_message": "",
-        "staging_failed": staging.failure,
+        "staging_failed": cause,
     }
-    if staging.warnings:
-        response["staging_warnings"] = staging.warnings
-    return response
 
 
 async def run_ivy_compile(
     filepath: str,
-    workspace_root: str,
     target: str = "test",
     isolate: str | None = None,
     staging_dir: str | None = None,
     timeout: float = 300.0,
     resolver: Any | None = None,
 ) -> dict[str, Any]:
-    """Run ivyc and return compilation result with structured diagnostics.
+    """Run ivyc in a compile folder and return its result with structured diagnostics.
+
+    The compile runs in its own compile folder
+    (:mod:`ivy_lsp.core.compile_folder`), which mirrors the folder
+    :func:`staging_target_for` picks and is removed when the compile ends,
+    output included.
 
     Args:
         filepath: The ``.ivy`` file to compile.
-        workspace_root: The caller's workspace root; a staging warning says
-            so when the root ``target=test`` stages from falls outside it.
         target: Ivy's ``target=``.
         isolate: Ivy's ``isolate=``; None compiles every isolate.
         staging_dir: The flat staging root, or None.
@@ -523,12 +522,11 @@ async def run_ivy_compile(
         ``raw_output``, ``target``, ``duration_seconds`` and ``exit_message``,
         how the process ended as the subprocess runner words it (``OK``,
         ``Exit code N``, ``Timed out after Ns``); plus ``timed_out: True`` when
-        the run hit *timeout*, and ``staging_warnings`` when staging went
-        wrong. When library staging refused or failed, the compiler never
-        ran: ``success`` is False, ``diagnostics`` is empty, and
-        ``staging_failed`` holds the cause and the paths. The exit message
-        is not named ``message``: a failed result carrying a ``message``
-        reads as an error envelope rather than a compile result.
+        the run hit *timeout*. When the compile folder could not be prepared,
+        the compiler never ran: ``success`` is False, ``diagnostics`` is empty,
+        and ``staging_failed`` holds the cause. The exit message is not named
+        ``message``: a failed result carrying a ``message`` reads as an error
+        envelope rather than a compile result.
     """
     with timed_phase(
         log,
@@ -538,44 +536,32 @@ async def run_ivy_compile(
         channel="tool",
         payload={"filepath": filepath, "target": target, "isolate": isolate},
     ):
-        resolved = resolve_staging_path(filepath, staging_dir, resolver=resolver)
-        cwd = os.path.dirname(resolved)
-        os.makedirs(os.path.join(cwd, "build"), exist_ok=True)
+        picked, label = staging_target_for(filepath, staging_dir, resolver)
+        folder = prepare_compile_folder(filepath, picked, label, staging_dir, resolver)
+        if folder.failure is None:
+            # Build Z3DIR-aware environment
+            env = None
+            z3_dir = detect_z3_dir()
+            if z3_dir:
+                env = {**os.environ, "Z3DIR": z3_dir}
 
-        # Build Z3DIR-aware environment
-        env = None
-        z3_dir = detect_z3_dir()
-        if z3_dir:
-            env = {**os.environ, "Z3DIR": z3_dir}
-
-        cmd = [*_ivy_entry_command("ivy_to_cpp", "ivyc"), f"target={target}"]
-        if isolate:
-            cmd.append(f"isolate={isolate}")
-        cmd.append(os.path.basename(resolved))
-
-        # Library staging, for target=test only. Every way it goes quietly
-        # wrong is returned on the result (ticket 12 R6); a refusal or a failed
-        # copy means the compiler never runs (Engine Landing 380).
-        staging = (
-            stage_library(filepath, ivy_stdlib_dir(), workspace_root)
-            if target == "test"
-            else LibraryStaging()
-        )
-        if staging.failure is None:
+            cmd = [*_ivy_entry_command("ivy_to_cpp", "ivyc"), f"target={target}"]
+            if isolate:
+                cmd.append(f"isolate={isolate}")
+            cmd.append(folder.entry)
             try:
                 result = await run_ivy_subprocess(
-                    cmd, name="ivyc", timeout=timeout, cwd=cwd, env=env
+                    cmd, name="ivyc", timeout=timeout, cwd=folder.path, env=env
                 )
             finally:
-                staging.remove()
+                folder.remove()
             raw_output = "\n".join(result.output_lines).strip()
             diagnostics = parse_ivy_output(raw_output)
 
-    if staging.failure is not None:
-        response = _staging_failed_response(staging, target)
+    if folder.failure is not None:
+        response = _staging_failed_response(folder.failure, target)
         _log_compiled(filepath, target, isolate, response)
         return response
-    staging_warnings = staging.warnings
     response = {
         "success": result.success
         and not any(d["severity"] == "error" for d in diagnostics),
@@ -589,17 +575,6 @@ async def run_ivy_compile(
     }
     if "Timed out" in result.message:
         response["timed_out"] = True
-    if staging_warnings:
-        # On the result, not only in the log: a `log.warning` reaches neither the
-        # caller nor the model (ticket 12 R6). Folded into `error_summary` too,
-        # because that is the field a failed compile is read through -- and a
-        # staging problem is usually *why* it failed.
-        response["staging_warnings"] = staging_warnings
-        joined = "; ".join(staging_warnings)
-        existing = response["error_summary"]
-        response["error_summary"] = (
-            f"{existing} (staging: {joined})" if existing else f"staging: {joined}"
-        )
     _log_compiled(filepath, target, isolate, response)
     return response
 

@@ -88,8 +88,9 @@ _Avoid_: stub, user file, hand-written layer.
 
 **Ivy run**:
 One run of one Ivy tool — the checker, the compiler or the model display — or of the public-action
-probe, on one file. The file is opened through its staged copy, and Ivy starts under the server's
-own interpreter. The output is parsed once, and each diagnostic keeps the file Ivy named for it.
+probe, on one file. The file is opened through its staged copy (a compile, through a compile folder
+mirroring it), and Ivy starts under the server's own interpreter. The output is parsed once, and each
+diagnostic keeps the file Ivy named for it.
 _Avoid_: launch (a start of Claude Code, in the plugin's glossary), tool call (one MCP call may make
 several runs), verification (only the checker verifies).
 
@@ -278,14 +279,15 @@ _Avoid_: clearing the staging folder (it is rebuilt in place, never removed).
 
 **Staging folder**:
 The server's folder of links, one set per layer, through which an Ivy file's includes resolve the way the Ivy
-compiler finds them; an Ivy run opens a file through its staged copy there. It lives as long as the server and is
-rebuilt in place, never moved.
+compiler finds them; a check or a model display opens a file through its staged copy there, and a compile
+through a compile folder mirroring it. It lives as long as the server and is rebuilt in place, never moved.
 _Avoid_: cache, staging cache.
 
-**Library staging**:
-Copying the .ivy files of a test's workspace layer into Ivy's standard library folder for the length of one test
-compile, so the compiler finds them by name; it never overwrites or removes a file it did not copy.
-_Avoid_: staging alone, staging folder (the server's folder of links, above).
+**Compile folder**:
+A fresh folder of links made for one compile, mirroring the folder the compile opens its file through (its layer's
+staging folder, the flat root, or the file's own folder); the compiler runs and writes its output there, and the
+folder is removed when the compile ends. Nothing a compile writes reaches Ivy's include folder or the model tree.
+_Avoid_: run folder (`ivy_iut_test`'s), staging folder (the server's long-lived folder of links, above).
 
 **Stored index**:
 A protocol's saved record of its files' symbols, includes, requirements, semantic model and graph, which a

@@ -1616,8 +1616,8 @@ def _compile_outcome(result: dict) -> dict:
     """Derive ``ivy_compile``'s outcome from ``run_ivy_compile``'s result.
 
     First, a result carrying ``staging_failed`` reads ERROR ``staging_failed``:
-    library staging refused or failed, so the compiler never ran and nothing
-    in the model was read (Engine Landing 380). Then, in ``ivy_verify``'s
+    the compile folder could not be prepared, so the compiler never ran and
+    nothing in the model was read. Then, in ``ivy_verify``'s
     order: a run that hit its timeout reads INCOMPLETE
     ``timeout``, whatever its partial output holds. Else an error diagnostic
     reads FAIL ``diagnostic_error``, the error diagnostics as the evidence --
@@ -1640,7 +1640,10 @@ def _compile_outcome(result: dict) -> dict:
     evidence: dict | None = None
     if result.get("staging_failed"):
         status, reason = _outcome.ERROR, "staging_failed"
-        detail = f"library staging failed, so nothing was compiled: {result['staging_failed']}"
+        detail = (
+            "the compile folder could not be prepared, so nothing was compiled: "
+            f"{result['staging_failed']}"
+        )
     elif result.get("timed_out"):
         status, reason = _outcome.INCOMPLETE, "timeout"
         detail = _compile_stop_detail(result, "the compile did not finish")
@@ -2363,15 +2366,15 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
         isolate: str | None = None,
         protocol: str | None = None,
     ) -> dict:
-        """Compiles an Ivy file to a test executable using ivyc, in this server's own interpreter.
+        """Compiles an Ivy file with ivyc in this server's own interpreter, in a private folder removed after; keeps no binary.
 
         Returns: {success: bool, diagnostics: [{file, line, severity, message, source}], error_summary, raw_output, exit_message, timed_out?, staging_failed?, preserved_output}. exit_message is how the process ended (OK, Exit code N, Timed out after Ns). preserved_output names the run's whole output kept in the protocol's preserved-output store ({digest, size, sub_kind, protocol}), or says why none was kept. A diagnostic's source is ivy_check (Ivy's front-end check), ivy_error (an Ivy error traceback), cpp_compiler (the host's C++ build of the generated code) or python_exception.
 
         A result whose only error comes from cpp_compiler means the front-end check and C++ generation passed and the host's C++ build failed.
 
-        An error diagnostic reads FAIL diagnostic_error, the errors as its evidence, unless every error is a cpp_compiler report of an included file this host lacks (a missing host header): that reads ERROR environment_missing, as does an Ivy not installed in this interpreter. A run that hit its timeout reads INCOMPLETE timeout; one that failed with no error diagnostic, INCOMPLETE aborted. Else PASS. A target=test whose library staging refused or failed reads ERROR staging_failed (cause and paths); nothing was compiled.
+        An error diagnostic reads FAIL diagnostic_error, the errors as its evidence, unless every error is a cpp_compiler report of an included file this host lacks (a missing host header): that reads ERROR environment_missing, as does an Ivy not installed in this interpreter. A run that hit its timeout reads INCOMPLETE timeout; one that failed with no error diagnostic, INCOMPLETE aborted. Else PASS. A layered file with no layer folder here yet reads ERROR staging_failed (the cause); nothing was compiled.
 
-        Run before ivy_iut_test. For property checking without compilation, use ivy_verify instead.
+        For property checking without compilation, use ivy_verify instead.
 
         IMPORTANT: compilation takes 1-6 minutes. Use ivy_diagnostics mode=structural for fast lint.
 
@@ -2459,7 +2462,6 @@ def register_verification_tools(mcp: Any, ctx: Any) -> None:
 
             result = await shared_ivy_compile(
                 filepath=abs_path,
-                workspace_root=ctx.root,
                 target=target,
                 isolate=isolate,
                 staging_dir=ctx.staging_dir,

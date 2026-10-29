@@ -88,6 +88,53 @@ def is_excluded_path(rel_path: str, exclude_paths: Iterable[str]) -> bool:
     )
 
 
+def excluded_folder(
+    path: str,
+    workspace_root: str,
+    walk_roots: Iterable[str],
+    exclude_paths: Iterable[str],
+) -> Optional[str]:
+    """Name the excluded folder that keeps *path* out of a walk of the workspace.
+
+    A path beneath one of *walk_roots* is left out when a folder between that
+    root and the path is pruned, by name or as one of *exclude_paths*, as
+    :meth:`IncludeResolver._prune_walk_dirs` decides. The resolver's
+    :meth:`IncludeResolver.excluded_by` asks it with its own roots; a caller
+    with no resolver asks it with a workspace marker's.
+
+    Args:
+        path: An absolute path.
+        workspace_root: The workspace root the roots are relative to.
+        walk_roots: The walk's roots, relative to *workspace_root*: each
+            layer's include paths, or the workspace's include paths, or ``""``.
+        exclude_paths: Workspace-relative excluded paths.
+
+    Returns:
+        The pruning folder, relative to *workspace_root*, or None when no walk
+        root holds *path* or none of its folders is pruned.
+    """
+    real = os.path.realpath(path)
+    excluded = list(exclude_paths)
+    for rel in walk_roots:
+        root = os.path.realpath(os.path.join(workspace_root, rel))
+        if not real.startswith(root + os.sep):
+            continue
+        current = root
+        parts = os.path.relpath(os.path.dirname(real), root).split(os.sep)
+        for part in [""] + [p for p in parts if p not in ("", ".")]:
+            if part:
+                current = os.path.join(current, part)
+                if part in _EXCLUDED_DIR_BASENAMES or any(
+                    fnmatch.fnmatch(part, pat) for pat in _EXCLUDED_DIR_PATTERNS
+                ):
+                    return os.path.relpath(current, workspace_root)
+            rel_dir = os.path.relpath(current, workspace_root)
+            for ep in excluded:
+                if is_excluded_path(rel_dir, [ep]):
+                    return ep
+    return None
+
+
 def discover_stdlib_modules(ivy_include_path: Optional[str] = None) -> frozenset:
     """Scan the Ivy stdlib directory and return all module basenames.
 
@@ -1378,31 +1425,13 @@ class IncludeResolver:
             The pruning folder, relative to the workspace root, or None when
             no walk root holds *path* or none of its folders is pruned.
         """
-        real = os.path.realpath(path)
         if self._workspace_layers:
             rels = [
                 ip for layer in self._workspace_layers for ip in layer.include_paths
             ]
         else:
             rels = self._include_paths or [""]
-        for rel in rels:
-            root = os.path.realpath(os.path.join(self._workspace_root, rel))
-            if not real.startswith(root + os.sep):
-                continue
-            current = root
-            parts = os.path.relpath(os.path.dirname(real), root).split(os.sep)
-            for part in [""] + [p for p in parts if p not in ("", ".")]:
-                if part:
-                    current = os.path.join(current, part)
-                    if part in _EXCLUDED_DIR_BASENAMES or any(
-                        fnmatch.fnmatch(part, pat) for pat in _EXCLUDED_DIR_PATTERNS
-                    ):
-                        return os.path.relpath(current, self._workspace_root)
-                rel_dir = os.path.relpath(current, self._workspace_root)
-                for ep in self._exclude_paths:
-                    if is_excluded_path(rel_dir, [ep]):
-                        return ep
-        return None
+        return excluded_folder(path, self._workspace_root, rels, self._exclude_paths)
 
     def set_active_workspace(self, active_layers: set) -> None:
         """Set which workspace layers are visible to :meth:`resolve`.

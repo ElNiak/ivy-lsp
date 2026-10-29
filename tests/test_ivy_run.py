@@ -7,13 +7,11 @@ production interpreter's own tests start a real process.
 
 from __future__ import annotations
 
-import logging
 import os
 import sys
 
 import pytest
 
-from ivy_lsp.core import ivy_run
 from ivy_lsp.core.environment import detect_z3_dir, ivy_entry_importable
 from ivy_lsp.core.ivy_run import (
     IvyRunner,
@@ -46,11 +44,8 @@ def _runner(
     interpreter: ScriptedInterpreter,
     *,
     staging_dir: str | None = None,
-    workspace_root: str = "",
 ) -> IvyRunner:
-    return IvyRunner(
-        interpreter, lambda: RunWorkspace(None, staging_dir, workspace_root)
-    )
+    return IvyRunner(interpreter, lambda: RunWorkspace(None, staging_dir))
 
 
 def _model(tmp_path, name: str = "model.ivy") -> str:
@@ -118,7 +113,9 @@ async def test_compile_starts_the_compiler_with_its_target(tmp_path):
     ]
     assert (call.timeout, call.slot, call.name) == (9.0, True, "ivyc")
     assert call.env == (None if not z3_dir else {**os.environ, "Z3DIR": z3_dir})
-    assert (tmp_path / "build").is_dir()
+    # It ran in a compile folder, so nothing was written beside the model.
+    assert call.cwd != str(tmp_path)
+    assert not (tmp_path / "build").exists()
     assert result["target"] == "repl"
 
 
@@ -146,7 +143,7 @@ async def test_a_run_opens_the_file_through_the_staging_root_read_at_its_start(
         (root / "model.ivy").write_text("#lang ivy1.7\n")
     roots = iter([str(first), str(second)])
     interpreter = ScriptedInterpreter()
-    runner = IvyRunner(interpreter, lambda: RunWorkspace(None, next(roots), ""))
+    runner = IvyRunner(interpreter, lambda: RunWorkspace(None, next(roots)))
 
     await runner.check(_model(tmp_path))
     await runner.show(_model(tmp_path))
@@ -192,11 +189,7 @@ async def test_a_clean_run_succeeds(tmp_path):
 
     assert result["success"] is True
     assert result["duration_seconds"] == 1.23
-    assert (result["check_results"], result["target"], result["staging_warnings"]) == (
-        None,
-        None,
-        [],
-    )
+    assert (result["check_results"], result["target"]) == (None, None)
 
 
 async def test_a_timed_out_check_says_so_and_keeps_its_partial_summary(tmp_path):
@@ -268,88 +261,6 @@ def test_the_servers_readiness_is_its_own_interpreters():
         "compile": ivy_entry_importable("ivy_to_cpp"),
         "show": ivy_entry_importable("ivy_show"),
     }
-
-
-# -- a compile's workspace staging ------------------------------------------------
-
-
-async def test_a_test_compile_outside_a_workspace_warns_that_nothing_was_staged(
-    tmp_path,
-):
-    model = _model(tmp_path)
-
-    result = await _runner(ScriptedInterpreter()).compile(model)
-
-    (warning,) = result["staging_warnings"]
-    assert warning.startswith(f"no .ivyworkspace found above {model}")
-    assert result["error_summary"] == f"staging: {warning}"
-
-
-def _workspace(tmp_path, monkeypatch):
-    """A marked workspace with one layer file, and a stand-in include folder.
-
-    A test compile copies its layer into Ivy's standard-library folder; the
-    stand-in keeps these tests from writing into the real one.
-    """
-    root = tmp_path / "proto"
-    (root / "stack").mkdir(parents=True)
-    (root / ".ivyworkspace").write_text('{"version": 3, "scope_detection": "auto"}')
-    (root / "stack" / "proto_types.ivy").write_text("#lang ivy1.7\n")
-    test = root / "proto_tests" / "proto_test.ivy"
-    test.parent.mkdir()
-    test.write_text("#lang ivy1.7\n")
-    include = tmp_path / "include" / "1.7"
-    include.mkdir(parents=True)
-    monkeypatch.setattr(ivy_run, "ivy_stdlib_dir", lambda: str(include))
-    return test, include
-
-
-async def test_a_test_compile_stages_its_layer_for_the_run_only(tmp_path, monkeypatch):
-    test, include = _workspace(tmp_path, monkeypatch)
-    seen = []
-    interpreter = ScriptedInterpreter(
-        during_run=lambda call: seen.append(sorted(os.listdir(include)))
-    )
-
-    result = await _runner(interpreter, workspace_root=str(tmp_path)).compile(str(test))
-
-    assert seen == [["proto_types.ivy"]]
-    assert os.listdir(include) == []
-    assert result["staging_warnings"] == []
-
-
-async def test_a_staged_file_that_cannot_be_removed_is_logged(
-    tmp_path, monkeypatch, caplog
-):
-    test, include = _workspace(tmp_path, monkeypatch)
-    staged = include / "proto_types.ivy"
-    interpreter = ScriptedInterpreter(during_run=lambda call: staged.unlink())
-
-    with caplog.at_level(logging.WARNING, logger="ivy_lsp.core.ivy_run"):
-        result = await _runner(interpreter, workspace_root=str(tmp_path)).compile(
-            str(test)
-        )
-
-    assert result["success"] is True
-    assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING] == [
-        f"Could not remove the staged file {staged}: "
-        f"[Errno 2] No such file or directory: '{staged}'"
-    ]
-
-
-async def test_a_staging_root_outside_the_workspace_root_is_a_warning(
-    tmp_path, monkeypatch
-):
-    test, _ = _workspace(tmp_path, monkeypatch)
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-
-    result = await _runner(
-        ScriptedInterpreter(), workspace_root=str(elsewhere)
-    ).compile(str(test))
-
-    (warning,) = result["staging_warnings"]
-    assert "is outside the workspace root" in warning
 
 
 # -- the diagnostics that belong to a document ------------------------------------

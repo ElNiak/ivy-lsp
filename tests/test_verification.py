@@ -291,7 +291,6 @@ async def test_run_ivy_compile_success(tmp_path):
         mock_run.return_value = mock_result
         result = await run_ivy_compile(
             filepath=str(tmp_path / "model.ivy"),
-            workspace_root=str(tmp_path),
         )
         assert result["success"] is True
         assert result["target"] == "test"
@@ -299,7 +298,7 @@ async def test_run_ivy_compile_success(tmp_path):
         assert isinstance(result["diagnostics"], list)
         assert result["diagnostic_count"] == 0
         assert "error_summary" in result
-        assert (tmp_path / "build").is_dir()
+        assert not (tmp_path / "build").exists()
         assert "raw_output" in result
 
 
@@ -319,7 +318,6 @@ async def test_run_ivy_compile_with_isolate(tmp_path):
         mock_run.return_value = mock_result
         result = await run_ivy_compile(
             filepath=str(tmp_path / "model.ivy"),
-            workspace_root=str(tmp_path),
             target="repl",
             isolate="proto_iso",
         )
@@ -446,7 +444,6 @@ async def test_run_ivy_compile_with_ivy_error_traceback(tmp_path):
         mock_run.return_value = mock_result
         result = await run_ivy_compile(
             filepath=str(tmp_path / "test.ivy"),
-            workspace_root=str(tmp_path),
         )
         assert result["success"] is False
         assert result["diagnostic_count"] >= 1
@@ -479,7 +476,6 @@ async def test_run_ivy_compile_with_cpp_error(tmp_path):
         mock_run.return_value = mock_result
         result = await run_ivy_compile(
             filepath=str(tmp_path / "test.ivy"),
-            workspace_root=str(tmp_path),
         )
         assert result["success"] is False
         assert result["diagnostic_count"] == 2
@@ -509,7 +505,6 @@ async def test_run_ivy_compile_success_false_when_errors_in_output(tmp_path):
         mock_run.return_value = mock_result
         result = await run_ivy_compile(
             filepath=str(tmp_path / "model.ivy"),
-            workspace_root=str(tmp_path),
         )
         assert result["success"] is False
         assert result["diagnostic_count"] == 1

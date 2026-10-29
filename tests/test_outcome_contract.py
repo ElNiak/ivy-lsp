@@ -155,11 +155,11 @@ def test_no_stored_index_is_an_error_neither_partial_nor_cacheable():
 
 
 def test_staging_failed_is_an_error_neither_partial_nor_cacheable():
-    """Library staging refused before the compiler ran: a fact of the machine.
+    """The compile folder could not be prepared: a fact of the machine.
 
-    Engine Landing 380: a different-bytes collision or an OS error while copying
-    a layer into Ivy's include folder reads ERROR ``staging_failed``. Nothing ran
-    and was cut off, and the folder's state is no fact of the model's bytes.
+    A layered file the server has no layer folder linking yet, or an OS error
+    while linking, reads ERROR ``staging_failed``. Nothing ran and was cut off,
+    and the server's folders are no fact of the model's bytes.
     """
     assert "staging_failed" in oc.REASONS_BY_STATUS[oc.ERROR]
     outcome = oc.make("ivy_compile", oc.ERROR, reason="staging_failed")

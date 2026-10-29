@@ -44,6 +44,19 @@ def _plain_resolver(staging_dir=None, file_to_layer=None, partition_staging=None
     return resolver
 
 
+def _opened(interpreter) -> list[str]:
+    """Record the real file each run opens, read while the run is in place.
+
+    A compile runs in a compile folder that is gone when it ends; the name
+    handed to the compiler is a link there to the file it compiles.
+    """
+    opened: list[str] = []
+    interpreter.during_run = lambda call: opened.append(
+        os.path.realpath(os.path.join(call.cwd, call.argv[-1]))
+    )
+    return opened
+
+
 def _as_entry_point(server, path) -> None:
     """Give *server*'s index a graph in which *path* is a test entry point.
 
@@ -553,6 +566,7 @@ class TestHandlersStageInTheFilesLayer:
     async def test_compile(self, tmp_path):
         source, layer_dir, resolver = _layered(tmp_path)
         server, registered, interpreter = _make_registered_handlers()
+        opened = _opened(interpreter)
         server.indexer.resolver = resolver
         server.indexer._workspace_root = str(tmp_path)
         _as_entry_point(server, source)
@@ -569,7 +583,9 @@ class TestHandlersStageInTheFilesLayer:
         (call,) = interpreter.calls
         assert call.argv[0] == interpreter.executable
         assert call.argv[-2:] == ["target=test", "test.ivy"]
-        assert call.cwd == str(layer_dir)
+        # Through the layer's copy, from a compile folder mirroring its folder.
+        assert opened == [os.path.realpath(layer_dir / "test.ivy")]
+        assert call.cwd != str(layer_dir)
         # No include or library path beyond the server's own environment:
         # ivyc names its z3, OpenSSL and Z3DIR directories itself.
         env = call.env or {}
@@ -636,40 +652,6 @@ class TestHandlersStageInTheFilesLayer:
         await server.ivy.check(str(source))
 
         assert interpreter.calls[0].cwd == str(tmp_path)
-
-    @pytest.mark.asyncio
-    async def test_a_compile_checks_its_staging_root_against_the_indexers_root(
-        self, tmp_path, monkeypatch
-    ):
-        from ivy_lsp.core import ivy_run
-
-        root = tmp_path / "proto"
-        test = root / "proto_tests" / "proto_test.ivy"
-        test.parent.mkdir(parents=True)
-        test.write_text("#lang ivy1.7\n")
-        (root / ".ivyworkspace").write_text('{"version": 3, "scope_detection": "auto"}')
-        include = tmp_path / "include"
-        include.mkdir()
-        # A test compile copies its layer into Ivy's standard-library folder;
-        # the stand-in keeps this test from writing into the real one.
-        monkeypatch.setattr(ivy_run, "ivy_stdlib_dir", lambda: str(include))
-        server, registered, _ = _make_registered_handlers(
-            ScriptedInterpreter("compile failed", ok=False)
-        )
-        server.indexer.resolver = _plain_resolver()
-        server.indexer._workspace_root = str(tmp_path / "elsewhere")
-        _as_entry_point(server, test)
-        params = _make_namedtuple_params(
-            {
-                "textDocument": {"uri": test.as_uri()},
-                "workDoneToken": None,
-                "target": "test",
-            }
-        )
-
-        result = await registered["ivy/compile"](params)
-
-        assert "is outside the workspace root" in result["message"]
 
 
 class TestHandlersRefuseWithoutIvy:
@@ -1149,6 +1131,7 @@ class TestCompileRedirection:
     @pytest.mark.asyncio
     async def test_compile_redirects_module_to_test(self, tmp_path):
         server, registered, interpreter = _make_registered_handlers()
+        opened = _opened(interpreter)
         test_file = tmp_path / "tests" / "test_quic.ivy"
         test_file.parent.mkdir()
         test_file.write_text("#lang ivy1.7\n")
@@ -1180,7 +1163,7 @@ class TestCompileRedirection:
         assert result["output"] == ["ok"]
         (call,) = interpreter.calls
         assert call.argv[-1] == "test_quic.ivy"
-        assert call.cwd == str(test_file.parent)
+        assert opened == [os.path.realpath(test_file)]
 
 
 def _no_entry_point_answer(filepath) -> dict:
@@ -1265,6 +1248,7 @@ class TestCompileFollowsTheTesterTarget:
     async def test_an_entry_point_compiles_as_itself(self, tmp_path, caplog):
         layout = self._layout(tmp_path)
         _server, registered, interpreter = self._server(layout.graph)
+        opened = _opened(interpreter)
 
         with caplog.at_level("INFO", logger="ivy_lsp.lsp.commands"):
             result = await self._compile(registered, layout.entry)
@@ -1272,7 +1256,7 @@ class TestCompileFollowsTheTesterTarget:
         assert result["output"] == ["ok"]
         (call,) = interpreter.calls
         assert call.argv[-1] == "e_test.ivy"
-        assert call.cwd == str(layout.entry.parent)
+        assert opened == [os.path.realpath(layout.entry)]
         assert self._redirect_records(caplog) == []
 
     @pytest.mark.asyncio
@@ -1281,6 +1265,7 @@ class TestCompileFollowsTheTesterTarget:
     ):
         layout = self._layout(tmp_path)
         _server, registered, interpreter = self._server(layout.graph)
+        opened = _opened(interpreter)
 
         with caplog.at_level("INFO", logger="ivy_lsp.lsp.commands"):
             result = await self._compile(registered, layout.module)
@@ -1288,7 +1273,7 @@ class TestCompileFollowsTheTesterTarget:
         assert result["output"] == ["ok"]
         (call,) = interpreter.calls
         assert call.argv[-1] == "e_test.ivy"
-        assert call.cwd == str(layout.entry.parent)
+        assert opened == [os.path.realpath(layout.entry)]
         assert len(self._redirect_records(caplog)) == 1
 
     @pytest.mark.asyncio

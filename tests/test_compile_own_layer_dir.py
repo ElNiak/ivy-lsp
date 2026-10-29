@@ -14,6 +14,9 @@ all three compilers (``ivy_check``, ``ivyc`` and the Tier-3 compile worker):
   root when the basename is staged there (``flat``), else in the file's own
   directory (``source_dir``).
 
+``ivyc`` runs in a compile folder that mirrors that directory -- the same
+entries, linked to the same real files -- and is removed when it ends.
+
 ``CompilerManager`` resolves the directory in the parent at submission and
 hands the worker a plain ``cwd``; the resolver never crosses the spawn
 boundary. The label rides the ``Compilation completed`` and ``Compilation
@@ -34,7 +37,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 from _silent_handlers import find_silent_broad_handlers
@@ -395,33 +398,45 @@ def test_timed_out_record_names_the_staging(case):
 # -- spec test 5: the three compilers' CWD for one file are equal ------------
 
 
-async def test_the_three_compilers_share_one_cwd(case):
+async def test_the_three_compilers_share_one_folder(case):
     staging_dir = case.resolver._staging_dir
-    ran = SubprocessResult(success=True, message="OK", output_lines=[])
-    with patch.object(
-        verification, "run_ivy_subprocess", new_callable=AsyncMock
-    ) as run:
-        run.return_value = ran
+    started: list[tuple[str, dict[str, str]]] = []
+
+    async def run(cmd, *, cwd, **_kwargs):
+        # Read while the run is in place: a compile folder is gone after it.
+        entries = {
+            e.name: os.path.realpath(e.path)
+            for e in os.scandir(cwd)
+            if e.name not in ("build", "compile")
+        }
+        started.append((cwd, entries))
+        return SubprocessResult(success=True, message="OK", output_lines=[])
+
+    with patch.object(verification, "run_ivy_subprocess", run):
         await verification.run_ivy_check(
             case.path, staging_dir=staging_dir, resolver=case.resolver
         )
-        # target "repl", not "test": "test" copies workspace files into the
-        # Ivy include directory when an .ivyworkspace sits above the file.
         await verification.run_ivy_compile(
             case.path,
-            workspace_root=os.path.dirname(case.path),
-            target="repl",
+            target="test",
             staging_dir=staging_dir,
             resolver=case.resolver,
         )
-    check_cwd, ivyc_cwd = (c.kwargs["cwd"] for c in run.call_args_list)
+    (check_cwd, _), (ivyc_cwd, ivyc_entries) = started
 
     ok = CompiledModuleIR(success=True, source_file=case.path)
     with _faked_spawn(case, payload=ok) as (mgr, _, spawned):
         _compile_faked(mgr, case.path)
     (args,) = spawned
 
-    assert check_cwd == ivyc_cwd == args[3] == case.cwd
+    assert check_cwd == args[3] == case.cwd
+    # ivyc's folder mirrors it: the same entries, to the same files.
+    assert ivyc_cwd != case.cwd
+    assert ivyc_entries == {
+        e.name: os.path.realpath(e.path)
+        for e in os.scandir(case.cwd)
+        if e.name not in ("build", "compile")
+    }
     # Ruling 2: the child gets a plain directory, never the resolver.
     assert len(args) == 6
     assert all(arg is not case.resolver for arg in args)
