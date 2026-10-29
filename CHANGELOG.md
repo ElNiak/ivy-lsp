@@ -16,6 +16,29 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- `ivy_compile` and the Language Server's `ivy/compile` run every compile in its own compile folder,
+  and library staging is retired (`core/library_staging.py` goes). A compile folder is a fresh folder
+  of links mirroring the folder the compile opens its file through (its layer's staging folder, the
+  flat root, or the file's own folder), with an empty `build/`; the compiler runs and writes there,
+  and the folder is removed when the compile ends, after a success, a failure, a timeout or a
+  cancellation. So no compile writes Ivy's include folder (a staged copy travelled into a concurrent
+  `panther run`, and two engine tests went red in every compile window) or the model tree (a file in
+  no layer made `build/` beside itself), two compiles of one test no longer share a `build/`, and a
+  relink while a compile runs changes nothing it reads. A folder lives under the server's staging
+  root, in `compile/`, so the stale-root sweep takes what a killed server leaves; with no staging
+  root, in the temporary folder. A file its workspace marker puts in a layer, with no layer folder
+  linking it, is refused as ERROR `staging_failed` and the compiler never runs; the cause says the
+  server's layer folders are not built yet, or that the layer folder does not link the file. A file
+  the marker's `exclude_paths` or the walk's pruning excludes is a file in no layer and compiles from
+  a mirror of its own folder. The Language Server's `ivy/compile` re-reads moved workspace folders
+  first, as every MCP call does. `staging_failed` keeps its shape and now means the compile folder
+  could not be prepared; `ivy_compile`'s detail reads "the compile folder could not be prepared, so
+  nothing was compiled: <cause>". `staging_warnings` is gone from both results, and neither
+  `run_ivy_compile` nor `RunWorkspace` takes a `workspace_root`. `ivy_compile`'s description says the
+  compile keeps no binary and no longer sends a caller to compile before `ivy_iut_test`.
+  `IncludeResolver.excluded_by`'s rule is now the module function `excluded_folder`, which a caller
+  with no resolver asks with a marker's values. The glossary swaps **Library staging** for **Compile
+  folder**. `CONTRACT_VERSION` stays 1.0.0.
 - `ivy_compile` and the Language Server's `ivy/compile` stage a `target=test` compile's layer through
   one step, library staging (`core/library_staging.py`), and it changes four ways. A layer stages the
   union of its include paths minus the marker's `exclude_paths`, no longer their common ancestor:
