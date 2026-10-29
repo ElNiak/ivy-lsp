@@ -368,6 +368,12 @@ A row that declares its own name, `export action` and `import action` included: 
 row.
 _Avoid_: definition row.
 
+**Reply header**:
+The fixed block every ivy-tools reply opens with; it states the outcome, the context, where the whole result is
+kept, and the values hooks read. Its lines are column-0 `**Label**: value` lines and the context banner's `> `
+line, and the first blank line ends it; the result dict travels only on the delegated hop.
+_Avoid_: header (alone), structured content (the dict a delegating server reads, never a reader on stdio).
+
 ### Measuring coverage
 
 **Coverage baseline**:

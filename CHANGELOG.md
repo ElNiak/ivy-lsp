@@ -16,6 +16,18 @@ module under `ivy_lsp/core/`, `ivy_lsp/lsp/diagnostics/`, or
 `ivy_lsp/mcp/tools/` may emit diagnostic-shaped raw dicts.
 
 ### Changed
+- Every ivy-tools reply is markdown that opens with its reply header, and a reply on stdio carries
+  no `structuredContent`; the result dict travels on the delegated HTTP hop only, where the
+  delegating server re-renders from it. Claude Code delivered the dict and dropped the text, so no
+  formatter's markdown reached the model or a hook. The header states the outcome (`**Outcome**`,
+  `**Reason**`, `**Detail**`, `**Evidence**`, `**Subjects**` and the rest), the context banner, the
+  preserved output's pointer with the path of its file, and the values hooks read; its writer and
+  reader are `format_reply_header` and `parse_reply_header` in `ivy_lsp/mcp/outcome.py`, so the
+  plugin's vendored copy reads exactly what the engine writes. The `max_result_chars` cut now applies
+  to the body only. A tool with no formatter renders a markdown body instead of a JSON fence;
+  `ivy_iut_test` and `ivy_workflow_state` get formatters of their own, and the health check's body
+  states the Ivy install record. `docs/adr/0009-an-ivy-tools-reply-is-markdown-that-opens-with-its-reply-header.md`
+  records the decision, and `CONTEXT.md` defines **Reply header**.
 - `ivy_compile` and the Language Server's `ivy/compile` run every compile in its own compile folder,
   and library staging is retired (`core/library_staging.py` goes). A compile folder is a fresh folder
   of links mirroring the folder the compile opens its file through (its layer's staging folder, the
